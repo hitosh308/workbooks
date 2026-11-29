@@ -22,6 +22,7 @@
  */
 
 use App\Poc\GoogleOidc;
+use App\Poc03\Sandbox;
 use Cake\Routing\Route\DashedRoute;
 use Cake\Routing\RouteBuilder;
 
@@ -55,6 +56,12 @@ return function (RouteBuilder $routes): void {
             $builder->get('/google-oidc', 'GoogleOidc::index', 'poc-google-oidc');
             $builder->post('/google-oidc/start', 'GoogleOidc::start', 'poc-google-oidc-start');
             $builder->get('/google-oidc/callback', 'GoogleOidc::callback');
+        });
+    }
+
+    if (Sandbox::enabled()) {
+        $routes->prefix('Poc03', function (RouteBuilder $builder): void {
+            $builder->connect('/transfer', 'Transfer::index');
         });
     }
 
