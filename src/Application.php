@@ -19,6 +19,7 @@ namespace App;
 use App\Middleware\HostHeaderMiddleware;
 use App\Middleware\Poc02AccessMiddleware;
 use App\Poc\GoogleOidc;
+use App\Poc03\Sandbox;
 use Cake\Core\Configure;
 use Cake\Core\ContainerInterface;
 use Cake\Datasource\FactoryLocator;
@@ -50,6 +51,22 @@ class Application extends BaseApplication
     {
         // Call parent to load bootstrap from files.
         parent::bootstrap();
+
+        if (Sandbox::enabled() && !Configure::read('debug')) {
+            Configure::write('Session', [
+                'defaults' => 'cake',
+                'cookie' => 'poc03sid',
+                'timeout' => 10080,
+                'ini' => [
+                    'session.use_strict_mode' => 1,
+                    'session.use_only_cookies' => 1,
+                    'session.cookie_lifetime' => 604800,
+                    'session.cookie_secure' => 1,
+                    'session.cookie_httponly' => 1,
+                    'session.cookie_samesite' => 'Lax',
+                ],
+            ]);
+        }
 
         // By default, does not allow fallback classes.
         FactoryLocator::add(
