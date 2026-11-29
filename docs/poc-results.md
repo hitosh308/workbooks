@@ -156,3 +156,48 @@ F002、F007、IF001 および AC02-007〜010、AC02-030 のうち、Google OIDC 
 - 検証画面 `src/Controller/Poc02/SessionsController.php`、`templates/Poc02/Sessions/index.php`
 - テスト `tests/TestCase/Poc02/SessionsHttpTest.php`、`tests/Support/Poc02/router.php`、`tests/Support/Poc02/browser.py`
 - 検証記録 `docs/poc-results.md`
+
+## DEV-002 / POC-03 — ゲスト学習履歴の会員移行
+
+### 判定
+
+**POC-03 総合 PASS（隔離環境でのPoC）**。PHP 8.4.28、CakePHP 5.4.5、PHPUnit 12.5.45、MySQL Community Server 8.4.13／InnoDB。MySQLはネットワークを無効にした使い捨てコンテナで起動し、ローカルUnixソケットで接続した。作業ブランチ `work` の開始点 `5827c4e` にPOC-01・POC-02がマージ済み。F006、F090〜F092、F104、F105、F108およびAC02-023〜029については、今回提示された条件を検証対象とした。会員登録・ログインは架空アカウントを使い、学習履歴が空の会員と既存履歴を持つ会員の両方を試験した。 全PHPUnitは70件、908アサーション、失敗・スキップともに0件。内訳はPOC-03が23件、既存が47件。変更PHPファイルのCakePHP CodeSnifferもPASS。
+
+| 検証項目 | 判定 | 実施内容 |
+| --- | --- | --- |
+| 正常移行・既存履歴との統合 | PASS | UUID、回答日時・問題版・当時の正誤・自信度、中断演習の別管理、提出前の実力テストと選択内容、提出済み結果、ブックマーク和集合、会員設定の優先、停止・無効化の保持と進捗再計算 |
+| 冪等性と排他 | PASS | 移行IDと内容の不一致、同一IDの再送、別IDの同一スナップショット、同一ID・同一回答の重複、異内容の競合、InnoDBの主キー制約。別PHPプロセスから同時実行し、同一会員の二重登録防止と別会員の拒否を確認 |
+| ロールバックと復旧 | PASS | 登録途中とコミット直前の障害注入、コミット前後にPHPプロセスを強制停止して接続を切断、応答消失・削除失敗からの再実行、既存データ保護、コミット後に更新・追加・同一IDで再作成されたデータの保護 |
+| 認証・同意・期限・CSRF | PASS | CakePHPのルーティングとCSRFミドルウェアを通した拒否を確認。実MySQLを使った画面の試験で、架空ログイン、件数提示、同意の有無、入力した会員IDの無視、移行先と削除を確認 |
+| POC-02形式からの実データ連携 | BLOCKED | POC-02の検証形式は演習ごとの回答件数のみを保存する。回答単位のUUID・日時・問題版・当時の正誤などは既存形式から復元できない |
+| 本番認証・本格的な並行更新 | 対象外 | 本番認証との統合は後続工程。本格的な並行更新検証はPOC-04 |
+
+### 移行・障害復旧方式
+
+- 検証画面でゲストの種類別件数を表示し、同意された移行IDとダイジェストだけを受け付ける。会員とゲストの識別子はサーバーセッションから取得する。スキップはDBを変更せず、検証用ゲスト作成時の絶対期限（24時間）を維持する。画面は隔離フラグ・HTTPS・デバッグ無効・ホスト直下を条件とし、署名付きCSRFトークンを検証する。架空ログイン用Cookieは専用名で、移行データには認証情報やCookieを含めない。
+- スナップショットは、会員・移行元・全体revision・行の識別子・行の内容と行revisionのSHA-256に結び付く。会員行、ゲスト行の順で `SELECT ... FOR UPDATE` し、対象確認、学習データの取込み、重複判定、参照検証、移行元と会員の紐付け、成功記録を単一トランザクションで処理する。問題の版や当時の判定は保存値を使う。回答の親セッションは統合後の同一会員のデータで確認する。
+- 会員・種別・元IDの複合主キーで重複を排除する。同IDで内容が違う場合はロールバックする。学習設定の競合では明示された優先ルールを適用し、会員側を残す。ブックマークは元UUIDを維持し、同じ問題を指す複数のUUIDは和集合の表示で1件にまとめる。進捗は統合後に停止・無効化された回答を除いて計算し、成功時の結果として保存する。
+- 成功時は移行ID、会員、移行元のPoC識別子、対象とハッシュ、完了時刻、結果を記録する。同じスナップショットの別移行IDでも元の結果を参照できる。移行に成功したゲストは以後同一会員に限定する。成功記録からの応答と後処理は期限後にも可能。期限後の新規移行は拒否する。
+- 後処理はコミット後に別トランザクションでゲストを再ロックし、対象スナップショットと現行データを照合する。行のハッシュとrevisionが一致する場合に限って削除する。後から追加された回答が参照するゲストセッションは残す。削除と後処理完了印を原子的に保存するため、失敗時は成功記録を使って削除だけ再試行できる。ゲストの回答・ブックマーク更新に相当する検証用更新にも同じロックとrevision照合を適用した。
+
+### DB設計への影響・POC-02統合・本実装への推奨
+
+- PoC用のInnoDBテーブルは4つ（架空会員、ゲスト状態、会員学習レコード、移行台帳）。DDLと架空会員シードは `tests/Support/Poc03/schema.sql` に隔離し、CakePHPの本番マイグレーションに含めていない。会員の存在と台帳の参照は外部キーで、可変レコードの親子関係はトランザクション内のアプリケーション検証で担保する。
+- POC-02の会員セッションから失効・無効化を確認した会員IDを取得する。ゲスト保存には回答UUID・演習UUID・版・回答時刻・判定・自信度と、実力テスト・設定・項目単位のrevisionを追加する必要がある。既存の集計値を回答履歴として復元することはできないため、旧形式の案内と扱いは統合前に確定する。
+- POC-02のゲスト保存ロックの中でrevisionと無操作・絶対期限を確認してスナップショットを作る。会員DBコミット後の削除も、同じゲストロックと項目単位の照合を使う。ファイルの期限掃除やCookie失効でゲスト識別子を失う場合も、検証済みの同一会員に成功の照会と安全な後処理ができる識別子の寿命を定義する。
+- PoCでは台帳を隔離DBの廃棄まで保持する。本実装では成功記録・未確定スナップショット・移行元と会員の紐付けの保持期間および削除順序を確定する。紐付けを破棄しても旧データが別会員に引き継がれない設計が必要。設定ごとの競合粒度、停止・無効化の現行状態と履歴状態の扱い、ブックマークUUIDと問題単位の一意制約、進捗集計の更新方法、運用時のリトライ設計は本実装で確定する。
+
+### 再現手順
+
+1. 既存のComposer依存関係と `pdo_mysql`、`pdo_sqlite` が有効なPHPを用意する。アプリ既存のPHPUnit用DBをインメモリSQLiteとし、POC-03専用接続にだけMySQLを使う。
+2. ローカルの使い捨てMySQL 8.4を起動する。ネットワークを無効にし、例として `/tmp/poc03-local/mysql.sock` にUnixソケットを作る。空の `poc03_sandbox` DBと同名の専用ユーザーを用意し、このDBのみに権限を与える。SQLの実行と接続に使うOSユーザーからソケットを利用できる権限にする。初期化は `mysql --protocol=SOCKET --socket=/tmp/poc03-local/mysql.sock -u poc03_sandbox -p poc03_sandbox < tests/Support/Poc03/schema.sql`。
+3. `APP_ENV=poc03-isolated POC03_ENABLED=1 POC03_TEST_MYSQL=1 POC03_MYSQL_SOCKET=/tmp/poc03-local/mysql.sock DATABASE_URL=sqlite:///:memory: DATABASE_TEST_URL=sqlite:///:memory: php vendor/bin/phpunit` を実行する。専用ユーザーに設定した試験用パスワードは `POC03_MYSQL_PASSWORD` で環境に渡す。PoCのテストのみなら末尾に `tests/TestCase/Poc03` を追加する。サービス試験は実行ごとに専用DBの学習・ゲスト・移行データを初期化する。同じDBを使ったスイートの並列起動は避ける。
+4. 手動確認では、隔離したHTTPSホストの公開ディレクトリを `webroot/` に限定する。PHPに `HTTPS=on` を渡し、`DEBUG=0`、`APP_FULL_BASE_URL=https://<検証ホスト>` および上記のPoC・DB設定で `/poc03/transfer` を開く。架空ゲスト作成、架空ログイン、件数確認、スキップ、同意して移行、同じフォームの再送を確認する。
+
+### 変更ファイル
+
+- ルート・設定・CSRF `config/routes.php`、`src/Application.php`、`src/Middleware/Poc02AccessMiddleware.php`
+- 移行処理・検証データ `src/Poc03/Transfer.php`、`src/Poc03/Learning.php`、`src/Poc03/Sandbox.php`、`src/Poc03/Rejected.php`
+- 検証画面 `src/Controller/Poc03/TransferController.php`、`templates/Poc03/Transfer/index.php`
+- DDL・テスト `tests/Support/Poc03/schema.sql`、`tests/Support/Poc03/worker.php`、`tests/TestCase/Poc03/TransferTest.php`、`tests/TestCase/Poc03/TransferHttpTest.php`
+- 検証記録 `docs/poc-results.md`
