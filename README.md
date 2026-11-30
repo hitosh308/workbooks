@@ -55,3 +55,22 @@ Googleへの実接続や外部保管・キャッシュとの統合確認はCIの
 `main` を安定ブランチとし、タスク単位で `feature/*` または `fix/*` からPRを作る。直接マージは禁止。PRには変更内容、テスト結果、未解決事項を記載し、本番公開にはオーナー承認を得る。
 
 要件定義Ver.0.2を最優先とする。正式な要件・設計資料の管理先は [プロジェクトのGoogle Drive](https://drive.google.com/drive/folders/12mTDIODXDgWNdwDW9m4eWg-3dlGDWphW)。
+
+## 共通UI（DEV-005）
+
+開発機のリポジトリルートで起動する。PHPセッションは書き込み可能なローカルディレクトリを使用する。
+
+```bash
+mkdir -p tmp/sessions
+APP_ENV=development UI_PREVIEW_ENABLED=1 DEBUG=false \
+  php -d session.save_path="$PWD/tmp/sessions" -S 127.0.0.1:8765 -t webroot
+```
+<http://127.0.0.1:8765/_dev/ui/components> を開く。`standard`、`exercise`、`admin` で各レイアウト、
+`/_dev/ui/404` などで実際のHTTPエラー応答を確認できる。DB・Google認証は不要。
+
+PlaywrightとChromiumがある環境では、起動後に `python tests/Support/Dev005/browser.py --screenshots /tmp/dev005-screenshots` で画面を検証できる。
+
+- レイアウトは `default`、`exercise`、`admin`、`error`。共通部品は `templates/element/ui/`、入力は `UiHelper` と `FormHelper` を使用する。暫定名は `App.serviceName` で設定できる。
+- 利用者・管理ナビにURLを渡すのは接続済み機能のみ。管理ルートの公開時には別途サーバー側の認証・認可を適用する。確認ダイアログの操作先はPOST用ルートを渡し、サーバー側でも操作を検証する。
+- 問題表示には問題文・表示用の選択肢IDとラベルだけを渡す。解説の `confirmed` はサーバーで確定した状態から設定する。正答率の分母が0なら `percent => null`。教材は利用者標準レイアウトの S005・S006・S011・S014 に限定する。
+- Bootstrap CSS 5.3.8（MIT）を `webroot/vendor/bootstrap-5.3.8/` に固定して自サイトから配信する。ソースマップの参照行を除いた [配布CSS](https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/css/bootstrap.min.css) と [ライセンス](https://github.com/twbs/bootstrap/blob/v5.3.8/LICENSE) を同梱する。

@@ -1,0 +1,31 @@
+<?php
+$items = $adminNavigation ?? array_map(static fn ($label) => ['label' => $label], [
+    'ダッシュボード', '資格管理', '試験版管理', '問題管理', 'コンテンツ一括登録',
+    '品質・公開管理', '誤り報告管理', '会員管理', '管理者アカウント管理',
+]);
+?>
+<?= $this->element('ui/document_start', ['bodyClass' => 'ui-admin']) ?>
+<header class="ui-admin-header">
+    <div class="container-fluid px-3 px-lg-4 ui-header-row">
+        <strong>管理コンソール</strong>
+        <?php if (!empty($administratorLabel)) : ?>
+            <span class="small"><?= h($administratorLabel) ?></span>
+        <?php endif; ?>
+    </div>
+</header>
+<div class="ui-admin-grid">
+    <aside class="ui-sidebar">
+        <details class="d-lg-none">
+            <summary>管理メニュー</summary>
+            <?= $this->element('ui/navigation', ['label' => '管理メニュー', 'items' => $items]) ?>
+        </details>
+        <?= $this->element('ui/navigation', [
+            'label' => '管理メニュー', 'items' => $items, 'class' => 'd-none d-lg-block',
+        ]) ?>
+    </aside>
+    <main id="main-content" class="p-3 p-lg-4" tabindex="-1">
+        <?= $this->Flash->render() ?>
+        <?= $this->fetch('content') ?>
+    </main>
+</div>
+<?= $this->element('ui/document_end') ?>

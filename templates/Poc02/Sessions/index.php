@@ -11,8 +11,7 @@ $labels = ['guest' => 'ゲスト', 'member' => '一般会員', 'admin' => '管�
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>POC-02 セッション検証</title>
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
-          integrity="sha384-QWTKZyjpPEjISv5WaRU9OFeRpok6YctnYmDr5pNlyT2bRjXh0JMhjY6hW+ALEwIH" crossorigin="anonymous">
+    <?= $this->Html->css('/vendor/bootstrap-5.3.8/bootstrap.min.css') ?>
 </head>
 <body>
 <main class="container py-4">

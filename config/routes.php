@@ -21,6 +21,7 @@
  * @license       https://opensource.org/licenses/mit-license.php MIT License
  */
 
+use App\Controller\Dev\UiPreviewController;
 use App\Poc\GoogleOidc;
 use App\Poc03\Sandbox;
 use Cake\Routing\Route\DashedRoute;
@@ -71,6 +72,18 @@ return function (RouteBuilder $routes): void {
     $routes->prefix('Poc02', function (RouteBuilder $builder): void {
         $builder->connect('/sessions', 'Sessions::index', ['_name' => 'poc02-sessions']);
     });
+
+    if (UiPreviewController::enabled()) {
+        $routes->connect('/_dev/ui/{screen}', [
+            'prefix' => 'Dev',
+            'controller' => 'UiPreview',
+            'action' => 'index',
+        ], [
+            '_name' => 'ui-preview',
+            'screen' => 'components|standard|exercise|admin|[0-9]{3}',
+            'pass' => ['screen'],
+        ]);
+    }
 
     $routes->scope('/', function (RouteBuilder $builder): void {
         /*

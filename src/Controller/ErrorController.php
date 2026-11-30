@@ -56,6 +56,7 @@ class ErrorController extends AppController
         parent::beforeRender($event);
 
         $this->viewBuilder()->setTemplatePath('Error');
+        $this->setResponse($this->getResponse()->withHeader('Cache-Control', 'no-store'));
     }
 
     /**
