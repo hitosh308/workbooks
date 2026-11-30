@@ -67,7 +67,12 @@ final class SessionStore
             throw new RuntimeException('Session read failed');
         }
 
-        return json_decode($contents, true, 32, JSON_THROW_ON_ERROR);
+        $record = json_decode($contents, true, 32, JSON_THROW_ON_ERROR);
+        if (!is_array($record)) {
+            throw new RuntimeException('Invalid session record');
+        }
+
+        return $record;
     }
 
     /**

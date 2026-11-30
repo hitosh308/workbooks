@@ -224,6 +224,20 @@ final class SessionsHttpTest extends TestCase
         }
     }
 
+    public function testInvalidAccountRecordCannotRestoreRevokedSession(): void
+    {
+        $jar = $second = [];
+        $this->begin($jar, SessionKind::Member);
+        $this->begin($second, SessionKind::Member);
+        self::assertSame(200, $this->post($jar, 'member', 'disable')['code']);
+        file_put_contents($this->directory . '/sessions/member/account-sample-a.json', 'null');
+
+        $page = $this->request($second);
+        self::assertSame(503, $page['code']);
+        self::assertStringNotContainsString('data-kind="member" data-active="1"', $page['body']);
+        self::assertSame(503, $this->post($jar, 'member', 'login', ['subject' => 'sample-a'])['code']);
+    }
+
     public function testSchemaResetPreservesOtherSessionsAndRejectsStaleRevision(): void
     {
         $jar = [];
