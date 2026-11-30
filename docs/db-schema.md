@@ -1,0 +1,74 @@
+# DEV-004 DBスキーマ
+
+DEV-002 REVIEW-02の着手判定に基づき、独立マスタ3表・28列を先行実装した。DB設計Ver.0.4の照合基準は46表・403列で、残り43表・375列は保留。承認済み要件Ver.0.2を優先し、PoCの設計変更候補5件は保留した。[正式資料](https://drive.google.com/drive/folders/12mTDIODXDgWNdwDW9m4eWg-3dlGDWphW) · [PoCレビュー](poc-review.md) · [DB設計差分](db-design-delta.md)
+
+## 実装と照合
+
+| 設計ID / テーブル | 列数 | 実装済みカラム（設計順） |
+| --- | ---: | --- |
+| TB01 `categories` | 8 | `id`, `code`, `name`, `parent_id`, `sort_order`, `status`, `created`, `modified` |
+| TB07 `knowledge_items` | 7 | `id`, `code`, `name`, `description`, `status`, `created`, `modified` |
+| TB14 `sources` | 13 | `id`, `code`, `title`, `source_type`, `publisher`, `url`, `edition`, `published_at`, `checked_at`, `status`, `notes`, `created`, `modified` |
+
+先行3表の列名・順序・型・長さ・NULL可否・既定値をVer.0.4のカラム定義と照合する。MySQL 8.4の `information_schema` から実定義を取得し、主キー・索引・外部キー・照合順序・エンジンも自動検証する。マイグレーション管理テーブルは業務テーブルの集計から除外する。
+
+- 3表ともInnoDB、utf8mb4、主キーは自動採番の `BIGINT UNSIGNED`。日時はUTCの `DATETIME(6)`、資料の発行日は `DATE`。
+- 文字列の既定照合順序は `utf8mb4_0900_ai_ci`。一意な `code` は識別子として大小文字や末尾空白を区別する `utf8mb4_0900_bin` を採用した。日本語検索の正規化と検索順位は後続の業務処理で扱う。
+- `categories(parent_id, sort_order)` に索引を作成し、`parent_id` に自己参照外部キーを設定した。親を参照する子がある場合の削除・主キー更新には `RESTRICT` を適用する。ルートの親はNULL、表示順の既定値は0。
+- マイグレーションはCakePHP MigrationsのAPIを使用する。MySQL固有のDDLを直接実行する箇所はない。状態CHECKと生成列は、状態値や収録方式の確定後に追加できるよう保留した。
+- 各TableにTimestamp、必須・桁数・型の入力検証、コード重複チェックを設定した。カテゴリの親子関連、親の存在、自分自身を親にする指定をORMで検証する。根拠資料URLはHTTPSを検証し、内部メモはEntityのJSON出力から除外する。自動採番IDとTimestamp列は一括代入の対象外。
+
+## DBと業務処理の責務
+
+| 項目 | 保証する箇所 |
+| --- | --- |
+| 主キー・コードの一意性、カテゴリ親の存在、参照される親の削除禁止 | MySQL。ORMの整合性チェックで入力エラーも返す |
+| 複数階層にまたがるカテゴリ循環の防止 | 後続Service。経路確認と競合する階層更新の排他を同じトランザクションで処理する |
+| 資料公開可否・資料リンク表示・内部メモへのアクセス制御 | 後続Service・画面。ORMではURL形式とHTTPSを検証し、Entityの既定シリアライズから内部メモを除外する |
+| 問題版と公開、学習、退会 | 後続の正式スキーマとService。状態遷移、公開済み版の不変性、版の固定、トランザクション、削除・復元を組み合わせて保証する |
+
+## 保留と引継ぎ
+
+| 対象 | 保留理由・解除時の確認 |
+| --- | --- |
+| TB02–06、TB08–13、TB15–21 | REVIEW-02の着手範囲外。資格と標準試験版の循環FK、試験版・問題・分野の参照一致、状態体系を確認する。有効収録の一意性はPoCで生成列方式を検証済み。正式な状態式と版継承元・無効化の提案は承認待ち |
+| TB22–26 | ISS-001の実Google認証と再認証、ISS-002の正式スキーマでの移行、ISS-003の独立削除記録。移行元識別と会員登録UUIDの提案（DB-01・05）を確認する |
+| TB27–34 | ISS-002・004・005。確定回答順序、冗長参照、退会削除との横断検証（DB-03・04）。出題枠への二重回答、重複ブックマーク、提出の一意性を正式MySQLで試験する |
+| TB35–39 | REVIEW-02の着手範囲外。独立認証、監査保護、退会時の匿名化・削除規則を正式スキーマで確認する |
+| TB40–46 | REVIEW-02の着手範囲外。教材・取込の参照先、操作IDの一意性（DB-02）、通知とレート制限の定義を確認する |
+
+ISS-002はサービス連携PoCでPASS、ISS-004は外部連携を含む総合判定がBLOCKED。ISS-005の設計候補は承認反映0件。DEV-005には、利用可能な独立マスタ、コード比較、カテゴリ階層の更新ルール、上表の依存関係を引き継ぐ。ゲスト学習データはCakePHP Sessionを使用する。
+
+## 実行手順
+
+専用MySQLを起動して検証する場合は、PHP 8.4・PDO MySQL・Dockerが利用できる環境で次を実行する。専用コンテナはネットワーク接続を無効化し、一時Unixソケット経由でアクセスする。
+
+```sh
+bash tests/Support/Dev004/run-mysql.sh
+```
+
+空DBでの適用と状態確認、全ロールバック、既存の検証テーブルを保持した再適用、Seed、再実行、DB制約とORMを検証する。Dockerコンテナと一時ソケットは試験終了時に破棄する。
+
+明示的に隔離した開発用MySQLへ適用する場合は、`config/app_local.php` 等に専用接続を設定して実行する。以下は接続名を `dev004` とした例。
+
+```sh
+bin/cake migrations status -c dev004
+bin/cake migrations migrate -c dev004
+bin/cake migrations status -c dev004
+```
+
+今回の適用分を戻す場合は、検証専用DBで以下を実行する。ロールバックはマイグレーションが作成したテーブルとその行を削除する。`-t 0` はこの3件のみを管理する専用DBで使う。
+
+```sh
+bin/cake migrations rollback -c dev004 -t 0
+bin/cake migrations status -c dev004
+bin/cake migrations migrate -c dev004
+```
+
+検証Seedは架空カテゴリ、知識項目、根拠資料の各1件。承認待ちテーブルを必要とする資格・試験版・出題分野・問題3形式・教材は保留。Seedを単独実行する場合は、データベース名 `dev004_sandbox` の専用MySQLへUnixソケットを指定し、空の3表に対して実行する。
+
+```sh
+APP_ENV=dev004-isolated bin/cake seeds run -c dev004 DevelopmentMastersSeed
+```
+
+Seedは本番データ投入に使用しない。実行済みSeedの強制再投入はコードの一意制約で拒否され、Seedの書き込みはトランザクションで取り消される。

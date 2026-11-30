@@ -5,6 +5,8 @@
         <exclude-pattern>*/src/Controller/*</exclude-pattern>
     </rule>
 
+    <file>config/Migrations/</file>
+    <file>config/Seeds/</file>
     <file>src/</file>
     <file>tests/</file>
 </ruleset>
