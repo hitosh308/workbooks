@@ -1,0 +1,255 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Test\TestCase\Database;
+
+use App\Model\Entity\Source;
+use App\Model\Table\CategoriesTable;
+use App\Model\Table\KnowledgeItemsTable;
+use App\Model\Table\SourcesTable;
+use Cake\Database\Connection;
+use Cake\Database\Driver\Mysql;
+use Cake\Datasource\ConnectionManager;
+use Cake\ORM\Locator\TableLocator;
+use Migrations\Migrations;
+use PDOException;
+use PHPUnit\Framework\TestCase;
+use Throwable;
+
+final class FoundationTest extends TestCase
+{
+    private const CONNECTION = 'dev004';
+    private const TABLES = ['categories', 'knowledge_items', 'sources'];
+
+    private const EXPECTED_COLUMNS = [
+        ['categories', 'id', 'bigint unsigned', 'NO', null, 'auto_increment', null],
+        ['categories', 'code', 'varchar(64)', 'NO', null, '', 'utf8mb4_0900_bin'],
+        ['categories', 'name', 'varchar(255)', 'NO', null, '', 'utf8mb4_0900_ai_ci'],
+        ['categories', 'parent_id', 'bigint unsigned', 'YES', null, '', null],
+        ['categories', 'sort_order', 'int unsigned', 'NO', '0', '', null],
+        ['categories', 'status', 'varchar(32)', 'NO', null, '', 'utf8mb4_0900_ai_ci'],
+        ['categories', 'created', 'datetime(6)', 'NO', null, '', null],
+        ['categories', 'modified', 'datetime(6)', 'NO', null, '', null],
+        ['knowledge_items', 'id', 'bigint unsigned', 'NO', null, 'auto_increment', null],
+        ['knowledge_items', 'code', 'varchar(64)', 'NO', null, '', 'utf8mb4_0900_bin'],
+        ['knowledge_items', 'name', 'varchar(255)', 'NO', null, '', 'utf8mb4_0900_ai_ci'],
+        ['knowledge_items', 'description', 'text', 'YES', null, '', 'utf8mb4_0900_ai_ci'],
+        ['knowledge_items', 'status', 'varchar(32)', 'NO', null, '', 'utf8mb4_0900_ai_ci'],
+        ['knowledge_items', 'created', 'datetime(6)', 'NO', null, '', null],
+        ['knowledge_items', 'modified', 'datetime(6)', 'NO', null, '', null],
+        ['sources', 'id', 'bigint unsigned', 'NO', null, 'auto_increment', null],
+        ['sources', 'code', 'varchar(64)', 'NO', null, '', 'utf8mb4_0900_bin'],
+        ['sources', 'title', 'varchar(255)', 'NO', null, '', 'utf8mb4_0900_ai_ci'],
+        ['sources', 'source_type', 'varchar(32)', 'NO', null, '', 'utf8mb4_0900_ai_ci'],
+        ['sources', 'publisher', 'varchar(255)', 'NO', null, '', 'utf8mb4_0900_ai_ci'],
+        ['sources', 'url', 'varchar(2048)', 'NO', null, '', 'utf8mb4_0900_ai_ci'],
+        ['sources', 'edition', 'varchar(255)', 'YES', null, '', 'utf8mb4_0900_ai_ci'],
+        ['sources', 'published_at', 'date', 'YES', null, '', null],
+        ['sources', 'checked_at', 'datetime(6)', 'YES', null, '', null],
+        ['sources', 'status', 'varchar(32)', 'NO', null, '', 'utf8mb4_0900_ai_ci'],
+        ['sources', 'notes', 'text', 'YES', null, '', 'utf8mb4_0900_ai_ci'],
+        ['sources', 'created', 'datetime(6)', 'NO', null, '', null],
+        ['sources', 'modified', 'datetime(6)', 'NO', null, '', null],
+    ];
+
+    public function testMigrationsSchemaSeedAndOrm(): void
+    {
+        if (getenv('APP_ENV') !== 'dev004-isolated') {
+            self::markTestSkipped('Use tests/Support/Dev004/run-mysql.sh for the isolated MySQL suite.');
+        }
+
+        $socket = getenv('DEV004_MYSQL_SOCKET');
+        $password = getenv('DEV004_MYSQL_PASSWORD');
+        self::assertIsString($socket);
+        self::assertMatchesRegularExpression('~^/tmp/dev004-ci\.[A-Za-z0-9]+/socket/mysql\.sock$~D', $socket);
+        self::assertNotSame('', $password);
+        self::assertIsString($password);
+
+        ConnectionManager::setConfig(self::CONNECTION, [
+            'className' => Connection::class,
+            'driver' => Mysql::class,
+            'unix_socket' => $socket,
+            'username' => 'dev004_sandbox',
+            'password' => $password,
+            'database' => 'dev004_sandbox',
+            'encoding' => 'utf8mb4',
+            'timezone' => '+00:00',
+        ]);
+        $db = ConnectionManager::get(self::CONNECTION);
+        self::assertInstanceOf(Connection::class, $db);
+        try {
+            self::assertStringStartsWith('8.4.', (string)$db->execute('SELECT VERSION()')->fetchColumn(0));
+            $this->verifyMigrationLifecycle($db);
+            $this->verifySchema($db);
+            $this->verifyDatabaseConstraints($db);
+            $this->verifyOrm($db);
+        } finally {
+            ConnectionManager::drop(self::CONNECTION);
+        }
+    }
+
+    private function verifyMigrationLifecycle(Connection $db): void
+    {
+        $migrations = new Migrations();
+        $options = ['connection' => self::CONNECTION];
+        self::assertSame([], $db->getSchemaCollection()->listTables());
+
+        self::assertTrue($migrations->migrate($options));
+        self::assertSame(['up', 'up', 'up'], array_column($migrations->status($options), 'status'));
+        self::assertTrue($migrations->rollback($options + ['target' => 0]));
+        self::assertSame(['down', 'down', 'down'], array_column($migrations->status($options), 'status'));
+        self::assertSame([], array_intersect(self::TABLES, $db->getSchemaCollection()->listTables()));
+
+        $db->execute('CREATE TABLE existing_data (id INT PRIMARY KEY, label VARCHAR(32)) ENGINE=InnoDB');
+        $db->execute("INSERT INTO existing_data VALUES (1, 'preserve me')");
+        self::assertTrue($migrations->migrate($options));
+        self::assertSame(['up', 'up', 'up'], array_column($migrations->status($options), 'status'));
+        self::assertSame('preserve me', $db->execute('SELECT label FROM existing_data')->fetchColumn(0));
+
+        self::assertTrue($migrations->seed($options + ['seed' => 'DevelopmentMastersSeed']));
+        self::assertTrue($migrations->migrate($options));
+        foreach (self::TABLES as $table) {
+            self::assertSame(1, (int)$db->execute("SELECT COUNT(*) FROM `$table`")->fetchColumn(0));
+        }
+    }
+
+    private function verifySchema(Connection $db): void
+    {
+        $columns = $db->execute(
+            "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA, COLLATION_NAME
+            FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()
+            AND TABLE_NAME IN ('categories', 'knowledge_items', 'sources') ORDER BY TABLE_NAME, ORDINAL_POSITION",
+        )->fetchAll('num');
+        self::assertCount(28, $columns);
+        self::assertSame(self::EXPECTED_COLUMNS, $columns);
+
+        $tables = $db->execute(
+            "SELECT TABLE_NAME, ENGINE, TABLE_COLLATION FROM information_schema.TABLES
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('categories', 'knowledge_items', 'sources')
+            ORDER BY TABLE_NAME",
+        )->fetchAll('num');
+        self::assertSame([
+            ['categories', 'InnoDB', 'utf8mb4_0900_ai_ci'],
+            ['knowledge_items', 'InnoDB', 'utf8mb4_0900_ai_ci'],
+            ['sources', 'InnoDB', 'utf8mb4_0900_ai_ci'],
+        ], $tables);
+
+        $indexes = $db->execute(
+            "SELECT TABLE_NAME, INDEX_NAME, CAST(NON_UNIQUE AS CHAR), COLUMN_NAME
+            FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE()
+            AND TABLE_NAME IN ('categories', 'knowledge_items', 'sources')
+            ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
+        )->fetchAll('num');
+        self::assertSame([
+            ['categories', 'ix_categories_parent_order', '1', 'parent_id'],
+            ['categories', 'ix_categories_parent_order', '1', 'sort_order'],
+            ['categories', 'PRIMARY', '0', 'id'],
+            ['categories', 'uq_categories_code', '0', 'code'],
+            ['knowledge_items', 'PRIMARY', '0', 'id'],
+            ['knowledge_items', 'uq_knowledge_items_code', '0', 'code'],
+            ['sources', 'PRIMARY', '0', 'id'],
+            ['sources', 'uq_sources_code', '0', 'code'],
+        ], $indexes);
+
+        $foreignKeys = $db->execute(
+            "SELECT k.TABLE_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME,
+                r.UPDATE_RULE, r.DELETE_RULE
+            FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS r
+                USING (CONSTRAINT_SCHEMA, CONSTRAINT_NAME, TABLE_NAME)
+            WHERE k.TABLE_SCHEMA = DATABASE() AND k.TABLE_NAME IN ('categories', 'knowledge_items', 'sources')",
+        )->fetchAll('num');
+        self::assertSame([['categories', 'parent_id', 'categories', 'id', 'RESTRICT', 'RESTRICT']], $foreignKeys);
+    }
+
+    private function verifyDatabaseConstraints(Connection $db): void
+    {
+        $insert = 'INSERT INTO categories (code, name, parent_id, status, created, modified)
+            VALUES (?, ?, ?, ?, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))';
+        $this->assertRejected($db, $insert, ['missing', '欠落', 999, 'DRAFT'], 1452);
+        $this->assertRejected($db, $insert, ['dev004-example-category', '重複', null, 'DRAFT'], 1062);
+
+        $parentId = (int)$db->execute("SELECT id FROM categories WHERE code = 'dev004-example-category'")
+            ->fetchColumn(0);
+        $db->execute($insert, ['DEV004-example-category', '子カテゴリ', $parentId, 'DRAFT']);
+        $this->assertRejected($db, 'DELETE FROM categories WHERE id = ?', [$parentId], 1451);
+    }
+
+    /**
+     * @param list<int|string|null> $parameters Bound SQL values.
+     */
+    private function assertRejected(Connection $db, string $sql, array $parameters, int $mysqlCode): void
+    {
+        try {
+            $db->execute($sql, $parameters);
+        } catch (Throwable $exception) {
+            while ($exception->getPrevious() !== null) {
+                $exception = $exception->getPrevious();
+            }
+            self::assertInstanceOf(PDOException::class, $exception);
+            self::assertSame($mysqlCode, $exception->errorInfo[1] ?? null);
+
+            return;
+        }
+
+        self::fail("Expected MySQL rejection $mysqlCode");
+    }
+
+    private function verifyOrm(Connection $db): void
+    {
+        $locator = new TableLocator();
+        foreach (['Categories', 'ParentCategories', 'ChildCategories', 'KnowledgeItems', 'Sources'] as $alias) {
+            $locator->setConfig($alias, ['connection' => $db]);
+        }
+        $categories = $locator->get('Categories');
+        self::assertInstanceOf(CategoriesTable::class, $categories);
+        $newRoot = $categories->newEntity([
+            'code' => 'dev004-root', 'name' => '新しいルート', 'parent_id' => null, 'status' => 'DRAFT',
+        ]);
+        $categories->saveOrFail($newRoot);
+        self::assertNull($newRoot->get('parent_id'));
+        $categories->patchEntity($newRoot, ['parent_id' => $newRoot->get('id')]);
+        self::assertFalse($categories->save($newRoot));
+        self::assertArrayHasKey('parent_id', $newRoot->getErrors());
+
+        $root = $categories->find()->where(['Categories.code' => 'dev004-example-category'])
+            ->contain(['ChildCategories'])->firstOrFail();
+        self::assertCount(1, $root->get('child_categories'));
+        $child = $categories->find()->where(['Categories.code' => 'DEV004-example-category'])
+            ->contain(['ParentCategories'])->firstOrFail();
+        self::assertSame($root->get('id'), $child->get('parent_category')->get('id'));
+        $categories->patchEntity($child, ['parent_id' => 999]);
+        self::assertFalse($categories->save($child));
+        self::assertArrayHasKey('parent_id', $child->getErrors());
+
+        $knowledge = $locator->get('KnowledgeItems');
+        self::assertInstanceOf(KnowledgeItemsTable::class, $knowledge);
+        $item = $knowledge->newEntity([
+            'id' => 999, 'code' => 'dev004-crud', 'name' => '新規', 'status' => 'DRAFT',
+            'created' => '2000-01-01 00:00:00',
+        ]);
+        self::assertFalse($item->has('id'));
+        self::assertFalse($item->has('created'));
+        $knowledge->saveOrFail($item);
+        $duplicate = $knowledge->newEntity(['code' => 'dev004-crud', 'name' => '重複', 'status' => 'DRAFT']);
+        self::assertFalse($knowledge->save($duplicate));
+        self::assertArrayHasKey('code', $duplicate->getErrors());
+        self::assertTrue($item->has('created'));
+        self::assertTrue($item->has('modified'));
+        $knowledge->saveOrFail($knowledge->patchEntity($item, ['name' => '更新済み']));
+        self::assertSame('更新済み', $knowledge->get($item->get('id'))->get('name'));
+        $knowledge->deleteOrFail($item);
+        self::assertFalse($knowledge->exists(['id' => $item->get('id')]));
+
+        $sources = $locator->get('Sources');
+        self::assertInstanceOf(SourcesTable::class, $sources);
+        $source = $sources->newEntity(['url' => 'javascript:alert(1)']);
+        self::assertArrayHasKey('url', $source->getErrors());
+        $source = $sources->newEntity(['url' => ['unexpected']]);
+        self::assertArrayHasKey('url', $source->getErrors());
+        $source = $sources->find()->firstOrFail();
+        self::assertInstanceOf(Source::class, $source);
+        $source->set('notes', '非公開メモ');
+        self::assertSame('非公開メモ', $source->get('notes'));
+        self::assertArrayNotHasKey('notes', $source->jsonSerialize());
+    }
+}
