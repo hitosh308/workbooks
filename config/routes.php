@@ -26,6 +26,8 @@ use App\Poc03\Sandbox;
 use Cake\Routing\Route\DashedRoute;
 use Cake\Routing\RouteBuilder;
 
+use function Cake\Core\env;
+
 /*
  * This file is loaded in the context of the `Application` class.
  * So you can use `$this` to reference the application class instance
@@ -51,7 +53,8 @@ return function (RouteBuilder $routes): void {
      */
     $routes->setRouteClass(DashedRoute::class);
 
-    if (GoogleOidc::enabled()) {
+    $production = env('APP_ENV') === 'production';
+    if (!$production && GoogleOidc::enabled()) {
         $routes->prefix('Poc', function (RouteBuilder $builder): void {
             $builder->get('/google-oidc', 'GoogleOidc::index', 'poc-google-oidc');
             $builder->post('/google-oidc/start', 'GoogleOidc::start', 'poc-google-oidc-start');
@@ -59,7 +62,7 @@ return function (RouteBuilder $routes): void {
         });
     }
 
-    if (Sandbox::enabled()) {
+    if (!$production && Sandbox::enabled()) {
         $routes->prefix('Poc03', function (RouteBuilder $builder): void {
             $builder->connect('/transfer', 'Transfer::index');
         });

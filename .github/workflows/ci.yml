@@ -1,81 +1,67 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - '5.x'
-      - '5.next'
-      - '6.x'
   pull_request:
-    branches:
-      - '*'
-  workflow_dispatch:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
-  testsuite:
+  checks:
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - php-version: '8.2'
-            dependencies: 'lowest'
-          - php-version: '8.5'
-            dependencies: 'highest'
-          - php-version: '8.5'
-            dependencies: 'highest'
-
+    timeout-minutes: 15
     steps:
-    - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-    - name: Setup PHP
-      uses: shivammathur/setup-php@v2
-      with:
-        php-version: ${{ matrix.php-version }}
-        extensions: mbstring, intl, pdo_sqlite
-        ini-values: zend.assertions=1
-        coverage: none
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: curl, intl, mbstring, dom, simplexml, xml, xmlwriter, pdo_sqlite, pdo_mysql, pcntl, posix
+          ini-values: zend.assertions=1
+          coverage: none
+          tools: composer:v2
 
-    - name: Composer install
-      uses: ramsey/composer-install@v4
-      with:
-        dependency-versions: ${{ matrix.dependencies }}
-        composer-options: ${{ matrix.composer-options }}
+      - name: Validate Composer files
+        run: composer validate --strict
 
-    - name: Composer post install
-      run: composer run-script post-install-cmd --no-interaction
+      - name: Install locked dependencies
+        id: dependencies
+        run: composer install --no-interaction --prefer-dist --no-progress
 
-    - name: Run PHPUnit
-      run: vendor/bin/phpunit
-      env:
-        DATABASE_TEST_URL: sqlite://./testdb.sqlite
+      - name: CakePHP coding standards
+        run: composer cs-check
 
-  coding-standard:
-    name: Coding Standard & Static Analysis
-    runs-on: ubuntu-24.04
+      - name: PHPStan
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: composer analyse
 
-    steps:
-    - uses: actions/checkout@v7
+      - name: PHPUnit (SQLite and local HTTP)
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: composer test -- --display-skipped
 
-    - name: Setup PHP
-      uses: shivammathur/setup-php@v2
-      with:
-        php-version: '8.2'
-        extensions: mbstring, intl
-        coverage: none
-        tools: cs2pr, phpstan:2.1
+      - name: POC-03 (isolated MySQL)
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: bash tests/Support/Poc03/run-mysql.sh
 
-    - name: Composer install
-      uses: ramsey/composer-install@v4
+      - name: POC-04 (isolated MySQL)
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: bash tests/Support/Poc04/run.sh tests/TestCase/Poc04 --fail-on-skipped
 
-    - name: Run PHP CodeSniffer
-      run: vendor/bin/phpcs --report=checkstyle | cs2pr
+      - name: POC-07 (isolated MySQL and local substitutes)
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: bash tests/Support/Poc07/run-mysql.sh --fail-on-skipped
 
-    - name: Run phpstan
-      if: always()
-      run: phpstan
-      env:
-        SECURITY_SALT: f76f1c8475585c46c6acd3ddcb8f5e0f15de524637bb4080a08c4afe7cfc9144
+      - name: External PoC status
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo '### External PoC checks'
+            echo '- POC-01: BLOCKED — live Google OAuth and reauthentication are outside CI.'
+            echo '- POC-07: BLOCKED — live Google, external storage and cache/session integration are outside CI.'
+            echo '- See docs/poc-results.md for acceptance results.'
+          } >> "$GITHUB_STEP_SUMMARY"
