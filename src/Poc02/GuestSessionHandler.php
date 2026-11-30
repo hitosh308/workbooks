@@ -3,7 +3,6 @@ declare(strict_types=1);
 
 namespace App\Poc02;
 
-use Cake\Http\Session;
 use RuntimeException;
 use SessionHandlerInterface;
 
@@ -51,7 +50,7 @@ final class GuestSessionHandler implements SessionHandlerInterface
             throw new RuntimeException('Native guest session operation failed');
         }, E_WARNING);
         try {
-            $session = new Session([
+            $session = new NativeGuestSession([
                 'timeout' => 0,
                 'ini' => $settings,
                 'handler' => ['engine' => $this],

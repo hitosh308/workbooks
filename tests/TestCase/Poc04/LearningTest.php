@@ -3,6 +3,9 @@ declare(strict_types=1);
 
 namespace App\Test\TestCase\Poc04;
 
+use App\Poc02\SessionKind;
+use App\Poc02\Sessions;
+use App\Poc02\SessionStore;
 use App\Poc04\Learning;
 use App\Poc04\Rejected;
 use App\Poc04\Store;
@@ -60,20 +63,48 @@ final class LearningTest extends TestCase
 
     public function testParallelRevisionAndIndependentSessions(): void
     {
-        $id = $this->session();
-        $other = $this->session();
-        $first = $this->worker('answer', [1, $this->uuid(1), $id, 0, 1, $this->uuid(11), 1], 'answer_saved');
-        self::assertSame(['event' => 'answer_saved'], $first->receive());
-        $stale = $this->worker('answer', [1, $this->uuid(2), $id, 0, 2, $this->uuid(12), 2]);
-        $this->waitForLock($stale, $first->connection);
-        $independent = $this->worker('answer', [1, $this->uuid(3), $other, 0, 1, $this->uuid(13), 1]);
-        self::assertSame(1, $independent->receive()['result']['revision']);
-        $first->resume();
-        self::assertSame(1, $first->receive()['result']['revision']);
-        self::assertSame(['rejected' => 'stale_revision'], $stale->receive());
-        self::assertSame(1, $this->learning->state(1, $id)['revision']);
-        self::assertCount(1, $this->learning->history(1, $id));
-        $this->rejects('not_found', fn() => $this->learning->answer(2, $this->uuid(4), $id, 1, 2, $this->uuid(14), 2));
+        $root = sys_get_temp_dir() . '/' . $this->database;
+        $kind = SessionKind::Member;
+        $members = new Sessions(new SessionStore($root, $kind), $kind);
+        try {
+            $deviceA = $members->handle(null, 'login', ['subject' => 'sample-a'])['cookie']->getValue();
+            $deviceB = $members->handle(null, 'login', ['subject' => 'sample-a'])['cookie']->getValue();
+            $memberId = static function (string $cookie) use ($members): int {
+                // POC-02's fixture subject maps to the POC-04 fixture account.
+                self::assertSame('sample-a', $members->memberSubject($cookie));
+
+                return 1;
+            };
+            $id = $this->session();
+            $other = $this->session();
+            $firstArgs = [$memberId($deviceA), $this->uuid(1), $id, 0, 1, $this->uuid(11), 1];
+            $first = $this->worker('answer', $firstArgs, 'answer_saved');
+            self::assertSame(['event' => 'answer_saved'], $first->receive());
+            $stale = $this->worker('answer', [$memberId($deviceB), $this->uuid(2), $id, 0, 2, $this->uuid(12), 2]);
+            $this->waitForLock($stale, $first->connection);
+            $independent = $this->worker('answer', [$memberId($deviceB), $this->uuid(3), $other, 0, 1, $this->uuid(13), 1]);
+            self::assertSame(1, $independent->receive()['result']['revision']);
+            $first->resume();
+            $receipt = $first->receive()['result'];
+            self::assertSame(1, $receipt['revision']);
+            self::assertSame(['rejected' => 'stale_revision'], $stale->receive());
+            $firstArgs[0] = $memberId($deviceA);
+            self::assertEquals($receipt, $this->learning->answer(...$firstArgs));
+            self::assertCount(1, $this->learning->history($memberId($deviceB), $id));
+            $retry = [$memberId($deviceB), $this->uuid(2), $id, 1, 2, $this->uuid(12), 2];
+            self::assertSame(2, $this->learning->answer(...$retry)['revision']);
+            self::assertCount(2, $this->learning->history($memberId($deviceB), $id));
+            $members->handle($deviceA, 'logout');
+            self::assertNull($members->memberSubject($deviceA));
+            self::assertSame(2, $this->learning->state($memberId($deviceB), $id)['revision']);
+            $this->rejects('not_found', fn() => $this->learning->answer(2, $this->uuid(4), $id, 2, 2, $this->uuid(14), 2));
+        } finally {
+            foreach (glob($root . '/member/{*,.lock}', GLOB_BRACE) as $file) {
+                unlink($file);
+            }
+            rmdir($root . '/member');
+            rmdir($root);
+        }
     }
 
     public function testLostResponseRepeatAndConflictingOperation(): void

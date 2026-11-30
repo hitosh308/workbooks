@@ -42,4 +42,4 @@ export POC07_TEST_ROOT=$run_dir
 export PATH="$(dirname "$(command -v "$php_bin")"):$PATH"
 docker exec "$container" mysql --no-defaults --socket=/poc07/mysql.sock -uroot -Nse \
     'SELECT VERSION(), @@skip_networking, @@port'
-"$php_bin" vendor/bin/phpunit tests/TestCase/Poc07 "$@"
+"$php_bin" vendor/bin/phpunit --stderr tests/TestCase/Poc07 "$@"

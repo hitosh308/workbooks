@@ -3,11 +3,18 @@ declare(strict_types=1);
 
 namespace App\Test\TestCase\Poc07;
 
+use App\Poc02\SessionKind;
+use App\Poc02\Sessions;
+use App\Poc02\SessionStore;
+use App\Poc03\Rejected as TransferRejected;
+use App\Poc03\Sandbox;
+use App\Poc03\Transfer;
 use App\Poc07\DeletionLedger;
 use App\Poc07\ExternalMemberState;
 use App\Poc07\PublicationGate;
 use App\Poc07\Reauthentication;
 use App\Poc07\Withdrawal;
+use App\PocIntegration\HistoryMigration;
 use Cake\Http\Exception\InvalidCsrfTokenException;
 use Cake\Http\Middleware\CsrfProtectionMiddleware;
 use Cake\Http\Response;
@@ -70,6 +77,114 @@ final class WithdrawalTest extends TestCase
         $this->gate = new PublicationGate($this->directory . '/gate');
         $this->identity = $this->proof('dummy-sub');
         $this->service()->reconcileRestore();
+    }
+
+    public function testSessionHistoryMigrationAndCleanupRecovery(): void
+    {
+        $this->db->exec(file_get_contents(__DIR__ . '/../../Support/Poc03/schema.sql'));
+        $now = time();
+        $clock = static function () use (&$now): int {
+            return $now;
+        };
+        $guests = new Sessions(new SessionStore($this->directory, SessionKind::Guest), SessionKind::Guest, $clock);
+        $members = new Sessions(new SessionStore($this->directory, SessionKind::Member), SessionKind::Member);
+        $admins = new Sessions(new SessionStore($this->directory, SessionKind::Admin), SessionKind::Admin);
+        $guest = $guests->handle(null, 'create')['cookie']->getValue();
+        $records = Sandbox::records();
+        $failAt = 'before-commit';
+        $guestPath = $this->directory . '/guest/' . hash('sha256', $guest) . '.json';
+        $fault = static function (string $stage) use (&$failAt, $guestPath): void {
+            if ($stage !== $failAt) {
+                return;
+            }
+            if ($stage === 'cleanup') {
+                // Force the store's atomic rename to fail, while preserving the original state for retry.
+                rename($guestPath, $guestPath . '.backup');
+                mkdir($guestPath, 0700);
+
+                return;
+            }
+
+            throw new RuntimeException($stage);
+        };
+        $transfer = new Transfer($this->db, $clock, $fault);
+        $service = new HistoryMigration($guests, $members, $transfer);
+        self::assertSame(['revision' => 1], $service->saveGuest($guest, 0, $records));
+        $member = $members->handle(null, 'login', ['subject' => 'sample-a'])['cookie']->getValue();
+        $other = $members->handle(null, 'login', ['subject' => 'sample-b'])['cookie']->getValue();
+        $admin = $admins->handle(null, 'login', ['subject' => 'sample-a'])['cookie']->getValue();
+
+        $snapshot = $service->preview($guest, $member);
+        self::assertSame(['session' => 1, 'answer' => 1, 'bookmark' => 1, 'test' => 2, 'setting' => 1], $snapshot['counts']);
+        $otherSnapshot = $service->preview($guest, $other);
+        $attempt = fn(bool $consent = true) => $service->migrate($guest, $member, $snapshot['id'], $snapshot['digest'], $consent);
+        $reject = static function (string $reason, callable $work): void {
+            try {
+                $work();
+                self::fail('Expected transfer rejection');
+            } catch (TransferRejected $error) {
+                self::assertSame($reason, $error->getMessage());
+            }
+        };
+        $reject('authentication-required', fn() => $service->preview($guest, $admin));
+        $reject('consent-required', fn() => $attempt(false));
+        self::reject($attempt, 'before-commit');
+        self::assertSame([], $transfer->memberRecords('sample-a'));
+        self::assertSame(0, $this->db->query('SELECT COUNT(*) FROM poc03_transfers WHERE completed_at IS NOT NULL')->fetchColumn());
+
+        $failAt = 'cleanup';
+        try {
+            self::reject($attempt, 'Session commit failed');
+        } finally {
+            if (is_dir($guestPath)) {
+                rmdir($guestPath);
+                rename($guestPath . '.backup', $guestPath);
+            }
+        }
+        self::assertCount(6, $transfer->memberRecords('sample-a'));
+        self::assertSame(1, $this->db->query('SELECT COUNT(*) FROM poc03_transfers WHERE completed_at IS NOT NULL')->fetchColumn());
+        self::assertSame('[]', $this->db->query('SELECT MAX(records) FROM poc03_guests')->fetchColumn());
+        $failAt = null;
+        $added = 'answer:00000000-0000-4000-8000-000000000099';
+        $records[$added] = $records['answer:00000000-0000-4000-8000-000000000002'];
+        self::assertSame(['revision' => 2], $service->saveGuest($guest, 1, $records));
+        self::assertSame(6, $attempt()['inserted']);
+        self::assertSame(6, $attempt()['inserted']);
+        self::assertSame(['answer' => 1, 'session' => 1], $service->preview($guest, $member)['counts']);
+        $reject('guest-already-bound', fn() => $service->migrate(
+            $guest,
+            $other,
+            $otherSnapshot['id'],
+            $otherSnapshot['digest'],
+            true,
+        ));
+        self::assertSame([], $transfer->memberRecords('sample-b'));
+
+        $next = $service->preview($guest, $member);
+        self::assertSame(1, $service->migrate($guest, $member, $next['id'], $next['digest'], true)['inserted']);
+        self::assertArrayHasKey($added, $transfer->memberRecords('sample-a'));
+        $reject('empty-snapshot', fn() => $service->preview($guest, $member));
+        self::assertSame(['revision' => 5], $service->saveGuest($guest, 4, Sandbox::records()));
+        self::assertSame(6, $attempt()['inserted']);
+        $stale = $service->preview($guest, $member);
+        self::assertSame($snapshot['counts'], $stale['counts']);
+        self::assertSame(['revision' => 6], $service->saveGuest($guest, 5, $records));
+        $reject('stale-snapshot', fn() => $service->migrate($guest, $member, $stale['id'], $stale['digest'], true));
+        $expired = $guests->handle(null, 'create')['cookie']->getValue();
+        $service->saveGuest($expired, 0, Sandbox::records());
+        $expiredSnapshot = $service->preview($expired, $member);
+        $now += 86400;
+        $reject('guest-inactive', fn() => $service->migrate(
+            $expired,
+            $member,
+            $expiredSnapshot['id'],
+            $expiredSnapshot['digest'],
+            true,
+        ));
+        $members->handle($member, 'logout');
+        $reject('authentication-required', fn() => $service->preview($guest, $member));
+        self::assertTrue($admins->handle($admin, 'status')['active']);
+        self::assertSame('sample-b', $members->memberSubject($other));
     }
 
     public function testWithdrawalAndRegistration(): void
@@ -350,6 +465,7 @@ final class WithdrawalTest extends TestCase
         [$member, $token] = $this->account();
         $service = $this->service();
         $other = $service->login('dummy-sub', $service->beginLogin('dummy-sub'));
+        $service->updateLearning($token, 'answer', 'existing answer');
         $login = $service->beginLogin('dummy-sub');
         $operation = $this->receipt();
         $competingOperation = $kind === 'same withdrawal' ? $operation : $this->receipt();
@@ -388,6 +504,9 @@ final class WithdrawalTest extends TestCase
         self::assertSame('Member authentication expired', file_get_contents($this->directory . '/competitor.result'));
         self::assertTrue($service->completed($operation));
         self::assertCount(1, $this->ledger->records());
+        foreach ([$token, $other] as $expired) {
+            self::reject(fn() => $service->updateLearning($expired, 'answer', 'late answer'), 'Member authentication required');
+        }
         $this->assertErased($member);
     }
 
@@ -408,6 +527,7 @@ final class WithdrawalTest extends TestCase
         $before = $this->dump();
         $service->withdraw($oldToken, $this->receipt(), 'csrf', 'csrf', true);
         [$new, $newToken] = $this->account();
+        self::assertNotSame($old, $new);
         $service->updateLearning($newToken, 'bookmark', 'new data');
         $newChallenge = $service->beginLogin('dummy-sub');
         $after = $this->dump();
@@ -494,7 +614,9 @@ final class WithdrawalTest extends TestCase
             self::assertSame('keep this', $db->query("SELECT payload FROM member_data WHERE member_id='$survivor' AND kind='answer'")->fetchColumn());
             self::assertSame(0, (int)$db->query('SELECT COUNT(*) FROM sessions')->fetchColumn());
             self::assertSame(0, (int)$db->query('SELECT COUNT(*) FROM member_cache')->fetchColumn());
-            self::reject(fn() => $restore->readCache($survivorToken), 'Member authentication required');
+            foreach ([$oldToken, $newToken, $survivorToken] as $oldSession) {
+                self::reject(fn() => $restore->readCache($oldSession), 'Member authentication required');
+            }
             self::reject(fn() => $restore->login('dummy-sub', $newChallenge), 'Member authentication required');
             $fresh = $restore->login('survivor-sub', $restore->beginLogin('survivor-sub'));
             self::assertFalse($restore->readCache($fresh));

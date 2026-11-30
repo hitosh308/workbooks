@@ -5,6 +5,7 @@ namespace App\Poc02;
 
 use Cake\Chronos\Chronos;
 use Cake\Http\Cookie\Cookie;
+use Cake\Http\Session;
 use Closure;
 use DateTimeImmutable;
 use DateTimeZone;
@@ -30,13 +31,50 @@ final class Sessions
      */
     public function handle(mixed $id, string $operation, array $input = []): array
     {
+        return $this->operate($id, $operation, $input);
+    }
+
+    /** Resolve a member from the member session store only. */
+    public function memberSubject(mixed $id): ?string
+    {
+        if ($this->kind !== SessionKind::Member) {
+            throw new RuntimeException('Member session service required');
+        }
+
+        return $this->handle($id, 'status')['subject'] ?? null;
+    }
+
+    /**
+     * Run a server-side learning operation while holding the validated guest session lock.
+     *
+     * @param \Closure(\Cake\Http\Session, int, string): array<string, mixed> $work
+     * @return array<string, mixed>
+     */
+    public function withGuestLearning(mixed $id, Closure $work): array
+    {
+        if ($this->kind !== SessionKind::Guest) {
+            throw new RuntimeException('Guest session service required');
+        }
+
+        return $this->operate($id, 'transfer', [], $work);
+    }
+
+    /**
+     * Apply the requested operation under the session kind lock.
+     *
+     * @param array<string, mixed> $input
+     * @param (\Closure(\Cake\Http\Session, int, string): array<string, mixed>)|null $work
+     * @return array<string, mixed>
+     */
+    private function operate(mixed $id, string $operation, array $input, ?Closure $work = null): array
+    {
         $creates = in_array($operation, ['create', 'login'], true);
         $key = self::key($id);
         if ($key === null && !$creates) {
             return $this->inactive($operation, $id !== null);
         }
 
-        return $this->store->locked(function () use ($key, $id, $operation, $input, $creates): array {
+        return $this->store->locked(function () use ($key, $id, $operation, $input, $creates, $work): array {
             $now = ($this->clock)();
             $record = $key === null ? null : $this->store->read($key);
             if ($record !== null && !$this->valid($record, $now)) {
@@ -88,6 +126,9 @@ final class Sessions
                 }
             }
 
+            if ($key === null) {
+                throw new RuntimeException('Session storage key unavailable');
+            }
             $result = ['status' => 200, 'notice' => ''];
             if ($this->kind === SessionKind::Guest) {
                 $payload = base64_decode($record['payload'], true);
@@ -96,7 +137,11 @@ final class Sessions
                 }
                 $handler = new GuestSessionHandler($payload);
                 [$payload, $result] = $handler->transact(
-                    static function ($session) use (&$record, $operation, $input): array {
+                    static function (Session $session) use (&$record, $operation, $input, $work, $key): array {
+                        if ($work !== null) {
+                            return $work($session, $record['expires'], $key);
+                        }
+
                         return GuestLearning::update($session, $record, $operation, $input);
                     },
                 );
