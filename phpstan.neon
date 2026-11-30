@@ -1,7 +1,8 @@
 parameters:
-	level: 8
-	treatPhpDocTypesAsCertain: false
-	bootstrapFiles:
-		- config/bootstrap.php
-	paths:
-		- src/
+    # Retain the existing level and report all findings in application source.
+    level: 8
+    treatPhpDocTypesAsCertain: false
+    bootstrapFiles:
+        - config/paths.php
+    paths:
+        - src/

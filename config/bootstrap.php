@@ -35,6 +35,8 @@ require CORE_PATH . 'config' . DS . 'bootstrap.php';
 use Cake\Cache\Cache;
 use Cake\Core\Configure;
 use Cake\Core\Configure\Engine\PhpConfig;
+use Cake\Database\Connection;
+use Cake\Database\Driver\Sqlite;
 use Cake\Datasource\ConnectionManager;
 use Cake\Error\ErrorTrap;
 use Cake\Error\ExceptionTrap;
@@ -92,8 +94,22 @@ try {
  * Load an environment local configuration file to provide overrides to your configuration.
  * Notice: For security reasons app_local.php **should not** be included in your git repo.
  */
-if (file_exists(CONFIG . 'app_local.php')) {
+if (defined('WORKBOOKS_TEST_BOOTSTRAP')) {
+    // Keep PHPUnit and its HTTP fixture independent of local or deployed credentials.
+    Configure::write('Security.salt', 'workbooks-test-only-salt-not-for-production');
+    Configure::write('Datasources', [
+        'test' => [
+            'className' => Connection::class,
+            'driver' => Sqlite::class,
+            'database' => ':memory:',
+        ],
+    ]);
+} elseif (file_exists(CONFIG . 'app_local.php')) {
     Configure::load('app_local', 'default');
+}
+
+if (env('APP_ENV') === 'production') {
+    Configure::write('debug', false);
 }
 
 /*

@@ -28,6 +28,7 @@ use Migrations\TestSuite\Migrator;
  */
 require dirname(__DIR__) . '/vendor/autoload.php';
 
+define('WORKBOOKS_TEST_BOOTSTRAP', true);
 require dirname(__DIR__) . '/config/bootstrap.php';
 
 if (empty($_SERVER['HTTP_HOST']) && !Configure::read('App.fullBaseUrl')) {

@@ -5,6 +5,7 @@ use App\Application;
 use Cake\Chronos\Chronos;
 use Cake\Core\Configure;
 use Cake\Http\Server;
+use Cake\TestSuite\ConnectionHelper;
 
 if (PHP_SAPI !== 'cli-server' || getenv('POC02_TEST_DIRECTORY') === false) {
     http_response_code(404);
@@ -26,10 +27,12 @@ if ($mode !== 'http') {
 }
 $_SERVER['PHP_SELF'] = '/index.php';
 $_SERVER['SCRIPT_NAME'] = '/index.php';
+define('WORKBOOKS_TEST_BOOTSTRAP', true);
 $app = new class ($repo . '/config') extends Application {
     public function bootstrap(): void
     {
         parent::bootstrap();
+        ConnectionHelper::addTestAliases();
         $directory = getenv('POC02_TEST_DIRECTORY');
         Configure::write('Poc02.storage', $directory . '/sessions');
         Chronos::setTestNow(Chronos::createFromTimestamp((int)file_get_contents($directory . '/clock')));
