@@ -26,7 +26,8 @@ final class CreateCertificationCatalog extends BaseMigration
                 modified DATETIME(6) NOT NULL,
                 PRIMARY KEY (id),
                 UNIQUE (code),
-                INDEX (status, name)
+                INDEX (status, name),
+                CONSTRAINT ck_certifications_code_not_search CHECK (code <> 'search')
             ) ENGINE=InnoDB DEFAULT CHARACTER SET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
             SQL);
 

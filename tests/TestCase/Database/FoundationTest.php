@@ -100,6 +100,22 @@ final class FoundationTest extends TestCase
         self::assertTrue($migrations->rollback($options + ['target' => 20261130000003]));
         self::assertTrue($migrations->migrate($options));
         self::assertTrue($migrations->seed($options + ['seed' => 'DevelopmentCatalogSeed']));
+        $this->assertRejected(
+            $db,
+            "INSERT INTO certifications (code, name, status, created, modified) VALUES (?, ?, 'DRAFT', NOW(), NOW())",
+            ['search', '予約済みコード'],
+            3819,
+        );
+        $db->execute(
+            "INSERT INTO categories (code, name, parent_id, status, created, modified)
+            SELECT 'sample-grandchild', '検証子孫', id, 'PUBLISHED', NOW(), NOW()
+            FROM categories WHERE code = 'sample-ai'",
+        );
+        $db->execute(
+            "INSERT INTO certification_categories (certification_id, category_id)
+            SELECT c.id, cat.id FROM certifications c CROSS JOIN categories cat
+            WHERE c.code = 'sample-empty' AND cat.code = 'sample-grandchild'",
+        );
         ConnectionManager::alias(self::CONNECTION, 'default');
         try {
             $this->get('/');
@@ -114,7 +130,12 @@ final class FoundationTest extends TestCase
 
             $this->get('/categories/sample-it');
             $this->assertResponseOk();
+            $this->assertResponseContains('2件');
+            $this->assertResponseContains('架空 準備資格');
+            $this->get('/certifications/search?' . http_build_query(['q' => '準備資格', 'category' => 'sample-it']));
+            $this->assertResponseOk();
             $this->assertResponseContains('1件');
+            $this->assertResponseContains('架空 準備資格');
             $this->get('/categories/sample-ai');
             $this->assertResponseOk();
             $this->assertResponseContains('検証IT');
