@@ -44,7 +44,7 @@ jobs:
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: composer test -- --display-skipped
 
-      - name: DEV-004 migrations and ORM (isolated MySQL)
+      - name: DEV-004 foundation and DEV-006 catalog (isolated MySQL)
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: bash tests/Support/Dev004/run-mysql.sh
 

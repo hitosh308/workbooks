@@ -1,0 +1,76 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Service;
+
+use Cake\Database\Expression\QueryExpression;
+use Cake\ORM\Locator\LocatorInterface;
+use Cake\ORM\Query\SelectQuery;
+use InvalidArgumentException;
+
+final class PublicQuestions
+{
+    /**
+     * Use the application table locator.
+     *
+     * @param \Cake\ORM\Locator\LocatorInterface $tables Application table locator.
+     */
+    public function __construct(private LocatorInterface $tables)
+    {
+    }
+
+    /**
+     * The active, published question identities eligible for a new exercise.
+     *
+     * @param list<int> $versionIds Selected exam version IDs.
+     * @return \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface>
+     */
+    public function forVersions(array $versionIds): SelectQuery
+    {
+        if (!$versionIds) {
+            throw new InvalidArgumentException('At least one exam version is required.');
+        }
+
+        return $this->tables->get('ExamQuestions', ['allowFallbackClass' => true])->find()
+            ->innerJoin(['ev' => 'exam_versions'], 'ev.id = ExamQuestions.exam_version_id')
+            ->innerJoin(['c' => 'certifications'], 'c.id = ev.certification_id')
+            ->innerJoin(['q' => 'questions'], 'q.id = ExamQuestions.question_id AND q.certification_id = c.id')
+            ->innerJoin(
+                ['qv' => 'question_versions'],
+                'qv.id = ExamQuestions.question_version_id AND qv.question_id = q.id',
+            )
+            ->where([
+                'ExamQuestions.exam_version_id IN' => $versionIds,
+                'ExamQuestions.status' => 'ACTIVE',
+                'ev.status' => 'PUBLISHED',
+                'c.status' => 'PUBLISHED',
+                'q.status' => 'PUBLISHED',
+                'qv.status' => 'PUBLISHED',
+                'qv.content_hidden' => 0,
+            ]);
+    }
+
+    /**
+     * Return distinct eligible question counts keyed by version.
+     *
+     * @param list<int> $versionIds Selected exam version IDs.
+     * @return array<int, int>
+     */
+    public function counts(array $versionIds): array
+    {
+        if (!$versionIds) {
+            return [];
+        }
+
+        $rows = $this->forVersions($versionIds)
+            ->select([
+                'version_id' => 'ExamQuestions.exam_version_id',
+                'total' => new QueryExpression('COUNT(DISTINCT ExamQuestions.question_id)'),
+            ])
+            ->groupBy('ExamQuestions.exam_version_id')
+            ->disableHydration()
+            ->all();
+
+        return array_column(iterator_to_array($rows), 'total', 'version_id');
+    }
+}

@@ -217,7 +217,7 @@ final class GoogleOidcControllerTest extends TestCase
         $this->complete($transaction['state']);
         $this->assertResult('verification-failed');
 
-        $this->get('/');
+        $this->get('/pages/home');
         $this->assertResponseOk();
     }
 
