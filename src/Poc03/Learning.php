@@ -94,6 +94,25 @@ final class Learning
     }
 
     /**
+     * Stamp changed and recreated entries with the revision of the current write.
+     *
+     * @param array<string, array<string, mixed>> $previous
+     * @param array<string, int> $oldRevisions
+     * @param array<string, array<string, mixed>> $records
+     * @return array<string, int>
+     */
+    public static function rowRevisions(array $previous, array $oldRevisions, array $records, int $revision): array
+    {
+        $previous = self::manifest($previous);
+        $revisions = [];
+        foreach (self::manifest($records) as $key => $digest) {
+            $revisions[$key] = ($previous[$key] ?? null) === $digest ? $oldRevisions[$key] : $revision;
+        }
+
+        return $revisions;
+    }
+
+    /**
      * Validate the list of question and selected choice pairs saved in a test.
      */
     private static function responses(mixed $responses): bool

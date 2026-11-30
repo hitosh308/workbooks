@@ -40,11 +40,21 @@ final class Transfer
 
     /**
      * Capture a member-bound snapshot and count records before requesting consent.
+     *
+     * @param array{expires_at:int, revision:int, records:string, row_revisions:string}|null $sessionSource
      */
-    public function preview(?string $member, string $guest): array
+    public function preview(?string $member, string $guest, ?array $sessionSource = null): array
     {
-        return $this->transaction(function () use ($member, $guest): array {
+        return $this->transaction(function () use ($member, $guest, $sessionSource): array {
+            if ($sessionSource !== null) {
+                $this->query(
+                    "INSERT INTO poc03_guests (id, expires_at, records, row_revisions) VALUES (?, 0, '[]', '[]')
+                     ON DUPLICATE KEY UPDATE id = id",
+                    [$guest],
+                );
+            }
             $source = $this->source($guest, $member);
+            $source = ($sessionSource ?? []) + $source;
             $this->checkExpiry($source);
             $records = Learning::decode($source['records']);
             Learning::validate($records);
@@ -68,17 +78,26 @@ final class Transfer
 
     /**
      * Apply a snapshot atomically and clean up only after commit.
+     *
+     * @param array{expires_at:int, revision:int, records:string, row_revisions:string}|null $sessionSource
      */
-    public function migrate(?string $member, string $guest, string $id, string $digest, bool $consent): array
-    {
+    public function migrate(
+        ?string $member,
+        string $guest,
+        string $id,
+        string $digest,
+        bool $consent,
+        ?array $sessionSource = null,
+        ?Closure $cleanupSession = null,
+    ): array {
         if (!$consent) {
             throw new Rejected('consent-required', 422);
         }
         if (!preg_match('/\A[a-f0-9]{32}\z/', $id)) {
             throw new Rejected('invalid-transfer', 409);
         }
-        $result = $this->transaction(function () use ($member, $guest, $id, $digest): array {
-            $source = $this->source($guest, $member);
+        $result = $this->transaction(function () use ($member, $guest, $id, $digest, $sessionSource): array {
+            $source = ($sessionSource ?? []) + $this->source($guest, $member);
             $snapshot = $this->query(
                 'SELECT * FROM poc03_transfers WHERE id = ?' . $this->lock,
                 [$id],
@@ -140,6 +159,20 @@ final class Transfer
         });
 
         $this->checkpoint?->__invoke('after-commit');
+        if ($cleanupSession !== null && $sessionSource !== null) {
+            $manifest = $this->query('SELECT manifest FROM poc03_transfers WHERE id = ?', [$id])->fetchColumn();
+            if (!is_string($manifest)) {
+                throw new Rejected('invalid-transfer', 409);
+            }
+            $current = Learning::decode($sessionSource['records']);
+            $remaining = $this->remaining($sessionSource, $current, Learning::decode($manifest));
+            if ($remaining !== $current) {
+                $this->checkpoint?->__invoke('cleanup');
+                $cleanupSession($remaining);
+            }
+
+            return $result;
+        }
         $this->transaction(function () use ($id, $guest, $member): void {
             $source = $this->source($guest, $member);
             $snapshot = $this->query('SELECT * FROM poc03_transfers WHERE id = ?', [$id])->fetch(PDO::FETCH_ASSOC);
@@ -155,17 +188,7 @@ final class Transfer
             $manifest = Learning::decode($snapshot['manifest']);
             $current = Learning::decode($source['records']);
             Learning::validate($current);
-            $matching = array_intersect_assoc($this->guestManifest($source, $current), $manifest);
-            $remaining = array_diff_key($current, $matching);
-            // Keep any guest parent needed by an answer added after the transfer committed.
-            foreach ($remaining as $key => $row) {
-                if (str_starts_with($key, 'answer:')) {
-                    $parent = 'session:' . $row['session'];
-                    if (isset($current[$parent])) {
-                        $remaining[$parent] = $current[$parent];
-                    }
-                }
-            }
+            $remaining = $this->remaining($source, $current, $manifest);
             if (count($current) !== count($remaining)) {
                 $this->saveGuest($source, $remaining);
                 $this->checkpoint?->__invoke('cleanup');
@@ -174,6 +197,31 @@ final class Transfer
         });
 
         return $result;
+    }
+
+    /**
+     * Preserve changed rows and parents required by answers outside the snapshot.
+     *
+     * @param array<string, mixed> $source
+     * @param array<string, array<string, mixed>> $current
+     * @param array<string, string> $manifest
+     * @return array<string, array<string, mixed>>
+     */
+    private function remaining(array $source, array $current, array $manifest): array
+    {
+        $matching = array_intersect_assoc($this->guestManifest($source, $current), $manifest);
+        $remaining = array_diff_key($current, $matching);
+        // Keep any guest parent needed by an answer added after the transfer committed.
+        foreach ($remaining as $key => $row) {
+            if (str_starts_with($key, 'answer:')) {
+                $parent = 'session:' . $row['session'];
+                if (isset($current[$parent])) {
+                    $remaining[$parent] = $current[$parent];
+                }
+            }
+        }
+
+        return $remaining;
     }
 
     /**
@@ -271,13 +319,13 @@ final class Transfer
      */
     private function saveGuest(array $source, array $records): void
     {
-        $previous = Learning::manifest(Learning::decode($source['records']));
-        $oldRevisions = Learning::decode($source['row_revisions']);
         $revision = (int)$source['revision'] + 1;
-        $rowRevisions = [];
-        foreach (Learning::manifest($records) as $key => $hash) {
-            $rowRevisions[$key] = ($previous[$key] ?? null) === $hash ? $oldRevisions[$key] : $revision;
-        }
+        $rowRevisions = Learning::rowRevisions(
+            Learning::decode($source['records']),
+            Learning::decode($source['row_revisions']),
+            $records,
+            $revision,
+        );
         $this->query(
             'UPDATE poc03_guests SET records = ?, row_revisions = ?, revision = ? WHERE id = ?',
             [Learning::encode($records), Learning::encode($rowRevisions), $revision, $source['id']],
