@@ -38,8 +38,8 @@ class PagesControllerTest extends TestCase
         Configure::write('debug', true);
         $this->get('/pages/home');
         $this->assertResponseOk();
-        $this->assertResponseContains('CakePHP');
-        $this->assertResponseContains('<html>');
+        $this->assertResponseContains('資格試験問題集');
+        $this->assertResponseContains('<html lang="ja">');
     }
 
     /**
@@ -53,11 +53,11 @@ class PagesControllerTest extends TestCase
         $this->get('/pages/not_existing');
 
         $this->assertResponseError();
-        $this->assertResponseContains('Error');
+        $this->assertResponseContains('ページが見つかりません');
     }
 
     /**
-     * Test that missing template in debug mode renders missing_template error page
+     * Test that missing template in debug mode renders a generic response
      *
      * @return void
      */
@@ -67,9 +67,9 @@ class PagesControllerTest extends TestCase
         $this->get('/pages/not_existing');
 
         $this->assertResponseFailure();
-        $this->assertResponseContains('Missing Template');
-        $this->assertResponseContains('stack-frames');
-        $this->assertResponseContains('not_existing.php');
+        $this->assertResponseContains('処理を完了できませんでした');
+        $this->assertResponseNotContains('stack-frames');
+        $this->assertResponseNotContains('not_existing.php');
     }
 
     /**
@@ -81,7 +81,7 @@ class PagesControllerTest extends TestCase
     {
         $this->get('/pages/../Layout/ajax');
         $this->assertResponseCode(403);
-        $this->assertResponseContains('Forbidden');
+        $this->assertResponseContains('この操作は許可されていません');
     }
 
     /**
@@ -94,7 +94,7 @@ class PagesControllerTest extends TestCase
         $this->post('/pages/home', ['hello' => 'world']);
 
         $this->assertResponseCode(403);
-        $this->assertResponseContains('CSRF');
+        $this->assertResponseContains('この操作は許可されていません');
     }
 
     /**
