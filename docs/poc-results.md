@@ -372,3 +372,53 @@ A/BではGoogleの代わりにPOC-02の検証用アカウントを使用。C/D�
 最新判定は、POC-01 **BLOCKED**（代替試験21件成功、実Google未検証）、POC-02 **単体PASS**（17件・478アサーションとChromium TLS 4項目を再確認）、POC-03 **単体PASS・POC-02とのサービス連携PASS**、POC-04 **単体PASS・POC-02とのサービス連携PASS**、POC-07 **総合BLOCKED**（実MySQLと代替実装で確認済み）。POC-05/06/08/09/10は今回の参照・実行対象外。初回の統合試行ではCakePHPのCLIセッションがネイティブハンドラを通らず失敗した。ゲスト用ハンドラでネイティブセッションを明示し、ファイル保存まで再検証した。
 
 移行用の詳細データはCakePHP Sessionに保存し、PoC用DBには照合用メタデータと会員データを保持する。POC-02既存画面の回答カウンターを移行元の詳細回答へ変換する機能、正式な画面・API接続、失効後の成功照会は今回未検証。PHP_CodeSnifferは通過。PHPStanレベル8は基点の121件に対し120件で、新規指摘は0件、全体判定は失敗。設計提案と保留条件は [db-design-delta.md](db-design-delta.md)、課題の判断は [poc-review.md](poc-review.md) を参照。
+
+## POC-06 / DEV-007 — 問題表示・サーバー採点・安全なコンテンツ表示
+
+2026-12-01。要件定義 Ver.0.2、DB設計・画面/API設計・画面デザイン・PoC指示 Ver.0.4、JSON Schema Ver.0.3、OpenAPI Ver.0.4を確認。DEV-004のTable/Entityとマイグレーション、DEV-005の演習レイアウト・共通部品、DEV-006の公開判定、POC-04の開始時の版固定と回答確定時の排他方針を参照した。[正式資料一式](https://drive.google.com/drive/folders/12mTDIODXDgWNdwDW9m4eWg-3dlGDWphW)
+
+| 検証対象 | 結果 |
+| --- | --- |
+| 問題取得・公開状態 | **PASS（隔離MySQL・SQLite）**。新規は有効公開収録のみ。開始済みは試験版・収録ID・問題版IDを固定し、通常更新後の `SUPERSEDED` は継続可。停止・非公開・本文非表示は拒否する。問題コードと試験版の組み合わせを確認した。 |
+| 回答検証・採点 | **PASS（PHPUnit）**。単一・正誤式は `SINGLE`、複数2形式は `MULTIPLE`。未選択・個数・型・所属・重複・自信度を検証。不整合のある問題をコンテンツ異常とし、採点は選択肢ID集合の順不同完全一致。結果は真偽値で、自信度と表示順の影響を受けない。 |
+| 正解情報の保護 | **PASS（共通処理・模擬保存）**。公開フィールドに絞った回答前のHTML/JSON、内部オブジェクトのシリアライズ、CSRF、開発環境の制限、保存失敗・未提出・別ブラウザセッションからの解説拒否を確認。プレビューは `no-store, private`。本番の回答保存と認可の結合試験は **BLOCKED**。 |
+| Markdown・画像・コード | **PASS（PHPUnit・Chromium）**。段落・見出し・強調・リスト・表・引用・コード・HTTPSリンク・登録画像を確認。任意HTML、任意iframe、イベント属性、危険なURLとそのエンコード、SVG、外部画像を拒否。360px幅で長いコードは領域内でスクロールし、画像の代替テキストと読み込み失敗時の代替表示を確認。 |
+| 数式 | **PASS（Chromium）**。インライン・ブロックをMathMLとして表示。不正数式で元のテキストを保持し、他の数式と回答操作は利用できた。信頼設定は無効。記法の正式採用は保留。 |
+| 外部動画 | **PASS（Chromium・通信を遮断した試験）**。既定で無効。許可候補 `YOUTUBE` のIDを検証し、解説画面の再生操作後に初めて埋め込み先へのリクエスト1件を観測した。操作前は外部リクエスト0件。リクエストを遮断しても解説を閲覧できた。サービス承認と実外部再生は **BLOCKED**。 |
+| 根拠資料・版・検証日・関連メディア | **PASS（出力形式とモック表示）**。資格・試験版・問題版と根拠資料を表示し、検証日がなければ未登録とする。問題版の根拠、品質レビュー、登録メディアのDB連携はTB15・17〜20未実装のため **BLOCKED**。 |
+
+### ライブラリと記法
+
+- CommonMark 2.10.10（BSD-3-Clause）をComposerで固定。PHP 8.4.28／CakePHP 5.4で実行。テーブル拡張、HTMLの除去、構文木によるURL制限を使用する。`render()` の `violations` は後続の一括登録で拒否判定に使える。依存解決とインストール、Composer設定・ロックの整合性を確認。Packagistの脆弱性監査APIはCloudのネットワーク制限で403となった。[CommonMark](https://github.com/thephpleague/commonmark)
+- KaTeX 0.19.1（MIT）はnpm配布物のJSとライセンスを同梱し、自サイトから配信する。MathML出力のため追加フォント通信はない。TeXの展開回数と表示サイズを制限する。npm auditは脆弱性0件。[KaTeX](https://www.npmjs.com/package/katex/v/0.19.1)
+- JSON Schema Ver.0.3にMarkdown本文内の数式・画像参照記法の指定がないため、PoCではインラインコードの `math: ` 接頭辞、`math` 指定のコードフェンス、画像の `![説明](media:diagram)` を候補とした。画像は描画箇所ごとの登録表、必須alt、PNG・JPEG・WebPの同一サイトパスで制限する。実メディア配信のアクセス制御は後続設計に引き継ぐ。[JSON Schema Ver.0.3](https://drive.google.com/file/d/1cOsJCkTKpx0RvoDl7be1AvoeCEKgMOsG/view)
+
+### 再現
+
+```sh
+composer install --no-interaction
+composer test -- --display-skipped
+composer cs-check
+composer analyse
+bash tests/Support/Dev004/run-mysql.sh
+```
+
+開発機のリポジトリルートでプレビューを起動する。ルートは `/_dev/questions/single`。シナリオナビから4形式、模擬保存失敗、提出前を確認できる。同じブラウザセッションでは確定後の選択肢順と模擬回答を保持する。
+
+```sh
+mkdir -p tmp/sessions
+APP_ENV=development UI_PREVIEW_ENABLED=1 DEBUG=false \
+  php -d session.save_path="$PWD/tmp/sessions" -S 127.0.0.1:8767 -t webroot
+```
+
+動画通信の試験時だけ、上の起動環境に `DEV007_VIDEO_ENABLED=1` を渡す。Playwrightのブラウザ試験は外部通信を遮断してリクエストを記録する。
+
+```sh
+python tests/Support/Dev007/browser.py --chromium /usr/bin/chromium --screenshots /tmp/dev007-screenshots
+```
+
+### DEV-008・DEV-010への引継ぎ
+
+- 開始時に取得した試験版・収録・問題版・表示順を出題枠へ保存する。OpenAPI Ver.0.4 の文字列選択肢IDは、出題枠内で対応する内部DB選択肢IDへ解決してから採点サービスに渡す。自信度は `LOW`／`NORMAL`／`HIGH`／未設定。
+- 回答の確定と同じトランザクションで公開・停止・競合を再確認する。本人の保存済み回答とテスト提出状態で解説を認可する。未回答・停止除外、履歴の当時の正誤、無効化・引継ぎは学習セッションの受入時に確認する。
+- POC-06は安全な描画の試験範囲で **PASS**。本番の保存連携、正式なコンテンツ記法と動画の承認、アクセス制御付きメディアの配信は **BLOCKED**。
