@@ -207,7 +207,7 @@ def run(origin, screenshots, executable, container):
             sql(container, "UPDATE questions SET status='SUSPENDED' WHERE code='sample-1';")
             unavailable = api_request(ctx, origin, path + "/items/1", actor=actor)
             assert unavailable.status in (404, 410), unavailable.text()
-            assert "INTERNAL_QUESTION_BODY" not in unavailable.text()
+            assert "基礎の架空問題。偶数を選んでください。" not in unavailable.text()
             page.reload()
             expect(page.locator("main")).to_contain_text("第2問 / 7問")
             page.locator("#question-answer .ui-choices").first.locator("input").first.check()

@@ -40,9 +40,17 @@ final class DevelopmentPracticeSeed extends BaseSeed
                 [$exam],
             )->fetchColumn(0);
             if ($existing) {
+                $db->update('question_versions', [
+                    'body' => '基礎の架空問題。偶数を選んでください。',
+                    'explanation' => '2は2で割り切れます。',
+                    'content_hash' => hash('sha256', 'dev008:basics', true),
+                ], ['id' => $existing]);
+                $db->update('question_choices', [
+                    'body' => '2', 'explanation' => '2は偶数です。',
+                ], ['question_version_id' => $existing, 'code' => 'a']);
                 $db->insert('question_choices', $dates + [
-                    'question_version_id' => $existing, 'code' => 'b', 'body' => '架空の誤答',
-                    'is_correct' => 0, 'explanation' => '検証用の誤答です。', 'sort_order' => 2,
+                    'question_version_id' => $existing, 'code' => 'b', 'body' => '3',
+                    'is_correct' => 0, 'explanation' => '3は奇数です。', 'sort_order' => 2,
                 ]);
             }
             for ($i = 1; $i <= 6; $i++) {
