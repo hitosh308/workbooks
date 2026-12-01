@@ -11,13 +11,16 @@ use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Datasource\ConnectionManager;
 use Cake\ORM\Locator\TableLocator;
+use Cake\TestSuite\IntegrationTestTrait;
+use Cake\TestSuite\TestCase;
 use Migrations\Migrations;
 use PDOException;
-use PHPUnit\Framework\TestCase;
 use Throwable;
 
 final class FoundationTest extends TestCase
 {
+    use IntegrationTestTrait;
+
     private const CONNECTION = 'dev004';
     private const TABLES = ['categories', 'knowledge_items', 'sources'];
 
@@ -83,9 +86,154 @@ final class FoundationTest extends TestCase
             $this->verifySchema($db);
             $this->verifyDatabaseConstraints($db);
             $this->verifyOrm($db);
+            $this->verifyCatalog($db);
         } finally {
             ConnectionManager::drop(self::CONNECTION);
         }
+    }
+
+    private function verifyCatalog(Connection $db): void
+    {
+        $migrations = new Migrations();
+        $options = ['connection' => self::CONNECTION];
+        self::assertTrue($migrations->migrate($options));
+        self::assertTrue($migrations->rollback($options + ['target' => 20261130000003]));
+        self::assertTrue($migrations->migrate($options));
+        self::assertTrue($migrations->seed($options + ['seed' => 'DevelopmentCatalogSeed']));
+        $this->assertRejected(
+            $db,
+            "INSERT INTO certifications (code, name, status, created, modified) VALUES (?, ?, 'DRAFT', NOW(), NOW())",
+            ['search', '予約済みコード'],
+            3819,
+        );
+        $db->execute(
+            "INSERT INTO categories (code, name, parent_id, status, created, modified)
+            SELECT 'sample-grandchild', '検証子孫', id, 'PUBLISHED', NOW(), NOW()
+            FROM categories WHERE code = 'sample-ai'",
+        );
+        $db->execute(
+            "INSERT INTO certification_categories (certification_id, category_id)
+            SELECT c.id, cat.id FROM certifications c CROSS JOIN categories cat
+            WHERE c.code = 'sample-empty' AND cat.code = 'sample-grandchild'",
+        );
+        ConnectionManager::alias(self::CONNECTION, 'default');
+        try {
+            $this->get('/');
+            $this->assertResponseOk();
+            $this->assertResponseContains('無料で学習');
+            $this->assertResponseNotContains('中断中の演習');
+            $this->get('/certifications');
+            $this->assertResponseOk();
+            $this->assertResponseContains('収録 1問');
+            $this->assertResponseNotContains('非公開資格');
+            $this->assertResponseNotContains('停止資格');
+
+            $this->get('/categories/sample-it');
+            $this->assertResponseOk();
+            $this->assertResponseContains('2件');
+            $this->assertResponseContains('架空 準備資格');
+            $this->get('/certifications/search?' . http_build_query(['q' => '準備資格', 'category' => 'sample-it']));
+            $this->assertResponseOk();
+            $this->assertResponseContains('1件');
+            $this->assertResponseContains('架空 準備資格');
+            $this->get('/categories/sample-ai');
+            $this->assertResponseOk();
+            $this->assertResponseContains('検証IT');
+
+            foreach (['ａｉ', 'AI  ＡＱ', 'サンプル', '100%_!'] as $keyword) {
+                $this->get('/certifications/search?' . http_build_query([
+                    'q' => $keyword, 'category' => 'sample-it',
+                ]));
+                $this->assertResponseOk();
+                $this->assertResponseContains('1件');
+                $this->assertResponseContains('noindex,follow');
+            }
+            foreach (['100__', "' OR 1=1 --", '<script>'] as $keyword) {
+                $this->get('/certifications/search?q=' . rawurlencode($keyword));
+                $this->assertResponseOk();
+                $this->assertResponseContains('該当する資格がありません');
+                $this->assertResponseNotContains('<script>');
+            }
+
+            $this->get('/certifications/sample-ai');
+            $this->assertResponseOk();
+            $this->assertResponseContains('2026年度版（標準公開版）');
+            $this->assertResponseContains('&lt;script&gt;sample&lt;/script&gt;');
+            $this->get('/certifications/sample-ai/2026');
+            $this->assertResponseOk();
+            $this->assertResponseContains('基礎 1問');
+            $this->assertResponseContains('入門 1問');
+            $this->assertResponseContains('公開 1問');
+            $this->assertResponseNotContains('INTERNAL_');
+            $this->assertCookieNotSet(session_name());
+            $this->get('/certifications/sample-ai/2025');
+            $this->assertResponseOk();
+            $this->assertResponseContains('旧公開版');
+            $this->assertResponseNotContains('実力テスト');
+            $this->get('/certifications/sample-ai/stopped');
+            $this->assertResponseOk();
+            $this->assertResponseContains('利用停止中');
+            $this->assertResponseNotContains('クイック演習');
+
+            foreach (
+                [
+                '/certifications/sample-draft', '/certifications/missing',
+                '/certifications/sample-ai/missing', '/categories/missing', '/certifications?page=2',
+                ] as $url
+            ) {
+                $this->get($url);
+                $this->assertResponseCode(404);
+            }
+            $this->get('/certifications/search?q%5B%5D=value');
+            $this->assertResponseCode(400);
+
+            $this->get('/certifications/sample-empty/2026');
+            $this->assertResponseOk();
+            $this->assertResponseContains('公開 0問');
+            $this->assertResponseNotContains('クイック演習');
+            $this->get('/certifications/sample-stopped');
+            $this->assertResponseOk();
+            $this->assertResponseContains('利用停止中');
+            $this->assertResponseContains('noindex,follow');
+
+            $this->verifyCatalogPagination($db);
+            self::assertSame(6, (int)$db->execute('SELECT COUNT(*) FROM exam_questions')->fetchColumn(0));
+        } finally {
+            ConnectionManager::alias('test', 'default');
+        }
+    }
+
+    private function verifyCatalogPagination(Connection $db): void
+    {
+        $dates = ['created' => '2026-11-30 00:00:00', 'modified' => '2026-11-30 00:00:00'];
+        $names = ['ＡＱ', 'AQ Professional', '実務 AQ'];
+        foreach (range(1, 20) as $number) {
+            $names[] = sprintf('検証 AQ %02d', $number);
+        }
+        foreach ($names as $index => $name) {
+            $db->insert('certifications', $dates + ['code' => 'pagination-' . $index, 'name' => $name,
+                'status' => 'PUBLISHED']);
+        }
+        $this->get('/certifications/search?q=aq');
+        $this->assertResponseOk();
+        $this->assertResponseContains('24件');
+        $this->assertResponseContains('1 / 2ページ');
+        $this->assertResponseContains('/certifications/search?q=aq&amp;page=2');
+        $body = (string)$this->_response->getBody();
+        $exact = strpos($body, '/certifications/pagination-0');
+        $alias = strpos($body, '/certifications/sample-ai');
+        $prefix = strpos($body, '/certifications/pagination-1');
+        self::assertIsInt($exact);
+        self::assertIsInt($alias);
+        self::assertIsInt($prefix);
+        self::assertTrue($exact < $alias && $alias < $prefix);
+
+        $this->get('/certifications/search?q=aq&page=2');
+        $this->assertResponseOk();
+        $this->assertResponseContains('24件');
+        $this->assertResponseContains('2 / 2ページ');
+        $this->assertResponseNotContains('/certifications/sample-ai');
+        $this->assertResponseNotContains('/certifications/pagination-0');
     }
 
     private function verifyMigrationLifecycle(Connection $db): void
@@ -94,20 +242,20 @@ final class FoundationTest extends TestCase
         $options = ['connection' => self::CONNECTION];
         self::assertSame([], $db->getSchemaCollection()->listTables());
 
-        self::assertTrue($migrations->migrate($options));
-        self::assertSame(['up', 'up', 'up'], array_column($migrations->status($options), 'status'));
+        self::assertTrue($migrations->migrate($options + ['target' => 20261130000003]));
+        self::assertSame(['up', 'up', 'up', 'down'], array_column($migrations->status($options), 'status'));
         self::assertTrue($migrations->rollback($options + ['target' => 0]));
-        self::assertSame(['down', 'down', 'down'], array_column($migrations->status($options), 'status'));
+        self::assertSame(['down', 'down', 'down', 'down'], array_column($migrations->status($options), 'status'));
         self::assertSame([], array_intersect(self::TABLES, $db->getSchemaCollection()->listTables()));
 
         $db->execute('CREATE TABLE existing_data (id INT PRIMARY KEY, label VARCHAR(32)) ENGINE=InnoDB');
         $db->execute("INSERT INTO existing_data VALUES (1, 'preserve me')");
-        self::assertTrue($migrations->migrate($options));
-        self::assertSame(['up', 'up', 'up'], array_column($migrations->status($options), 'status'));
+        self::assertTrue($migrations->migrate($options + ['target' => 20261130000003]));
+        self::assertSame(['up', 'up', 'up', 'down'], array_column($migrations->status($options), 'status'));
         self::assertSame('preserve me', $db->execute('SELECT label FROM existing_data')->fetchColumn(0));
 
         self::assertTrue($migrations->seed($options + ['seed' => 'DevelopmentMastersSeed']));
-        self::assertTrue($migrations->migrate($options));
+        self::assertTrue($migrations->migrate($options + ['target' => 20261130000003]));
         foreach (self::TABLES as $table) {
             self::assertSame(1, (int)$db->execute("SELECT COUNT(*) FROM `$table`")->fetchColumn(0));
         }

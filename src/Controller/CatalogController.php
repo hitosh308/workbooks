@@ -1,0 +1,292 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Controller;
+
+use App\Service\CertificationCatalog;
+use App\Service\PublicQuestions;
+use App\Service\SearchText;
+use Cake\Http\Exception\BadRequestException;
+use Cake\Http\Exception\NotFoundException;
+use Cake\Http\Response;
+
+final class CatalogController extends AppController
+{
+    /**
+     * Render the catalog home page.
+     *
+     * @return \Cake\Http\Response
+     */
+    public function home(): Response
+    {
+        return $this->listing('資格を探す', '/', home: true);
+    }
+
+    /**
+     * List published certifications.
+     *
+     * @return \Cake\Http\Response
+     */
+    public function index(): Response
+    {
+        return $this->listing('資格一覧', '/certifications');
+    }
+
+    /**
+     * Render the filtered search results.
+     *
+     * @return \Cake\Http\Response
+     */
+    public function search(): Response
+    {
+        return $this->listing('資格検索結果', '/certifications/search', search: true);
+    }
+
+    /**
+     * List certifications in a category and its descendants.
+     *
+     * @param string $code Stable code.
+     * @return \Cake\Http\Response
+     */
+    public function category(string $code): Response
+    {
+        return $this->listing('カテゴリ', '/categories/' . rawurlencode($code), $code);
+    }
+
+    /**
+     * Show a certification and its selectable versions.
+     *
+     * @param string $code Stable code.
+     * @return \Cake\Http\Response
+     */
+    public function detail(string $code): Response
+    {
+        return $this->show($code, null);
+    }
+
+    /**
+     * Show the selected exam version.
+     *
+     * @param string $code Stable code.
+     * @param string $version Exam version code.
+     * @return \Cake\Http\Response
+     */
+    public function version(string $code, string $version): Response
+    {
+        return $this->show($code, $version);
+    }
+
+    /**
+     * Load and render the current catalog page.
+     *
+     * @param string $title Page title.
+     * @param string $path Path for links.
+     * @param string|null $categoryCode Category code.
+     * @param bool $search Whether to read search filters.
+     * @param bool $home Whether to render the home screen.
+     * @return \Cake\Http\Response
+     */
+    private function listing(
+        string $title,
+        string $path,
+        ?string $categoryCode = null,
+        bool $search = false,
+        bool $home = false,
+    ): Response {
+        $catalog = new CertificationCatalog($this->getTableLocator());
+        $categories = $catalog->categories();
+        $categoryCode = $categoryCode ?? ($search ? $this->queryString('category', 64) : '');
+        $category = null;
+        if ($categoryCode !== '') {
+            foreach ($categories as $candidate) {
+                if ($candidate['code'] === $categoryCode) {
+                    $category = $candidate;
+                    break;
+                }
+            }
+            if ($category === null) {
+                throw new NotFoundException();
+            }
+        }
+
+        $breadcrumbs = $home ? [] : [['label' => 'ホーム', 'url' => '/']];
+        if ($category && !$search) {
+            $title = $category['name'];
+            $ancestor = $category['parent_id'];
+            $seen = [$category['id'] => true];
+            $parents = [];
+            while (isset($categories[$ancestor]) && !isset($seen[$ancestor])) {
+                $parent = $categories[$ancestor];
+                $parents[] = ['label' => $parent['name'], 'url' => '/categories/' . rawurlencode($parent['code'])];
+                $seen[$ancestor] = true;
+                $ancestor = $parent['parent_id'];
+            }
+            array_push($breadcrumbs, ...array_reverse($parents));
+        }
+        if (!$home) {
+            $breadcrumbs[] = ['label' => $title];
+        }
+
+        $keyword = $search ? SearchText::normalize($this->queryString('q', 255)) : '';
+        $categoryIds = $category ? CertificationCatalog::descendants($categories, (int)$category['id']) : [];
+        $query = $catalog->listing($keyword, $categoryIds);
+        $total = $home ? 0 : $catalog->listing($keyword, $categoryIds, rank: false)->count();
+        $pageText = $home ? '' : $this->queryString('page', 9);
+        $page = $pageText === '' ? 1 : filter_var($pageText, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        $totalPages = max(1, (int)ceil($total / 20));
+        if ($page === false || $page > $totalPages) {
+            throw new NotFoundException();
+        }
+
+        $items = $query->limit($home ? 6 : 20)->page($page)->all()->toList();
+        $ids = array_column($items, 'id');
+        $versions = $catalog->versions($ids);
+        $versionCounts = (new PublicQuestions($this->getTableLocator()))->counts(array_keys($versions));
+        $memberships = $catalog->memberships($ids);
+        $aliases = $catalog->aliases($ids);
+        $params = array_filter(
+            ['q' => $keyword, 'category' => $search ? $categoryCode : ''],
+            static fn(string $value): bool => $value !== '',
+        );
+        $this->set(compact(
+            'items',
+            'categories',
+            'memberships',
+            'aliases',
+            'versions',
+            'versionCounts',
+            'keyword',
+            'categoryCode',
+            'total',
+            'page',
+            'totalPages',
+            'home',
+            'search',
+        ));
+        $this->set('previousUrl', $path . '?' . http_build_query($params + ['page' => $page - 1]));
+        $this->set('nextUrl', $path . '?' . http_build_query($params + ['page' => $page + 1]));
+        $canonical = $page > 1 ? $path . '?page=' . $page : $path;
+
+        return $this->page($title, $canonical, $breadcrumbs, $search || $category !== null, 'listing');
+    }
+
+    /**
+     * Load a certification or one of its versions.
+     *
+     * @param string $code Stable code.
+     * @param string|null $versionCode Requested version code, if present.
+     * @return \Cake\Http\Response
+     */
+    private function show(string $code, ?string $versionCode): Response
+    {
+        $catalog = new CertificationCatalog($this->getTableLocator());
+        $certification = $catalog->certifications()
+            ->where(['code' => $code, 'status IN' => ['PUBLISHED', 'SUSPENDED']])->first();
+        if ($certification === null) {
+            throw new NotFoundException();
+        }
+        $id = (int)$certification['id'];
+        $path = '/certifications/' . rawurlencode($code);
+        $versions = $catalog->versions([$id], true);
+        $standard = $versions[$certification['default_exam_version_id']] ?? null;
+        if ($standard && $standard['status'] !== 'PUBLISHED') {
+            $standard = null;
+        }
+        $version = null;
+        if ($versionCode !== null) {
+            foreach ($versions as $candidate) {
+                if ($candidate['code'] === $versionCode) {
+                    $version = $candidate;
+                    break;
+                }
+            }
+            if ($version === null) {
+                throw new NotFoundException();
+            }
+            $this->set('domains', $catalog->domains((int)$version['id']));
+        }
+
+        $breadcrumbs = [['label' => 'ホーム', 'url' => '/'], ['label' => '資格一覧', 'url' => '/certifications']];
+        $breadcrumbs[] = ['label' => $certification['name']] + ($version ? ['url' => $path] : []);
+        if ($version) {
+            $breadcrumbs[] = ['label' => $version['name']];
+        }
+
+        $categoryIds = $catalog->memberships([$id])[$id] ?? [];
+        $categories = array_intersect_key($catalog->categories(), array_flip($categoryIds));
+        $related = [];
+        if ($categories && $certification['status'] === 'PUBLISHED') {
+            $related = $catalog->listing('', array_keys($categories))
+                ->where(['Certifications.id !=' => $id])->limit(5)->all()->toList();
+        }
+
+        $aliases = $catalog->aliases([$id])[$id] ?? [];
+        $versionCounts = (new PublicQuestions($this->getTableLocator()))->counts(array_keys($versions));
+        $this->set(compact(
+            'certification',
+            'version',
+            'versions',
+            'standard',
+            'categories',
+            'related',
+            'aliases',
+            'versionCounts',
+            'path',
+        ));
+        $title = $certification['name'] . ($version ? ' ' . $version['name'] : '');
+
+        return $this->page(
+            $title,
+            $path . ($version ? '/' . rawurlencode($version['code']) : ''),
+            $breadcrumbs,
+            $version !== null || $certification['status'] !== 'PUBLISHED',
+            'detail',
+        );
+    }
+
+    /**
+     * Validate a scalar UTF-8 query parameter.
+     *
+     * @param string $key Query parameter name.
+     * @param int $limit Maximum length.
+     * @return string
+     */
+    private function queryString(string $key, int $limit): string
+    {
+        $value = $this->getRequest()->getQuery($key, '');
+        if (!is_string($value) || !mb_check_encoding($value, 'UTF-8') || mb_strlen($value) > $limit) {
+            throw new BadRequestException();
+        }
+
+        return $value;
+    }
+
+    /**
+     * Render the catalog layout with its navigation and metadata.
+     *
+     * @param string $title Page title.
+     * @param string $canonical Canonical path.
+     * @param list<array{label: string, url?: string}> $breadcrumbs Breadcrumb label and URL pairs.
+     * @param bool $noindex Whether to exclude this page from indexing.
+     * @param string $template Catalog template name.
+     * @return \Cake\Http\Response
+     */
+    private function page(
+        string $title,
+        string $canonical,
+        array $breadcrumbs,
+        bool $noindex,
+        string $template,
+    ): Response {
+        $this->request->allowMethod(['get', 'head']);
+        $navigation = [
+            ['label' => 'ホーム', 'url' => '/', 'active' => $canonical === '/'],
+            ['label' => '資格検索', 'url' => '/certifications', 'active' => $canonical !== '/'],
+            ['label' => '復習'],
+            ['label' => 'マイページ'],
+        ];
+        $this->set(compact('title', 'canonical', 'breadcrumbs', 'noindex', 'navigation'));
+
+        return $this->render($template);
+    }
+}

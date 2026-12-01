@@ -91,7 +91,13 @@ return function (RouteBuilder $routes): void {
          * its action called 'display', and we pass a param to select the view file
          * to use (in this case, templates/Pages/home.php)...
          */
-        $builder->connect('/', ['controller' => 'Pages', 'action' => 'display', 'home']);
+        $builder->get('/', 'Catalog::home');
+        $builder->get('/certifications', 'Catalog::index');
+        $builder->get('/certifications/search', 'Catalog::search');
+        $builder->get('/categories/{code}', 'Catalog::category')->setPass(['code']);
+        $builder->get('/certifications/{code}', 'Catalog::detail')
+            ->setPatterns(['code' => '(?!search(?:/|$))[^/]+'])->setPass(['code']);
+        $builder->get('/certifications/{code}/{version}', 'Catalog::version')->setPass(['code', 'version']);
 
         /*
          * ...and connect the rest of 'Pages' controller's URLs.
