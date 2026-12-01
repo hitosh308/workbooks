@@ -81,6 +81,14 @@ fi
 
 port=${DEV008_HTTP_PORT:-8769}
 origin="http://127.0.0.1:$port"
+if [[ "${REV02_MEMBER:-0}" == 1 ]]; then
+    : "${REV02_OPENAPI:?Provide the official OpenAPI file for member verification}"
+    export MEMBER_GOOGLE_CLIENT_ID=rev02-fixture.apps.googleusercontent.com
+    export MEMBER_GOOGLE_CLIENT_SECRET=fixture-only
+    export MEMBER_GOOGLE_CALLBACK_URL="$origin/account/login/callback"
+    export MEMBER_TERMS_URL=https://example.invalid/terms MEMBER_PRIVACY_URL=https://example.invalid/privacy
+    php tests/Support/Dev008/member-fixtures.php >"$sandbox/members.json"
+fi
 PHP_CLI_SERVER_WORKERS=4 setsid php "${server_options[@]}" -S "127.0.0.1:$port" -t webroot >"$sandbox/server.log" 2>&1 &
 server=$!
 for ((attempt = 0; attempt < 60; attempt++)); do
@@ -91,6 +99,12 @@ for ((attempt = 0; attempt < 60; attempt++)); do
     sleep 1
 done
 [[ "$attempt" -lt 60 ]]
+if [[ "${REV02_MEMBER:-0}" == 1 ]]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/member.py "$origin" "$REV02_OPENAPI" "$container" \
+        "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox/members.json" \
+        "${DEV008_SCREENSHOTS:-tmp/rev02-member-screenshots}"
+    exit
+fi
 if [[ -n "${REV02_OPENAPI:-}" ]]; then
     PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/rev02.py "$origin" "$REV02_OPENAPI" "$container" \
         "${DEV008_CHROMIUM:-/usr/bin/chromium}" "${DEV008_SCREENSHOTS:-tmp/rev02-screenshots}"

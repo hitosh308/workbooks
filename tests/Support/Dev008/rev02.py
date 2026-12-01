@@ -347,8 +347,8 @@ def run(origin, spec_path, container, executable, screenshots):
         assert saved_file.read_bytes() == original_bytes
         replay = answer(path, actor, payload)
         assert replay["excluded"] and replay["explanation"] is None
-        assert sql(container, """SELECT COUNT(*) FROM information_schema.TABLES
-            WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('learning_sessions','learning_session_items','answers')
+        assert sql(container, """SELECT (SELECT COUNT(*) FROM learning_sessions) +
+            (SELECT COUNT(*) FROM learning_session_items) + (SELECT COUNT(*) FROM answers)
         """).strip() == "0"
         print("AC01–05, AC08, AC10–12, AC14 guest: saved grade, pinned revisions, contract, ownership,"
               " verification, disclosure, media and read-only API03")

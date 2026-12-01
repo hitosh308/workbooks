@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace App\Test\TestCase\Service\Practice;
 
-use App\Service\Practice\GuestPractice;
+use App\Service\Practice\Practice;
 use App\Service\Practice\Progress;
 use Cake\Http\Exception\BadRequestException;
 use Cake\Http\Exception\ConflictException;
@@ -65,12 +65,12 @@ final class ProgressTest extends TestCase
     {
         self::assertSame([
             'domain_codes' => [], 'question_count' => 10, 'order' => 'RANDOM', 'shuffle_choices' => true,
-        ], GuestPractice::settings([]));
+        ], Practice::settings([]));
         foreach ([5, 10, 20, 50] as $count) {
-            self::assertSame($count, GuestPractice::settings(['question_count' => (string)$count])['question_count']);
+            self::assertSame($count, Practice::settings(['question_count' => (string)$count])['question_count']);
         }
-        self::assertSame(['alpha', 'beta'], GuestPractice::settings(['domain_codes' => ['beta', 'alpha']])['domain_codes']);
+        self::assertSame(['alpha', 'beta'], Practice::settings(['domain_codes' => ['beta', 'alpha']])['domain_codes']);
         $this->expectException(BadRequestException::class);
-        GuestPractice::settings(['domain_codes' => ['alpha', 'alpha']]);
+        Practice::settings(['domain_codes' => ['alpha', 'alpha']]);
     }
 }

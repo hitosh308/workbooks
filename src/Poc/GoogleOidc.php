@@ -54,6 +54,19 @@ final class GoogleOidc
     }
 
     /**
+     * @return self Client configured for the member login callback.
+     */
+    public static function forMembers(): self
+    {
+        return new self(
+            new Client(['timeout' => 5, 'redirect' => false, 'ssl_verify_peer' => true, 'ssl_verify_host' => true]),
+            (string)env('MEMBER_GOOGLE_CLIENT_ID', ''),
+            (string)env('MEMBER_GOOGLE_CLIENT_SECRET', ''),
+            (string)env('MEMBER_GOOGLE_CALLBACK_URL', ''),
+        );
+    }
+
+    /**
      * @return bool Whether the required settings are present and the redirect URI is acceptable.
      */
     public function configured(): bool
@@ -94,15 +107,16 @@ final class GoogleOidc
 
     /**
      * @param array{state: string, nonce: string, verifier: string, subject: ?string} $transaction Pending server-side transaction.
+     * @param bool $email Request the verified email for member registration.
      * @return string Google authorization URL.
      */
-    public function authorizationUrl(array $transaction): string
+    public function authorizationUrl(array $transaction, bool $email = false): string
     {
         $query = [
             'client_id' => $this->clientId,
             'redirect_uri' => $this->callbackUrl,
             'response_type' => 'code',
-            'scope' => 'openid',
+            'scope' => $email ? 'openid email' : 'openid',
             'state' => $transaction['state'],
             'nonce' => $transaction['nonce'],
             'code_challenge_method' => 'S256',
@@ -124,9 +138,10 @@ final class GoogleOidc
     /**
      * @param string $code Authorization code returned by Google.
      * @param array{nonce: string, verifier: string, subject: ?string, startedAt: int} $transaction Consumed server-side transaction.
-     * @return array{subject: string}|array{error: string}
+     * @param bool $email Verify the email claim for member registration.
+     * @return array{subject: string,email?:string}|array{error: string}
      */
-    public function verify(string $code, array $transaction): array
+    public function verify(string $code, array $transaction, bool $email = false): array
     {
         $tokens = $this->json($this->http->post(self::TOKEN_URL, [
             'grant_type' => 'authorization_code',
@@ -177,7 +192,18 @@ final class GoogleOidc
             }
         }
 
-        return ['subject' => $claims->sub];
+        $profile = ['subject' => $claims->sub];
+        if ($email) {
+            if (
+                ($claims->email_verified ?? null) !== true || !is_string($claims->email ?? null)
+                || strlen($claims->email) > 254 || filter_var($claims->email, FILTER_VALIDATE_EMAIL) === false
+            ) {
+                throw new RuntimeException('Missing verified email claim');
+            }
+            $profile['email'] = $claims->email;
+        }
+
+        return $profile;
     }
 
     /**

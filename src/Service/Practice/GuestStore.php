@@ -13,7 +13,7 @@ use Cake\Utility\Text;
 use RuntimeException;
 use Throwable;
 
-final class GuestStore
+final class GuestStore implements PracticeStore
 {
     public const COOKIE = 'cw_guest';
     private const KEY = 'GuestLearning';
@@ -120,9 +120,10 @@ final class GuestStore
     /**
      * @param bool $create Allow a new guest session.
      * @param bool $expire Persist a tombstone for expired sessions.
+     * @param array<string,mixed> $scope Member storage parameters.
      * @return array<string,mixed>|null
      */
-    public function open(bool $create = false, bool $expire = true): ?array
+    public function open(bool $create = false, bool $expire = true, array $scope = []): ?array
     {
         $cookie = self::identity($this->request->getCookie(self::COOKIE));
         if ($cookie === null) {

@@ -26,7 +26,7 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
      */
     public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
     {
-        $pattern = '~^/(?:practice|questions|learning(?:-bookmarks|-preferences)?'
+        $pattern = '~^/(?:account|practice|questions|learning(?:-bookmarks|-preferences)?'
             . '|api/v1/(?:learning-sessions|bookmarks|learning-preferences))(?:/|$)~';
         if (!$request instanceof ServerRequest || !preg_match($pattern, $request->getPath())) {
             return $handler->handle($request);
@@ -36,10 +36,11 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
         } catch (Throwable $exception) {
             $status = $exception instanceof HttpException ? $exception->getCode() : 500;
             if ($status >= 500 && $status !== 503) {
-                Log::error('Guest practice request failed.', ['exceptionType' => $exception::class]);
+                Log::error('Learning or account request failed.', ['exceptionType' => $exception::class]);
             }
             if (str_starts_with($request->getPath(), '/api/v1/')) {
                 $code = match ($status) {
+                    401 => 'AUTH_REQUIRED',
                     403 => 'ACCESS_DENIED',
                     404 => 'NOT_FOUND',
                     405 => 'METHOD_NOT_ALLOWED',

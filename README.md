@@ -109,3 +109,5 @@ REV02_OPENAPI=/path/to/openapi.yaml bash tests/Support/Dev008/run.sh
 ```
 
 S010のキャプチャと実HTTP応答例の保存先は既定で `tmp/rev02-screenshots`。既存のDEV-008回帰試験は変数を付けずに実行する。[REV-02実装記録](docs/rev-02.md)
+
+会員経路の隔離試験は `REV02_MEMBER=1` も指定する。実際のGoogleログインを有効にする設定と、発効済みのポリシー版の前提は [REV-02実装記録](docs/rev-02.md) を参照。

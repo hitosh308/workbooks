@@ -3,9 +3,10 @@ declare(strict_types=1);
 
 namespace App\Controller;
 
+use App\Service\Account\MemberSessions;
 use App\Service\CertificationCatalog;
-use App\Service\Practice\GuestPractice;
 use App\Service\Practice\GuestStore;
+use App\Service\Practice\PracticeActor;
 use App\Service\Practice\PracticeCatalog;
 use App\Service\PublicQuestions;
 use App\Service\SearchText;
@@ -99,18 +100,19 @@ final class CatalogController extends AppController
         bool $home = false,
     ): Response {
         $catalog = new CertificationCatalog($this->getTableLocator());
-        if ($home && $this->request->getCookie(GuestStore::COOKIE)) {
+        if (
+            $home && ($this->request->getCookie(GuestStore::COOKIE)
+                || $this->request->getCookie(MemberSessions::COOKIE))
+        ) {
             $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store'));
-            $practice = new GuestPractice(
-                new GuestStore($this->request),
-                new PracticeCatalog($this->getTableLocator()),
-            );
+            $actor = new PracticeActor($this->request, new PracticeCatalog($this->getTableLocator()));
+            $practice = $actor->practice();
             try {
                 $this->set('learning', $practice->overview());
             } catch (GoneException $exception) {
                 $this->set('learningNotice', $exception->getMessage());
             }
-            $this->set('actor', GuestStore::actor($this->request->getCookie(GuestStore::COOKIE)));
+            $this->set('actor', $actor->context());
         }
         $categories = $catalog->categories();
         $categoryCode = $categoryCode ?? ($search ? $this->queryString('category', 64) : '');
@@ -253,7 +255,8 @@ final class CatalogController extends AppController
         ));
         $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store'));
         $this->set([
-            'actor' => !$versionCounts ? null : GuestStore::forForm($this->request),
+            'actor' => !$versionCounts ? null
+                : (new PracticeActor($this->request, new PracticeCatalog($this->getTableLocator())))->forForm(),
             'quickOperation' => Text::uuid(),
         ]);
         $title = $certification['name'] . ($version ? ' ' . $version['name'] : '');
