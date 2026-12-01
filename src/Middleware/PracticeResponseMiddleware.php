@@ -50,6 +50,11 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
                     'error' => ['code' => $code, 'message' => 'リクエストを処理できませんでした。',
                         'request_id' => Text::uuid()],
                 ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
+                if ($exception instanceof HttpException) {
+                    foreach ($exception->getHeaders() as $name => $value) {
+                        $response = $response->withHeader($name, $value);
+                    }
+                }
             } else {
                 $response = (new UiExceptionRenderer(
                     $exception,

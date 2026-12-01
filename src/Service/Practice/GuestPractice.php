@@ -322,10 +322,12 @@ final class GuestPractice
                 $this->store->save($data, false);
             }
 
-            return [
-                'sessions' => $sessions, 'recent' => $recent, 'history' => $history,
-                'expires_at' => $data === null ? null : min((int)$data['created_at'] + 604800, (int)$data['activity_at'] + 86400),
-            ];
+            $expires = $data === null ? null : min(
+                (int)$data['created_at'] + 604800,
+                (int)$data['activity_at'] + 86400,
+            );
+
+            return ['sessions' => $sessions, 'recent' => $recent, 'history' => $history, 'expires_at' => $expires];
         } finally {
             $this->store->abort();
         }
@@ -384,8 +386,6 @@ final class GuestPractice
                     return $session + ['publication_changed' => !$replayed];
                 }
                 if ($replayed) {
-                    $this->store->close();
-
                     return $session;
                 }
                 if ($action === 'answer' && !empty($session['slots'][$position]['excluded'])) {
