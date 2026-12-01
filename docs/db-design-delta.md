@@ -34,3 +34,7 @@
 | ISS-003 独立削除記録の外部保管 | 不変な登録識別子をキーにすること、DBバックアップからの独立、公開前の照合・全失効は要件上確定可能 | 外部ストレージの永続化・更新競合・障害・古い世代への巻戻り・復旧権限・鍵管理・保持期限。復元時の会員認証と外部キャッシュの一貫性も実測 | 利用可能な既存検証用保管先、書込/復元用権限と鍵管理方法、保持・廃棄方針を承認。期限案はDEV-004の退会・復元関連DDLと運用境界の確定前 |
 
 期限は工程上の提案であり日付未承認。DEV-004は **CONDITIONAL GO**。先行可能な範囲は `categories`（TB01、親は同表）、`knowledge_items`（TB07）、`sources`（TB14）の独立マスタ3件。対象は承認済み範囲の列・制約とし、各表の未確定の物理仕様は確定後に適用する。今回の着手判定から残り43表は保留し、特に会員・認証、移行・操作記録、学習・回答と出題版の複合参照、退会・復元の関連表は、該当するDB-01〜05の承認と追加検証後に解除する。ISS-001/003の依存は先行3表から分離できる。
+
+## 2026-12-01に承認されたREV-02
+
+TB10に `approved_quality_review_id BIGINT UNSIGNED NULL` を追加した。DB設計Ver.0.4の設計値は46表・404列（従来403列）、TB10は23列。 `idx_qv_approved_quality_review` を追加し、`fk_qv_approved_quality_review` はTB19の `quality_reviews.id` を参照する。DELETE・UPDATEともにRESTRICT。旧版を含め採用レビューの再選択は行わない。運用上の不備の分類と既存版の補完条件は [REV-02実装記録](rev-02.md) に記載した。[正式DB設計](https://docs.google.com/spreadsheets/d/1wOqsPWlHV3zj5_8zH6_O9-b-aCGkWnDx/edit)

@@ -37,6 +37,7 @@ def sql(container, statement):
     result = subprocess.run(mysql(container), input=statement, text=True, capture_output=True)
     if result.returncode:
         raise RuntimeError(result.stderr)
+    return result.stdout
 
 
 def fictional_metadata(condition):

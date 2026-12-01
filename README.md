@@ -99,3 +99,13 @@ PlaywrightとChromiumがある環境では、起動後に `python tests/Support/
 
 - 架空の検証データと実 MySQL、CakePHP Session、Chromium で一連の演習を再現するには、PHP の `pdo_mysql`、Docker、Playwright の Python パッケージ、Chromium を用意し、`bash tests/Support/Dev008/run.sh` を実行する。`DEV008_CHROMIUM` でブラウザ実行ファイル、`DEV008_SCREENSHOTS` で画面キャプチャ先を指定できる。キャプチャ先の既定値は `tmp/dev008-screenshots`。
 - ゲスト学習データの保存先は `tmp/sessions/guest-practice`。運用構成には、全 PHP ワーカーから同じ `flock` と同一ディレクトリ内の原子的な上書きが有効な非公開ファイル領域が必要。検証結果と GATE-B の残課題は [DEV-008 検証記録](docs/dev-008-verification.md) を参照。
+
+### REV-02の検証
+
+正式DriveのOpenAPI Ver.0.4を展開し、既存の隔離MySQL・実Session・Chromiumのハーネスにファイルを渡す。追加のPython依存は `jsonschema[format]` と `PyYAML`。契約検証には日時とURIのformatを有効にする。
+
+```sh
+REV02_OPENAPI=/path/to/openapi.yaml bash tests/Support/Dev008/run.sh
+```
+
+S010のキャプチャと実HTTP応答例の保存先は既定で `tmp/rev02-screenshots`。既存のDEV-008回帰試験は変数を付けずに実行する。[REV-02実装記録](docs/rev-02.md)

@@ -156,6 +156,8 @@ def run(origin, spec_path, container, executable, screenshots):
         other_actor = other_page.locator('input[name="actor"]').input_value()
         assert get(path, other_actor, 404, owner=other)["code"] == "NOT_FOUND"
         assert get(path, actor, 403, owner=other)["code"] == "ACCESS_DENIED"
+        other_post = api_request(other, origin, path + "/answers", "POST", request_data(before), other_actor)
+        assert checked(other_post, True, 404)["code"] == "NOT_FOUND"
         assert other_page.request.get(practice + "/media/1/problem-diagram").status == 404
 
         # Each corruption starts from a saved, otherwise valid unanswered slot.
@@ -220,16 +222,18 @@ def run(origin, spec_path, container, executable, screenshots):
         assert answer(path, actor, payload) == result
         assert answer(path, actor, request_data(current, 1) | {"answer_id": payload["answer_id"]}, 409)["code"]
         json_response = {"data": result}
-        for value in (None, "2026-12-01", "2026-02-30T00:00:00Z"):
-            broken = copy.deepcopy(json_response)
-            broken["data"]["explanation"]["verified_at"] = value
-            assert not validator(spec, API04, "post", 200).is_valid(broken)
-        broken = copy.deepcopy(json_response)
-        del broken["data"]["explanation"]["verified_at"]
-        assert not validator(spec, API04, "post", 200).is_valid(broken)
-        broken = copy.deepcopy(json_response)
-        broken["data"]["explanation"]["media"] = []
-        assert not validator(spec, API04, "post", 200).is_valid(broken)
+        for endpoint, method, document in [(API03, "get", {"data": confirmed}), (API04, "post", json_response)]:
+            contract = validator(spec, endpoint, method, 200)
+            for value in (None, "2026-12-01", "2026-02-30T00:00:00Z"):
+                broken = copy.deepcopy(document)
+                broken["data"]["explanation"]["verified_at"] = value
+                assert not contract.is_valid(broken)
+            broken = copy.deepcopy(document)
+            del broken["data"]["explanation"]["verified_at"]
+            assert not contract.is_valid(broken)
+            broken = copy.deepcopy(document)
+            broken["data"]["explanation"]["media"] = []
+            assert not contract.is_valid(broken)
 
         # Intercept the click-triggered external request to avoid a network dependency.
         external = []
@@ -261,6 +265,7 @@ def run(origin, spec_path, container, executable, screenshots):
         page.reload()
         expect(page.get_by_role("img", name="解説図", exact=True)).to_be_visible()
         assert len(external) == 1 and not page.locator("iframe").count()
+        page.evaluate("() => { document.activeElement.blur(); window.scrollTo(0, 0); }")
         page.screenshot(path=screenshots / "s010-verified.png", full_page=True)
 
         for name, example in [("API03", {"data": confirmed}), ("API04", json_response)]:
@@ -270,6 +275,7 @@ def run(origin, spec_path, container, executable, screenshots):
             )
 
         # A later PASS review on V1 must not replace its adopted review.
+        adopted = sql(container, f"SELECT {REVIEW}").strip()
         sql(container, f"""
             INSERT INTO quality_reviews
                 (question_version_id,review_type,rule_version,content_hash,reviewed_at,result,created)
@@ -278,6 +284,7 @@ def run(origin, spec_path, container, executable, screenshots):
             INSERT INTO quality_review_items (quality_review_id,check_code,result,created,modified)
             VALUES (LAST_INSERT_ID(),'ANSWER','PASS',UTC_TIMESTAMP(),UTC_TIMESTAMP());
         """)
+        assert sql(container, f"SELECT {REVIEW}").strip() == adopted
         assert get(path, actor)["explanation"] == explanation
 
         new_url, new_path, new_actor = begin()
@@ -290,6 +297,8 @@ def run(origin, spec_path, container, executable, screenshots):
         page.goto(new_url + "/explanation/1")
         expect(page.get_by_role("img", name="新版の解説図", exact=True)).to_be_visible()
         assert page.request.get(new_url + "/media/1/explanation-diagram").status == 404
+        page.evaluate("() => { document.activeElement.blur(); window.scrollTo(0, 0); }")
+        page.screenshot(path=screenshots / "s010-incorrect.png", full_page=True)
 
         # The same fixed problem version in a different exam keeps its verification date.
         sql(container, f"""
@@ -327,7 +336,8 @@ def run(origin, spec_path, container, executable, screenshots):
         print("AC13 guest PASS: actual Session save and recovery after injected response failure")
 
         # Public stop takes precedence, including when API03 and the media route are called directly.
-        sql(container, f"UPDATE question_versions SET content_hidden=1 WHERE id={V1};")
+        sql(container, f"SET @v={V1}; UPDATE question_versions SET content_hidden=1, "
+            "approved_quality_review_id=NULL WHERE id=@v;")
         storage = ROOT / "tmp/sessions/guest-practice"
         session_id = practice.rsplit("/", 1)[-1].encode()
         saved_file = next(file for file in storage.glob("sess_*") if session_id in file.read_bytes())
@@ -337,8 +347,11 @@ def run(origin, spec_path, container, executable, screenshots):
         assert saved_file.read_bytes() == original_bytes
         replay = answer(path, actor, payload)
         assert replay["excluded"] and replay["explanation"] is None
-        sql(container, f"UPDATE question_versions SET content_hidden=0 WHERE id={V1};")
-        print("AC01–05, AC10, AC12, AC14 guest: saved grade, pinned revisions, contract, disclosure and media checks")
+        assert sql(container, """SELECT COUNT(*) FROM information_schema.TABLES
+            WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('learning_sessions','learning_session_items','answers')
+        """).strip() == "0"
+        print("AC01–05, AC08, AC10–12, AC14 guest: saved grade, pinned revisions, contract, ownership,"
+              " verification, disclosure, media and read-only API03")
         browser.close()
 
 
