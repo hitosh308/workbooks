@@ -1,0 +1,211 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Service\Practice;
+
+use App\Service\CertificationCatalog;
+use App\Service\PublicQuestions;
+use App\Service\Question\Question;
+use App\Service\Question\QuestionReader;
+use Cake\Database\Connection;
+use Cake\Database\Driver\Mysql;
+use Cake\Http\Exception\BadRequestException;
+use Cake\Http\Exception\NotFoundException;
+use Cake\ORM\Locator\LocatorInterface;
+use Cake\ORM\Query\SelectQuery;
+
+final class PracticeCatalog
+{
+    private PublicQuestions $public;
+    private QuestionReader $reader;
+
+    /**
+     * Use the existing catalog and question services.
+     *
+     * @param \Cake\ORM\Locator\LocatorInterface $tables Tables.
+     */
+    public function __construct(private LocatorInterface $tables)
+    {
+        $this->public = new PublicQuestions($tables);
+        $this->reader = new QuestionReader($tables);
+    }
+
+    /**
+     * Resolve published qualification and exam-version codes.
+     *
+     * @param string $certification Certification.
+     * @param string $exam Exam version identifier.
+     * @return array<string, mixed>
+     */
+    public function exam(string $certification, string $exam): array
+    {
+        $row = $this->tables->get('ExamVersions', ['allowFallbackClass' => true])->find()
+            ->innerJoin(['c' => 'certifications'], 'c.id = ExamVersions.certification_id')
+            ->select(['id', 'name', 'code', 'certification_id', 'certification' => 'c.name'])
+            ->where(['c.code' => $certification, 'ExamVersions.code' => $exam,
+                'c.status' => 'PUBLISHED', 'ExamVersions.status' => 'PUBLISHED'], ['c.code' => 'string'])
+            ->disableHydration()->first();
+        if ($row === null) {
+            throw new NotFoundException('公開中の試験版を選んでください。');
+        }
+
+        return $row;
+    }
+
+    /**
+     * Read the published domain tree for the exam version.
+     *
+     * @param int $exam Exam version identifier.
+     * @return array<int, array{id:int,code:string,name:string,parent_id:int|null}>
+     */
+    public function domains(int $exam): array
+    {
+        $rows = $this->tables->get('ExamDomains', ['allowFallbackClass' => true])->find()
+            ->select(['id', 'code', 'name', 'parent_id'])
+            ->where(['exam_version_id' => $exam, 'status' => 'PUBLISHED'])
+            ->orderBy(['sort_order' => 'ASC', 'id' => 'ASC'])->disableHydration()->all();
+        $domains = [];
+        foreach ($rows as $row) {
+            $id = (int)$row['id'];
+            $domains[$id] = ['id' => $id, 'code' => (string)$row['code'], 'name' => (string)$row['name'],
+                'parent_id' => $row['parent_id'] !== null ? (int)$row['parent_id'] : null];
+        }
+
+        return $domains;
+    }
+
+    /**
+     * Find distinct eligible question slots in registered order.
+     *
+     * @param int $exam Exam version identifier.
+     * @param list<string> $codes Codes.
+     * @param string|null $question Question.
+     * @return list<array{inclusion:int,question:int,version:int}>
+     */
+    public function candidates(int $exam, array $codes, ?string $question): array
+    {
+        $query = $this->public->forVersions([$exam])->where(['qv.score_invalidated_at IS' => null]);
+        if ($question !== null) {
+            $query->where(['q.code' => $question], ['q.code' => 'string']);
+        }
+        if ($codes) {
+            $domains = $this->domains($exam);
+            $byCode = array_column($domains, 'id', 'code');
+            $ids = [];
+            foreach ($codes as $code) {
+                if (!isset($byCode[$code])) {
+                    throw new BadRequestException('出題分野が無効です。');
+                }
+                array_push($ids, ...CertificationCatalog::descendants($domains, (int)$byCode[$code]));
+            }
+            $mappings = $this->tables->get('ExamQuestionDomains', ['allowFallbackClass' => true])->find()
+                ->select(['exam_question_id'])->where(['exam_domain_id IN' => array_values(array_unique($ids))]);
+            $query->where(['ExamQuestions.id IN' => $mappings]);
+        }
+
+        $rows = $query->select([
+            'inclusion' => 'ExamQuestions.id', 'question' => 'ExamQuestions.question_id',
+            'version' => 'ExamQuestions.question_version_id',
+        ])->orderBy(['ExamQuestions.sort_order' => 'ASC', 'ExamQuestions.id' => 'ASC'])
+            ->disableHydration()->all();
+        $candidates = [];
+        foreach ($rows as $row) {
+            $questionId = (int)$row['question'];
+            $candidates[$questionId] = [
+                'question' => $questionId, 'inclusion' => (int)$row['inclusion'], 'version' => (int)$row['version'],
+            ];
+        }
+
+        return array_values($candidates);
+    }
+
+    /**
+     * Resolve a public question, preferring the standard exam version.
+     *
+     * @param string $code Public catalog code.
+     * @return array{array<string, mixed>, \App\Service\Question\Question}
+     */
+    public function individual(string $code): array
+    {
+        $versions = $this->tables->get('ExamVersions', ['allowFallbackClass' => true])->find()
+            ->innerJoin(['c' => 'certifications'], 'c.id = ExamVersions.certification_id')
+            ->innerJoin(['q' => 'questions'], 'q.certification_id = c.id')
+            ->select(['ExamVersions.id', 'ExamVersions.code', 'certification_code' => 'c.code'])
+            ->where(
+                ['q.code' => $code, 'ExamVersions.status' => 'PUBLISHED', 'c.status' => 'PUBLISHED'],
+                ['q.code' => 'string'],
+            );
+        $versions->orderByDesc($versions->newExpr('ExamVersions.id = c.default_exam_version_id'))
+            ->orderByDesc('ExamVersions.valid_from')->orderByDesc('ExamVersions.id');
+        foreach ($versions->disableHydration()->all() as $version) {
+            $question = $this->reader->forNewExercise((int)$version['id'], $code);
+            if ($question !== null) {
+                return [$version, $question];
+            }
+        }
+
+        throw new NotFoundException('公開中の問題が見つかりません。');
+    }
+
+    /**
+     * Load the exact question version held in an exercise slot.
+     *
+     * @param int $exam Exam version identifier.
+     * @param array{inclusion:int,version:int} $slot Saved question slot.
+     * @return \App\Service\Question\Question|null
+     */
+    public function slot(int $exam, array $slot): ?Question
+    {
+        return $this->reader->forStartedSlot($exam, (int)$slot['inclusion'], (int)$slot['version']);
+    }
+
+    /**
+     * Build the publication query for the saved slot.
+     *
+     * @param int $exam Exam version identifier.
+     * @param array{inclusion:int,version:int} $slot Saved question slot.
+     * @return \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface>
+     */
+    public function eligibility(int $exam, array $slot): SelectQuery
+    {
+        return $this->public->forStartedSlot($exam, (int)$slot['inclusion'], (int)$slot['version'])
+            ->where(['qv.score_invalidated_at IS' => null])->select(['id' => 'ExamQuestions.id']);
+    }
+
+    /**
+     * Resolve visible pinned versions, optionally taking MySQL read locks until commit.
+     *
+     * @param int $exam Exam version identifier.
+     * @param list<int> $inclusions Saved inclusion IDs.
+     * @param bool $lock Whether to take MySQL shared locks.
+     * @return array<int, int>
+     */
+    public function visibleVersions(int $exam, array $inclusions, bool $lock): array
+    {
+        if (!$inclusions) {
+            return [];
+        }
+        $query = $this->public->forStartedSlots($exam, $inclusions)
+            ->select(['id', 'question_version_id'])
+            ->where(['qv.score_invalidated_at IS' => null])->orderByAsc('ExamQuestions.id');
+        if ($lock && $query->getConnection()->getDriver() instanceof Mysql) {
+            $query->epilog('FOR SHARE');
+        }
+        $versions = [];
+        foreach ($query->disableHydration()->all() as $row) {
+            $versions[(int)$row['id']] = (int)$row['question_version_id'];
+        }
+
+        return $versions;
+    }
+
+    /**
+     * Use the catalog connection for publication locking.
+     *
+     * @return \Cake\Database\Connection
+     */
+    public function connection(): Connection
+    {
+        return $this->tables->get('ExamQuestions', ['allowFallbackClass' => true])->getConnection();
+    }
+}

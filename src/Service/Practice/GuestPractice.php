@@ -1,0 +1,682 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Service\Practice;
+
+use Cake\Database\Driver\Mysql;
+use Cake\Http\Exception\BadRequestException;
+use Cake\Http\Exception\ConflictException;
+use Cake\Http\Exception\GoneException;
+use Cake\Http\Exception\NotFoundException;
+use Cake\Utility\Text;
+use InvalidArgumentException;
+
+final class GuestPractice
+{
+    /**
+     * Connect guest persistence and the publication catalog.
+     *
+     * @param \App\Service\Practice\GuestStore $store Store.
+     * @param \App\Service\Practice\PracticeCatalog $catalog Catalog.
+     */
+    public function __construct(private GuestStore $store, public readonly PracticeCatalog $catalog)
+    {
+    }
+
+    /**
+     * Validate an operation or session UUID.
+     *
+     * @param mixed $value Untrusted parameter.
+     * @return string
+     */
+    public static function uuid(mixed $value): string
+    {
+        if (!is_string($value) || !preg_match('/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/i', $value)) {
+            throw new BadRequestException('操作識別子が無効です。');
+        }
+
+        return strtolower($value);
+    }
+
+    /**
+     * Validate a public catalog code.
+     *
+     * @param mixed $value Untrusted parameter.
+     * @return string
+     */
+    public static function code(mixed $value): string
+    {
+        if (!is_string($value) || $value === '' || !mb_check_encoding($value, 'UTF-8') || mb_strlen($value) > 64) {
+            throw new BadRequestException('コードが無効です。');
+        }
+
+        return $value;
+    }
+
+    /**
+     * Read a positive integer from SSR or JSON.
+     *
+     * @param mixed $value Untrusted parameter.
+     * @return int
+     */
+    public static function number(mixed $value): int
+    {
+        if (
+            (!is_string($value) && !is_int($value)) || filter_var(
+                $value,
+                FILTER_VALIDATE_INT,
+                ['options' => ['min_range' => 1]],
+            ) === false
+        ) {
+            throw new BadRequestException('数値が無効です。');
+        }
+
+        return (int)$value;
+    }
+
+    /**
+     * Validate and normalize the reusable exercise conditions.
+     *
+     * @param array<string, mixed> $input Submitted operation fields.
+     * @return array<string, mixed>
+     */
+    public static function settings(array $input): array
+    {
+        $domains = $input['domain_codes'] ?? [];
+        $count = self::number($input['question_count'] ?? 10);
+        $order = $input['order'] ?? 'RANDOM';
+        $shuffle = $input['shuffle_choices'] ?? true;
+        if (
+            !is_array($domains) || !array_is_list($domains) || count($domains) > 500
+            || !in_array($count, [1, 5, 10, 20, 50], true)
+            || !in_array($order, ['RANDOM', 'REGISTERED'], true)
+            || !in_array($shuffle, [true, false, '1', '0'], true)
+        ) {
+            throw new BadRequestException('演習設定が無効です。');
+        }
+        $domains = array_map(self::code(...), $domains);
+        sort($domains);
+        if (count(array_unique($domains)) !== count($domains)) {
+            throw new BadRequestException('分野が重複しています。');
+        }
+
+        return ['domain_codes' => $domains, 'question_count' => $count, 'order' => $order,
+            'shuffle_choices' => $shuffle === true || $shuffle === '1'];
+    }
+
+    /**
+     * Start a new exercise or replay the existing start receipt.
+     *
+     * @param array<string, mixed> $input Submitted operation fields.
+     * @return array<string, mixed>
+     */
+    public function start(array $input): array
+    {
+        $idempotency = self::uuid($input['operation_id'] ?? null);
+        $cert = self::code($input['certification_code'] ?? null);
+        $exam = self::code($input['exam_version_code'] ?? null);
+        $settings = self::settings($input);
+        $mode = $input['mode'] ?? null;
+        if (
+            !in_array($mode, ['PRACTICE', 'SINGLE_QUESTION'], true)
+            || ($settings['question_count'] === 1) !== ($mode === 'SINGLE_QUESTION')
+            || ($mode === 'SINGLE_QUESTION' && $settings['domain_codes'])
+        ) {
+            throw new BadRequestException('演習モードが無効です。');
+        }
+        $quick = ($input['quick'] ?? null) === '1';
+        $question = $mode === 'SINGLE_QUESTION' ? self::code($input['question_code'] ?? null) : null;
+        $repeat = isset($input['repeat_from']) ? self::uuid($input['repeat_from']) : null;
+        $exclude = isset($input['exclude_from']) ? self::uuid($input['exclude_from']) : null;
+        if ($repeat !== null && $exclude !== null) {
+            throw new BadRequestException('再演習の方法が無効です。');
+        }
+        $fingerprint = $this->fingerprint([
+            'start', $cert, $exam, $settings, $mode, $question, $quick, $repeat, $exclude,
+        ]);
+        $data = $this->store->open(true);
+        if ($data === null) {
+            throw new NotFoundException('ゲスト学習データが見つかりません。');
+        }
+        try {
+            $examRow = $this->catalog->exam($cert, $exam);
+            $previous = $this->receipt($data, $idempotency, $fingerprint);
+            if ($previous !== null) {
+                [$session, $changed] = $this->current($this->owned($data, $previous));
+                if ($changed) {
+                    $data['sessions'][$previous] = $session;
+                    $this->store->save($data, false);
+                }
+
+                return ['session' => $session];
+            }
+            $eligible = $this->catalog->candidates((int)$examRow['id'], $settings['domain_codes'], $question);
+            if ($repeat !== null || $exclude !== null) {
+                $finished = $this->owned($data, $repeat ?? $exclude);
+                if (!Progress::terminal($finished['status']) || $finished['exam_id'] !== (int)$examRow['id']) {
+                    throw new BadRequestException('再演習の対象が無効です。');
+                }
+                $previousQuestions = array_column($finished['slots'], 'question');
+                $eligible = array_column($eligible, null, 'question');
+                if ($repeat !== null) {
+                    $stableOrder = [];
+                    foreach ($previousQuestions as $questionId) {
+                        if (isset($eligible[$questionId])) {
+                            $stableOrder[] = $eligible[$questionId];
+                        }
+                    }
+                    $eligible = $stableOrder;
+                } else {
+                    $eligible = array_diff_key($eligible, array_flip($previousQuestions));
+                }
+                $eligible = array_values($eligible);
+            }
+            if (!$eligible) {
+                throw new ConflictException('出題可能な問題がありません。');
+            }
+            $available = count($eligible);
+            $confirmed = isset($input['confirmed_count']) ? self::number($input['confirmed_count']) : null;
+            $requested = $settings['question_count'];
+            if ($available < $requested) {
+                $offer = $data['shortage_offers'][$idempotency] ?? null;
+                $accepted = $offer === [$fingerprint, $available]
+                    && ($confirmed === $available || ($input['accept_adjusted_count'] ?? false) === true);
+                if (!$accepted) {
+                    $data['shortage_offers'][$idempotency] = [$fingerprint, $available];
+                    $this->store->save($data, false);
+
+                    return ['available' => $available];
+                }
+            }
+            if ($settings['order'] === 'RANDOM' && $repeat === null) {
+                shuffle($eligible);
+            }
+
+            return $this->catalog->connection()->transactional(function () use (
+                $requested,
+                $eligible,
+                $examRow,
+                $settings,
+                $mode,
+                $cert,
+                $exam,
+                $data,
+                $idempotency,
+                $fingerprint,
+                $question,
+                $quick,
+            ): array {
+                $slots = [];
+                foreach (array_slice($eligible, 0, $requested) as $candidate) {
+                    if (!$this->eligible((int)$examRow['id'], $candidate, true, starting: true)) {
+                        throw new ConflictException('出題可能な問題が変更されました。もう一度確認してください。');
+                    }
+                    $item = $this->catalog->slot((int)$examRow['id'], $candidate);
+                    if ($item === null) {
+                        throw new ConflictException('出題可能な問題が変更されました。');
+                    }
+                    $slots[count($slots) + 1] = $candidate + [
+                        'id' => Text::uuid(), 'choices' => $item->newOrder($settings['shuffle_choices']),
+                        'excluded' => false,
+                    ];
+                }
+                $id = Text::uuid();
+                $session = [
+                    'id' => $id, 'exam_id' => (int)$examRow['id'],
+                    'certification_id' => (int)$examRow['certification_id'],
+                    'certification_code' => $cert, 'exam_code' => $exam, 'certification' => $examRow['certification'],
+                    'exam' => $examRow['name'], 'question_code' => $question, 'mode' => $mode,
+                    'settings' => $settings, 'slots' => $slots,
+                    'answers' => [], 'revision' => 1, 'position' => 1, 'screen' => 'question',
+                    'status' => 'IN_PROGRESS', 'reason' => null, 'started_at' => time(), 'ended_at' => null,
+                ];
+                $data['sessions'][$id] = $session;
+                if ($mode === 'PRACTICE' && !$quick) {
+                    $data['preferences'][$session['exam_id']] = $settings;
+                }
+                $data['operations'][$idempotency] = [$fingerprint, $id];
+                unset($data['shortage_offers'][$idempotency]);
+                $this->store->save($data);
+
+                return ['session' => $session];
+            });
+        } finally {
+            $this->store->abort();
+        }
+    }
+
+    /**
+     * Read the owned exercise and apply current publication restrictions.
+     *
+     * @param string $id Exercise UUID.
+     * @return array{array<string,mixed>, array<int,int>}
+     */
+    public function read(string $id): array
+    {
+        $data = $this->store->open();
+        try {
+            $session = $this->owned($data, $id);
+            [$session, $changed] = $this->current($session);
+            if ($changed && $data !== null) {
+                $data['sessions'][$session['id']] = $session;
+                $this->store->save($data, false);
+            }
+
+            return [$session, $data['bookmarks'] ?? []];
+        } finally {
+            $this->store->abort();
+        }
+    }
+
+    /**
+     * Load exercise settings for one exam version.
+     *
+     * @param int $exam Exam version identifier.
+     * @return array<string, mixed>
+     */
+    public function preferences(int $exam): array
+    {
+        try {
+            $data = $this->store->open();
+
+            return $data['preferences'][$exam] ?? self::settings([]);
+        } finally {
+            $this->store->abort();
+        }
+    }
+
+    /**
+     * Return recent qualifications and resumable exercises for the guest.
+     *
+     * @return array{sessions:list<array<string,mixed>>,recent:array<string,string>,
+     *     history:list<array<string,mixed>>,expires_at:int|null}
+     */
+    public function overview(): array
+    {
+        try {
+            $data = $this->store->open();
+            $recent = [];
+            $sessions = [];
+            $history = [];
+            $save = false;
+            foreach (array_reverse($data['sessions'] ?? [], true) as $session) {
+                [$session, $changed] = $this->current($session);
+                if ($changed) {
+                    $data['sessions'][$session['id']] = $session;
+                    $save = true;
+                }
+                if ($session['reason'] === 'PUBLICATION_STOPPED') {
+                    continue;
+                }
+                $recent[$session['certification_code']] ??= $session['certification'];
+                $history[] = Progress::result($session) + [
+                    'started_at' => $session['started_at'], 'certification' => $session['certification'],
+                    'exam' => $session['exam'], 'mode' => $session['mode'],
+                ];
+                if (in_array($session['status'], ['IN_PROGRESS', 'PAUSED'], true)) {
+                    $sessions[] = $session;
+                }
+            }
+
+            if ($save && $data !== null) {
+                $this->store->save($data, false);
+            }
+
+            $expires = $data === null ? null : min(
+                (int)$data['created_at'] + 604800,
+                (int)$data['activity_at'] + 86400,
+            );
+
+            return ['sessions' => $sessions, 'recent' => $recent, 'history' => $history, 'expires_at' => $expires];
+        } finally {
+            $this->store->abort();
+        }
+    }
+
+    /**
+     * Apply a revision-checked operation under the guest storage lock.
+     *
+     * @param string $id Exercise UUID.
+     * @param string $action Requested operation.
+     * @param array<string, mixed> $input Submitted operation fields.
+     * @return array<string, mixed>
+     */
+    public function mutate(string $id, string $action, array $input): array
+    {
+        $id = self::uuid($id);
+        $answer = $action === 'answer';
+        $op = self::uuid($input[$answer ? 'answer_id' : 'operation_id'] ?? null);
+        $revision = self::number($input['revision'] ?? null);
+        $position = $answer || $action === 'navigate' ? self::number($input['position'] ?? null) : null;
+        $confidence = $answer ? ($input['confidence'] ?? null) : null;
+        $selected = $input['selected_choice_ids'] ?? [];
+        if ($answer) {
+            if (!is_array($selected) || !array_is_list($selected) || count($selected) > 20) {
+                throw new BadRequestException('選択肢が無効です。');
+            }
+            $selected = array_map(self::number(...), $selected);
+            sort($selected);
+        }
+        $hash = $this->fingerprint([$id, $action, $position, $selected, $confidence]);
+        $data = $this->store->open();
+        if ($data === null) {
+            throw new NotFoundException('演習が見つかりません。');
+        }
+        try {
+            $session = $this->catalog->connection()->transactional(function () use (
+                $data,
+                $id,
+                $op,
+                $hash,
+                $revision,
+                $action,
+                $position,
+                $selected,
+                $confidence,
+            ): array {
+                $session = $this->owned($data, $id);
+                $before = $session;
+                $this->refresh($session, true);
+                $replayed = $this->receipt($data, $op, $hash) !== null;
+                if ($session !== $before) {
+                    $session['revision']++;
+                    $data['sessions'][$id] = $session;
+                    $this->store->save($data, false);
+
+                    return $session + ['publication_changed' => !$replayed];
+                }
+                if ($replayed) {
+                    return $session;
+                }
+                if ($action === 'answer' && !empty($session['slots'][$position]['excluded'])) {
+                    throw new GoneException('この問題は公開を停止しました。');
+                }
+                if ($session['revision'] !== $revision) {
+                    throw new ConflictException('別の操作が先に保存されました。最新の状態を確認してください。');
+                }
+                $active = $session['status'] === 'IN_PROGRESS';
+                if (
+                    $action === 'answer' && $active && $session['screen'] === 'question'
+                    && $position === $session['position'] && !isset($session['answers'][$position])
+                ) {
+                    $slot = $session['slots'][$position];
+                    $question = $this->catalog->slot($session['exam_id'], $slot);
+                    if ($question === null) {
+                        throw new ConflictException('この問題は公開を停止しました。');
+                    }
+                    try {
+                        $grade = $question->grade($selected, $confidence);
+                    } catch (InvalidArgumentException $exception) {
+                        throw new BadRequestException($exception->getMessage());
+                    }
+                    Progress::makeAnswerSpace($data);
+                    $session['answers'][$position] = $grade + [
+                        'id' => $op, 'session_id' => $id, 'slot_id' => $slot['id'], 'question_id' => $slot['question'],
+                        'certification_id' => $session['certification_id'], 'answered_at' => gmdate('c'),
+                        'sequence' => count($session['answers']) + 1, 'valid' => true,
+                    ];
+                    $session['screen'] = 'explanation';
+                    if (Progress::next($session) === null) {
+                        $this->end($session, 'COMPLETED', 'ALL_ANSWERED');
+                    }
+                } elseif (
+                    $action === 'navigate' && $active && $session['screen'] === 'explanation'
+                    && $position === Progress::next($session)
+                ) {
+                    $session['position'] = $position;
+                    $session['screen'] = 'question';
+                } elseif ($action === 'pause' && $active) {
+                    $session['status'] = 'PAUSED';
+                } elseif ($action === 'resume' && $session['status'] === 'PAUSED') {
+                    $session['status'] = 'IN_PROGRESS';
+                } elseif ($action === 'terminate' && ($active || $session['status'] === 'PAUSED')) {
+                    $this->end($session, 'TERMINATED', 'USER_TERMINATED');
+                } else {
+                    if ($session['reason'] !== 'PUBLICATION_STOPPED') {
+                        throw new ConflictException('現在の演習状態ではこの操作を行えません。');
+                    }
+                }
+                $session['revision']++;
+                $data['sessions'][$id] = $session;
+                $data['operations'][$op] = [$hash, $id];
+                $this->store->save($data);
+
+                return $session;
+            });
+            if (!empty($session['publication_changed']) && $session['reason'] !== 'PUBLICATION_STOPPED') {
+                if ($action === 'answer' && !empty($session['slots'][$position]['excluded'])) {
+                    throw new GoneException('この問題は公開を停止しました。');
+                }
+                throw new ConflictException('出題内容が変更されました。最新の状態を確認してください。');
+            }
+
+            return $session;
+        } finally {
+            $this->store->abort();
+        }
+    }
+
+    /**
+     * Store a question identity and preserve operation ordering.
+     *
+     * @param string $code Public catalog code.
+     * @param bool $enabled Enabled.
+     * @param array<string, mixed> $input Submitted operation fields.
+     * @return void
+     */
+    public function bookmark(string $code, bool $enabled, array $input): void
+    {
+        $op = self::uuid($input['operation_id'] ?? null);
+        $data = $this->store->open();
+        try {
+            if ($data === null) {
+                throw new NotFoundException();
+            }
+            $this->catalog->connection()->transactional(function () use ($code, $enabled, $data, $op): void {
+                [$exam, $question] = $this->catalog->individual($code);
+                $item = $question->beforeAnswer($question->newOrder(false));
+                if (
+                    !$this->eligible((int)$exam['id'], [
+                    'inclusion' => $item['inclusion_id'], 'version' => $item['version_id'],
+                    ], true)
+                ) {
+                    throw new NotFoundException('公開中の問題が見つかりません。');
+                }
+                $hash = $this->fingerprint(['bookmark', $code, $enabled]);
+                if ($this->receipt($data, $op, $hash) === null) {
+                    $key = $item['id'];
+                    if ($enabled && !isset($data['bookmarks'][$key]) && count($data['bookmarks']) >= 100) {
+                        throw new ConflictException('ブックマークは100件までです。登録済みの問題を解除してください。');
+                    }
+                    if ($enabled) {
+                        $data['bookmarks'][$key] ??= time();
+                    } else {
+                        unset($data['bookmarks'][$key]);
+                    }
+                    $data['operations'][$op] = [$hash, 'bookmark'];
+                    $this->store->save($data);
+                }
+            });
+        } finally {
+            $this->store->abort();
+        }
+    }
+
+    /**
+     * Save the latest accepted settings for the requested version.
+     *
+     * @param string $exam Exam version identifier.
+     * @param array<string, mixed> $input Submitted operation fields.
+     * @return void
+     */
+    public function savePreferences(string $exam, array $input): void
+    {
+        $cert = self::code($input['certification_code'] ?? null);
+        $op = self::uuid($input['operation_id'] ?? null);
+        $settings = self::settings($input);
+        if ($settings['question_count'] === 1) {
+            throw new BadRequestException('問題数が無効です。');
+        }
+        $examRow = $this->catalog->exam($cert, $exam);
+        $examId = (int)$examRow['id'];
+        if (array_diff($settings['domain_codes'], array_column($this->catalog->domains($examId), 'code'))) {
+            throw new BadRequestException('出題分野が無効です。');
+        }
+        $data = $this->store->open(true);
+        if ($data === null) {
+            throw new NotFoundException('ゲスト学習データが見つかりません。');
+        }
+        try {
+            $hash = $this->fingerprint(['preferences', $examId, $settings]);
+            if ($this->receipt($data, $op, $hash) === null) {
+                $data['preferences'][$examId] = $settings;
+                $data['operations'][$op] = [$hash, 'preferences'];
+                $this->store->save($data);
+            }
+        } finally {
+            $this->store->abort();
+        }
+    }
+
+    /**
+     * Check current publication and optionally lock the publication rows.
+     *
+     * @param int $exam Exam version identifier.
+     * @param array{inclusion:int,version:int} $slot Saved question slot.
+     * @param bool $lock Lock.
+     * @param bool $starting Require an active inclusion for a new exercise.
+     * @return bool
+     */
+    private function eligible(int $exam, array $slot, bool $lock, bool $starting = false): bool
+    {
+        $query = $this->catalog->eligibility($exam, $slot);
+        if ($starting) {
+            $query->where(['ExamQuestions.status' => 'ACTIVE']);
+        }
+        if ($lock && $query->getConnection()->getDriver() instanceof Mysql) {
+            $query->epilog('FOR SHARE');
+        }
+
+        return $query->first() !== null;
+    }
+
+    /**
+     * Reconcile newly discovered publication restrictions.
+     *
+     * @param array<string, mixed> $session Stored exercise snapshot.
+     * @return array{array<string, mixed>, bool}
+     */
+    private function current(array $session): array
+    {
+        $before = $session;
+        $this->refresh($session);
+        $changed = $session !== $before;
+        if ($changed) {
+            $session['revision']++;
+        }
+
+        return [$session, $changed];
+    }
+
+    /**
+     * Exclude stopped slots and resolve the current screen.
+     *
+     * @param array<string, mixed> $session Stored exercise snapshot.
+     * @param bool $lock Lock.
+     * @return void
+     */
+    private function refresh(array &$session, bool $lock = false): void
+    {
+        $visible = $this->catalog->visibleVersions($session['exam_id'], array_column(
+            array_filter($session['slots'], static fn(array $slot): bool => !$slot['excluded']),
+            'inclusion',
+        ), $lock);
+        $remaining = 0;
+        foreach ($session['slots'] as $position => &$slot) {
+            if (!$slot['excluded'] && ($visible[$slot['inclusion']] ?? null) !== $slot['version']) {
+                $slot['excluded'] = true;
+                if (isset($session['answers'][$position])) {
+                    $session['answers'][$position]['valid'] = false;
+                }
+            }
+            $remaining += !$slot['excluded'];
+        }
+        unset($slot);
+        if (!$remaining && !Progress::terminal($session['status'])) {
+            $this->end($session, 'TERMINATED', 'PUBLICATION_STOPPED');
+        }
+        if ($session['slots'][$session['position']]['excluded']) {
+            $next = Progress::next($session);
+            if ($next !== null) {
+                $session['position'] = $next;
+                $session['screen'] = 'question';
+            } elseif (!Progress::terminal($session['status'])) {
+                $this->end($session, 'TERMINATED', 'PUBLICATION_STOPPED');
+            }
+        }
+    }
+
+    /**
+     * Record the end of an exercise.
+     *
+     * @param array<string, mixed> $session Stored exercise snapshot.
+     * @param string $status Exercise or response status.
+     * @param string $reason Reason.
+     * @return void
+     */
+    private function end(array &$session, string $status, string $reason): void
+    {
+        $session['status'] = $status;
+        $session['reason'] = $reason;
+        $session['ended_at'] = time();
+    }
+
+    /**
+     * Resolve a UUID within the current browser identity.
+     *
+     * @param array<string, mixed>|null $data Guest data within the current storage lock.
+     * @param string $id Exercise UUID.
+     * @return array<string, mixed>
+     */
+    private function owned(?array $data, string $id): array
+    {
+        $session = $data['sessions'][self::uuid($id)] ?? null;
+        if ($session === null) {
+            throw new NotFoundException('演習が見つかりません。');
+        }
+
+        return $session;
+    }
+
+    /**
+     * Fingerprint normalized operation arguments.
+     *
+     * @param list<mixed> $data Guest data within the current storage lock.
+     * @return string
+     */
+    private function fingerprint(array $data): string
+    {
+        return hash('sha256', serialize($data));
+    }
+
+    /**
+     * Return a successful operation receipt or reject mismatched content.
+     *
+     * @param array<string, mixed> $data Guest data within the current storage lock.
+     * @param string $id Exercise UUID.
+     * @param string $hash Hash.
+     * @return string|null
+     */
+    private function receipt(array $data, string $id, string $hash): ?string
+    {
+        $record = $data['operations'][$id] ?? null;
+        if ($record === null) {
+            return null;
+        }
+        if ($record[0] !== $hash) {
+            throw new ConflictException('同じ操作IDに異なる内容が指定されました。');
+        }
+
+        return $record[1];
+    }
+}

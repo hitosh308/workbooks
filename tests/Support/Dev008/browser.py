@@ -1,0 +1,484 @@
+"""Exercise guest learning through Chromium and concurrent HTTP requests on an isolated MySQL catalog."""
+import argparse
+import fcntl
+from pathlib import Path
+import re
+import time
+import subprocess
+import tempfile
+import uuid
+from urllib.parse import unquote
+
+from playwright.sync_api import expect, sync_playwright
+
+
+def uuid4():
+    return str(uuid.uuid4())
+
+
+def api_request(ctx, origin, path, method="GET", payload=None, actor=None):
+    csrf = next(cookie["value"] for cookie in ctx.cookies() if cookie["name"] == "csrfToken")
+    return ctx.request.fetch(origin + "/api/v1" + path, method=method, data=payload, headers={
+        "X-CSRF-Token": unquote(csrf), "X-Actor-Context": actor,
+    }, fail_on_status_code=False)
+
+
+def mysql(container):
+    return [
+        "docker", "exec", "-i", container, "sh", "-c",
+        'test "$MYSQL_DATABASE" = dev004_sandbox && MYSQL_PWD="$MYSQL_PASSWORD" '
+        'mysql --default-character-set=utf8mb4 --batch --skip-column-names --unbuffered --protocol=socket '
+        '-S "$1" -u "$MYSQL_USER" "$MYSQL_DATABASE"',
+        "mysql", "/dev008/mysql.sock",
+    ]
+
+
+def sql(container, statement):
+    result = subprocess.run(mysql(container), input=statement, text=True, capture_output=True)
+    if result.returncode:
+        raise RuntimeError(result.stderr)
+
+
+def run(origin, screenshots, executable, container):
+    screenshots.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as playwright, tempfile.TemporaryDirectory(prefix="dev008-browser-") as profile:
+        chromium = playwright.chromium
+        viewport = {"width": 390, "height": 844}
+        launch = {"executable_path": executable, "args": ["--no-sandbox"]}
+        persistent = chromium.launch_persistent_context(profile, viewport=viewport, **launch)
+        page = persistent.pages[0]
+        page.set_default_timeout(7000)
+        page.goto(origin + "/")
+        assert not any(cookie["name"] == "cw_guest" for cookie in persistent.cookies())
+        page.locator("input[name=q]").fill("サンプル検定")
+        page.get_by_role("button", name="検索").click()
+        page.locator('a[href="/certifications/sample-ai"]').first.click()
+        page.get_by_role("link", name="演習設定").click()
+        expect(page.locator('select[name="question_count"]')).to_have_value("10")
+        page.locator('select[name="question_count"]').select_option("5")
+        page.locator('select[name="order"]').select_option("REGISTERED")
+        page.locator('input[name="domain_codes[]"][value="basics"]').check()
+        page.locator('input[name="shuffle_choices"][type=checkbox]').uncheck()
+        page.screenshot(path=screenshots / "01-setup.png", full_page=True)
+        page.get_by_role("button", name="演習を開始").click()
+        expect(page.get_by_role("heading", name="問題演習")).to_be_visible()
+        practice_url = page.url
+        path = "/learning-sessions/" + practice_url.rsplit("/", 1)[-1]
+        actor = page.locator("#question-answer input[name=actor]").input_value()
+        before = api_request(persistent, origin, path + "/items/1", actor=actor)
+        assert before.ok, before.text()
+        assert before.json()["data"]["explanation"] is None
+        assert page.request.get(practice_url + "/explanation/1").status == 404
+        assert page.request.get(origin + "/learning").status in (404, 405)
+        assert not page.locator(".ui-bottom-nav, iframe, [data-ad-slot]").count()
+        assert page.evaluate("document.documentElement.scrollWidth === window.innerWidth")
+        page.screenshot(path=screenshots / "02-question.png", full_page=True)
+        page.get_by_role("button", name="ブックマーク登録").click()
+        expect(page.get_by_role("button", name="ブックマーク解除")).to_be_visible()
+        answer = page.locator("#question-answer .ui-choices").first
+        answer.locator("input").first.check()
+        page.locator('input[name=confidence][value=HIGH]').check()
+        page.get_by_role("button", name="回答する").click()
+        expect(page.get_by_role("heading", name="正解・解説")).to_be_visible()
+        api_item = api_request(persistent, origin, path + "/items/1", actor=actor).json()["data"]
+        assert api_item["item"]["confidence"] == "HIGH"
+        assert api_item["explanation"]["is_correct"] is True
+        page.get_by_role("button", name="ブックマーク解除").click()
+        expect(page.get_by_role("button", name="ブックマーク登録")).to_be_visible()
+        explanation_url = page.url
+        page.screenshot(path=screenshots / "03-explanation.png", full_page=True)
+        page.get_by_role("button", name="中断", exact=True).click()
+        expect(page.get_by_role("heading", name="演習を続ける")).to_be_visible()
+        persistent.close()
+
+        persistent = chromium.launch_persistent_context(profile, viewport=viewport, **launch)
+        page = persistent.pages[0]
+        page.set_default_timeout(7000)
+        page.goto(origin + "/")
+        page.get_by_role("button", name="再開", exact=True).click()
+        assert page.url == explanation_url
+        page.get_by_role("button", name="次の問題").click()
+        for _ in range(4):
+            answer = page.locator("#question-answer .ui-choices").first
+            inputs = answer.locator("input")
+            inputs.first.check()
+            if inputs.first.get_attribute("type") == "checkbox":
+                inputs.nth(1).check()
+            page.get_by_role("button", name="回答する").click()
+            expect(page.get_by_role("heading", name="正解・解説")).to_be_visible()
+            next_item = page.get_by_role("button", name="次の問題")
+            if next_item.count():
+                next_item.click()
+        page.get_by_role("link", name="演習結果を見る").click()
+        expect(page.get_by_role("heading", name="演習結果")).to_be_visible()
+        result = api_request(persistent, origin, path + "/result", actor=actor).json()["data"]
+        assert (result["correct_count"], result["answered_count"], result["accuracy"]) == (5, 5, 100)
+        page.screenshot(path=screenshots / "04-result.png", full_page=True)
+        persistent.close()
+        print("A/B PASS: 通常演習・採点・ブックマーク・ブラウザ再起動後の解説復元")
+
+        browser = chromium.launch(**launch)
+        ctx = browser.new_context(viewport=viewport)
+        page = ctx.new_page()
+        page.goto(origin + "/certifications/sample-ai")
+        storage = Path(__file__).resolve().parents[3] / "tmp" / "sessions" / "guest-practice"
+        previous_files = set(storage.glob("sess_*"))
+        page.get_by_role("button", name="クイック演習（全分野から5問）").click()
+        [guest_file] = set(storage.glob("sess_*")) - previous_files
+        for _ in range(5):
+            choices = page.locator("#question-answer .ui-choices").first.locator("input")
+            choices.first.check()
+            if choices.first.get_attribute("type") == "checkbox":
+                choices.nth(1).check()
+            page.get_by_role("button", name="回答する").click()
+            next_item = page.get_by_role("button", name="次の問題")
+            if next_item.count():
+                next_item.click()
+        page.get_by_role("link", name="演習結果を見る").click()
+        expect(page.get_by_role("heading", name="演習結果")).to_be_visible()
+        print("C PASS: クイック演習5問・結果")
+
+        page.goto(origin + "/questions/practice-example-1")
+        assert page.request.get(page.url).headers["x-robots-tag"] == "noindex"
+        assert not page.get_by_text("正しい選択肢です。", exact=True).count()
+        page.get_by_role("button", name="この問題を解く").click()
+        practice_url = page.url
+        path = "/learning-sessions/" + practice_url.rsplit("/", 1)[-1]
+        actor = page.locator("#question-answer input[name=actor]").input_value()
+
+        # Two actual Chromium tabs issue overlapping network requests with the same revision.
+        second = ctx.new_page()
+        second.goto(practice_url)
+        item = api_request(ctx, origin, path + "/items/1", actor=actor).json()["data"]["item"]
+        csrf = page.locator("#question-answer input[name=_csrfToken]").input_value()
+        candidate = {"position": 1, "revision": item["revision"], "confidence": "NORMAL",
+                     "selected_choice_ids": [item["choices"][0]["id"]]}
+        a = candidate | {"answer_id": uuid4()}
+        b = candidate | {"answer_id": uuid4()}
+        send = """([url, body, actor, csrf]) => fetch(url, {
+          method: 'POST', headers: {
+            'Content-Type': 'application/json', 'X-Actor-Context': actor, 'X-CSRF-Token': csrf
+          }, body: JSON.stringify(body)
+        }).then(async r => [r.status, await r.json()])"""
+        url = origin + "/api/v1" + path + "/answers"
+        with guest_file.with_name("lock_" + guest_file.name[5:7]).open("rb") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            for tab, payload in ((page, a), (second, b)):
+                tab.evaluate("() => { window.sendAnswer = " + send + "; }")
+                tab.evaluate("""(args) => {
+                    window.finished = false;
+                    window.pending = window.sendAnswer(args).finally(() => { window.finished = true; });
+                }""", [url, payload, actor, csrf])
+            assert not page.evaluate("window.finished") and not second.evaluate("window.finished")
+        # Releasing the file lock now lets the requests compete for the same saved revision.
+        first_result = page.evaluate("() => window.pending")
+        second_result = second.evaluate("() => window.pending")
+        assert sorted([first_result[0], second_result[0]]) == [200, 409], (first_result, second_result)
+        winning = a if first_result[0] == 200 else b
+        repeat = api_request(ctx, origin, path + "/answers", "POST", winning, actor)
+        assert repeat.ok and repeat.json()["data"]["session"]["answered_count"] == 1, repeat.text()
+        conflicting = winning | {"selected_choice_ids": [item["choices"][1]["id"]]}
+        assert api_request(ctx, origin, path + "/answers", "POST", conflicting, actor).status == 409
+        print("D PASS: Chromiumの2タブによる同時送信・同一ID再送・異内容拒否")
+        page.goto(practice_url + "/explanation/1")
+        expect(page.get_by_role("heading", name="正解・解説")).to_be_visible()
+        page.get_by_role("link", name="演習結果を見る").click()
+        page.get_by_role("link", name="資格詳細に戻る").click()
+        assert page.url.endswith("/certifications/sample-ai")
+        page.goto(origin + "/questions/practice-example-3")
+        page.screenshot(path=screenshots / "05-individual.png", full_page=True)
+        print("F PASS: 個別問題・1問開始・確定済み解説・資格詳細")
+
+        setup = origin + "/practice/setup?certification_code=sample-ai&exam_version_code=2026"
+        page.goto(setup)
+        page.locator('select[name="question_count"]').select_option("50")
+        page.locator('select[name="order"]').select_option("REGISTERED")
+        page.locator('input[name="shuffle_choices"][type=checkbox]').uncheck()
+        page.get_by_role("button", name="演習を開始").click()
+        expect(page.get_by_role("heading", name="出題数の確認")).to_be_visible()
+        page.get_by_role("button", name="7問で開始").click()
+        practice_url = page.url
+        path = "/learning-sessions/" + practice_url.rsplit("/", 1)[-1]
+        actor = page.locator("#question-answer input[name=actor]").input_value()
+        item = api_request(ctx, origin, path + "/items/1", actor=actor).json()["data"]["item"]
+        assert item["question_code"] == "sample-1"
+
+        try:
+            sql(container, "UPDATE questions SET status='SUSPENDED' WHERE code='sample-1';")
+            unavailable = api_request(ctx, origin, path + "/items/1", actor=actor)
+            assert unavailable.status in (404, 410), unavailable.text()
+            assert "基礎の架空問題。偶数を選んでください。" not in unavailable.text()
+            page.reload()
+            expect(page.locator("main")).to_contain_text("第2問 / 7問")
+            page.locator("#question-answer .ui-choices").first.locator("input").first.check()
+            page.get_by_role("button", name="回答する").click()
+            page.get_by_role("button", name="途中終了").click()
+            result = api_request(ctx, origin, path + "/result", actor=actor).json()["data"]
+            assert result["excluded_count"] == 1 and result["answered_count"] == 1 and result["unanswered_count"] == 5
+            assert result["denominator"] == 1 and result["status"] == "TERMINATED"
+        finally:
+            sql(container, "UPDATE questions SET status='PUBLISHED' WHERE code='sample-1';")
+        print("E PASS: 公開停止で本文遮断・出題除外・残りの回答・途中終了の集計")
+        page.goto(origin + "/questions/practice-example-1")
+        page.get_by_role("button", name="この問題を解く").click()
+        practice_url = page.url
+        path = "/learning-sessions/" + practice_url.rsplit("/", 1)[-1]
+        actor = page.locator("#question-answer input[name=actor]").input_value()
+        item = api_request(ctx, origin, path + "/items/1", actor=actor).json()["data"]["item"]
+        response = {"position": 1, "revision": item["revision"], "confidence": None,
+                    "selected_choice_ids": [item["choices"][0]["id"]], "answer_id": uuid4()}
+        stored = guest_file.read_bytes()
+        original_permissions = storage.stat().st_mode & 0o777
+        try:
+            storage.chmod(0o500)
+            failure = api_request(ctx, origin, path + "/answers", "POST", response, actor)
+            assert failure.status == 503 and "correct_choice_ids" not in failure.text(), failure.text()
+        finally:
+            storage.chmod(original_permissions)
+        assert guest_file.read_bytes() == stored
+        assert page.request.get(practice_url + "/explanation/1").status == 404
+        retry = api_request(ctx, origin, path + "/answers", "POST", response, actor)
+        assert retry.ok and retry.json()["data"]["session"]["answered_count"] == 1, retry.text()
+        print("保存失敗 PASS: 実ファイルの書込失敗で回答と解説を保留し、同じIDで再送")
+
+        page.goto(origin + "/questions/practice-example-1")
+        page.get_by_role("button", name="この問題を解く").click()
+        path = "/learning-sessions/" + page.url.rsplit("/", 1)[-1]
+        actor = page.locator("#question-answer input[name=actor]").input_value()
+        csrf = page.locator("#question-answer input[name=_csrfToken]").input_value()
+        item = api_request(ctx, origin, path + "/items/1", actor=actor).json()["data"]["item"]
+        response |= {"revision": item["revision"], "selected_choice_ids": [item["choices"][0]["id"]],
+                     "answer_id": uuid4()}
+        with subprocess.Popen(mysql(container), text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as stop:
+            try:
+                stop.stdin.write("START TRANSACTION; UPDATE questions SET status='SUSPENDED' "
+                                 "WHERE code='practice-example-1'; SELECT 'locked';\n")
+                stop.stdin.flush()
+                assert stop.stdout.readline().strip() == "locked"
+                page.evaluate("() => { window.sendAnswer = " + send + "; }")
+                page.evaluate("""(args) => {
+                    window.finished = false;
+                    window.pending = window.sendAnswer(args).finally(() => { window.finished = true; });
+                }""", [origin + "/api/v1" + path + "/answers", response, actor, csrf])
+                page.wait_for_timeout(150)
+                assert not page.evaluate("window.finished")
+                stop.stdin.write("COMMIT;\n")
+                stop.stdin.close()
+                assert stop.wait(timeout=5) == 0
+                rejected = page.evaluate("() => window.pending")
+                assert rejected[0] == 410 and "data" not in rejected[1], rejected
+                result = api_request(ctx, origin, path + "/result", actor=actor).json()["data"]
+                assert result["status"] == "TERMINATED" and result["excluded_count"] == 1
+                assert result["answered_count"] == 0 and result["accuracy"] is None
+            finally:
+                if stop.poll() is None:
+                    stop.kill()
+                sql(container, "UPDATE questions SET status='PUBLISHED' WHERE code='practice-example-1';")
+        print("公開停止競合 PASS: 停止トランザクションが先行した同時回答を遮断")
+
+        update = [
+            (b"activity_at", int(time.time()) - 86401),
+            (b"created_at", int(time.time()) - 604801),
+            (b"schema_version", 99),
+        ]
+        for field, value in update:
+            ctx = browser.new_context()
+            page = ctx.new_page()
+            page.goto(origin + "/questions/practice-example-1")
+            existing_files = set(storage.glob("sess_*"))
+            form = page.locator('form[action="/learning"]')
+            first_operation = form.locator('input[name=operation_id]').input_value()
+            first_actor = form.locator('input[name=actor]').input_value()
+            page.get_by_role("button", name="この問題を解く").click()
+            [expired] = set(storage.glob("sess_*")) - existing_files
+            original = expired.read_bytes()
+            revised, changes = re.subn(
+                rb'(s:\d+:"' + field + rb'";i:)\d+(;)',
+                lambda found: found[1] + str(value).encode() + found[2], original, count=1,
+            )
+            assert changes == 1
+            expired.write_bytes(revised)
+            path = "/learning-sessions/" + page.url.rsplit("/", 1)[-1]
+            payload = {"operation_id": first_operation, "certification_code": "sample-ai",
+                       "exam_version_code": "2026", "mode": "SINGLE_QUESTION", "question_count": 1,
+                       "question_code": "practice-example-1"}
+            stale = api_request(ctx, origin, "/learning-sessions", "POST", payload, first_actor)
+            assert stale.status == 410, stale.text()
+            page.goto(origin + "/questions/practice-example-1")
+            mismatch = api_request(ctx, origin, "/learning-sessions", "POST", payload, first_actor)
+            assert mismatch.status == 403 and b'"expired";b:1' in expired.read_bytes()
+            ctx.close()
+        print("期限・互換性 PASS: 無操作24時間・最大7日・非互換データ・古い操作の拒否")
+        print("実測: 複数の確定・終了済み演習を含む検証用Session", guest_file.stat().st_size, "bytes")
+        ctx = browser.new_context()
+        page = ctx.new_page()
+        small_exam = origin + "/certifications/sample-ai/2025"
+        page.goto(small_exam)
+        page.get_by_role("button", name="クイック演習（全分野から5問）").click()
+        expect(page.get_by_role("heading", name="出題数の確認")).to_be_visible()
+        page.get_by_role("button", name="1問で開始").click()
+        expect(page.locator("main")).to_contain_text("第1問 / 1問")
+
+        page.goto(origin + "/practice/setup?certification_code=sample-empty&exam_version_code=2026")
+        with page.expect_response(lambda response: response.request.method == "POST") as no_questions:
+            page.get_by_role("button", name="演習を開始").click()
+        assert no_questions.value.status == 409
+        expect(page.get_by_text("出題可能な問題がありません。")).to_be_visible()
+        print("不足・0問 PASS: クイック1問の調整確認、0問開始拒否")
+
+        def begin_individual():
+            page.goto(origin + "/questions/practice-example-1")
+            page.get_by_role("button", name="この問題を解く").click()
+            return ("/learning-sessions/" + page.url.rsplit("/", 1)[-1],
+                    page.locator("#question-answer input[name=actor]").input_value())
+
+        statement = [
+            ("certifications", "code='sample-ai'"),
+            ("exam_versions", "code='2026'"),
+            ("question_versions", "question_id=(SELECT id FROM questions WHERE code='practice-example-1')"),
+            ("exam_questions", "question_id=(SELECT id FROM questions WHERE code='practice-example-1')"),
+        ]
+        for table, condition in statement:
+            scope, actor = begin_individual()
+            initial = "ACTIVE" if table == "exam_questions" else "PUBLISHED"
+            sql(container, f"UPDATE {table} SET status='SUSPENDED' WHERE {condition};")
+            try:
+                outcome = api_request(ctx, origin, scope + "/result", actor=actor)
+                assert outcome.ok and outcome.json()["data"]["excluded_count"] == 1, outcome.text()
+                stopped = page.request.get(origin + "/questions/practice-example-1")
+                assert stopped.status == 404 and "検証用の架空問題" not in stopped.text()
+            finally:
+                sql(container, f"UPDATE {table} SET status='{initial}' WHERE {condition};")
+        print("公開状態 PASS: 資格・試験版・問題版・収録の停止をそれぞれ確認")
+
+        scope, actor = begin_individual()
+        item = api_request(ctx, origin, scope + "/items/1", actor=actor).json()["data"]["item"]
+        assert item["question_version"] == 1
+        try:
+            sql(container, """START TRANSACTION;
+            SET @question = (SELECT id FROM questions WHERE code='practice-example-1');
+            SET @old = (SELECT id FROM question_versions WHERE question_id=@question AND version_no=1);
+            SET @exam = (SELECT exam_version_id FROM exam_questions WHERE question_version_id=@old);
+            UPDATE exam_questions SET status='SUPERSEDED' WHERE question_version_id=@old;
+            INSERT INTO question_versions
+              (question_id, version_no, knowledge_item_id, question_type, body, explanation, difficulty,
+               required_selection_count, shuffle_enabled, status, content_hash, created, modified)
+            SELECT question_id, 2, knowledge_item_id, question_type, '通常の新版', explanation, difficulty,
+               required_selection_count, shuffle_enabled, status, content_hash, created, modified
+            FROM question_versions WHERE id=@old;
+            SET @new = LAST_INSERT_ID();
+            INSERT INTO question_choices (question_version_id, code, body, is_correct, explanation, sort_order, created, modified)
+            SELECT @new, code, body, is_correct, explanation, sort_order, created, modified
+            FROM question_choices WHERE question_version_id=@old;
+            INSERT INTO exam_questions (exam_version_id, question_id, question_version_id, status, sort_order, created, modified)
+            VALUES (@exam, @question, @new, 'ACTIVE', 11, UTC_TIMESTAMP(), UTC_TIMESTAMP()); COMMIT;""")
+            pinned = api_request(ctx, origin, scope + "/items/1", actor=actor).json()["data"]["item"]
+            assert item["choices"] == pinned["choices"] and pinned["question_version"] == 1
+            fresh = page.request.get(origin + "/questions/practice-example-1")
+            assert fresh.ok and "通常の新版" in fresh.text(), fresh.text()[:3000]
+        finally:
+            sql(container, """START TRANSACTION;
+            SET @question = (SELECT id FROM questions WHERE code='practice-example-1');
+            SET @new = (SELECT id FROM question_versions WHERE question_id=@question AND version_no=2);
+            DELETE FROM exam_questions WHERE question_version_id=@new;
+            DELETE FROM question_choices WHERE question_version_id=@new;
+            DELETE FROM question_versions WHERE id=@new;
+            UPDATE exam_questions SET status='ACTIVE' WHERE question_id=@question; COMMIT;""")
+        print("通常の版更新 PASS: 演習中の問題版・選択肢順固定と個別問題の新版反映")
+        ctx.close()
+        ctx = browser.new_context()
+        page = ctx.new_page()
+        values = ",".join(f"(@cert, 'dev008-bulk-{i:03}', 'PUBLISHED', UTC_TIMESTAMP(), UTC_TIMESTAMP())"
+                          for i in range(1, 102))
+        sql(container, f"""START TRANSACTION;
+        SET @cert = (SELECT id FROM certifications WHERE code='sample-ai');
+        SET @knowledge = (SELECT id FROM knowledge_items LIMIT 1);
+        INSERT INTO exam_versions (certification_id, code, name, status, created, modified)
+        VALUES (@cert, 'bulk', '件数検証版', 'PUBLISHED', UTC_TIMESTAMP(), UTC_TIMESTAMP());
+        SET @bulk = LAST_INSERT_ID();
+        INSERT INTO questions (certification_id, code, status, created, modified) VALUES {values};
+        INSERT INTO question_versions
+          (question_id, version_no, knowledge_item_id, question_type, body, explanation, difficulty,
+           required_selection_count, shuffle_enabled, status, content_hash, created, modified)
+        SELECT id, 1, @knowledge, 'SINGLE', '件数検証用の架空問題', '架空の解説', 'BASIC', 1, 0,
+               'PUBLISHED', UNHEX(SHA2(code,256)), UTC_TIMESTAMP(), UTC_TIMESTAMP()
+        FROM questions WHERE certification_id=@cert AND code LIKE 'dev008-bulk-%';
+        INSERT INTO question_choices (question_version_id, code, body, is_correct, explanation, sort_order, created, modified)
+        SELECT qv.id, n.code, n.body, n.correct, '検証用選択肢', n.sort_order, UTC_TIMESTAMP(), UTC_TIMESTAMP()
+        FROM question_versions qv JOIN questions q ON q.id=qv.question_id
+        CROSS JOIN (SELECT 'a' code, '選択肢A' body, 1 correct, 1 sort_order UNION ALL
+                    SELECT 'b','選択肢B',0,2) n
+        WHERE q.certification_id=@cert AND q.code LIKE 'dev008-bulk-%';
+        INSERT INTO exam_questions (exam_version_id, question_id, question_version_id, status, sort_order, created, modified)
+        SELECT @bulk, q.id, qv.id, 'ACTIVE', CAST(RIGHT(q.code,3) AS UNSIGNED), UTC_TIMESTAMP(), UTC_TIMESTAMP()
+        FROM question_versions qv JOIN questions q ON q.id=qv.question_id
+        WHERE q.certification_id=@cert AND q.code LIKE 'dev008-bulk-%'; COMMIT;""")
+        settings_url = origin + "/practice/setup?certification_code=sample-ai&exam_version_code=bulk"
+        page.goto(settings_url)
+        actor = page.locator('input[name="actor"]').input_value()
+        csrf = page.locator('input[name="_csrfToken"]').input_value()
+        before_files = set(storage.glob("sess_*"))
+        first = {"operation_id": uuid4(), "certification_code": "sample-ai", "exam_version_code": "bulk",
+                 "mode": "PRACTICE", "order": "REGISTERED", "question_count": 5}
+        second = ctx.new_page()
+        second.goto(settings_url)
+        with subprocess.Popen(mysql(container), text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as hold:
+            hold.stdin.write("START TRANSACTION; SELECT 'locked' FROM exam_versions WHERE code='bulk' FOR UPDATE;\n")
+            hold.stdin.flush()
+            assert hold.stdout.readline().strip() == "locked"
+            for tab in (page, second):
+                tab.evaluate("() => { window.sendAnswer = " + send + "; }")
+                tab.evaluate("""(args) => {
+                    window.finished = false;
+                    window.pending = window.sendAnswer(args).finally(() => { window.finished = true; });
+                }""", [origin + "/api/v1/learning-sessions", first, actor, csrf])
+            page.wait_for_timeout(100)
+            assert not page.evaluate("window.finished") and not second.evaluate("window.finished")
+            hold.stdin.write("COMMIT;\n")
+            hold.stdin.close()
+            assert hold.wait(timeout=5) == 0
+        a, b = [tab.evaluate("() => window.pending") for tab in (page, second)]
+        assert a[0] == b[0] == 200 and a[1]["data"]["session_id"] == b[1]["data"]["session_id"], (a, b)
+        [bulk_file] = set(storage.glob("sess_*")) - before_files
+        first_scope = "/learning-sessions/" + a[1]["data"]["session_id"]
+        for count in (10, 20, 50):
+            request = first | {"operation_id": uuid4(), "question_count": count}
+            opened = api_request(ctx, origin, "/learning-sessions", "POST", request, actor)
+            assert opened.ok and opened.json()["data"]["question_count"] == count, opened.text()
+        pinned = re.findall(rb's:8:"question";i:(\d+);', bulk_file.read_bytes())
+        assert len(pinned) == 85 and len(set(pinned[-50:])) == 50
+        print("満数出題・開始再送 PASS: 5/10/20/50問、同一出題内の重複なし、初回同時開始は同じUUID")
+
+        first_registration = {"operation_id": uuid4()}
+        for i in range(1, 101):
+            operation = first_registration if i == 1 else {"operation_id": uuid4()}
+            saved = api_request(ctx, origin, f"/bookmarks/dev008-bulk-{i:03}", "PUT", operation, actor)
+            assert saved.ok, saved.text()
+        full = api_request(ctx, origin, "/bookmarks/dev008-bulk-101", "PUT", {"operation_id": uuid4()}, actor)
+        assert full.status == 409, full.text()
+        removed = api_request(ctx, origin, "/bookmarks/dev008-bulk-001", "DELETE", {"operation_id": uuid4()}, actor)
+        assert removed.ok, removed.text()
+        received = api_request(ctx, origin, "/bookmarks/dev008-bulk-001", "PUT", first_registration, actor)
+        assert received.ok and not api_request(ctx, origin, first_scope + "/items/1", actor=actor).json()["data"]["item"]["bookmarked"]
+        assert api_request(ctx, origin, "/bookmarks/dev008-bulk-101", "PUT", {"operation_id": uuid4()}, actor).ok
+        settings = {"operation_id": uuid4(), "certification_code": "sample-ai", "domain_codes": [],
+                    "question_count": 5, "order": "REGISTERED", "shuffle_choices": False}
+        later = settings | {"operation_id": uuid4(), "question_count": 20}
+        for operation in (settings, later, settings):
+            assert api_request(ctx, origin, "/learning-preferences/bulk", "PUT", operation, actor).ok
+        page.goto(settings_url)
+        expect(page.locator('select[name="question_count"]')).to_have_value("20")
+        print("ブックマーク・設定 PASS: 100件上限、解除後登録、古い操作の再送で逆戻りなし")
+        print("実測: 4並行演習、計85枠、100件ブックマーク", bulk_file.stat().st_size, "bytes")
+        ctx.close()
+        browser.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("origin")
+    parser.add_argument("screenshots", type=Path)
+    parser.add_argument("--executable", default="/usr/bin/chromium")
+    parser.add_argument("--container", required=True)
+    args = parser.parse_args()
+    run(args.origin.rstrip("/"), args.screenshots, args.executable, args.container)

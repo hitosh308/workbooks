@@ -38,9 +38,22 @@ final class PublicQuestions
      */
     public function forStartedSlot(int $examId, int $inclusionId, int $questionVersionId): SelectQuery
     {
-        return $this->published([$examId])->where([
-            'ExamQuestions.id' => $inclusionId,
+        return $this->forStartedSlots($examId, [$inclusionId])->where([
             'ExamQuestions.question_version_id' => $questionVersionId,
+        ]);
+    }
+
+    /**
+     * Check pinned inclusions with one publication query.
+     *
+     * @param int $examId Exam version ID from the saved slots.
+     * @param list<int> $inclusionIds Exact inclusion IDs from the saved slots.
+     * @return \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface>
+     */
+    public function forStartedSlots(int $examId, array $inclusionIds): SelectQuery
+    {
+        return $this->published([$examId])->where([
+            'ExamQuestions.id IN' => $inclusionIds,
             'ExamQuestions.status IN' => ['ACTIVE', 'SUPERSEDED'],
         ]);
     }

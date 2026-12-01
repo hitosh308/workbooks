@@ -13,7 +13,7 @@ use LogicException;
  * @phpstan-type Choice array{id:int, body:string, is_correct:bool, explanation:string}
  * @phpstan-type QuestionData array{id:int, version_id:int, version_no:int, exam_id:int, inclusion_id:int, exam:string,
  *     certification_id:int, certification:string, code:string, type:string, body:string, explanation:string,
- *     difficulty:string, required:?int, shuffle:bool, status:string}
+ *     difficulty:string, required:?int, shuffle:bool, status:string, verified_at?:?string}
  * @phpstan-type ResultChoice array{id:int, body:string, is_correct:bool, explanation:string, selected:bool}
  * @phpstan-type Grade array{exam_id:int, inclusion_id:int, version_id:int, selected:list<int>, correct:bool, confidence:?string}
  * @phpstan-type Source array{title:string, url:?string, reference:string}
@@ -81,7 +81,7 @@ final class Question
 
     /**
      * @param list<int> $order Server-held choice order.
-     * @return array{id:int, version_id:int, exam_id:int, inclusion_id:int, exam:string, certification_id:int, certification:string,
+     * @return array{id:int, version_id:int, version_no:int, exam_id:int, inclusion_id:int, exam:string, certification_id:int, certification:string,
      *     code:string, type:string, body:string, difficulty:string, required:?int, shuffle:bool, status:string,
      *     choices:list<array{id:int, body:string}>}
      */
@@ -90,6 +90,7 @@ final class Question
         return [
             'id' => $this->data['id'],
             'version_id' => $this->data['version_id'],
+            'version_no' => $this->data['version_no'],
             'exam_id' => $this->data['exam_id'],
             'inclusion_id' => $this->data['inclusion_id'],
             'exam' => $this->data['exam'],
@@ -190,7 +191,7 @@ final class Question
             ),
             'explanation' => $this->data['explanation'],
             'sources' => $sources,
-            'verified_date' => $verifiedDate,
+            'verified_date' => $verifiedDate ?? ($this->data['verified_at'] ?? null),
             'version_no' => $this->data['version_no'],
         ];
     }

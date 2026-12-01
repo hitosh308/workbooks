@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+umask 077
+
+php -r 'exit(extension_loaded("pdo_mysql") ? 0 : 1);'
+python3 -c 'import playwright'
+
+sandbox=$(mktemp -d /tmp/dev008-ci.XXXXXXXX)
+container="workbooks-${sandbox##*/}"
+server=
+cleanup() {
+    if [[ -n "$server" ]]; then
+        kill -- "-$server" 2>/dev/null || true
+    fi
+    docker rm -f "$container" >/dev/null 2>&1 || true
+    rm -rf "$sandbox"
+}
+trap cleanup EXIT
+mkdir -m 777 "$sandbox/socket"
+
+export APP_ENV=dev004-isolated DEBUG=false
+export DEV004_MYSQL_SOCKET="$sandbox/socket/mysql.sock"
+export DEV004_MYSQL_PASSWORD
+DEV004_MYSQL_PASSWORD=$(php -r 'echo bin2hex(random_bytes(20));')
+export DATABASE_URL="mysql://dev004_sandbox:${DEV004_MYSQL_PASSWORD}@localhost/dev004_sandbox?unix_socket=${DEV004_MYSQL_SOCKET}&timezone=UTC"
+
+docker run --rm -d --name "$container" --network none --tmpfs /var/lib/mysql:rw,size=512m \
+    --env MYSQL_RANDOM_ROOT_PASSWORD=yes --env MYSQL_DATABASE=dev004_sandbox \
+    --env MYSQL_USER=dev004_sandbox --env MYSQL_PASSWORD="$DEV004_MYSQL_PASSWORD" \
+    --mount "type=bind,src=$sandbox/socket,dst=/dev008" \
+    mysql:8.4.13 --skip-networking --mysqlx=OFF --socket=/dev008/mysql.sock >/dev/null
+for ((attempt = 0; attempt < 60; attempt++)); do
+    if docker exec "$container" bash -ec '[[ $(cat /proc/1/comm) = mysqld ]] &&
+        mysqladmin --no-defaults --socket=/dev008/mysql.sock ping' >/dev/null 2>&1; then
+        break
+    fi
+    sleep 1
+done
+[[ "$attempt" -lt 60 ]]
+
+php -r '
+require "vendor/autoload.php";
+try {
+    require "config/bootstrap.php";
+    $migrations = new Migrations\Migrations();
+    if (!$migrations->migrate()) {
+        exit(1);
+    }
+    foreach (["DevelopmentMastersSeed", "DevelopmentCatalogSeed", "DevelopmentPracticeSeed"] as $seed) {
+        if (!$migrations->seed(["seed" => $seed])) {
+            exit(1);
+        }
+    }
+} catch (Throwable $error) {
+    fwrite(STDERR, "Isolated migration or seed failed: " . $error::class . PHP_EOL);
+    exit(1);
+}'
+
+port=${DEV008_HTTP_PORT:-8769}
+origin="http://127.0.0.1:$port"
+PHP_CLI_SERVER_WORKERS=4 setsid php -S "127.0.0.1:$port" -t webroot >"$sandbox/server.log" 2>&1 &
+server=$!
+for ((attempt = 0; attempt < 60; attempt++)); do
+    kill -0 "$server"
+    if curl -fsS "$origin/" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 1
+done
+[[ "$attempt" -lt 60 ]]
+python3 -u tests/Support/Dev008/browser.py "$origin" \
+    "${DEV008_SCREENSHOTS:-tmp/dev008-screenshots}" --container "$container" \
+    --executable "${DEV008_CHROMIUM:-/usr/bin/chromium}"

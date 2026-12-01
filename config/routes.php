@@ -108,6 +108,39 @@ return function (RouteBuilder $routes): void {
             ->setPatterns(['code' => '(?!search(?:/|$))[^/]+'])->setPass(['code']);
         $builder->get('/certifications/{code}/{version}', 'Catalog::version')->setPass(['code', 'version']);
 
+        $builder->get('/practice/setup', 'Practice::setup');
+        $builder->get('/practice/{id}', 'Practice::show')->setPass(['id']);
+        $builder->get('/practice/{id}/explanation/{position}', 'Practice::explanation')->setPass(['id', 'position']);
+        $builder->get('/practice/{id}/result', 'Practice::result')->setPass(['id']);
+        $builder->get('/questions/{code}', 'Practice::individual')->setPass(['code']);
+        $builder->post('/learning', 'Practice::start');
+        $builder->post('/learning/{id}/{operation}', 'Practice::action')
+            ->setPatterns(['operation' => 'answer|pause|resume|terminate|navigate'])->setPass(['id', 'operation']);
+        $builder->post('/learning-bookmarks/{code}', 'Practice::bookmark')->setPass(['code']);
+        $builder->post('/learning-preferences/{exam}', 'Practice::saveSettings')->setPass(['exam']);
+        $builder->scope('/api/v1', function (RouteBuilder $api): void {
+            $api->post('/learning-sessions', ['controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'start']);
+            $api->get('/learning-sessions/{id}', ['controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'state'])
+                ->setPass(['id']);
+            $api->get('/learning-sessions/{id}/items/{position}', [
+                'controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'item',
+            ])->setPass(['id', 'position']);
+            $api->get('/learning-sessions/{id}/result', ['controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'result'])
+                ->setPass(['id']);
+            foreach (['answers' => 'answer', 'pause' => 'pause', 'resume' => 'resume', 'terminate' => 'terminate']
+                as $path => $action
+            ) {
+                $api->post('/learning-sessions/{id}/' . $path, [
+                    'controller' => 'Practice', 'action' => 'api', 'apiOperation' => $action,
+                ])->setPass(['id']);
+            }
+            $api->put('/bookmarks/{id}', ['controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'register'])->setPass(['id']);
+            $api->delete('/bookmarks/{id}', ['controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'remove'])->setPass(['id']);
+            $api->put('/learning-preferences/{id}', [
+                'controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'preferences',
+            ])->setPass(['id']);
+        });
+
         /*
          * ...and connect the rest of 'Pages' controller's URLs.
          */

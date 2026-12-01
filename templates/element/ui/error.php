@@ -18,7 +18,7 @@ $this->assign('title', $title);
     <div class="card-body p-4 p-md-5">
         <p class="text-body-secondary small">HTTP <?= h($code) ?></p>
         <h1><?= h($title) ?></h1>
-        <p><?= h($description) ?></p>
+        <p><?= h($errorDetail ?? $description) ?></p>
         <?php if (!empty($referenceId)) : ?>
             <p class="text-body-secondary">問い合わせID <?= h($referenceId) ?></p>
         <?php endif; ?>

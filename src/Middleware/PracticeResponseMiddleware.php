@@ -1,0 +1,69 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Middleware;
+
+use App\Error\UiExceptionRenderer;
+use Cake\Http\Exception\HttpException;
+use Cake\Http\Response;
+use Cake\Http\ServerRequest;
+use Cake\Log\Log;
+use Cake\Utility\Text;
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\ServerRequestInterface;
+use Psr\Http\Server\MiddlewareInterface;
+use Psr\Http\Server\RequestHandlerInterface;
+use Throwable;
+
+final class PracticeResponseMiddleware implements MiddlewareInterface
+{
+    /**
+     * Apply private response headers and suppress raw exercise URLs in error logs.
+     *
+     * @param \Psr\Http\Message\ServerRequestInterface $request Current request.
+     * @param \Psr\Http\Server\RequestHandlerInterface $handler Downstream pipeline.
+     * @return \Psr\Http\Message\ResponseInterface
+     */
+    public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
+    {
+        $pattern = '~^/(?:practice|questions|learning(?:-bookmarks|-preferences)?'
+            . '|api/v1/(?:learning-sessions|bookmarks|learning-preferences))(?:/|$)~';
+        if (!$request instanceof ServerRequest || !preg_match($pattern, $request->getPath())) {
+            return $handler->handle($request);
+        }
+        try {
+            $response = $handler->handle($request);
+        } catch (Throwable $exception) {
+            $status = $exception instanceof HttpException ? $exception->getCode() : 500;
+            if ($status >= 500 && $status !== 503) {
+                Log::error('Guest practice request failed.', ['exceptionType' => $exception::class]);
+            }
+            if (str_starts_with($request->getPath(), '/api/v1/')) {
+                $code = match ($status) {
+                    403 => 'ACCESS_DENIED',
+                    404 => 'NOT_FOUND',
+                    405 => 'METHOD_NOT_ALLOWED',
+                    503 => 'SERVICE_UNAVAILABLE',
+                    default => 'INTERNAL_ERROR',
+                };
+                $response = (new Response())->withType('json')->withStatus($status)->withStringBody(json_encode([
+                    'error' => ['code' => $code, 'message' => 'リクエストを処理できませんでした。',
+                        'request_id' => Text::uuid()],
+                ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
+                if ($exception instanceof HttpException) {
+                    foreach ($exception->getHeaders() as $name => $value) {
+                        $response = $response->withHeader($name, $value);
+                    }
+                }
+            } else {
+                $response = (new UiExceptionRenderer(
+                    $exception,
+                    $request->withAttribute('practiceSafeError', $exception instanceof HttpException),
+                ))->render();
+            }
+        }
+
+        return $response->withHeader('Cache-Control', 'private, no-store')
+            ->withHeader('X-Robots-Tag', 'noindex')->withHeader('X-Content-Type-Options', 'nosniff');
+    }
+}

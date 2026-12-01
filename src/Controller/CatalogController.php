@@ -4,11 +4,16 @@ declare(strict_types=1);
 namespace App\Controller;
 
 use App\Service\CertificationCatalog;
+use App\Service\Practice\GuestPractice;
+use App\Service\Practice\GuestStore;
+use App\Service\Practice\PracticeCatalog;
 use App\Service\PublicQuestions;
 use App\Service\SearchText;
 use Cake\Http\Exception\BadRequestException;
+use Cake\Http\Exception\GoneException;
 use Cake\Http\Exception\NotFoundException;
 use Cake\Http\Response;
+use Cake\Utility\Text;
 
 final class CatalogController extends AppController
 {
@@ -94,6 +99,19 @@ final class CatalogController extends AppController
         bool $home = false,
     ): Response {
         $catalog = new CertificationCatalog($this->getTableLocator());
+        if ($home && $this->request->getCookie(GuestStore::COOKIE)) {
+            $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store'));
+            $practice = new GuestPractice(
+                new GuestStore($this->request),
+                new PracticeCatalog($this->getTableLocator()),
+            );
+            try {
+                $this->set('learning', $practice->overview());
+            } catch (GoneException $exception) {
+                $this->set('learningNotice', $exception->getMessage());
+            }
+            $this->set('actor', GuestStore::actor($this->request->getCookie(GuestStore::COOKIE)));
+        }
         $categories = $catalog->categories();
         $categoryCode = $categoryCode ?? ($search ? $this->queryString('category', 64) : '');
         $category = null;
@@ -233,6 +251,11 @@ final class CatalogController extends AppController
             'versionCounts',
             'path',
         ));
+        $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store'));
+        $this->set([
+            'actor' => !$versionCounts ? null : GuestStore::forForm($this->request),
+            'quickOperation' => Text::uuid(),
+        ]);
         $title = $certification['name'] . ($version ? ' ' . $version['name'] : '');
 
         return $this->page(

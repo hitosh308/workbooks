@@ -23,7 +23,7 @@ final class QuestionReaderTest extends TestCase
                 . 'question_type TEXT, body TEXT, explanation TEXT, difficulty TEXT, required_selection_count INTEGER, '
                 . 'shuffle_enabled INTEGER, status TEXT, content_hidden INTEGER)',
             'CREATE TABLE exam_questions (id INTEGER PRIMARY KEY, exam_version_id INTEGER, question_id INTEGER, '
-                . 'question_version_id INTEGER, status TEXT)',
+                . 'question_version_id INTEGER, status TEXT, suitability_verified_at TEXT)',
             'CREATE TABLE question_choices (id INTEGER PRIMARY KEY, question_version_id INTEGER, body TEXT, '
                 . 'is_correct INTEGER, explanation TEXT, sort_order INTEGER)',
             "INSERT INTO certifications VALUES (1, '資格', 'PUBLISHED')",
@@ -31,7 +31,7 @@ final class QuestionReaderTest extends TestCase
             "INSERT INTO questions VALUES (9, 1, 'demo-question', 'PUBLISHED')",
             "INSERT INTO question_versions VALUES (20, 9, 1, 'SINGLE', '旧本文', '旧解説', 'BASIC', NULL, 0, "
                 . "'PUBLISHED', 0), (21, 9, 2, 'SINGLE', '新本文', '新解説', 'BASIC', NULL, 1, 'PUBLISHED', 0)",
-            "INSERT INTO exam_questions VALUES (31, 7, 9, 20, 'SUPERSEDED'), (32, 7, 9, 21, 'ACTIVE')",
+            "INSERT INTO exam_questions VALUES (31, 7, 9, 20, 'SUPERSEDED', NULL), (32, 7, 9, 21, 'ACTIVE', '2026-11-30 00:00:00')",
             "INSERT INTO question_choices VALUES (38, 20, '旧正解', 1, '', 3), (39, 20, '旧誤答', 0, '', 1), "
                 . "(40, 21, '新誤答', 0, '', 2), (41, 21, '新正解', 1, '', 1)",
             ] as $sql
