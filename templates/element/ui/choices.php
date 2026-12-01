@@ -1,6 +1,9 @@
 <?php
 $multiple = ($mode ?? 'single') === 'multiple';
 $inputOptions = ['class' => 'form-check-input'];
+if (isset($selectedValue)) {
+    $inputOptions['value'] = $selectedValue;
+}
 ?>
 <fieldset class="mb-3 ui-choices">
     <legend><?= h($legend) ?></legend>

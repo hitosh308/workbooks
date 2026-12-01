@@ -1,0 +1,88 @@
+<?php
+use Cake\Utility\Text;
+
+$this->assign('title', $explaining ? '正解・解説' : '問題演習');
+$this->Html->script(['/vendor/katex-0.19.1/katex.min.js', 'question-content'], ['block' => true, 'defer' => true]);
+$learningUrl = '/learning/' . $session['id'];
+$fields = ['actor' => $actor, 'revision' => $session['revision']];
+$active = $session['status'] === 'IN_PROGRESS';
+$this->start('exerciseControls');
+if ($active) {
+    foreach (['pause' => '中断', 'terminate' => '途中終了'] as $action => $label) {
+        echo $this->element('ui/practice_post', [
+            'url' => $learningUrl . '/' . $action, 'label' => $label, 'variant' => 'secondary',
+            'fields' => $fields + ['operation_id' => Text::uuid()],
+        ]);
+    }
+} elseif ($session['status'] === 'PAUSED') {
+    echo $this->element('ui/practice_post', [
+        'url' => $learningUrl . '/resume', 'label' => '再開',
+        'fields' => $fields + ['operation_id' => Text::uuid()],
+    ]);
+}
+$this->end();
+?>
+<?= $this->element('ui/question', [
+    'title' => $explaining ? '正解・解説' : '問題演習', 'position' => $position,
+    'total' => $exercise['total'], 'prompt' => $question['body'], 'markdown' => $markdown,
+]) ?>
+<div class="my-3">
+    <?= $this->element('ui/practice_post', [
+        'url' => '/learning-bookmarks/' . rawurlencode($question['code']),
+        'label' => $bookmarked ? 'ブックマーク解除' : 'ブックマーク登録', 'variant' => 'secondary',
+        'fields' => ['actor' => $actor, 'operation_id' => Text::uuid(), 'enabled' => (int)!$bookmarked,
+            'session_id' => $session['id']],
+    ]) ?>
+</div>
+<?php if (!$explaining) : ?>
+    <?php if (isset($answerError)) : ?>
+        <?= $this->element('ui/message', ['tone' => 'error', 'message' => $answerError]) ?>
+    <?php endif; ?>
+    <?= $this->Form->create(null, ['url' => $learningUrl . '/answer', 'id' => 'question-answer']) ?>
+    <?= $this->element('ui/practice_fields', ['fields' => $fields + [
+        'position' => $position, 'answer_id' => $retry['answer_id'] ?? Text::uuid(),
+    ]]) ?>
+    <?= $this->element('ui/choices', [
+        'name' => 'selected_choice_ids', 'mode' => $question['type'] === 'MULTIPLE' ? 'multiple' : 'single',
+        'legend' => $question['required'] === null ? '該当するものをすべて選んでください。'
+            : sprintf('%d件選んでください。', $question['required']),
+        'choices' => $question['choices'], 'choiceMarkdown' => $markdown, 'required' => true,
+        'selectedValue' => $question['type'] === 'MULTIPLE' ? ($retry['selected_choice_ids'] ?? [])
+            : ($retry['selected_choice_ids'][0] ?? null),
+    ]) ?>
+    <?= $this->element('ui/confidence', ['confidenceChoices' => [
+        ['id' => 'LOW', 'label' => '低い'], ['id' => 'NORMAL', 'label' => '普通'], ['id' => 'HIGH', 'label' => '高い'],
+    ], 'selectedValue' => $retry['confidence'] ?? null]) ?>
+    <?= $this->element('ui/button', ['label' => '回答する', 'submit' => true]) ?>
+    <?= $this->Form->end() ?>
+<?php else : ?>
+    <?= $this->element('ui/explanation', [
+        'confirmed' => true, 'status' => $explanation['correct'] ? 'correct' : 'incorrect',
+        'explanation' => $explanation['explanation'], 'sources' => $explanation['sources'], 'markdown' => $markdown,
+        'versionContext' => $question['exam'] . ' / 問題版 ' . $explanation['version_no']
+            . ($explanation['verified_date'] ? ' / 収録適合性確認日 ' .
+                (new DateTimeImmutable($explanation['verified_date']))->setTimezone(new DateTimeZone('Asia/Tokyo'))
+                    ->format('Y/m/d') : ''),
+    ]) ?>
+    <h2 class="h5 mt-4">選択肢別の解説</h2>
+    <ol>
+        <?php foreach ($explanation['choices'] as $choice) : ?>
+            <li>
+                <p class="fw-semibold mb-1">
+                    <?= $choice['selected'] ? '選択済み' : '未選択' ?> ／
+                    <?= $choice['is_correct'] ? '正しい選択肢' : '誤った選択肢' ?>
+                </p>
+                <?= $this->element('ui/question_markdown', ['text' => $choice['body'], 'markdown' => $markdown]) ?>
+                <?= $this->element('ui/question_markdown', ['text' => $choice['explanation'], 'markdown' => $markdown]) ?>
+            </li>
+        <?php endforeach; ?>
+    </ol>
+    <?php if ($active && $next !== null) : ?>
+        <?= $this->element('ui/practice_post', [
+            'url' => $learningUrl . '/navigate', 'label' => '次の問題',
+            'fields' => $fields + ['operation_id' => Text::uuid(), 'position' => $next],
+        ]) ?>
+    <?php elseif ($session['status'] === 'COMPLETED') : ?>
+        <?= $this->Html->link('演習結果を見る', '/practice/' . $session['id'] . '/result', ['class' => 'btn btn-primary']) ?>
+    <?php endif; ?>
+<?php endif; ?>

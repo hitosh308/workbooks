@@ -1,0 +1,209 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Service\Practice;
+
+use RuntimeException;
+use SessionHandlerInterface;
+
+final class GuestSessionFiles implements SessionHandlerInterface
+{
+    /**
+     * @var resource|null
+     */
+    private $lock = null;
+
+    private bool $written = false;
+
+    /**
+     * Bind one native CakePHP Session to an authenticated storage key.
+     *
+     * @param string $directory Private session directory.
+     * @param string $key Server-derived session identifier.
+     */
+    public function __construct(private string $directory, private string $key)
+    {
+    }
+
+    /**
+     * Open the native handler. The lock is acquired before the first read.
+     *
+     * @param string $path Native session path.
+     * @param string $name Native session name.
+     * @return bool
+     */
+    public function open(string $path, string $name): bool
+    {
+        return true;
+    }
+
+    /**
+     * Release the bucket lock after commit or abort.
+     *
+     * @return bool
+     */
+    public function close(): bool
+    {
+        if ($this->lock !== null) {
+            fclose($this->lock);
+            $this->lock = null;
+        }
+
+        return true;
+    }
+
+    /**
+     * Read the latest complete payload under the lock.
+     *
+     * @param string $id Native session identifier.
+     * @return string|false
+     */
+    public function read(string $id): string|false
+    {
+        if ($id !== $this->key) {
+            return false;
+        }
+        $lock = fopen($this->lockPath($id), 'c+b');
+        if ($lock === false) {
+            return false;
+        }
+        $this->lock = $lock;
+        if (!flock($lock, LOCK_EX)) {
+            return false;
+        }
+        $path = $this->recordPath($id);
+        clearstatcache(true, $path);
+
+        return is_file($path) ? file_get_contents($path) : '';
+    }
+
+    /**
+     * Publish only a complete CakePHP Session payload under the same lock.
+     *
+     * @param string $id Native session identifier.
+     * @param string $data Serialized native session.
+     * @return bool
+     */
+    public function write(string $id, string $data): bool
+    {
+        if ($id !== $this->key || $this->lock === null) {
+            return false;
+        }
+
+        $temp = $this->directory . '/pending-' . bin2hex(random_bytes(16));
+        $stream = fopen($temp, 'xb');
+        if ($stream === false) {
+            return false;
+        }
+        try {
+            try {
+                if (fwrite($stream, $data) !== strlen($data) || !fflush($stream) || !fsync($stream)) {
+                    return false;
+                }
+            } finally {
+                fclose($stream);
+            }
+            if (!rename($temp, $this->recordPath($id))) {
+                return false;
+            }
+            $this->written = true;
+
+            return true;
+        } finally {
+            if (!$this->written && is_file($temp)) {
+                unlink($temp);
+            }
+        }
+    }
+
+    /**
+     * Report whether the native Session write published a complete record.
+     *
+     * @return bool
+     */
+    public function written(): bool
+    {
+        return $this->written;
+    }
+
+    /**
+     * Remove only the current record, under its lock.
+     *
+     * @param string $id Native session identifier.
+     * @return bool
+     */
+    public function destroy(string $id): bool
+    {
+        if ($id !== $this->key || $this->lock === null) {
+            return false;
+        }
+        $path = $this->recordPath($id);
+
+        return !is_file($path) || unlink($path);
+    }
+
+    /**
+     * Clean obsolete files after their signed identity and tombstone retention expire.
+     *
+     * @param int $max_lifetime Native GC retention in seconds.
+     * @return int
+     */
+    public function gc(int $max_lifetime): int
+    {
+        $removed = 0;
+        $cutoff = time() - $max_lifetime;
+        foreach (glob($this->directory . '/pending-*') ?: [] as $pending) {
+            if (filemtime($pending) < $cutoff) {
+                unlink($pending);
+            }
+        }
+        foreach (glob($this->directory . '/sess_*') ?: [] as $path) {
+            $id = substr(basename($path), 5);
+            if (!preg_match('/\A[0-9a-f]{64}\z/', $id)) {
+                continue;
+            }
+            $lock = fopen($this->lockPath($id), 'c+b');
+            if ($lock === false) {
+                continue;
+            }
+            try {
+                if (flock($lock, LOCK_EX | LOCK_NB)) {
+                    clearstatcache(true, $path);
+                    if (is_file($path) && filemtime($path) < $cutoff && unlink($path)) {
+                        $removed++;
+                    }
+                }
+            } finally {
+                fclose($lock);
+            }
+        }
+
+        return $removed;
+    }
+
+    /**
+     * Use at most 256 stable lock files and never replace their inodes.
+     *
+     * @param string $id Native session identifier.
+     * @return string
+     */
+    private function lockPath(string $id): string
+    {
+        return $this->directory . '/lock_' . substr($id, 0, 2);
+    }
+
+    /**
+     * Locate the atomically replaced native session payload.
+     *
+     * @param string $id Native session identifier.
+     * @return string
+     */
+    private function recordPath(string $id): string
+    {
+        if ($id !== $this->key) {
+            throw new RuntimeException('Unexpected guest session key.');
+        }
+
+        return $this->directory . '/sess_' . $id;
+    }
+}

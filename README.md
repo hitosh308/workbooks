@@ -94,3 +94,8 @@ PlaywrightとChromiumがある環境では、起動後に `python tests/Support/
 - 利用者・管理ナビにURLを渡すのは接続済み機能のみ。管理ルートの公開時には別途サーバー側の認証・認可を適用する。確認ダイアログの操作先はPOST用ルートを渡し、サーバー側でも操作を検証する。
 - 問題表示には問題文・表示用の選択肢IDとラベルだけを渡す。解説の `confirmed` はサーバーで確定した状態から設定する。正答率の分母が0なら `percent => null`。教材は利用者標準レイアウトの S005・S006・S011・S014 に限定する。
 - Bootstrap CSS 5.3.8（MIT）を `webroot/vendor/bootstrap-5.3.8/` に固定して自サイトから配信する。ソースマップの参照行を除いた [配布CSS](https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/css/bootstrap.min.css) と [ライセンス](https://github.com/twbs/bootstrap/blob/v5.3.8/LICENSE) を同梱する。
+
+### DEV-008 ゲスト演習
+
+- 架空の検証データと実 MySQL、CakePHP Session、Chromium で一連の演習を再現するには、PHP の `pdo_mysql`、Docker、Playwright の Python パッケージ、Chromium を用意し、`bash tests/Support/Dev008/run.sh` を実行する。`DEV008_CHROMIUM` でブラウザ実行ファイル、`DEV008_SCREENSHOTS` で画面キャプチャ先を指定できる。キャプチャ先の既定値は `tmp/dev008-screenshots`。
+- ゲスト学習データの保存先は `tmp/sessions/guest-practice`。運用構成には、全 PHP ワーカーから同じ `flock` と同一ディレクトリ内の原子的な上書きが有効な非公開ファイル領域が必要。検証結果と GATE-B の残課題は [DEV-008 検証記録](docs/dev-008-verification.md) を参照。

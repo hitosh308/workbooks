@@ -18,6 +18,7 @@ namespace App;
 
 use App\Middleware\HostHeaderMiddleware;
 use App\Middleware\Poc02AccessMiddleware;
+use App\Middleware\PracticeResponseMiddleware;
 use App\Poc\GoogleOidc;
 use App\Poc03\Sandbox;
 use Cake\Core\Configure;
@@ -107,6 +108,7 @@ class Application extends BaseApplication
             // Parse various types of encoded request bodies so that they are
             // available as array through $request->getData()
             // https://book.cakephp.org/5/en/controllers/middleware.html#body-parser-middleware
+            ->add(new PracticeResponseMiddleware())
             ->add(new BodyParserMiddleware())
 
             // Cross Site Request Forgery (CSRF) Protection Middleware

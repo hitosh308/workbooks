@@ -1,0 +1,26 @@
+<?php
+$this->assign('title', '個別問題｜' . $question['certification']);
+$this->Html->meta(['rel' => 'canonical', 'link' => $this->Url->build(
+    '/questions/' . rawurlencode($question['code']),
+    ['fullBase' => true],
+)], null, ['block' => 'meta']);
+$this->Html->script(['/vendor/katex-0.19.1/katex.min.js', 'question-content'], ['block' => true, 'defer' => true]);
+?>
+<p><?= h($question['certification']) ?> ／ <?= h($question['exam']) ?></p>
+<?= $this->element('ui/question', [
+    'title' => '個別問題', 'position' => 1, 'total' => 1, 'prompt' => $question['body'], 'markdown' => $markdown,
+]) ?>
+<ol>
+    <?php foreach ($question['choices'] as $choice) : ?>
+        <li><?= $this->element('ui/question_markdown', ['text' => $choice['body'], 'markdown' => $markdown]) ?></li>
+    <?php endforeach; ?>
+</ol>
+<?= $this->element('ui/practice_post', [
+    'url' => '/learning', 'label' => 'この問題を解く',
+    'fields' => [
+        'actor' => $actor, 'operation_id' => $operation, 'mode' => 'SINGLE_QUESTION',
+        'certification_code' => $version['certification_code'], 'exam_version_code' => $version['code'],
+        'question_code' => $question['code'], 'question_count' => 1,
+    ],
+]) ?>
+<?= $this->Html->link('資格詳細に戻る', '/certifications/' . rawurlencode($version['certification_code'])) ?>

@@ -1,0 +1,553 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Controller;
+
+use App\Service\Practice\GuestPractice;
+use App\Service\Practice\GuestStore;
+use App\Service\Practice\PracticeCatalog;
+use App\Service\Practice\Progress;
+use App\Service\Question\QuestionMarkdown;
+use Cake\Http\Exception\BadRequestException;
+use Cake\Http\Exception\ConflictException;
+use Cake\Http\Exception\ForbiddenException;
+use Cake\Http\Exception\GoneException;
+use Cake\Http\Exception\HttpException;
+use Cake\Http\Exception\NotFoundException;
+use Cake\Http\Response;
+use Cake\Utility\Text;
+
+final class PracticeController extends AppController
+{
+    private GuestPractice $practice;
+
+    /**
+     * Configure guest exercise services and response headers.
+     *
+     * @return void
+     */
+    public function initialize(): void
+    {
+        parent::initialize();
+        $this->practice = new GuestPractice(
+            new GuestStore($this->request),
+            new PracticeCatalog($this->getTableLocator()),
+        );
+        $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store')
+            ->withHeader('X-Robots-Tag', 'noindex'));
+        $this->set('actor', GuestStore::actor($this->request->getCookie(GuestStore::COOKIE)));
+    }
+
+    /**
+     * Render exercise settings for a published exam version.
+     *
+     * @return \Cake\Http\Response
+     */
+    public function setup(): Response
+    {
+        $this->request->allowMethod(['get', 'head']);
+        $cert = $this->request->getQuery('certification_code');
+        $version = $this->request->getQuery('exam_version_code');
+        if ($cert === null || $version === null) {
+            return $this->response->withLocation('/certifications');
+        }
+        $exam = $this->practice->catalog->exam(GuestPractice::code($cert), GuestPractice::code($version));
+        try {
+            $settings = $this->practice->preferences((int)$exam['id']);
+        } catch (GoneException $exception) {
+            $settings = GuestPractice::settings([]);
+            $this->set('warning', $exception->getMessage());
+        }
+        $identityRequest = isset($exception)
+            ? $this->request->withCookieParams(array_diff_key(
+                $this->request->getCookieParams(),
+                [GuestStore::COOKIE => true],
+            ))
+            : $this->request;
+        $this->set([
+            'actor' => GuestStore::forForm($identityRequest), 'exam' => $exam, 'cert' => $cert, 'settings' => $settings,
+            'domains' => $this->practice->catalog->domains((int)$exam['id']), 'operation' => Text::uuid(),
+        ]);
+
+        return $this->render('setup');
+    }
+
+    /**
+     * Render a public question without persisting learning state.
+     *
+     * @param string $code Public catalog code.
+     * @return \Cake\Http\Response
+     */
+    public function individual(string $code): Response
+    {
+        $this->request->allowMethod(['get', 'head']);
+        [$version, $question] = $this->practice->catalog->individual(GuestPractice::code($code));
+        $this->set([
+            'question' => $question->beforeAnswer($question->newOrder(false)),
+            'actor' => GuestStore::forForm($this->request), 'version' => $version,
+            'markdown' => new QuestionMarkdown(), 'operation' => Text::uuid(),
+        ]);
+
+        return $this->render('individual');
+    }
+
+    /**
+     * Start an exercise using an SSR form.
+     *
+     * @return \Cake\Http\Response
+     */
+    public function start(): Response
+    {
+        $this->request->allowMethod(['post']);
+        $this->actorCheck();
+        $input = (array)$this->request->getData();
+        $outcome = $this->practice->start($input);
+        if (isset($outcome['available'])) {
+            $this->set(['input' => $input, 'available' => $outcome['available']]);
+
+            return $this->render('shortage');
+        }
+
+        return $this->response->withStatus(303)->withLocation($this->destination($outcome['session']));
+    }
+
+    /**
+     * Render the current screen or direct the learner to their saved position.
+     *
+     * @param string $id Exercise UUID.
+     * @return \Cake\Http\Response
+     */
+    public function show(string $id): Response
+    {
+        $this->request->allowMethod(['get', 'head']);
+        [$session] = $this->practice->read($id);
+        if ($session['screen'] !== 'question' || $session['status'] !== 'IN_PROGRESS') {
+            if ($session['status'] !== 'PAUSED') {
+                return $this->response->withStatus(303)->withLocation($this->destination($session));
+            }
+            $this->set('session', $session);
+
+            return $this->render('paused');
+        }
+
+        return $this->questionPage($session['id'], $session['position'], false);
+    }
+
+    /**
+     * Display the explanation for a confirmed and visible answer.
+     *
+     * @param string $id Exercise UUID.
+     * @param string $position One-based exercise position.
+     * @return \Cake\Http\Response
+     */
+    public function explanation(string $id, string $position): Response
+    {
+        $this->request->allowMethod(['get', 'head']);
+
+        return $this->questionPage($id, GuestPractice::number($position), true);
+    }
+
+    /**
+     * Render the final exercise result.
+     *
+     * @param string $id Exercise UUID.
+     * @return \Cake\Http\Response
+     */
+    public function result(string $id): Response
+    {
+        $this->request->allowMethod(['get', 'head']);
+        [$session] = $this->practice->read($id);
+        $this->set(['session' => $session, 'result' => $this->resultData($session), 'operation' => Text::uuid()]);
+
+        return $this->render('result');
+    }
+
+    /**
+     * Apply an SSR exercise operation and redirect to the next screen.
+     *
+     * @param string $id Exercise UUID.
+     * @param string $action Requested operation.
+     * @return \Cake\Http\Response
+     */
+    public function action(string $id, string $action): Response
+    {
+        $this->request->allowMethod(['post']);
+        $this->actorCheck();
+        $input = (array)$this->request->getData();
+        if ($action === 'answer') {
+            $input['selected_choice_ids'] = (array)($input['selected_choice_ids'] ?? []);
+            $input['confidence'] = ($input['confidence'] ?? '') === '' ? null : $input['confidence'];
+        }
+        try {
+            $session = $this->practice->mutate($id, $action, $input);
+        } catch (HttpException $exception) {
+            if ($action !== 'answer' || !in_array($exception->getCode(), [400, 409, 410, 503], true)) {
+                throw $exception;
+            }
+            $this->setResponse($this->response->withStatus($exception->getCode()));
+            $this->set(['answerError' => $exception->getMessage(), 'retry' => $input]);
+            [$current] = $this->practice->read($id);
+            if (
+                $current['screen'] === 'question' && $current['status'] === 'IN_PROGRESS'
+                && $current['position'] === (int)$input['position']
+            ) {
+                return $this->questionPage($id, $current['position'], false);
+            }
+            $this->set(['continueUrl' => $this->destination($current)]);
+
+            return $this->render('conflict');
+        }
+
+        return $this->response->withStatus(303)->withLocation($action === 'pause' ? '/' : $this->destination($session));
+    }
+
+    /**
+     * Register or remove a question bookmark from an SSR form.
+     *
+     * @param string $code Public catalog code.
+     * @return \Cake\Http\Response
+     */
+    public function bookmark(string $code): Response
+    {
+        $this->request->allowMethod(['post']);
+        $this->actorCheck();
+        $input = (array)$this->request->getData();
+        $id = GuestPractice::uuid($input['session_id'] ?? null);
+        [$session] = $this->practice->read($id);
+        $this->practice->bookmark(GuestPractice::code($code), ($input['enabled'] ?? '') === '1', $input);
+
+        return $this->response->withStatus(303)->withLocation($this->destination($session));
+    }
+
+    /**
+     * Save settings submitted by the SSR form.
+     *
+     * @param string $exam Exam version identifier.
+     * @return \Cake\Http\Response
+     */
+    public function saveSettings(string $exam): Response
+    {
+        $this->request->allowMethod(['post']);
+        $this->actorCheck();
+        $input = (array)$this->request->getData();
+        $this->practice->savePreferences(GuestPractice::code($exam), $input);
+
+        return $this->response->withStatus(303)->withLocation('/practice/setup?' . http_build_query([
+            'certification_code' => $input['certification_code'], 'exam_version_code' => $exam, 'saved' => 1,
+        ]));
+    }
+
+    /**
+     * Handle one guest learning API operation.
+     *
+     * @param string|null $id Exercise UUID.
+     * @param string|null $position One-based exercise position.
+     * @return \Cake\Http\Response
+     */
+    public function api(?string $id = null, ?string $position = null): Response
+    {
+        $action = $this->request->getParam('apiOperation');
+        $methods = [
+            'start' => 'post', 'state' => 'get', 'item' => 'get', 'answer' => 'post', 'pause' => 'post',
+            'resume' => 'post', 'terminate' => 'post', 'result' => 'get', 'register' => 'put',
+            'remove' => 'delete', 'preferences' => 'put',
+        ];
+        if (!isset($methods[$action])) {
+            throw new NotFoundException();
+        }
+        $this->request->allowMethod([$methods[$action]]);
+        try {
+            $this->actorCheck(true);
+            $input = $this->apiInput($action);
+            if ($action === 'start') {
+                $outcome = $this->practice->start($input);
+                if (isset($outcome['available'])) {
+                    return $this->apiError(409, 'INSUFFICIENT_QUESTIONS', '出題数を調整してください。', [
+                        'available_count' => $outcome['available'],
+                    ]);
+                }
+
+                return $this->json(['data' => $this->sessionData($outcome['session'])]);
+            }
+            if (in_array($action, ['register', 'remove', 'preferences'], true)) {
+                $code = GuestPractice::code($id);
+                if ($action === 'preferences') {
+                    $this->practice->savePreferences($code, $input);
+                } else {
+                    $this->practice->bookmark($code, $action === 'register', $input);
+                }
+
+                return $this->json(['data' => ['operation_id' => $input['operation_id'], 'saved' => true]]);
+            }
+            $id = GuestPractice::uuid($id);
+            if ($methods[$action] === 'post') {
+                $session = $this->practice->mutate($id, $action, $input);
+                if ($action !== 'answer') {
+                    if ($session['reason'] === 'PUBLICATION_STOPPED' && $action !== 'terminate') {
+                        throw new GoneException('演習対象の公開が停止されました。');
+                    }
+
+                    return $this->json(['data' => $this->sessionData($session)]);
+                }
+                $position = GuestPractice::number($input['position'] ?? null);
+                $answer = $session['answers'][$position] ?? null;
+                if (($answer['id'] ?? null) !== GuestPractice::uuid($input['answer_id'] ?? null)) {
+                    throw new GoneException('この問題は公開を停止しました。');
+                }
+                $slot = $session['slots'][$position] ?? null;
+                $explanation = null;
+                if ($slot && !$slot['excluded'] && $answer !== null) {
+                    $question = $this->practice->catalog->slot($session['exam_id'], $slot);
+                    $explanation = $question?->afterAnswer(static fn() => $answer, $slot['choices']);
+                }
+
+                return $this->json(['data' => [
+                    'answer_id' => $input['answer_id'], 'session' => $this->sessionData($session),
+                    'explanation' => $this->explanationData($explanation),
+                    'excluded' => $explanation === null,
+                ]]);
+            }
+            [$session, $bookmarks] = $this->practice->read($id);
+            if ($action === 'item') {
+                $position = GuestPractice::number($position);
+                [$item, $explanation] = $this->visibleQuestion($session, $position);
+                $answer = $session['answers'][$position] ?? null;
+
+                return $this->json(['data' => ['item' => [
+                    'position' => $position, 'question_code' => $item['code'],
+                    'question_version' => $item['version_no'], 'body' => $item['body'],
+                    'choices' => array_map(static fn(array $choice): array => [
+                        'id' => (string)$choice['id'], 'body' => $choice['body'],
+                    ], $item['choices']),
+                    'question_type' => $item['type'], 'required_selection_count' => $item['required'],
+                    'selected_choice_ids' => array_map('strval', $answer['selected'] ?? []),
+                    'confidence' => $answer['confidence'] ?? null, 'bookmarked' => isset($bookmarks[$item['id']]),
+                    'item_status' => $answer === null ? 'UNANSWERED' : 'ANSWERED', 'revision' => $session['revision'],
+                ], 'explanation' => $this->explanationData($explanation)]]);
+            }
+
+            return $this->json(['data' => $action === 'result'
+                ? $this->resultData($session) : $this->sessionData($session)]);
+        } catch (HttpException $exception) {
+            $code = match ($exception->getCode()) {
+                403 => 'ACCESS_DENIED', 404 => 'NOT_FOUND', 409 => 'REVISION_CONFLICT',
+                410 => 'SESSION_EXPIRED', 503 => 'SERVICE_UNAVAILABLE', default => 'INVALID_REQUEST',
+            };
+
+            return $this->apiError($exception->getCode(), $code, $exception->getMessage());
+        }
+    }
+
+    /**
+     * Enforce the DEV-008 subset of the API request envelopes.
+     *
+     * @param string $action Requested API operation.
+     * @return array<string, mixed>
+     */
+    private function apiInput(string $action): array
+    {
+        $required = match ($action) {
+            'start' => ['operation_id', 'certification_code', 'exam_version_code', 'mode', 'question_count'],
+            'answer' => ['answer_id', 'position', 'revision', 'selected_choice_ids', 'confidence'],
+            'pause', 'resume', 'terminate' => ['operation_id', 'revision'],
+            'preferences' => ['operation_id', 'certification_code', 'domain_codes', 'question_count',
+                'order', 'shuffle_choices'],
+            'register', 'remove' => ['operation_id'],
+            default => [],
+        };
+        $optional = $action === 'start'
+            ? ['domain_codes', 'order', 'shuffle_choices', 'question_code', 'accept_adjusted_count']
+            : [];
+        $input = (array)$this->request->getData();
+        $keys = array_keys($input);
+        if (array_diff($required, $keys) || array_diff($keys, array_merge($required, $optional))) {
+            throw new BadRequestException('リクエスト項目を確認してください。');
+        }
+        if (array_key_exists('accept_adjusted_count', $input) && !is_bool($input['accept_adjusted_count'])) {
+            throw new BadRequestException('件数調整の指定が無効です。');
+        }
+
+        return $input;
+    }
+
+    /**
+     * Render the shared question and explanation screen.
+     *
+     * @param string $id Exercise UUID.
+     * @param int $position One-based exercise position.
+     * @param bool $explaining Explaining.
+     * @return \Cake\Http\Response
+     */
+    private function questionPage(string $id, int $position, bool $explaining): Response
+    {
+        [$session, $bookmarks] = $this->practice->read($id);
+        [$question, $explanation] = $this->visibleQuestion($session, $position);
+        if ($explaining && $explanation === null) {
+            throw new NotFoundException('回答確定後に解説を確認できます。');
+        }
+        $this->viewBuilder()->setLayout('exercise');
+        $this->set([
+            'session' => $session, 'position' => $position, 'question' => $question,
+            'explaining' => $explaining, 'explanation' => $explanation, 'markdown' => new QuestionMarkdown(),
+            'bookmarked' => isset($bookmarks[$question['id']]), 'next' => Progress::next($session),
+            'exercise' => ['certification' => $session['certification'], 'version' => $session['exam'],
+                'completed' => Progress::result($session)['answered_count'], 'total' => count($session['slots'])],
+        ]);
+
+        return $this->render('question');
+    }
+
+    /**
+     * Read only the question and explanation currently visible to the learner.
+     *
+     * @param array<string, mixed> $session Stored exercise snapshot.
+     * @param int $position One-based exercise position.
+     * @return array{array<string, mixed>, array<string, mixed>|null}
+     */
+    private function visibleQuestion(array $session, int $position): array
+    {
+        if ($session['position'] !== $position || $session['status'] === 'TERMINATED') {
+            throw new NotFoundException('現在の出題位置を確認してください。');
+        }
+        $slot = $session['slots'][$position];
+        $item = $slot['excluded'] ? null : $this->practice->catalog->slot($session['exam_id'], $slot);
+        if ($item === null) {
+            throw new GoneException('この問題は公開を停止しました。');
+        }
+        $answer = $session['answers'][$position] ?? null;
+        if ($session['status'] === 'PAUSED' && $answer === null) {
+            throw new ConflictException('演習を再開してください。');
+        }
+
+        return [
+            $item->beforeAnswer($slot['choices']),
+            $item->afterAnswer(static fn() => $answer, $slot['choices']),
+        ];
+    }
+
+    /**
+     * Resolve the SSR URL for the stored exercise state.
+     *
+     * @param array<string, mixed> $session Stored exercise snapshot.
+     * @return string
+     */
+    private function destination(array $session): string
+    {
+        $url = '/practice/' . $session['id'];
+        if ($session['status'] === 'TERMINATED') {
+            return $url . '/result';
+        }
+        if ($session['screen'] === 'explanation' && !$session['slots'][$session['position']]['excluded']) {
+            return $url . '/explanation/' . $session['position'];
+        }
+
+        return $session['status'] === 'COMPLETED' ? $url . '/result' : $url;
+    }
+
+    /**
+     * Map the stored exercise to the public API session schema.
+     *
+     * @param array<string, mixed> $session Stored exercise snapshot.
+     * @return array<string, mixed>
+     */
+    private function sessionData(array $session): array
+    {
+        $result = Progress::result($session);
+
+        return [
+            'session_id' => $session['id'], 'mode' => $session['mode'], 'status' => $session['status'],
+            'revision' => $session['revision'], 'question_count' => $result['question_count'],
+            'current_position' => $session['position'], 'answered_count' => $result['answered_count'],
+            'excluded_count' => $result['excluded_count'], 'end_reason' => $session['reason'],
+        ];
+    }
+
+    /**
+     * Check result visibility and calculate the result.
+     *
+     * @param array<string, mixed> $session Stored exercise snapshot.
+     * @return array<string, mixed>
+     */
+    private function resultData(array $session): array
+    {
+        if (!Progress::terminal($session['status'])) {
+            throw new ConflictException('演習の終了後に結果を確認できます。');
+        }
+
+        return Progress::result($session);
+    }
+
+    /**
+     * Map a visible explanation to the API schema.
+     *
+     * @param array<string, mixed>|null $explanation Explanation.
+     * @return array<string, mixed>|null
+     */
+    private function explanationData(?array $explanation): ?array
+    {
+        if ($explanation === null) {
+            return null;
+        }
+
+        return [
+            'is_correct' => $explanation['correct'], 'explanation' => $explanation['explanation'],
+            'correct_choice_ids' => array_map('strval', array_column(
+                array_filter($explanation['choices'], static fn(array $choice): bool => $choice['is_correct']),
+                'id',
+            )),
+            'choice_explanations' => array_map(static fn(array $choice): array => [
+                'id' => (string)$choice['id'], 'explanation' => $choice['explanation'],
+            ], $explanation['choices']),
+            'sources' => $explanation['sources'], 'question_version' => $explanation['version_no'],
+            'verified_at' => $explanation['verified_date'],
+        ];
+    }
+
+    /**
+     * Verify that the form or API call belongs to the current browser identity.
+     *
+     * @param bool $api Api.
+     * @return void
+     */
+    private function actorCheck(bool $api = false): void
+    {
+        $provided = $api ? $this->request->getHeaderLine('X-Actor-Context') : $this->request->getData('actor');
+        if (
+            !is_string($provided) || !hash_equals(
+                GuestStore::actor($this->request->getCookie(GuestStore::COOKIE)),
+                $provided,
+            )
+        ) {
+            throw new ForbiddenException('学習する利用者が変わりました。画面を開き直してください。');
+        }
+    }
+
+    /**
+     * Serialize a JSON response without using a shared cache.
+     *
+     * @param array<string, mixed> $payload API response body.
+     * @param int $status Exercise or response status.
+     * @return \Cake\Http\Response
+     */
+    private function json(array $payload, int $status = 200): Response
+    {
+        return $this->response->withType('json')->withStatus($status)
+            ->withStringBody(json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
+    }
+
+    /**
+     * Render the API error envelope.
+     *
+     * @param int $status Exercise or response status.
+     * @param string $code Public catalog code.
+     * @param string $message Message.
+     * @param array<string, mixed> $details Details.
+     * @return \Cake\Http\Response
+     */
+    private function apiError(int $status, string $code, string $message, array $details = []): Response
+    {
+        return $this->json(['error' => [
+            'code' => $code, 'message' => $message, 'details' => (object)$details, 'request_id' => Text::uuid(),
+        ]], $status);
+    }
+}

@@ -37,14 +37,17 @@ $official = $certification['official_url'];
     <p><?= h($selected['name']) ?>　公開 <?= h($count) ?>問</p>
     <?php if (!$stopped && $count > 0) : ?>
         <section aria-label="学習メニュー">
-            <p>学習機能は準備中です。</p>
             <div class="d-flex flex-wrap gap-2">
-                <?= $this->element('ui/button', ['label' => 'クイック演習（全分野から5問）', 'disabled' => true]) ?>
-                <?= $this->element('ui/button', ['label' => '演習設定', 'variant' => 'secondary', 'disabled' => true]) ?>
-                <?php if ($selected['test_enabled']) : ?>
-                    <?= $this->element('ui/button', ['label' => '実力テスト', 'variant' => 'secondary', 'disabled' => true]) ?>
-                <?php endif; ?>
-                <?= $this->element('ui/button', ['label' => '復習', 'variant' => 'secondary', 'disabled' => true]) ?>
+                <?= $this->element('ui/practice_post', [
+                    'url' => '/learning', 'label' => 'クイック演習（全分野から5問）',
+                    'fields' => ['actor' => $actor, 'operation_id' => $quickOperation, 'mode' => 'PRACTICE',
+                        'certification_code' => $certification['code'], 'exam_version_code' => $selected['code'],
+                        'question_count' => 5, 'quick' => 1],
+                ]) ?>
+                <?= $this->element('ui/button', ['label' => '演習設定', 'variant' => 'secondary',
+                    'url' => '/practice/setup?' . http_build_query([
+                        'certification_code' => $certification['code'], 'exam_version_code' => $selected['code'],
+                    ])]) ?>
             </div>
         </section>
     <?php elseif (!$stopped) : ?>

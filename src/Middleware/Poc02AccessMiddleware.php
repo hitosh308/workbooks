@@ -47,7 +47,11 @@ final class Poc02AccessMiddleware implements MiddlewareInterface
         }
 
         if (($request->getAttribute('params')['prefix'] ?? null) !== 'Poc02') {
-            return (new CsrfProtectionMiddleware(['httponly' => true]))->process($request, $handler);
+            return (new CsrfProtectionMiddleware([
+                'httponly' => true,
+                'samesite' => 'Lax',
+                'secure' => $request->getUri()->getScheme() === 'https',
+            ]))->process($request, $handler);
         }
 
         if (!self::allows($request)) {

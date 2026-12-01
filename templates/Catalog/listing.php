@@ -4,6 +4,41 @@ $description = $home ? '資格試験の問題集で無料で学習できます�
 require __DIR__ . '/seo.php';
 ?>
 <?= $this->element('ui/heading', ['title' => $title, 'level' => 1, 'description' => $home ? $description : '']) ?>
+<?php if (!empty($learningNotice)) : ?>
+    <?= $this->element('ui/message', ['message' => $learningNotice]) ?>
+<?php endif; ?>
+<?php if (!empty($learning['sessions'])) : ?>
+    <section class="my-4">
+        <h2 class="h4">演習を続ける</h2>
+        <ul>
+        <?php foreach ($learning['sessions'] as $session) : ?>
+            <li class="mb-2">
+                <?= h($session['certification']) ?> ／ <?= h($session['exam']) ?>
+                （<?= h($session['position']) ?> / <?= count($session['slots']) ?>問）
+                <?php if ($session['status'] === 'PAUSED') : ?>
+                    <?= $this->element('ui/practice_post', [
+                        'url' => '/learning/' . $session['id'] . '/resume', 'label' => '再開',
+                        'fields' => ['actor' => $actor, 'revision' => $session['revision'],
+                            'operation_id' => \Cake\Utility\Text::uuid()],
+                    ]) ?>
+                <?php else : ?>
+                    <?= $this->Html->link('続きから', '/practice/' . $session['id']) ?>
+                <?php endif; ?>
+            </li>
+        <?php endforeach; ?>
+        </ul>
+    </section>
+<?php endif; ?>
+<?php if (!empty($learning['recent'])) : ?>
+    <section class="my-4">
+        <h2 class="h4">最近利用した資格</h2>
+        <ul>
+        <?php foreach ($learning['recent'] as $code => $name) : ?>
+            <li><?= $this->Html->link($name, '/certifications/' . rawurlencode((string)$code)) ?></li>
+        <?php endforeach; ?>
+        </ul>
+    </section>
+<?php endif; ?>
 <?= $this->Form->create(null, ['type' => 'get', 'url' => '/certifications/search', 'class' => 'my-4']) ?>
 <div class="row gx-3 align-items-end">
     <div class="col-md">
