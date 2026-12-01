@@ -7,12 +7,14 @@ use App\Model\Entity\Source;
 use App\Model\Table\CategoriesTable;
 use App\Model\Table\KnowledgeItemsTable;
 use App\Model\Table\SourcesTable;
+use App\Service\Question\QuestionReader;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Datasource\ConnectionManager;
 use Cake\ORM\Locator\TableLocator;
 use Cake\TestSuite\IntegrationTestTrait;
 use Cake\TestSuite\TestCase;
+use DomainException;
 use Migrations\Migrations;
 use PDOException;
 use Throwable;
@@ -87,9 +89,49 @@ final class FoundationTest extends TestCase
             $this->verifyDatabaseConstraints($db);
             $this->verifyOrm($db);
             $this->verifyCatalog($db);
+            $this->verifyQuestionReader($db);
         } finally {
             ConnectionManager::drop(self::CONNECTION);
         }
+    }
+
+    private function verifyQuestionReader(Connection $db): void
+    {
+        $exam = (int)$db->execute(
+            "SELECT default_exam_version_id FROM certifications WHERE code = 'sample-ai'",
+        )->fetchColumn(0);
+        $locator = new TableLocator();
+        $locator->setConfig('ExamQuestions', ['connection' => $db]);
+        $locator->setConfig('QuestionChoices', ['connection' => $db]);
+        $reader = new QuestionReader($locator);
+        self::assertNull($reader->forNewExercise($exam, 'sample-2'));
+        self::assertNull($reader->forNewExercise($exam, 'sample-4'));
+
+        try {
+            $reader->forNewExercise($exam, 'sample-1');
+            self::fail('The catalog fixture has only one choice.');
+        } catch (DomainException $exception) {
+            self::assertSame('問題データに不整合があります。', $exception->getMessage());
+        }
+
+        $db->execute(
+            "INSERT INTO question_choices
+                (question_version_id, code, body, is_correct, explanation, sort_order, created, modified)
+             SELECT qv.id, 'b', '架空の選択肢', 0, '検証用', 2, NOW(), NOW()
+             FROM question_versions qv JOIN questions q ON q.id = qv.question_id
+             WHERE q.code = 'sample-1'",
+        );
+        $question = $reader->forNewExercise($exam, 'sample-1');
+        self::assertNotNull($question);
+        $order = $question->newOrder(false);
+        self::assertTrue($question->grade([$order[0]])['correct']);
+        self::assertFalse($question->grade([$order[1]])['correct']);
+        $before = $question->beforeAnswer($order);
+        $db->update('exam_questions', ['status' => 'SUPERSEDED'], ['id' => $before['inclusion_id']]);
+        self::assertNull($reader->forNewExercise($exam, 'sample-1'));
+        self::assertNotNull($reader->forStartedSlot($exam, $before['inclusion_id'], $before['version_id']));
+        $db->update('question_versions', ['content_hidden' => true], ['id' => $before['version_id']]);
+        self::assertNull($reader->forStartedSlot($exam, $before['inclusion_id'], $before['version_id']));
     }
 
     private function verifyCatalog(Connection $db): void

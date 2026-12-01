@@ -74,6 +74,15 @@ return function (RouteBuilder $routes): void {
     });
 
     if (UiPreviewController::enabled()) {
+        $routes->connect('/_dev/questions/{example}', [
+            'prefix' => 'Dev',
+            'controller' => 'QuestionPreview',
+            'action' => 'index',
+        ], [
+            '_name' => 'question-preview',
+            'example' => 'single|fixed|multiple|true-false|save-failure|unsubmitted',
+            'pass' => ['example'],
+        ]);
         $routes->connect('/_dev/ui/{screen}', [
             'prefix' => 'Dev',
             'controller' => 'UiPreview',

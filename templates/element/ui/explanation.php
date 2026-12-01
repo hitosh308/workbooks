@@ -7,7 +7,11 @@ if (($confirmed ?? false) !== true) {
     <div class="card-body p-3 p-md-4">
         <h2>解説</h2>
         <?= $this->element('ui/status', ['status' => $status]) ?>
-        <p class="ui-prose mt-3"><?= h($explanation) ?></p>
+        <?php if (isset($markdown)) : ?>
+            <?= $this->element('ui/question_markdown', ['markdown' => $markdown, 'text' => $explanation]) ?>
+        <?php else : ?>
+            <p class="ui-prose mt-3"><?= h($explanation) ?></p>
+        <?php endif; ?>
         <?php if (!empty($versionContext)) : ?>
             <p class="text-body-secondary small"><?= h($versionContext) ?></p>
         <?php endif; ?>

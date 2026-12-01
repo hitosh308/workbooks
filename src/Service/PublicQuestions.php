@@ -27,6 +27,30 @@ final class PublicQuestions
      */
     public function forVersions(array $versionIds): SelectQuery
     {
+        return $this->published($versionIds)->where(['ExamQuestions.status' => 'ACTIVE']);
+    }
+
+    /**
+     * @param int $examId Exam version ID from the saved slot.
+     * @param int $inclusionId Exact inclusion ID from the saved slot.
+     * @param int $questionVersionId Exact question version ID from the saved slot.
+     * @return \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface>
+     */
+    public function forStartedSlot(int $examId, int $inclusionId, int $questionVersionId): SelectQuery
+    {
+        return $this->published([$examId])->where([
+            'ExamQuestions.id' => $inclusionId,
+            'ExamQuestions.question_version_id' => $questionVersionId,
+            'ExamQuestions.status IN' => ['ACTIVE', 'SUPERSEDED'],
+        ]);
+    }
+
+    /**
+     * @param list<int> $versionIds Selected exam version IDs.
+     * @return \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface>
+     */
+    private function published(array $versionIds): SelectQuery
+    {
         if (!$versionIds) {
             throw new InvalidArgumentException('At least one exam version is required.');
         }
@@ -41,7 +65,6 @@ final class PublicQuestions
             )
             ->where([
                 'ExamQuestions.exam_version_id IN' => $versionIds,
-                'ExamQuestions.status' => 'ACTIVE',
                 'ev.status' => 'PUBLISHED',
                 'c.status' => 'PUBLISHED',
                 'q.status' => 'PUBLISHED',
