@@ -17,6 +17,8 @@ final class Learning
 
     /**
      * Encode learning data without losing numeric types.
+     *
+     * @param array<array-key, mixed> $value
      */
     public static function encode(array $value): string
     {
@@ -25,6 +27,8 @@ final class Learning
 
     /**
      * Read an array from the PoC database.
+     *
+     * @return array<array-key, mixed>
      */
     public static function decode(string $value): array
     {
@@ -33,6 +37,8 @@ final class Learning
 
     /**
      * Reject unsupported record types, identifiers, and field values.
+     *
+     * @param array<string, mixed> $records
      */
     public static function validate(array $records): void
     {
@@ -59,6 +65,7 @@ final class Learning
                     self::positive($row['version']) && is_bool($row['correct']) && is_bool($row['stopped']) &&
                     is_bool($row['void']) && is_int($row['confidence']) && $row['confidence'] >= 1 &&
                     $row['confidence'] <= 5 && self::timestamp($row['answered_at']),
+                default => false,
             };
             if (!$valid) {
                 throw new Rejected('invalid-record', 422);
@@ -68,6 +75,8 @@ final class Learning
 
     /**
      * Check that every answer has a session in the same learning collection.
+     *
+     * @param array<string, array<string, mixed>> $records
      */
     public static function checkReferences(array $records): void
     {
@@ -80,6 +89,9 @@ final class Learning
 
     /**
      * Fingerprint each record independently of object field order.
+     *
+     * @param array<string, array<string, mixed>> $records
+     * @return array<string, string>
      */
     public static function manifest(array $records): array
     {

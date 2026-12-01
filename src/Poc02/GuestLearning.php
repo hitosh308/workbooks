@@ -11,6 +11,10 @@ final class GuestLearning
 
     /**
      * Check the learning schema and apply an update at the current revision.
+     *
+     * @param array<string, mixed> $input
+     * @param array<string, mixed> $record
+     * @return array{status: int, notice: string, learning: array{schema_version: int, exercises: array<int, array{finished: int, answers: int}>, bookmarks: array<int, true>}, revision: int}
      */
     public static function update(Session $session, array &$record, string $operation, array $input): array
     {
@@ -52,6 +56,10 @@ final class GuestLearning
 
     /**
      * Apply one demonstration learning operation.
+     *
+     * @param array{schema_version: int, exercises: array<int, array{finished: int, answers: int}>, bookmarks: array<int, true>} $data
+     * @param array<string, mixed> $input
+     * @return array{int, string}
      */
     private static function change(array &$data, string $operation, array $input): array
     {
@@ -104,9 +112,11 @@ final class GuestLearning
 
     /**
      * Assign a completion order independent of wall clock resolution.
+     *
+     * @param non-empty-array<int, array{finished: int, answers: int}> $exercises
      */
     private static function nextFinishedOrder(array $exercises): int
     {
-        return max(array_column($exercises, 'finished')) + 1;
+        return max([0, ...array_column($exercises, 'finished')]) + 1;
     }
 }

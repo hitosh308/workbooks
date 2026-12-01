@@ -5,6 +5,7 @@ namespace App\Poc07;
 
 use FilesystemIterator;
 use RuntimeException;
+use SplFileInfo;
 
 // Convert expected I/O errors to exceptions without exposing storage paths.
 // phpcs:disable Generic.PHP.NoSilencedErrors
@@ -36,6 +37,8 @@ final class DeletionLedger
 
     /**
      * Load the full authenticated set selected by the protected head.
+     *
+     * @return array<string, array{member: string, state: string, at: string}>
      */
     public function records(): array
     {
@@ -44,6 +47,8 @@ final class DeletionLedger
 
     /**
      * Verify the snapshot while holding the ledger lock.
+     *
+     * @return array<string, array{member: string, state: string, at: string}>
      */
     private function readRecords(): array
     {
@@ -92,6 +97,8 @@ final class DeletionLedger
 
     /**
      * Coordinate readers with the local ledger writer.
+     *
+     * @param \LOCK_SH|\LOCK_EX $mode
      */
     private function locked(int $mode, callable $work): mixed
     {
@@ -113,6 +120,8 @@ final class DeletionLedger
 
     /**
      * Commit the new head only after its snapshot has been persisted.
+     *
+     * @param array<string, array{member: string, state: string, at: string}> $records
      */
     private function publish(array $records): void
     {
@@ -122,7 +131,11 @@ final class DeletionLedger
         AtomicFile::replace($this->directory . '.head', $head);
         // Only the protected head names an authoritative snapshot. A staged snapshot can
         // survive a crash and is discarded after the next successful publication.
-        foreach (new FilesystemIterator($this->directory) as $file) {
+        $files = new FilesystemIterator($this->directory, FilesystemIterator::SKIP_DOTS);
+        foreach ($files as $file) {
+            if (!$file instanceof SplFileInfo) {
+                continue;
+            }
             $name = $file->getFilename();
             if ($name !== $head && preg_match('/\A[a-f0-9]{64}\z/', $name)) {
                 @unlink($file->getPathname());

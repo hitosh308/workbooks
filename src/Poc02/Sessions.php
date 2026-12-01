@@ -28,6 +28,9 @@ final class Sessions
 
     /**
      * Resolve and update one session under its kind lock.
+     *
+     * @param array<string, mixed> $input
+     * @return array<string, mixed>
      */
     public function handle(mixed $id, string $operation, array $input = []): array
     {
@@ -85,12 +88,12 @@ final class Sessions
             if ($record === null && !$creates) {
                 return $this->inactive($operation, $id !== null);
             }
-            if ($operation === 'logout') {
+            if ($operation === 'logout' && $key !== null) {
                 $this->store->remove($key);
 
                 return ['status' => 200, 'notice' => 'セッションを終了しました。', 'cookie' => $this->cookie()];
             }
-            if (in_array($operation, ['revoke', 'disable'], true)) {
+            if ($record !== null && in_array($operation, ['revoke', 'disable'], true)) {
                 $account = $this->account($record['subject']);
                 $account['generation'] = bin2hex(random_bytes(16));
                 $account['disabled'] = $operation === 'disable';
@@ -122,6 +125,9 @@ final class Sessions
                 if ($this->kind === SessionKind::Guest) {
                     $record += ['payload' => '', 'revision' => 0, 'notice' => false];
                 } else {
+                    if ($account === null) {
+                        throw new RuntimeException('Member account unavailable');
+                    }
                     $record += ['subject' => $subject, 'generation' => $account['generation']];
                 }
             }
@@ -183,6 +189,8 @@ final class Sessions
 
     /**
      * Check the absolute, idle, and account-generation constraints.
+     *
+     * @param array<string, mixed> $record
      */
     private function valid(array $record, int $now): bool
     {
@@ -199,10 +207,20 @@ final class Sessions
 
     /**
      * Read the current authentication generation for a fixture account.
+     *
+     * @return array{generation: string, disabled: bool}
      */
     private function account(string $subject): array
     {
-        return $this->store->read('account-' . $subject) ?? ['generation' => '', 'disabled' => false];
+        $account = $this->store->read('account-' . $subject);
+        if ($account === null) {
+            return ['generation' => '', 'disabled' => false];
+        }
+        if (!is_string($account['generation'] ?? null) || !is_bool($account['disabled'] ?? null)) {
+            throw new RuntimeException('Invalid account record');
+        }
+
+        return ['generation' => $account['generation'], 'disabled' => $account['disabled']];
     }
 
     /**
@@ -215,6 +233,8 @@ final class Sessions
 
     /**
      * Return an inactive result and optionally expire the browser cookie.
+     *
+     * @return array<string, mixed>
      */
     private function inactive(string $operation, bool $clearCookie): array
     {
