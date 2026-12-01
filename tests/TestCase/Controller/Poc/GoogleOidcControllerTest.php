@@ -176,6 +176,18 @@ final class GoogleOidcControllerTest extends TestCase
         $this->assertResult('invalid');
     }
 
+    public function testMalformedTransactionIsRejectedBeforeContactingGoogle(): void
+    {
+        $transaction = $this->seedTransaction();
+        unset($transaction['state']);
+        $this->session(['Poc' => ['GoogleOidc' => ['transaction' => $transaction]]]);
+        $this->expectNoGoogleCalls();
+
+        $this->complete('test-state');
+        $this->assertResult('invalid');
+        $this->assertSession(null, self::SESSION . 'transaction');
+    }
+
     public function testStartRequiresCsrfToken(): void
     {
         $this->post(self::PATH . '/start', ['mode' => 'login']);

@@ -75,6 +75,8 @@ final class Learning
 
     /**
      * Return the current revision, visible slots, and the grade adjusted for stops.
+     *
+     * @return array<string, mixed>
      */
     public function state(int $member, int $id): array
     {
@@ -119,6 +121,8 @@ final class Learning
 
     /**
      * Retain the original grade and expose current eligibility separately.
+     *
+     * @return list<array<string, mixed>>
      */
     public function history(int $member, int $id): array
     {
@@ -144,6 +148,8 @@ final class Learning
 
     /**
      * Return only currently eligible answers for review.
+     *
+     * @return list<array<string, mixed>>
      */
     public function review(int $member, int $id): array
     {
@@ -155,6 +161,8 @@ final class Learning
 
     /**
      * Finalize one slot and keep the member-supplied answer UUID.
+     *
+     * @return array<string, mixed>
      */
     public function answer(
         int $member,
@@ -174,7 +182,7 @@ final class Learning
             'answer',
             $id,
             [$revision, $slot, $answerId, $choice],
-            function (array $session) use ($member, $id, $revision, $slot, $answerId, $choice): array {
+            function (array $session) use ($id, $revision, $slot, $answerId, $choice): array {
                 $this->requireOpen($session, 'practice');
                 $question = $this->activeSlot($session, $slot);
                 if ($this->db->row('SELECT id FROM answers WHERE session_id=? AND slot_no=?', [$id, $slot])) {
@@ -200,6 +208,8 @@ final class Learning
 
     /**
      * Save a test draft while the test is open and the slot is eligible.
+     *
+     * @return array<string, mixed>
      */
     public function draft(int $member, string $op, int $id, int $revision, int $slot, int $choice): array
     {
@@ -227,6 +237,8 @@ final class Learning
 
     /**
      * Finalize eligible drafts and store the original grade in one transaction.
+     *
+     * @return array<string, mixed>
      */
     public function submit(int $member, string $op, int $id, int $revision): array
     {
@@ -259,6 +271,8 @@ final class Learning
 
     /**
      * Apply the requested bookmark state against the member sync sequence.
+     *
+     * @return array<string, mixed>
      */
     public function bookmark(int $member, string $op, int $sequence, int $qualification, int $problem, bool $add): array
     {
@@ -288,6 +302,8 @@ final class Learning
 
     /**
      * Save the question count against the member sync sequence.
+     *
+     * @return array<string, mixed>
      */
     public function settings(int $member, string $op, int $sequence, int $count): array
     {
@@ -310,12 +326,15 @@ final class Learning
 
     /**
      * Read the sync sequence and its corresponding settings and bookmarks.
+     *
+     * @return array<string, mixed>
      */
     public function syncState(int $member): array
     {
         return $this->db->transaction(function () use ($member): array {
             $this->authorize($member);
-            $preferences = $this->db->row('SELECT * FROM preferences WHERE member_id=? FOR SHARE', [$member]);
+            $preferences = $this->db->row('SELECT * FROM preferences WHERE member_id=? FOR SHARE', [$member])
+                ?? throw new Rejected('not_found');
 
             return [
                 'sequence' => $preferences['sequence_no'],
@@ -330,6 +349,8 @@ final class Learning
 
     /**
      * Apply an irreversible stop. The caller is the trusted PoC administrative harness.
+     *
+     * @param list<int> $ids
      */
     public function stop(string $scope, array $ids): void
     {
@@ -384,6 +405,9 @@ final class Learning
 
     /**
      * Check current access and lock the session before claiming an operation UUID.
+     *
+     * @param list<mixed> $fields
+     * @return array<string, mixed>
      */
     private function mutateSession(
         int $member,
@@ -403,6 +427,9 @@ final class Learning
 
     /**
      * Serialize settings and bookmark writes against a shared member sequence.
+     *
+     * @param list<mixed> $fields
+     * @return array<string, mixed>
      */
     private function sync(
         int $member,
@@ -423,7 +450,8 @@ final class Learning
             $write,
         ): array {
             $this->authorize($member);
-            $preferences = $this->db->row('SELECT * FROM preferences WHERE member_id=? FOR UPDATE', [$member]);
+            $preferences = $this->db->row('SELECT * FROM preferences WHERE member_id=? FOR UPDATE', [$member])
+                ?? throw new Rejected('not_found');
 
             return $this->receipt(
                 $member,
@@ -446,6 +474,9 @@ final class Learning
 
     /**
      * Claim the member UUID or return its committed result before comparing revision.
+     *
+     * @param list<mixed> $fields
+     * @return array<string, mixed>
      */
     private function receipt(int $member, string $op, string $kind, int $target, array $fields, Closure $write): array
     {
@@ -457,7 +488,8 @@ final class Learning
             . ' ON DUPLICATE KEY UPDATE operation_id=operations.operation_id',
             [...$key, $kind, $target, $hash],
         );
-        $record = $this->db->row('SELECT * FROM operations WHERE member_id=? AND operation_id=? FOR UPDATE', $key);
+        $record = $this->db->row('SELECT * FROM operations WHERE member_id=? AND operation_id=? FOR UPDATE', $key)
+            ?? throw new Rejected('not_found');
         if (!hash_equals($record['request_hash'], $hash)) {
             throw new Rejected('operation_id_conflict');
         }
@@ -487,6 +519,8 @@ final class Learning
 
     /**
      * Find the member-owned session without exposing another member’s session.
+     *
+     * @return array<string, mixed>
      */
     private function session(int $member, int $id, string $lock): array
     {
@@ -497,6 +531,8 @@ final class Learning
 
     /**
      * Compare and increment the revision in the same update.
+     *
+     * @param array<string, mixed> $session
      */
     private function advance(array $session, int $revision, string $state = 'open'): void
     {
@@ -511,6 +547,8 @@ final class Learning
 
     /**
      * Require the expected session mode and a writable state.
+     *
+     * @param array<string, mixed> $session
      */
     private function requireOpen(array $session, string $mode): void
     {
@@ -521,6 +559,9 @@ final class Learning
 
     /**
      * Resolve the session’s pinned slots against the current stop state.
+     *
+     * @param array<string, mixed> $session
+     * @return array<int, array<string, mixed>>
      */
     private function sessionSlots(array $session): array
     {
@@ -537,6 +578,9 @@ final class Learning
 
     /**
      * Lock the relevant stop scopes through commit for one slot.
+     *
+     * @param array<string, mixed> $session
+     * @return array<string, mixed>
      */
     private function activeSlot(array $session, int $slot): array
     {
@@ -552,6 +596,8 @@ final class Learning
 
     /**
      * Check stop status from the qualification down to the exam.
+     *
+     * @param array<string, mixed> $key
      */
     private function examOpen(array $key): bool
     {
@@ -560,6 +606,9 @@ final class Learning
 
     /**
      * Lock lower-level scopes in the order of the supplied slots.
+     *
+     * @param array<int, array<string, mixed>> $slots
+     * @return array<int, array<string, mixed>>
      */
     private function eligible(array $slots): array
     {
@@ -583,6 +632,9 @@ final class Learning
 
     /**
      * Read a publication scope with a lock using its complete primary key.
+     *
+     * @param array<string, mixed> $key
+     * @return array<string, mixed>
      */
     private function scope(string $scope, array $key, string $lock = 'FOR SHARE'): array
     {
@@ -594,6 +646,9 @@ final class Learning
 
     /**
      * Record the pinned version and immutable original scoring decision.
+     *
+     * @param array<string, mixed> $session
+     * @param array<string, mixed> $slot
      */
     private function saveAnswer(array $session, array $slot, string $answerId, int $choice): bool
     {

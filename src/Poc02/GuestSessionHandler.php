@@ -23,10 +23,14 @@ final class GuestSessionHandler implements SessionHandlerInterface
 
     /**
      * Open one CakePHP session and return the serialized state and operation result.
+     *
+     * @template T
+     * @param callable(\Cake\Http\Session): T $work
+     * @return array{string, T}
      */
     public function transact(callable $work): array
     {
-        if (session_status() !== PHP_SESSION_NONE || headers_sent()) {
+        if (!self::nativeSessionAvailable() || headers_sent()) {
             throw new RuntimeException('Native guest session unavailable');
         }
         $settings = [
@@ -76,7 +80,7 @@ final class GuestSessionHandler implements SessionHandlerInterface
                 foreach (array_combine(array_keys($settings), $previous) as $name => $value) {
                     ini_set($name, $value);
                 }
-                session_id($nativeId);
+                session_id($nativeId === false ? '' : $nativeId);
                 unset($_SESSION);
                 if ($nativeData !== null) {
                     $_SESSION = $nativeData;
@@ -85,6 +89,14 @@ final class GuestSessionHandler implements SessionHandlerInterface
                 restore_error_handler();
             }
         }
+    }
+
+    /**
+     * Check that native sessions are enabled and no session is currently active.
+     */
+    private static function nativeSessionAvailable(): bool
+    {
+        return session_status() === PHP_SESSION_NONE;
     }
 
     /**

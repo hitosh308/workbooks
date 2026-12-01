@@ -40,6 +40,8 @@ final class Sandbox
 
     /**
      * Return synthetic learning records for the verification screen and tests.
+     *
+     * @return array<string, array<string, mixed>>
      */
     public static function records(): array
     {

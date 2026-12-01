@@ -6,6 +6,7 @@ namespace App\Poc02;
 use Cake\Core\Configure;
 use FilesystemIterator;
 use RuntimeException;
+use SplFileInfo;
 
 // File-system warnings can expose storage paths. Check results and return generic errors.
 // phpcs:disable Generic.PHP.NoSilencedErrors
@@ -54,6 +55,8 @@ final class SessionStore
 
     /**
      * Load one record while holding the kind lock.
+     *
+     * @return array<string, mixed>|null
      */
     public function read(string $key): ?array
     {
@@ -72,6 +75,8 @@ final class SessionStore
 
     /**
      * Atomically replace one record under the kind lock.
+     *
+     * @param array<string, mixed> $record
      */
     public function write(string $key, array $record): void
     {
@@ -109,7 +114,11 @@ final class SessionStore
     public function sessionKeys(): array
     {
         $keys = [];
-        foreach (new FilesystemIterator($this->directory) as $file) {
+        $files = new FilesystemIterator($this->directory, FilesystemIterator::SKIP_DOTS);
+        foreach ($files as $file) {
+            if (!$file instanceof SplFileInfo) {
+                continue;
+            }
             if (preg_match('/\A([a-f0-9]{64})\.json\z/', $file->getFilename(), $match)) {
                 $keys[] = $match[1];
             }

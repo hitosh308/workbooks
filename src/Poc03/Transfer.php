@@ -24,6 +24,8 @@ final class Transfer
 
     /**
      * Store synthetic guest data and return its server-side identifier.
+     *
+     * @param array<string, array<string, mixed>> $records
      */
     public function createGuest(array $records, int $expires): string
     {
@@ -42,6 +44,7 @@ final class Transfer
      * Capture a member-bound snapshot and count records before requesting consent.
      *
      * @param array{expires_at:int, revision:int, records:string, row_revisions:string}|null $sessionSource
+     * @return array{id: string, digest: string, counts: array<string, int>}
      */
     public function preview(?string $member, string $guest, ?array $sessionSource = null): array
     {
@@ -80,6 +83,7 @@ final class Transfer
      * Apply a snapshot atomically and clean up only after commit.
      *
      * @param array{expires_at:int, revision:int, records:string, row_revisions:string}|null $sessionSource
+     * @return array<string, mixed>
      */
     public function migrate(
         ?string $member,
@@ -95,6 +99,9 @@ final class Transfer
         }
         if (!preg_match('/\A[a-f0-9]{32}\z/', $id)) {
             throw new Rejected('invalid-transfer', 409);
+        }
+        if ($member === null) {
+            throw new Rejected('authentication-required', 401);
         }
         $result = $this->transaction(function () use ($member, $guest, $id, $digest, $sessionSource): array {
             $source = ($sessionSource ?? []) + $this->source($guest, $member);
@@ -120,6 +127,10 @@ final class Transfer
                 [$guest, $member, $snapshot['revision'], $digest],
             )->fetchColumn();
             if ($previous !== false) {
+                if (!is_string($previous)) {
+                    throw new Rejected('invalid-transfer', 409);
+                }
+
                 return $this->complete($id, Learning::decode($previous));
             }
 
@@ -176,6 +187,9 @@ final class Transfer
         $this->transaction(function () use ($id, $guest, $member): void {
             $source = $this->source($guest, $member);
             $snapshot = $this->query('SELECT * FROM poc03_transfers WHERE id = ?', [$id])->fetch(PDO::FETCH_ASSOC);
+            if ($snapshot === false) {
+                throw new Rejected('invalid-transfer', 409);
+            }
             if (
                 $this->query(
                     'SELECT id FROM poc03_transfers
@@ -226,6 +240,8 @@ final class Transfer
 
     /**
      * Apply a fixture update under the same guest lock as migration.
+     *
+     * @param array<string, array<string, mixed>> $records
      */
     public function replaceGuestRecords(string $guest, int $revision, array $records): void
     {
@@ -243,6 +259,8 @@ final class Transfer
 
     /**
      * Read the member archive in the transaction opened by the caller, if any.
+     *
+     * @return array<string, array<string, mixed>>
      */
     public function memberRecords(string $member): array
     {
@@ -260,6 +278,9 @@ final class Transfer
 
     /**
      * Count effective answers and project the bookmark union.
+     *
+     * @param array<string, array<string, mixed>> $records
+     * @return array{answers: int, correct: int, bookmarks: list<int>}
      */
     private static function progress(array $records): array
     {
@@ -282,6 +303,8 @@ final class Transfer
 
     /**
      * Lock the destination and source and verify ownership.
+     *
+     * @return array<string, mixed>
      */
     private function source(string $guest, ?string $member): array
     {
@@ -303,6 +326,8 @@ final class Transfer
 
     /**
      * Lock and load the guest state.
+     *
+     * @return array<string, mixed>
      */
     private function guest(string $guest): array
     {
@@ -316,6 +341,9 @@ final class Transfer
 
     /**
      * Persist guest data and advance its revision while holding the source lock.
+     *
+     * @param array<string, array<string, mixed>> $records
+     * @param array<string, mixed> $source
      */
     private function saveGuest(array $source, array $records): void
     {
@@ -334,6 +362,10 @@ final class Transfer
 
     /**
      * An identical record recreated after the snapshot has a different revision.
+     *
+     * @param array<string, array<string, mixed>> $records
+     * @param array<string, mixed> $source
+     * @return array<string, string>
      */
     private function guestManifest(array $source, array $records): array
     {
@@ -351,6 +383,8 @@ final class Transfer
 
     /**
      * Reject new work at or beyond the guest expiry.
+     *
+     * @param array<string, mixed> $source
      */
     private function checkExpiry(array $source): void
     {
@@ -361,6 +395,9 @@ final class Transfer
 
     /**
      * Record success within the same transaction as the member writes.
+     *
+     * @param array<string, mixed> $result
+     * @return array<string, mixed>
      */
     private function complete(string $id, array $result): array
     {
@@ -394,6 +431,8 @@ final class Transfer
 
     /**
      * Execute a prepared query with positional parameters.
+     *
+     * @param list<int|string|null> $arguments
      */
     private function query(string $sql, array $arguments): PDOStatement
     {

@@ -65,6 +65,8 @@ final class PublicationGate
 
     /**
      * Serialize cutover with ordinary requests using a stable lock file.
+     *
+     * @param \LOCK_SH|\LOCK_EX $mode
      */
     private function locked(int $mode, callable $work): mixed
     {

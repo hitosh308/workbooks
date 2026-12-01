@@ -257,6 +257,8 @@ final class Withdrawal
 
     /**
      * Resolve and recheck the token after obtaining the member lock.
+     *
+     * @return array{id: string, google_sub: string}
      */
     private function authenticatedMember(string $session, string $kind = 'member'): array
     {
@@ -273,19 +275,21 @@ final class Withdrawal
 
     /**
      * Lock the immutable member ID before checking the ledger or touching child rows.
+     *
+     * @return array{id: string, google_sub: string}
      */
-    private function lockMember(string|false $member): array
+    private function lockMember(string|int|false|null $member): array
     {
-        if ($member === false) {
+        if (!is_string($member)) {
             throw new RuntimeException('Member authentication required');
         }
         $account = $this->query('SELECT id, google_sub FROM members WHERE id = ? FOR UPDATE', [$member])
             ->fetch(PDO::FETCH_ASSOC);
-        if (!$account) {
+        if (!$account || !is_string($account['id']) || !is_string($account['google_sub'])) {
             throw new RuntimeException('Member authentication expired');
         }
 
-        return $account;
+        return ['id' => $account['id'], 'google_sub' => $account['google_sub']];
     }
 
     /**
@@ -317,6 +321,8 @@ final class Withdrawal
 
     /**
      * Check foreign key relationships and post-replay deletion invariants.
+     *
+     * @param array<string, array{member: string, state: string, at: string}> $records
      */
     private function verifyRestore(array $records): void
     {
@@ -393,6 +399,8 @@ final class Withdrawal
 
     /**
      * Execute a parameterized statement on the isolated database.
+     *
+     * @param list<int|string|null> $values
      */
     private function query(string $sql, array $values = []): PDOStatement
     {

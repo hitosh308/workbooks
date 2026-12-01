@@ -44,9 +44,9 @@ final class GoogleOidcController extends AppController
 
     /**
      * @param \App\Poc\GoogleOidc $google The PoC client.
-     * @return \Cake\Http\Response
+     * @return \Cake\Http\Response|null
      */
-    public function start(GoogleOidc $google): Response
+    public function start(GoogleOidc $google): ?Response
     {
         $this->request->allowMethod(['post']);
         $session = $this->request->getSession();
@@ -75,9 +75,9 @@ final class GoogleOidcController extends AppController
 
     /**
      * @param \App\Poc\GoogleOidc $google The PoC client.
-     * @return \Cake\Http\Response
+     * @return \Cake\Http\Response|null
      */
-    public function callback(GoogleOidc $google): Response
+    public function callback(GoogleOidc $google): ?Response
     {
         $this->request->allowMethod(['get']);
         $session = $this->request->getSession();
@@ -85,6 +85,12 @@ final class GoogleOidcController extends AppController
         $state = $this->request->getQuery('state');
         if (
             !$google->configured() || !is_array($transaction) || !is_string($state)
+            || !is_string($transaction['state'] ?? null)
+            || !is_string($transaction['nonce'] ?? null)
+            || !is_string($transaction['verifier'] ?? null)
+            || !is_int($transaction['startedAt'] ?? null)
+            || !array_key_exists('subject', $transaction)
+            || ($transaction['subject'] !== null && !is_string($transaction['subject']))
             || !hash_equals($transaction['state'], $state)
             || time() - $transaction['startedAt'] > GoogleOidc::LIFETIME
         ) {
@@ -132,9 +138,9 @@ final class GoogleOidcController extends AppController
 
     /**
      * @param string $result Message key for the result page.
-     * @return \Cake\Http\Response
+     * @return \Cake\Http\Response|null
      */
-    private function finish(string $result): Response
+    private function finish(string $result): ?Response
     {
         $this->request->getSession()->write(self::SESSION . 'result', $result);
 

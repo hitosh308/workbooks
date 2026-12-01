@@ -57,6 +57,8 @@ final class Store
 
     /**
      * Run a native prepared statement.
+     *
+     * @param list<int|string|null> $params
      */
     public function query(string $sql, array $params = []): PDOStatement
     {
@@ -68,6 +70,9 @@ final class Store
 
     /**
      * Read the first row or return null.
+     *
+     * @param list<int|string|null> $params
+     * @return array<string, mixed>|null
      */
     public function row(string $sql, array $params = []): ?array
     {
@@ -76,10 +81,13 @@ final class Store
 
     /**
      * Read the result set as associative rows.
+     *
+     * @param list<int|string|null> $params
+     * @return list<array<string, mixed>>
      */
     public function rows(string $sql, array $params = []): array
     {
-        return $this->query($sql, $params)->fetchAll(PDO::FETCH_ASSOC);
+        return array_values($this->query($sql, $params)->fetchAll(PDO::FETCH_ASSOC));
     }
 
     /**

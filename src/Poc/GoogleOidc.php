@@ -66,7 +66,10 @@ final class GoogleOidc
         }
 
         $url = parse_url($this->callbackUrl);
-        if (isset($url['user']) || isset($url['query']) || isset($url['fragment'])) {
+        if (
+            $url === false || !isset($url['scheme'], $url['host'])
+            || isset($url['user']) || isset($url['query']) || isset($url['fragment'])
+        ) {
             return false;
         }
 
@@ -90,7 +93,7 @@ final class GoogleOidc
     }
 
     /**
-     * @param array $transaction Pending server-side transaction.
+     * @param array{state: string, nonce: string, verifier: string, subject: ?string} $transaction Pending server-side transaction.
      * @return string Google authorization URL.
      */
     public function authorizationUrl(array $transaction): string
@@ -120,7 +123,7 @@ final class GoogleOidc
 
     /**
      * @param string $code Authorization code returned by Google.
-     * @param array $transaction Consumed server-side transaction.
+     * @param array{nonce: string, verifier: string, subject: ?string, startedAt: int} $transaction Consumed server-side transaction.
      * @return array{subject: string}|array{error: string}
      */
     public function verify(string $code, array $transaction): array
@@ -179,7 +182,7 @@ final class GoogleOidc
 
     /**
      * @param \Cake\Http\Client\Response $response Response from a Google endpoint.
-     * @return array Decoded JSON response.
+     * @return array<string, mixed> Decoded JSON response.
      */
     private function json(Response $response): array
     {

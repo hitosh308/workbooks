@@ -182,6 +182,26 @@ final class TransferTest extends TestCase
         self::assertSame([], $this->guestRecords());
     }
 
+    public function testMissingCommittedSnapshotLeavesGuestRecordsIntact(): void
+    {
+        $snapshot = $this->transfer->preview('sample-a', $this->guest);
+        $transfer = new Transfer($this->db, fn(): int => $this->now, function (string $point) use ($snapshot): void {
+            if ($point === 'after-commit') {
+                $this->db->prepare('DELETE FROM poc03_transfers WHERE id = ?')->execute([$snapshot['id']]);
+            }
+        });
+
+        $this->reject('invalid-transfer', fn() => $transfer->migrate(
+            'sample-a',
+            $this->guest,
+            $snapshot['id'],
+            $snapshot['digest'],
+            true,
+        ));
+        self::assertEquals($this->records, $this->guestRecords());
+        self::assertEquals($this->records, $this->transfer->memberRecords('sample-a'));
+    }
+
     public function testNewAndUpdatedRecordsSurviveCleanup(): void
     {
         $snapshot = $this->transfer->preview('sample-a', $this->guest);
