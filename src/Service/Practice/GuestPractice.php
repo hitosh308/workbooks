@@ -6,7 +6,6 @@ namespace App\Service\Practice;
 use Cake\Database\Driver\Mysql;
 use Cake\Http\Exception\BadRequestException;
 use Cake\Http\Exception\ConflictException;
-use Cake\Http\Exception\GoneException;
 use Cake\Http\Exception\NotFoundException;
 use Cake\Utility\Text;
 use InvalidArgumentException;
@@ -211,6 +210,7 @@ final class GuestPractice
                     if (!$this->eligible((int)$examRow['id'], $candidate, true, starting: true)) {
                         throw new ConflictException('出題可能な問題が変更されました。もう一度確認してください。');
                     }
+                    $this->catalog->explanations->requireReady($candidate['version']);
                     $item = $this->catalog->slot((int)$examRow['id'], $candidate);
                     if ($item === null) {
                         throw new ConflictException('出題可能な問題が変更されました。');
@@ -249,17 +249,20 @@ final class GuestPractice
      * Read the owned exercise and apply current publication restrictions.
      *
      * @param string $id Exercise UUID.
+     * @param bool $reconcile Save publication changes when rendering session navigation.
      * @return array{array<string,mixed>, array<int,int>}
      */
-    public function read(string $id): array
+    public function read(string $id, bool $reconcile = true): array
     {
-        $data = $this->store->open();
+        $data = $this->store->open(expire: $reconcile);
         try {
             $session = $this->owned($data, $id);
-            [$session, $changed] = $this->current($session);
-            if ($changed && $data !== null) {
-                $data['sessions'][$session['id']] = $session;
-                $this->store->save($data, false);
+            if ($reconcile && $data !== null) {
+                [$session, $changed] = $this->current($session);
+                if ($changed) {
+                    $data['sessions'][$session['id']] = $session;
+                    $this->store->save($data, false);
+                }
             }
 
             return [$session, $data['bookmarks'] ?? []];
@@ -389,7 +392,7 @@ final class GuestPractice
                     return $session;
                 }
                 if ($action === 'answer' && !empty($session['slots'][$position]['excluded'])) {
-                    throw new GoneException('この問題は公開を停止しました。');
+                    throw new ContentSuspended('この問題は公開を停止しました。');
                 }
                 if ($session['revision'] !== $revision) {
                     throw new ConflictException('別の操作が先に保存されました。最新の状態を確認してください。');
@@ -405,7 +408,11 @@ final class GuestPractice
                         throw new ConflictException('この問題は公開を停止しました。');
                     }
                     try {
-                        $grade = $question->grade($selected, $confidence);
+                        $grade = $question->grade(
+                            $selected,
+                            $confidence,
+                            fn() => $this->catalog->explanations->requireReady($slot['version']),
+                        );
                     } catch (InvalidArgumentException $exception) {
                         throw new BadRequestException($exception->getMessage());
                     }
@@ -445,7 +452,7 @@ final class GuestPractice
             });
             if (!empty($session['publication_changed']) && $session['reason'] !== 'PUBLICATION_STOPPED') {
                 if ($action === 'answer' && !empty($session['slots'][$position]['excluded'])) {
-                    throw new GoneException('この問題は公開を停止しました。');
+                    throw new ContentSuspended('この問題は公開を停止しました。');
                 }
                 throw new ConflictException('出題内容が変更されました。最新の状態を確認してください。');
             }

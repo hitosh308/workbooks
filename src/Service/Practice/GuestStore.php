@@ -117,8 +117,12 @@ final class GuestStore
         ]);
     }
 
-    /** @return array<string, mixed>|null */
-    public function open(bool $create = false): ?array
+    /**
+     * @param bool $create Allow a new guest session.
+     * @param bool $expire Persist a tombstone for expired sessions.
+     * @return array<string,mixed>|null
+     */
+    public function open(bool $create = false, bool $expire = true): ?array
     {
         $cookie = self::identity($this->request->getCookie(self::COOKIE));
         if ($cookie === null) {
@@ -203,6 +207,10 @@ final class GuestStore
             !is_array($data) || ($data['schema_version'] ?? null) !== self::SCHEMA
             || $now >= $data['created_at'] + 604800 || $now >= $data['activity_at'] + 86400
         ) {
+            if (!$expire) {
+                $this->abort();
+                throw new GoneException('ゲスト学習データの期限が切れたか、保存形式が更新されました。');
+            }
             // Keep a tombstone until the browser identity expires. An in-flight request may still have the old cookie.
             $this->session->write(self::KEY, ['expired' => true]);
             try {

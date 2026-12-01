@@ -6,8 +6,6 @@ namespace App\Service\Question;
 use App\Service\PublicQuestions;
 use Cake\ORM\Locator\LocatorInterface;
 use Cake\ORM\Query\SelectQuery;
-use DateTimeImmutable;
-use DateTimeZone;
 
 /**
  * Reads DEV-006 catalog content at the requested scope and version.
@@ -60,7 +58,6 @@ final class QuestionReader
             'version_no' => 'qv.version_no', 'type' => 'qv.question_type', 'body' => 'qv.body',
             'explanation' => 'qv.explanation', 'difficulty' => 'qv.difficulty', 'status' => 'qv.status',
             'required' => 'qv.required_selection_count', 'shuffle' => 'qv.shuffle_enabled',
-            'verified_at' => 'ExamQuestions.suitability_verified_at',
         ])->first();
         if ($row === null) {
             return null;
@@ -80,10 +77,6 @@ final class QuestionReader
             ];
         }
 
-        $verified = $row->get('verified_at');
-        $verifiedAt = $verified === null ? null
-            : (new DateTimeImmutable((string)$verified, new DateTimeZone('UTC')))->format(DATE_ATOM);
-
         return new Question([
             'id' => (int)$row->get('question_id'),
             'version_id' => (int)$row->get('version_id'),
@@ -101,7 +94,6 @@ final class QuestionReader
             'required' => $row->get('required') === null ? null : (int)$row->get('required'),
             'shuffle' => (bool)$row->get('shuffle'),
             'status' => (string)$row->get('status'),
-            'verified_at' => $verifiedAt,
         ], $choices);
     }
 }

@@ -7,6 +7,7 @@ use App\Model\Entity\Source;
 use App\Model\Table\CategoriesTable;
 use App\Model\Table\KnowledgeItemsTable;
 use App\Model\Table\SourcesTable;
+use App\Service\Question\ExplanationService;
 use App\Service\Question\QuestionReader;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
@@ -90,6 +91,7 @@ final class FoundationTest extends TestCase
             $this->verifyOrm($db);
             $this->verifyCatalog($db);
             $this->verifyQuestionReader($db);
+            $this->verifyQualityApproval($db);
         } finally {
             ConnectionManager::drop(self::CONNECTION);
         }
@@ -134,6 +136,96 @@ final class FoundationTest extends TestCase
         self::assertNull($reader->forStartedSlot($exam, $before['inclusion_id'], $before['version_id']));
     }
 
+    private function verifyQualityApproval(Connection $db): void
+    {
+        $service = new ExplanationService($db);
+        $version = (int)$db->execute(
+            "SELECT v.id FROM question_versions v JOIN questions q ON q.id=v.question_id WHERE q.code='sample-5'",
+        )->fetchColumn(0);
+        $other = (int)$db->execute('SELECT MIN(id) FROM quality_reviews')->fetchColumn(0);
+        self::assertSame([], $service->ready([$version]));
+        self::assertSame('bigint unsigned', $db->execute(
+            "SELECT COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+             AND TABLE_NAME='question_versions' AND COLUMN_NAME='approved_quality_review_id'",
+        )->fetchColumn(0));
+        self::assertSame('datetime(6)', $db->execute(
+            "SELECT COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+             AND TABLE_NAME='quality_reviews' AND COLUMN_NAME='reviewed_at'",
+        )->fetchColumn(0));
+        self::assertSame(['RESTRICT', 'RESTRICT'], $db->execute(
+            "SELECT DELETE_RULE, UPDATE_RULE FROM information_schema.REFERENTIAL_CONSTRAINTS
+             WHERE CONSTRAINT_SCHEMA=DATABASE() AND CONSTRAINT_NAME='fk_qv_approved_quality_review'",
+        )->fetch('num'));
+        $db->execute(
+            "INSERT INTO question_version_sources
+                (question_version_id,source_id,reference_location,purpose,created,modified)
+             SELECT ?,id,'試験用ページ','EXPLANATION',UTC_TIMESTAMP(),UTC_TIMESTAMP() FROM sources LIMIT 1",
+            [$version],
+        );
+        $db->execute(
+            "INSERT INTO quality_reviews
+                (question_version_id,review_type,rule_version,content_hash,reviewed_at,result,created)
+             SELECT id,'INDEPENDENT_AI','REV02-FIXTURE',content_hash,'2026-11-28 16:42:45.654321','WARN',UTC_TIMESTAMP()
+             FROM question_versions WHERE id=?",
+            [$version],
+        );
+        $review = (int)$db->execute('SELECT LAST_INSERT_ID()')->fetchColumn(0);
+        $db->execute(
+            "INSERT INTO quality_review_items (quality_review_id,check_code,result,created,modified)
+             VALUES (?,'ANSWER','PASS',UTC_TIMESTAMP(),UTC_TIMESTAMP())",
+            [$review],
+        );
+        $reject = function (int $id) use ($service, $version, $db): void {
+            try {
+                $service->publish($version, $id, 'REV02-FIXTURE', ['ANSWER', 'EXPLANATION']);
+                self::fail('Invalid approval accepted.');
+            } catch (DomainException) {
+                self::assertSame('DRAFT', $db->execute(
+                    'SELECT status FROM question_versions WHERE id=?',
+                    [$version],
+                )->fetchColumn(0));
+                self::assertSame([], $service->ready([$version]));
+            }
+        };
+        $reject($other); // Different version.
+        $reject($review); // Missing mandatory check.
+        $db->execute(
+            "INSERT INTO quality_review_items (quality_review_id,check_code,result,created,modified)
+             VALUES (?,'EXPLANATION','FAIL',UTC_TIMESTAMP(),UTC_TIMESTAMP())",
+            [$review],
+        );
+        foreach (['FAIL', 'NOT_CHECKED', 'WARN', 'N/A'] as $result) {
+            $db->update('quality_review_items', ['result' => $result], [
+                'quality_review_id' => $review, 'check_code' => 'EXPLANATION',
+            ]);
+            $reject($review);
+        }
+        $db->update('quality_review_items', [
+            'result' => 'WARN', 'resolution' => 'テスト用の承認理由', 'resolved_by' => 1,
+            'resolved_at' => '2026-11-29 00:00:00.000001',
+        ], ['quality_review_id' => $review, 'check_code' => 'EXPLANATION']);
+        $db->update('quality_reviews', ['review_type' => 'HUMAN'], ['id' => $review]);
+        $reject($review);
+        $db->update('quality_reviews', ['review_type' => 'INDEPENDENT_AI'], ['id' => $review]);
+        $db->execute("UPDATE quality_reviews SET content_hash=UNHEX(SHA2('wrong',256)) WHERE id=?", [$review]);
+        $reject($review);
+        $db->execute(
+            'UPDATE quality_reviews r JOIN question_versions v ON v.id=r.question_version_id
+             SET r.content_hash=v.content_hash WHERE r.id=?',
+            [$review],
+        );
+        $service->publish($version, $review, 'REV02-FIXTURE', ['ANSWER', 'EXPLANATION']);
+        self::assertSame('2026-11-28T16:42:45.654321Z', $service->ready([$version])[$version]['verified_at']);
+        self::assertSame('PUBLISHED', $db->execute(
+            'SELECT status FROM question_versions WHERE id=?',
+            [$version],
+        )->fetchColumn(0));
+        $this->assertRejected($db, 'DELETE FROM quality_reviews WHERE id=?', [$review], 1451);
+        $this->assertRejected($db, 'UPDATE quality_reviews SET id=id+100000 WHERE id=?', [$review], 1451);
+        $this->expectException(DomainException::class);
+        $service->publish($version, $review, 'REV02-FIXTURE', ['ANSWER', 'EXPLANATION']);
+    }
+
     private function verifyCatalog(Connection $db): void
     {
         $migrations = new Migrations();
@@ -142,6 +234,7 @@ final class FoundationTest extends TestCase
         self::assertTrue($migrations->rollback($options + ['target' => 20261130000003]));
         self::assertTrue($migrations->migrate($options));
         self::assertTrue($migrations->seed($options + ['seed' => 'DevelopmentCatalogSeed']));
+        self::assertTrue($migrations->seed($options + ['seed' => 'DevelopmentQuestionMetadataSeed']));
         $this->assertRejected(
             $db,
             "INSERT INTO certifications (code, name, status, created, modified) VALUES (?, ?, 'DRAFT', NOW(), NOW())",
@@ -285,15 +378,15 @@ final class FoundationTest extends TestCase
         self::assertSame([], $db->getSchemaCollection()->listTables());
 
         self::assertTrue($migrations->migrate($options + ['target' => 20261130000003]));
-        self::assertSame(['up', 'up', 'up', 'down'], array_column($migrations->status($options), 'status'));
+        self::assertSame(['up', 'up', 'up', 'down', 'down'], array_column($migrations->status($options), 'status'));
         self::assertTrue($migrations->rollback($options + ['target' => 0]));
-        self::assertSame(['down', 'down', 'down', 'down'], array_column($migrations->status($options), 'status'));
+        self::assertSame(['down', 'down', 'down', 'down', 'down'], array_column($migrations->status($options), 'status'));
         self::assertSame([], array_intersect(self::TABLES, $db->getSchemaCollection()->listTables()));
 
         $db->execute('CREATE TABLE existing_data (id INT PRIMARY KEY, label VARCHAR(32)) ENGINE=InnoDB');
         $db->execute("INSERT INTO existing_data VALUES (1, 'preserve me')");
         self::assertTrue($migrations->migrate($options + ['target' => 20261130000003]));
-        self::assertSame(['up', 'up', 'up', 'down'], array_column($migrations->status($options), 'status'));
+        self::assertSame(['up', 'up', 'up', 'down', 'down'], array_column($migrations->status($options), 'status'));
         self::assertSame('preserve me', $db->execute('SELECT label FROM existing_data')->fetchColumn(0));
 
         self::assertTrue($migrations->seed($options + ['seed' => 'DevelopmentMastersSeed']));

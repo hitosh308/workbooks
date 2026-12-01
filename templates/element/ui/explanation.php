@@ -27,7 +27,17 @@ if (($confirmed ?? false) !== true) {
                         <?php else : ?>
                             <?= h($source['title']) ?>
                         <?php endif; ?>
-                        <div class="small text-body-secondary"><?= h($source['reference'] ?? '') ?></div>
+                        <div class="small text-body-secondary">
+                            <?= h($source['reference_location'] ?? $source['reference'] ?? '') ?>
+                            <?php if (isset($source['purpose'])) : ?>
+                                （<?= h(match ($source['purpose']) {
+                                    'SCOPE' => '出題範囲',
+                                    'ANSWER' => '正解の根拠',
+                                    'EXPLANATION' => '解説の根拠',
+                                    default => $source['purpose'],
+                                }) ?>）
+                            <?php endif; ?>
+                        </div>
                     </li>
                 <?php endforeach; ?>
             </ul>

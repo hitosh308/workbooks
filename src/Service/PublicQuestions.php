@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service;
 
-use Cake\Database\Expression\QueryExpression;
+use App\Service\Question\ExplanationService;
 use Cake\ORM\Locator\LocatorInterface;
 use Cake\ORM\Query\SelectQuery;
 use InvalidArgumentException;
@@ -55,6 +55,7 @@ final class PublicQuestions
         return $this->published([$examId])->where([
             'ExamQuestions.id IN' => $inclusionIds,
             'ExamQuestions.status IN' => ['ACTIVE', 'SUPERSEDED'],
+            'qv.score_invalidated_at IS' => null,
         ]);
     }
 
@@ -98,15 +99,30 @@ final class PublicQuestions
             return [];
         }
 
-        $rows = $this->forVersions($versionIds)
-            ->select([
-                'version_id' => 'ExamQuestions.exam_version_id',
-                'total' => new QueryExpression('COUNT(DISTINCT ExamQuestions.question_id)'),
-            ])
-            ->groupBy('ExamQuestions.exam_version_id')
-            ->disableHydration()
-            ->all();
+        $rows = $this->forVersions($versionIds)->select([
+            'exam' => 'ExamQuestions.exam_version_id', 'question' => 'ExamQuestions.question_id',
+            'version' => 'ExamQuestions.question_version_id',
+        ]);
+        $questions = [];
+        foreach ($this->readyRows($rows) as $row) {
+            $questions[(int)$row['exam']][(int)$row['question']] = true;
+        }
 
-        return array_column(iterator_to_array($rows), 'total', 'version_id');
+        return array_map('count', $questions);
+    }
+
+    /**
+     * Apply the same version quality gate to catalog counts and practice candidates.
+     *
+     * @param \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface> $query Selects the version alias.
+     * @return list<array<string,mixed>>
+     */
+    public function readyRows(SelectQuery $query): array
+    {
+        $rows = $query->where(['qv.score_invalidated_at IS' => null])->disableHydration()->all()->toList();
+        $ready = (new ExplanationService($query->getConnection()))
+            ->ready(array_map('intval', array_column($rows, 'version')));
+
+        return array_values(array_filter($rows, static fn(array $row): bool => isset($ready[(int)$row['version']])));
     }
 }

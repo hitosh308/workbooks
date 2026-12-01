@@ -111,6 +111,8 @@ return function (RouteBuilder $routes): void {
         $builder->get('/practice/setup', 'Practice::setup');
         $builder->get('/practice/{id}', 'Practice::show')->setPass(['id']);
         $builder->get('/practice/{id}/explanation/{position}', 'Practice::explanation')->setPass(['id', 'position']);
+        $builder->get('/practice/{id}/media/{position}/{code}', 'Practice::media')
+            ->setPass(['id', 'position', 'code']);
         $builder->get('/practice/{id}/result', 'Practice::result')->setPass(['id']);
         $builder->get('/questions/{code}', 'Practice::individual')->setPass(['code']);
         $builder->post('/learning', 'Practice::start');
