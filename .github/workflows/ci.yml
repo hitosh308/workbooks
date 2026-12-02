@@ -48,10 +48,11 @@ jobs:
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: bash tests/Support/Dev004/run-mysql.sh
 
-      - name: DEV-008 guest practice (isolated MySQL and Chromium)
+      - name: DEV-008 guest practice and DEV-009 Google fixtures (isolated MySQL and Chromium)
         id: guest_practice
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         env:
+          DEV009_AUTH: '1'
           DEV008_CHROMIUM: /usr/bin/google-chrome
           DEV008_SCREENSHOTS: ${{ runner.temp }}/dev008-screenshots
         run: |
@@ -86,7 +87,7 @@ jobs:
         run: |
           {
             echo '### External PoC checks'
-            echo '- POC-01: BLOCKED — live Google OAuth and reauthentication are outside CI.'
+            echo '- POC-01 / DEV-009: BLOCKED — live Google OAuth and withdrawal reauthentication are outside CI.'
             echo '- POC-07: BLOCKED — live Google, external storage and cache/session integration are outside CI.'
             echo '- See docs/poc-results.md for acceptance results.'
           } >> "$GITHUB_STEP_SUMMARY"

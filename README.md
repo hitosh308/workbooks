@@ -111,3 +111,18 @@ REV02_OPENAPI=/path/to/openapi.yaml bash tests/Support/Dev008/run.sh
 S010のキャプチャと実HTTP応答例の保存先は既定で `tmp/rev02-screenshots`。既存のDEV-008回帰試験は変数を付けずに実行する。[REV-02実装記録](docs/rev-02.md)
 
 会員経路の隔離試験は `REV02_MEMBER=1` も指定する。実際のGoogleログインを有効にする設定と、発効済みのポリシー版の前提は [REV-02実装記録](docs/rev-02.md) を参照。
+
+### DEV-009 Google会員認証
+
+S019は `GET /account/login`。承認済みの `POST /account/login/start`、`GET /account/login/callback`、`POST /account/login/consent`、`POST /account/logout` を使う。規約原文はS019の版別リンクから確認できる。
+
+1. Google Cloudの **Google Auth Platform** で、環境ごとに別のOAuth Webアプリケーションクライアントを作成する。検証用は公開ステータスを「テスト」にし、試験用Googleアカウントをテストユーザーに登録する。OAuth同意画面のアプリ情報、対象ユーザー、ポリシーURLを構成する。
+2. 承認済みリダイレクトURIに、ブラウザーからアクセスする正確なスキーム・ホスト・ポートと `/account/login/callback` を登録する。開発用の例は `http://localhost:8765/account/login/callback`。検証と本番はHTTPSを使う。スコープは `openid email`。認可コードとPKCE S256を使う。
+3. `config/.env.example` に従い `MEMBER_GOOGLE_CLIENT_ID`、`MEMBER_GOOGLE_CLIENT_SECRET`、`MEMBER_GOOGLE_CALLBACK_URL` を対象環境のシークレット管理またはGit管理外の環境設定から注入する。開発・検証・本番でOAuthの資格情報、DB、セッション領域、`SECURITY_SALT` を分離する。メンバーCookieの世代照合には全PHPワーカーで同じ安定した `SECURITY_SALT` が必要で、値を変更すると新方式の既存Cookieは再ログインが必要になる。
+4. 隔離環境に既存マイグレーションを適用する。オーナーと法務が承認した利用規約・プライバシーポリシー本文をUTF-8でGit管理し、公開ディレクトリ外の `MEMBER_POLICY_ROOT` に `<sha256>.txt` として配備する。両方の発効済み版を `policy_versions` に登録して文書のSHA-256を一致させる。重要改定は新規版に `requires_reconsent` を指定する。試験の架空本文・発効データは隔離環境専用。本文またはDBの版情報が欠損・不一致なら、アプリは会員認証を拒否する。[規約と移行の承認記録](docs/rev-03.md)
+5. Webサーバーとリバースプロキシで、`/account/login/callback` のアクセスログにクエリ文字列やCookieを含めない。ログイン開始はブラウザーのログイン用Session内で1分間に5回まで。共有プロキシ側での濫用制御は演習ルートと分けて設定する。
+6. 検証用URLのS019で試験用Googleアカウントを使い、同意、同じアカウントでの再ログイン、別端末のセッション、同意拒否・Google側のキャンセル、ログアウト後のゲスト復帰を確認する。実Googleの結果は [POC-01検証記録](docs/poc-results.md) に記録する。
+
+`DEV009_AUTH=1 bash tests/Support/Dev008/run.sh` は、隔離MySQL・ChromiumでGoogleの署名済み応答を模擬し、S019から登録・ログイン・同意・ログアウトを検証する。その後、既存ゲスト演習回帰を実行する。アプリは当該試験でだけPHPのCLIサーバーに注入されるテストアダプターを使う。実Google接続は手順6で確認する。
+
+GoogleボタンのロゴはGoogleの公式FirebaseUI配布素材をPNGに変換し、サイト内で配信する。[ブランドガイドライン](https://developers.google.com/identity/branding-guidelines) · [素材](https://github.com/firebase/firebaseui-web/blob/master/image/google.svg)

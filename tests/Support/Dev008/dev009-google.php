@@ -1,0 +1,74 @@
+<?php
+declare(strict_types=1);
+
+use App\Poc\GoogleOidc;
+use Cake\Http\Client;
+use Cake\Http\Client\Response;
+use Firebase\JWT\JWT;
+use Psr\Http\Message\RequestInterface;
+
+// The isolated CLI web server loads this fixture explicitly. Production never loads it.
+$keyFile = getenv('DEV009_OIDC_FIXTURE_KEY');
+if (
+    PHP_SAPI !== 'cli-server' || getenv('APP_ENV') !== 'dev004-isolated' || $keyFile === false
+    || parse_url((string)($_SERVER['REQUEST_URI'] ?? ''), PHP_URL_PATH) !== '/account/login/callback'
+    || !is_string($_GET['code'] ?? null)
+) {
+    return;
+}
+require_once dirname(__DIR__, 3) . '/vendor/autoload.php';
+
+$code = $_GET['code'];
+$payload = base64_decode($code, true);
+$fixture = $payload === false ? null : json_decode($payload, true);
+if (!is_array($fixture)) {
+    return;
+}
+
+$mode = $fixture['mode'];
+$key = openssl_pkey_get_private('file://' . $keyFile);
+if ($key === false) {
+    throw new RuntimeException('Missing isolated Google signing key.');
+}
+$rsa = openssl_pkey_get_details($key)['rsa'];
+$now = time();
+$claims = [
+    'sub' => $fixture['sub'], 'email' => $fixture['email'], 'email_verified' => $mode !== 'unverified',
+    'iss' => $mode === 'issuer' ? 'https://example.invalid' : GoogleOidc::ISSUER,
+    'aud' => $mode === 'audience' ? 'different-client' : (string)getenv('MEMBER_GOOGLE_CLIENT_ID'),
+    'exp' => $now + ($mode === 'expired' ? -1 : 300), 'iat' => $now,
+    'nonce' => $mode === 'nonce' ? str_repeat('0', 64) : $fixture['nonce'],
+];
+if ($mode === 'missing') {
+    unset($claims['sub']);
+}
+$kid = 'isolated-google';
+$signatureKey = $mode === 'signature'
+    ? openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 2048])
+    : $key;
+$idToken = JWT::encode($claims, $signatureKey, 'RS256', $kid);
+Client::addMockResponse(
+    'POST',
+    GoogleOidc::TOKEN_URL,
+    $mode === 'unavailable'
+        ? new Response(['HTTP/1.1 503 Service Unavailable'])
+        : new Response(['HTTP/1.1 200 OK'], json_encode(['id_token' => $idToken], JSON_THROW_ON_ERROR)),
+    ['match' => static function (RequestInterface $request) use ($code, $fixture): bool {
+        parse_str((string)$request->getBody(), $parameters);
+        if (
+            ($parameters['code'] ?? null) !== $code
+            || ($parameters['grant_type'] ?? null) !== 'authorization_code'
+            || ($parameters['redirect_uri'] ?? null) !== getenv('MEMBER_GOOGLE_CALLBACK_URL')
+            || !is_string($parameters['code_verifier'] ?? null)
+            || JWT::urlsafeB64Encode(hash('sha256', $parameters['code_verifier'], true)) !== $fixture['challenge']
+        ) {
+            throw new RuntimeException('Missing or mismatched authorization code binding.');
+        }
+
+        return true;
+    }],
+);
+Client::addMockResponse('GET', GoogleOidc::JWKS_URL, new Response(['HTTP/1.1 200 OK'], json_encode([
+    'keys' => [['kid' => $kid, 'kty' => 'RSA', 'alg' => 'RS256', 'use' => 'sig',
+        'n' => JWT::urlsafeB64Encode($rsa['n']), 'e' => JWT::urlsafeB64Encode($rsa['e'])]],
+], JSON_THROW_ON_ERROR)));

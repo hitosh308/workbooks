@@ -226,6 +226,20 @@ final class GuestStore implements PracticeStore
         return $data;
     }
 
+    /** Detect migration candidates without writing or refreshing the guest session. */
+    public function hasHistory(): bool
+    {
+        try {
+            $data = $this->open(expire: false);
+
+            return !empty($data['sessions']) || !empty($data['bookmarks']) || !empty($data['preferences']);
+        } catch (GoneException) {
+            return false;
+        } finally {
+            $this->abort();
+        }
+    }
+
     /** @param array<string, mixed> $data Learning data and receipts. */
     public function save(array $data, bool $touch = true): void
     {

@@ -142,7 +142,7 @@ final class MemberAuthenticationTest extends TestCase
         $accepted = [$privacy, $terms];
         $first = $service->signIn(self::PROFILE, $accepted);
         self::assertIsString($first);
-        self::assertMatchesRegularExpression('/^[0-9a-f]{64}$/D', $first);
+        self::assertMatchesRegularExpression('/^v1\.[0-9a-f]{64}\.[0-9a-f]{64}$/D', $first);
         $id = $service->authenticate($first)->requireMember();
         $uuid = $db->execute('SELECT incarnation_uuid FROM members WHERE id=?', [$id])->fetchColumn(0);
         $consent = $db->execute('SELECT * FROM member_consents ORDER BY id')->fetchAll('num');
@@ -161,6 +161,19 @@ final class MemberAuthenticationTest extends TestCase
         self::assertSame(1, $this->rowCount('members'));
         self::assertSame(MemberAuthStatus::Anonymous, $service->authenticate(null)->status);
         self::assertSame(MemberAuthStatus::InvalidSession, $service->authenticate(str_repeat('0', 64))->status);
+        $legacy = bin2hex(random_bytes(32));
+        $db->execute(
+            'INSERT INTO member_sessions (member_id,token_hash,authenticated_at,last_accessed_at,expires_at,
+                created,modified)
+             SELECT member_id,UNHEX(?),authenticated_at,last_accessed_at,expires_at,created,modified
+             FROM member_sessions WHERE token_hash=UNHEX(?)',
+            [hash('sha256', $legacy), hash('sha256', $third)],
+        );
+        self::assertSame($id, $service->authenticate($legacy)->requireMember());
+        $db->execute('UPDATE members SET incarnation_uuid=UUID() WHERE id=?', [$id]);
+        self::assertSame(MemberAuthStatus::InvalidSession, $service->authenticate($second)->status);
+        $db->execute('UPDATE members SET incarnation_uuid=? WHERE id=?', [$uuid, $id]);
+        self::assertSame($id, $service->authenticate($second)->requireMember());
         $hash = hash('sha256', $second);
         $db->execute('SET timestamp=UNIX_TIMESTAMP(UTC_TIMESTAMP())+60');
         try {
@@ -197,6 +210,7 @@ final class MemberAuthenticationTest extends TestCase
         $this->rejectAuth(MemberAuthStatus::AccountDisabled, fn() => $service->signIn(self::PROFILE));
         $db->execute("UPDATE members SET status='ACTIVE' WHERE id=?", [$id]);
         self::assertSame(MemberAuthStatus::RevokedSession, $service->authenticate($third)->status);
+        self::assertSame(MemberAuthStatus::RevokedSession, $service->authenticate($legacy)->status);
         $db->execute('DELETE FROM member_consents WHERE member_id=?', [$id]);
         $db->execute('DELETE FROM member_sessions WHERE member_id=?', [$id]);
         $db->execute('DELETE FROM members WHERE id=?', [$id]);

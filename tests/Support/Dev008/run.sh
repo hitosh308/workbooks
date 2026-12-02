@@ -81,18 +81,25 @@ fi
 
 port=${DEV008_HTTP_PORT:-8769}
 origin="http://127.0.0.1:$port"
-if [[ "${REV02_MEMBER:-0}" == 1 ]]; then
-    : "${REV02_OPENAPI:?Provide the official OpenAPI file for member verification}"
+if [[ "${REV02_MEMBER:-0}" == 1 || "${DEV009_AUTH:-0}" == 1 ]]; then
     export MEMBER_GOOGLE_CLIENT_ID=rev02-fixture.apps.googleusercontent.com
     export MEMBER_GOOGLE_CLIENT_SECRET=fixture-only
     export MEMBER_GOOGLE_CALLBACK_URL="$origin/account/login/callback"
     export MEMBER_POLICY_ROOT="$sandbox/policies"
     mkdir "$MEMBER_POLICY_ROOT"
-    for policy in terms-fixture privacy-fixture; do
+    for policy in terms-fixture privacy-fixture terms-fixture-2; do
         digest=$(printf '%s' "$policy" | sha256sum | cut -d ' ' -f 1)
         printf '%s' "$policy" >"$MEMBER_POLICY_ROOT/$digest.txt"
     done
-    php tests/Support/Dev008/member-fixtures.php >"$sandbox/members.json"
+    if [[ "${DEV009_AUTH:-0}" == 1 ]]; then
+        export DEV009_OIDC_FIXTURE_KEY="$sandbox/google.pem"
+        openssl genpkey -quiet -algorithm RSA -out "$DEV009_OIDC_FIXTURE_KEY" -pkeyopt rsa_keygen_bits:2048
+        php tests/Support/Dev008/member-fixtures.php policies
+        server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/dev009-google.php")
+    else
+        : "${REV02_OPENAPI:?Provide the official OpenAPI file for member verification}"
+        php tests/Support/Dev008/member-fixtures.php >"$sandbox/members.json"
+    fi
 fi
 PHP_CLI_SERVER_WORKERS=4 setsid php "${server_options[@]}" -S "127.0.0.1:$port" -t webroot >"$sandbox/server.log" 2>&1 &
 server=$!
@@ -104,6 +111,10 @@ for ((attempt = 0; attempt < 60; attempt++)); do
     sleep 1
 done
 [[ "$attempt" -lt 60 ]]
+if [[ "${DEV009_AUTH:-0}" == 1 ]]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/account.py "$origin" "$container" \
+        "${DEV008_CHROMIUM:-/usr/bin/chromium}" "${DEV008_SCREENSHOTS:-tmp/dev009-screenshots}"
+fi
 if [[ "${REV02_MEMBER:-0}" == 1 ]]; then
     PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/member.py "$origin" "$REV02_OPENAPI" "$container" \
         "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox/members.json" \

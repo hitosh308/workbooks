@@ -30,12 +30,24 @@ if ($command === 'suspend') {
     (new MemberSessions($db))->revokeAll((int)$id, suspend: true);
     exit(0);
 }
+if ($command === 'important-policy') {
+    $db->execute(
+        "INSERT INTO policy_versions
+            (policy_type,version_no,effective_from,requires_reconsent,content_hash,created,modified)
+         VALUES ('TERMS','fixture-2',UTC_TIMESTAMP(6),1,UNHEX(SHA2('terms-fixture-2',256)),
+            UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
+    );
+    exit(0);
+}
 
 $db->execute(
     "INSERT INTO policy_versions (policy_type,version_no,effective_from,requires_reconsent,content_hash,created,modified)
      VALUES ('TERMS','fixture-1',UTC_TIMESTAMP(6),1,UNHEX(SHA2('terms-fixture',256)),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)),
         ('PRIVACY','fixture-1',UTC_TIMESTAMP(6),1,UNHEX(SHA2('privacy-fixture',256)),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
 );
+if ($command === 'policies') {
+    exit(0);
+}
 $members = new MemberSessions($db);
 $owner = ['subject' => 'rev02-member-owner', 'email' => 'owner@example.invalid'];
 $other = ['subject' => 'rev02-member-other', 'email' => 'other@example.invalid'];

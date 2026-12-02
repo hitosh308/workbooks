@@ -7,12 +7,16 @@ use App\Poc\GoogleOidc;
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
+use App\Service\Practice\GuestStore;
 use Cake\Database\Connection;
 use Cake\Datasource\ConnectionManager;
+use Cake\Http\Cookie\Cookie;
 use Cake\Http\Exception\BadRequestException;
 use Cake\Http\Exception\ConflictException;
+use Cake\Http\Exception\ForbiddenException;
 use Cake\Http\Exception\NotFoundException;
 use Cake\Http\Exception\ServiceUnavailableException;
+use Cake\Http\Exception\TooManyRequestsException;
 use Cake\Http\Response;
 use Cake\Http\Session;
 use RuntimeException;
@@ -23,6 +27,8 @@ final class MemberAccessController extends AppController
 {
     private const CALLBACK = '/account/login/callback';
     private const LOGIN = '/account/login';
+    private const PURPOSE = 'member-login';
+    private const LOGIN_COOKIE = 'cw_member_login';
 
     private MemberSessions $members;
     private Session $loginSession;
@@ -35,8 +41,9 @@ final class MemberAccessController extends AppController
         $uri = $this->request->getUri();
         $this->secure = $uri->getScheme() === 'https';
         if (
-            !$this->secure && (env('APP_ENV') === 'production'
-                || !in_array($uri->getHost(), ['localhost', '127.0.0.1', '[::1]'], true))
+            !str_starts_with($this->request->getPath(), '/account/')
+            || (!$this->secure && (env('APP_ENV') === 'production'
+                || !in_array($uri->getHost(), ['localhost', '127.0.0.1', '[::1]'], true)))
         ) {
             throw new NotFoundException();
         }
@@ -46,7 +53,7 @@ final class MemberAccessController extends AppController
         }
         $this->members = new MemberSessions($connection);
         $this->loginSession = Session::create([
-            'cookie' => 'cw_member_login', 'cookiePath' => '/account', 'timeout' => 10, 'defaults' => 'cake',
+            'cookie' => self::LOGIN_COOKIE, 'cookiePath' => '/account', 'timeout' => 10, 'defaults' => 'cake',
             'ini' => [
                 'session.use_strict_mode' => 1, 'session.use_only_cookies' => 1,
                 'session.cookie_httponly' => 1, 'session.cookie_secure' => (int)$this->secure,
@@ -67,19 +74,37 @@ final class MemberAccessController extends AppController
         if ($error->getCode() === 503) {
             throw $error;
         }
-        if ($error->clearCookie()) {
+        $pending = $this->pending();
+        if ($pending === null && $error->clearCookie()) {
             $this->setResponse($this->response->withExpiredCookie(MemberSessions::cookie('', $this->secure)));
         }
         $enabled = GoogleOidc::forMembers()->configured() && $this->callbackConfigured();
-        $pending = $this->pending() !== null;
         $policies = $enabled ? $this->members->policies() : [];
-        if ($pending && $enabled) {
-            $this->loginSession->write('displayedPolicies', MemberSessions::policyFingerprint($policies));
+        $policyRevision = null;
+        if ($pending !== null && $enabled) {
+            $policyRevision = MemberSessions::policyFingerprint($policies);
+            $this->loginSession->write('displayedPolicies', $policyRevision);
         }
+        $notice = $this->loginSession->consume('notice');
+        $this->loginSession->close();
+        $showConsent = $enabled && $pending !== null;
+        $signedIn = $auth->status === MemberAuthStatus::Authenticated && !$showConsent;
         $this->set([
-            'enabled' => $enabled, 'policies' => $policies, 'pending' => $pending,
-            'signedIn' => $auth->status === MemberAuthStatus::Authenticated && !$pending,
-            'notice' => $this->loginSession->consume('notice')
+            'enabled' => $enabled, 'policies' => $policies, 'pending' => $showConsent,
+            'confirmation' => $pending['confirmation'] ?? null,
+            'policyRevision' => $policyRevision,
+            'loginContext' => $pending === null && $error->clearCookie()
+                ? MemberSessions::browserContext(null) : $this->browserContext(),
+            'memberLogoutContext' => $signedIn ? $this->browserContext() : null,
+            'signedIn' => $signedIn, 'hasGuestHistory' => $signedIn && $this->hasGuestHistory(),
+            'returnTo' => self::returnPath($this->request->getQuery('return_to')),
+            'navigation' => [
+                ['label' => 'ホーム', 'url' => '/'],
+                ['label' => '資格検索', 'url' => '/certifications'],
+                ['label' => '復習'],
+                ['label' => 'マイページ'],
+            ],
+            'notice' => $notice
                 ?? ($auth->status === MemberAuthStatus::ReconsentRequired ? $error->getMessage() : null),
         ]);
     }
@@ -88,19 +113,34 @@ final class MemberAccessController extends AppController
     public function start(): Response
     {
         $this->request->allowMethod(['post']);
-        $this->loginSession->delete('profile');
-        $this->loginSession->delete('transaction');
-        $this->loginSession->delete('displayedPolicies');
+        $this->requireBrowserContext();
         $google = GoogleOidc::forMembers();
-        if (
-            !$google->configured() || !$this->callbackConfigured()
-        ) {
+        if (!$google->configured() || !$this->callbackConfigured()) {
             return $this->failed('Googleログインを利用できません。ゲストで学習を続けられます。');
         }
         $this->members->policies();
+        if (!$this->loginSession->start()) {
+            throw new ServiceUnavailableException();
+        }
+        $now = time();
+        $attempts = $this->loginSession->read('attempts');
+        $attempts = is_array($attempts) ? array_values(array_filter(
+            $attempts,
+            static fn(mixed $at): bool => is_int($at) && $at > $now - 60 && $at <= $now,
+        )) : [];
+        if (count($attempts) >= 5) {
+            throw new TooManyRequestsException('しばらく待ってからログインをお試しください。');
+        }
+        $this->loginSession->write('attempts', [...$attempts, $now]);
+        $this->clearPending();
         $this->loginSession->renew();
         $transaction = $google->transaction(null);
-        $this->loginSession->write('transaction', $transaction);
+        $this->loginSession->write('transaction', $transaction + [
+            'purpose' => self::PURPOSE,
+            'browser' => $this->browserContext(),
+            'returnTo' => self::returnPath($this->request->getData('return_to')),
+        ]);
+        $this->loginSession->close();
 
         return $this->response->withStatus(303)->withLocation($google->authorizationUrl($transaction, email: true));
     }
@@ -109,21 +149,35 @@ final class MemberAccessController extends AppController
     public function callback(): Response
     {
         $this->request->allowMethod(['get']);
-        $transaction = $this->loginSession->consume('transaction');
+        $transaction = $this->loginSession->read('transaction');
         $state = $this->request->getQuery('state');
         $code = $this->request->getQuery('code');
         $issuer = $this->request->getQuery('iss');
         $google = GoogleOidc::forMembers();
+        $now = time();
         if (
             !$google->configured() || !$this->callbackConfigured()
             || !is_array($transaction) || !is_string($transaction['state'] ?? null)
             || !is_string($transaction['nonce'] ?? null) || !is_string($transaction['verifier'] ?? null)
-            || !is_int($transaction['startedAt'] ?? null) || $transaction['startedAt'] > time()
-            || time() - $transaction['startedAt'] > GoogleOidc::LIFETIME
+            || !is_int($transaction['startedAt'] ?? null) || $transaction['startedAt'] > $now
+            || $now - $transaction['startedAt'] >= GoogleOidc::LIFETIME
+            || ($transaction['purpose'] ?? null) !== self::PURPOSE
+            || !array_key_exists('subject', $transaction) || $transaction['subject'] !== null
+            || !is_string($transaction['browser'] ?? null)
+            || !hash_equals($transaction['browser'], $this->browserContext())
             || !is_string($state) || !hash_equals($transaction['state'], $state)
-            || ($issuer !== null && $issuer !== GoogleOidc::ISSUER) || !is_string($code) || $code === ''
+            || ($issuer !== null && $issuer !== GoogleOidc::ISSUER)
         ) {
-            return $this->failed('ログインを続行できませんでした。');
+            return $this->failed('ログインを続行できませんでした。ゲストで学習を続けられます。');
+        }
+        $this->loginSession->delete('transaction');
+        $returnTo = self::returnPath($transaction['returnTo'] ?? null);
+        $error = $this->request->getQuery('error');
+        if ($error === 'access_denied') {
+            return $this->failed('Googleログインをキャンセルしました。', $returnTo);
+        }
+        if ($error !== null || !is_string($code) || $code === '' || strlen($code) > 4096) {
+            return $this->failed('Googleログインを利用できませんでした。', $returnTo);
         }
 
         try {
@@ -132,18 +186,21 @@ final class MemberAccessController extends AppController
                 'subject' => null, 'startedAt' => $transaction['startedAt'],
             ], email: true);
         } catch (Throwable) {
-            return $this->failed('Googleログインを確認できませんでした。ゲストで学習を続けられます。');
+            return $this->failed('Googleログインを確認できませんでした。ゲストで学習を続けられます。', $returnTo);
         }
         if (!isset($result['subject'], $result['email'])) {
-            return $this->failed('Googleアカウントを確認できませんでした。');
+            return $this->failed('Googleアカウントを確認できませんでした。', $returnTo);
         }
         $profile = ['subject' => $result['subject'], 'email' => $result['email']];
         $token = $this->members->signIn($profile, previousToken: $this->request->getCookie(MemberSessions::COOKIE));
         if ($token !== null) {
-            return $this->signedIn($token);
+            return $this->signedIn($token, $returnTo);
         }
         $this->loginSession->renew();
-        $this->loginSession->write('profile', $profile + ['expires' => time() + GoogleOidc::LIFETIME]);
+        $this->loginSession->write('profile', $profile + [
+            'expires' => time() + GoogleOidc::LIFETIME, 'returnTo' => $returnTo,
+            'browser' => $this->browserContext(), 'confirmation' => bin2hex(random_bytes(32)),
+        ]);
 
         return $this->response->withStatus(303)->withLocation(self::LOGIN);
     }
@@ -153,14 +210,20 @@ final class MemberAccessController extends AppController
     {
         $this->request->allowMethod(['post']);
         $profile = $this->pending();
-        if ($profile === null || $this->request->getData('consent') !== '1') {
-            $this->loginSession->delete('profile');
-            $this->loginSession->delete('displayedPolicies');
+        $confirmation = $this->request->getData('confirmation');
+        if ($profile === null || !is_string($confirmation) || !hash_equals($profile['confirmation'], $confirmation)) {
+            throw new ConflictException('ログイン画面を開き直して、規約をご確認ください。');
+        }
+        if ($this->request->getData('consent') === '0') {
+            $this->clearPending();
 
-            return $this->failed('規約に同意すると会員登録できます。ゲストでの学習も利用できます。');
+            return $this->failed('規約への同意を見送りました。ゲストで学習を続けられます。', $profile['returnTo']);
         }
         $raw = $this->request->getData('policy');
-        if (!is_array($raw) || !array_is_list($raw) || count($raw) !== 2) {
+        if (
+            $this->request->getData('consent') !== '1'
+            || !is_array($raw) || !array_is_list($raw) || count($raw) !== 2
+        ) {
             throw new BadRequestException('規約を確認してください。');
         }
         $ids = array_map(static function (mixed $value): int {
@@ -174,30 +237,40 @@ final class MemberAccessController extends AppController
             return (int)$value;
         }, $raw);
         $displayed = $this->loginSession->read('displayedPolicies');
-        if (!is_string($displayed)) {
-            throw new ConflictException('ログイン画面で規約をもう一度ご確認ください。');
+        $revision = $this->request->getData('policy_revision');
+        if (!is_string($displayed) || !is_string($revision) || !hash_equals($displayed, $revision)) {
+            return $this->failed('ログイン画面で最新の規約をご確認ください。', $profile['returnTo']);
         }
-        $token = $this->members->signIn(
-            $profile,
-            $ids,
-            $this->request->getCookie(MemberSessions::COOKIE),
-            $displayed,
-        );
+        try {
+            $token = $this->members->signIn(
+                ['subject' => $profile['subject'], 'email' => $profile['email']],
+                $ids,
+                $this->request->getCookie(MemberSessions::COOKIE),
+                $displayed,
+            );
+        } catch (ConflictException) {
+            return $this->failed(
+                '規約が更新されました。新しい版を確認してから同意してください。',
+                $profile['returnTo'],
+            );
+        }
         if ($token === null) {
             throw new RuntimeException('A member session was not issued after consent.');
         }
 
-        return $this->signedIn($token);
+        return $this->signedIn($token, $profile['returnTo']);
     }
 
     /** Revoke only the current member session. */
     public function logout(): Response
     {
         $this->request->allowMethod(['post']);
+        $this->requireBrowserContext();
         $this->members->revoke($this->request->getCookie(MemberSessions::COOKIE));
         $this->loginSession->destroy();
 
         return $this->response->withExpiredCookie(MemberSessions::cookie('', $this->secure))
+            ->withExpiredCookie($this->loginCookie())
             ->withStatus(303)->withLocation('/');
     }
 
@@ -222,34 +295,100 @@ final class MemberAccessController extends AppController
         return $this->response->withType('txt')->withCharset('UTF-8')->withStringBody($document);
     }
 
-    /** @return array{subject:string,email:string}|null Verified and still valid pending profile. */
+    /** @return array{subject:string,email:string,confirmation:string,returnTo:string}|null Verified pending profile. */
     private function pending(): ?array
     {
         $data = $this->loginSession->read('profile');
         if (
             !is_array($data) || !is_string($data['subject'] ?? null) || !is_string($data['email'] ?? null)
             || !is_int($data['expires'] ?? null) || $data['expires'] <= time()
+            || !is_string($data['confirmation'] ?? null) || !is_string($data['browser'] ?? null)
+            || !hash_equals($data['browser'], $this->browserContext())
         ) {
             return null;
         }
 
-        return ['subject' => $data['subject'], 'email' => $data['email']];
+        return [
+            'subject' => $data['subject'], 'email' => $data['email'], 'confirmation' => $data['confirmation'],
+            'returnTo' => self::returnPath($data['returnTo'] ?? null),
+        ];
     }
 
-    /** @param string $notice Safe message for the returning browser. */
-    private function failed(string $notice): Response
+    /** Forget Google identity and displayed policy versions after cancellation or a new start. */
+    private function clearPending(): void
+    {
+        $this->loginSession->delete('profile');
+        $this->loginSession->delete('displayedPolicies');
+    }
+
+    /**
+     * @param string $notice Safe message for the returning browser.
+     * @param string $returnTo Allowlisted public route.
+     */
+    private function failed(string $notice, string $returnTo = '/'): Response
     {
         $this->loginSession->write('notice', $notice);
 
-        return $this->response->withStatus(303)->withLocation(self::LOGIN);
+        return $this->response->withStatus(303)->withLocation(self::loginUrl($returnTo));
     }
 
-    /** @param string $token Newly issued member cookie. */
-    private function signedIn(string $token): Response
+    /**
+     * @param string $token Newly issued member cookie.
+     * @param string $returnTo Allowlisted public route.
+     */
+    private function signedIn(string $token, string $returnTo): Response
     {
         $this->loginSession->destroy();
+        $destination = $this->hasGuestHistory() ? self::loginUrl($returnTo) : $returnTo;
 
         return $this->response->withCookie(MemberSessions::cookie($token, $this->secure))
-            ->withStatus(303)->withLocation('/');
+            ->withExpiredCookie($this->loginCookie())->withStatus(303)->withLocation($destination);
+    }
+
+    /** Match only public catalog paths; account, admin and learning URLs carry distinct contexts. */
+    public static function returnPath(mixed $value): string
+    {
+        return is_string($value)
+            && preg_match('~\A/(?:certifications(?:/[a-zA-Z0-9_-]+){0,2}|categories/[a-zA-Z0-9_-]+)?\z~', $value)
+            ? $value : '/';
+    }
+
+    /** Build the account link with a public continuation route. */
+    public static function loginUrl(string $path): string
+    {
+        $returnTo = self::returnPath($path);
+
+        return self::LOGIN . ($returnTo === '/' ? '' : '?' . http_build_query(['return_to' => $returnTo]));
+    }
+
+    /** Use the same path and attributes when expiring the temporary login cookie. */
+    private function loginCookie(): Cookie
+    {
+        return new Cookie(self::LOGIN_COOKIE, '', null, '/account', null, $this->secure, true, 'Lax');
+    }
+
+    /** Read guest history for the migration notice without changing it or extending its lifetime. */
+    private function hasGuestHistory(): bool
+    {
+        try {
+            return (new GuestStore($this->request))->hasHistory();
+        } catch (ServiceUnavailableException) {
+            return false;
+        }
+    }
+
+    /** Bind forms and pending OAuth to the browser's current member cookie. */
+    private function browserContext(): string
+    {
+        return MemberSessions::browserContext($this->request->getCookie(MemberSessions::COOKIE));
+    }
+
+    /** Reject POSTs that were rendered for a different browser member session. */
+    private function requireBrowserContext(): void
+    {
+        $context = $this->request->getData('account_context');
+        if (!is_string($context) || !hash_equals($this->browserContext(), $context)) {
+            throw new ForbiddenException('現在のログイン状態で画面を開き直してください。');
+        }
     }
 }
