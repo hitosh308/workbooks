@@ -6,6 +6,7 @@ namespace App\Service\Practice;
 use Cake\Database\Driver\Mysql;
 use Cake\Http\Exception\BadRequestException;
 use Cake\Http\Exception\ConflictException;
+use Cake\Http\Exception\GoneException;
 use Cake\Http\Exception\NotFoundException;
 use Cake\Utility\Text;
 use Closure;
@@ -287,6 +288,25 @@ final class Practice
             $data = $this->store->open();
 
             return $data['preferences'][$exam] ?? self::settings([]);
+        } finally {
+            $this->store->abort();
+        }
+    }
+
+    /**
+     * Check the current learner's bookmark without recording guest activity.
+     *
+     * @param int $question Question identifier.
+     * @return bool
+     */
+    public function isBookmarked(int $question): bool
+    {
+        try {
+            $data = $this->store->open(expire: false);
+
+            return isset($data['bookmarks'][$question]);
+        } catch (GoneException) {
+            return false;
         } finally {
             $this->store->abort();
         }

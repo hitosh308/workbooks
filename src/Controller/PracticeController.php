@@ -92,8 +92,9 @@ final class PracticeController extends AppController
     {
         $this->request->allowMethod(['get', 'head']);
         [$version, $question] = $this->practice->catalog->individual(Practice::code($code));
+        $item = $question->beforeAnswer($question->newOrder(false));
         $this->set([
-            'question' => $question->beforeAnswer($question->newOrder(false)),
+            'question' => $item, 'bookmarked' => $this->practice->isBookmarked($item['id']),
             'actor' => $this->actor->forForm(), 'version' => $version,
             'markdown' => new QuestionMarkdown(), 'operation' => Text::uuid(),
         ]);

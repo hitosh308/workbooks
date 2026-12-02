@@ -206,9 +206,26 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
             answered = {"session": response.json()["data"]}
         assert item(normal, ctx=device, context=device_actor)["explanation"] is not None
         current_question = item(normal)["item"]["question_code"]
-        bookmark = api_request(owner, origin, "/bookmarks/" + current_question, "PUT",
-                               {"operation_id": uuid4()}, actor)
+        bookmark_path = "/bookmarks/" + current_question
+        registration = {"operation_id": uuid4()}
+        bookmark = api_request(owner, origin, bookmark_path, "PUT", registration, actor)
         assert bookmark.ok and item(normal, ctx=device, context=device_actor)["item"]["bookmarked"]
+        public_question = origin + "/questions/" + current_question
+        assert device_page.goto(public_question).ok
+        assert device_page.get_by_text("ブックマーク登録済み", exact=True).is_visible()
+        guest = browser.new_context()
+        try:
+            guest_page = guest.new_page()
+            assert guest_page.goto(public_question).ok
+            assert guest_page.get_by_text("ブックマーク登録済み", exact=True).count() == 0
+        finally:
+            guest.close()
+        removed = api_request(owner, origin, bookmark_path, "DELETE", {"operation_id": uuid4()}, actor)
+        assert removed.ok
+        assert api_request(owner, origin, bookmark_path, "PUT", registration, actor).ok
+        assert device_page.reload().ok
+        assert device_page.get_by_text("ブックマーク登録済み", exact=True).count() == 0
+        print("S017 PASS: member bookmark is shared across devices, hidden from guests and not restored by replay")
         assert total("SELECT COUNT(*) FROM learning_preferences") == 1
 
         sql(container, f"SET @v={V1}; UPDATE question_versions SET content_hidden=1 WHERE id=@v;")
