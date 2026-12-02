@@ -95,7 +95,12 @@ final class MemberStore implements PracticeStore
                 [$ids, $data['history_page'], $data['history_pages'], $data['history_exams']] =
                     $this->historyPage($history);
             }
-            $data['sessions'] = $this->sessions($ids, $scope['overview'] ?? false, $scope['recentOnly'] ?? false);
+            $data['sessions'] = $this->sessions(
+                $ids,
+                $scope['overview'] ?? false,
+                $scope['recentOnly'] ?? false,
+                $scope['overviewExam'] ?? null,
+            );
             if ($history !== null) {
                 $data['sessions'] = array_replace(array_fill_keys($ids, null), $data['sessions']);
 
@@ -264,9 +269,10 @@ final class MemberStore implements PracticeStore
      * @param list<string> $ids Owned exercise UUIDs needed by the operation.
      * @param bool $overview Server-rendered list.
      * @param bool $recentOnly Limit the list to the latest 20 sessions.
+     * @param int|null $overviewExam Restrict overview to resumable sessions of this exam.
      * @return array<string,array<string,mixed>>
      */
-    private function sessions(array $ids, bool $overview, bool $recentOnly): array
+    private function sessions(array $ids, bool $overview, bool $recentOnly, ?int $overviewExam): array
     {
         if (!$ids && !$overview) {
             return [];
@@ -281,6 +287,10 @@ final class MemberStore implements PracticeStore
                 WHERE s.member_id = ?';
         $args = [$this->member];
         if ($overview) {
+            if ($overviewExam !== null) {
+                $sql .= " AND s.exam_version_id = ? AND s.status IN ('IN_PROGRESS', 'PAUSED')";
+                $args[] = $overviewExam;
+            }
             $sql .= $recentOnly ? ' ORDER BY s.started_at DESC, s.id DESC LIMIT 20'
                 : ' ORDER BY s.started_at ASC, s.id ASC';
         } else {

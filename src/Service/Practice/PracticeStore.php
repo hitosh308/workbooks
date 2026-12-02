@@ -6,7 +6,7 @@ namespace App\Service\Practice;
 /**
  * @phpstan-type HistoryFilter array{certification:string,version:string,mode:string,page:int}
  * @phpstan-type Scope array{ids?:list<string>,operation?:string,write?:bool,overview?:bool,
- *   recentOnly?:bool,history?:HistoryFilter}
+ *   recentOnly?:bool,overviewExam?:int,history?:HistoryFilter}
  */
 interface PracticeStore
 {

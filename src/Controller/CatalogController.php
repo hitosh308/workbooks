@@ -254,11 +254,25 @@ final class CatalogController extends AppController
             'path',
         ));
         $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store'));
-        $this->set([
-            'actor' => !$versionCounts ? null
-                : (new PracticeActor($this->request, new PracticeCatalog($this->getTableLocator())))->forForm(),
-            'quickOperation' => Text::uuid(),
-        ]);
+        $practiceActor = !$versionCounts ? null
+            : new PracticeActor($this->request, new PracticeCatalog($this->getTableLocator()));
+        $selected = $version ?? $standard;
+        if (
+            $practiceActor !== null && $certification['status'] === 'PUBLISHED'
+            && ($selected['status'] ?? null) === 'PUBLISHED'
+            && ($this->request->getCookie(GuestStore::COOKIE) || $this->request->getCookie(MemberSessions::COOKIE))
+        ) {
+            try {
+                $learning = $practiceActor->practice()->overview(readOnly: true, exam: (int)$selected['id']);
+                $this->set('examLearning', $learning);
+                if ($learning['sessions'] || $learning['bookmarks']) {
+                    $this->setResponse($this->response->withHeader('X-Robots-Tag', 'noindex'));
+                }
+            } catch (GoneException) {
+                // Expired guest history has no resumable exercises or available bookmarks.
+            }
+        }
+        $this->set(['actor' => $practiceActor?->forForm(), 'quickOperation' => Text::uuid()]);
         $title = $certification['name'] . ($version ? ' ' . $version['name'] : '');
 
         return $this->page(

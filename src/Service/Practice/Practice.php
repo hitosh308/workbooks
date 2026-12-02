@@ -326,17 +326,27 @@ final class Practice
     /**
      * Return recent qualifications and resumable exercises for the current learner.
      *
-     * @param bool $readOnly Use a bounded, non-persisting overview for My Page.
+     * @param bool $readOnly Use a bounded, non-persisting overview.
+     * @param int|null $exam Restrict the overview to resumable exercises of one exam.
      * @return array{sessions:list<array<string,mixed>>,recent:array<string,string>,
      *     history:list<array<string,mixed>>,expires_at:int|null,bookmarks:array<int,int>}
      */
-    public function overview(bool $readOnly = false): array
+    public function overview(bool $readOnly = false, ?int $exam = null): array
     {
+        $scope = ['overview' => true, 'write' => !$readOnly, 'recentOnly' => $readOnly];
+        if ($exam !== null) {
+            $scope['overviewExam'] = $exam;
+        }
         try {
-            $data = $this->store->open(expire: !$readOnly, scope: [
-                'overview' => true, 'write' => !$readOnly, 'recentOnly' => $readOnly,
-            ]);
+            $data = $this->store->open(expire: !$readOnly, scope: $scope);
             $stored = $data['sessions'] ?? [];
+            if ($exam !== null && $this->store instanceof GuestStore) {
+                $stored = array_filter(
+                    $stored,
+                    static fn(array $session): bool => $session['exam_id'] === $exam
+                        && in_array($session['status'], ['IN_PROGRESS', 'PAUSED'], true),
+                );
+            }
             $visible = $readOnly ? $this->visibleForSessions($stored) : null;
             $recent = [];
             $sessions = [];
@@ -383,7 +393,8 @@ final class Practice
             );
 
             $bookmarks = $readOnly ? $this->catalog->availableBookmarkCounts(
-                array_values(array_unique(array_map('intval', array_column($history, 'exam_id')))),
+                $exam === null ? array_values(array_unique(array_map('intval', array_column($history, 'exam_id'))))
+                    : [$exam],
                 array_map('intval', array_keys($data['bookmarks'] ?? [])),
             ) : [];
 

@@ -62,6 +62,16 @@ def run(origin, container, executable, fixtures, screenshots):
         guest_session = start(guest)
         guest.get_by_role("button", name="中断", exact=True).click()
         saved_guest = guest_file.read_bytes()
+        for detail_path in ("/certifications/sample-ai", "/certifications/sample-ai/2026"):
+            response = guest.goto(origin + detail_path)
+            assert response.headers["cache-control"] == "private, no-store"
+            assert response.headers["x-robots-tag"] == "noindex"
+            expect(guest.get_by_role("link", name="この試験版の演習の続きへ")).to_have_attribute(
+                "href", f"/practice/{guest_session}")
+            expect(guest.get_by_text("ブックマークから出題可能 1 問", exact=True)).to_be_visible()
+        guest.goto(origin + "/certifications/sample-ai/2025")
+        expect(guest.get_by_role("link", name="この試験版の演習の続きへ")).to_have_count(0)
+        assert guest_file.read_bytes() == saved_guest
         show(guest)
         assert guest_file.read_bytes() == saved_guest
         expect(guest.get_by_text("ゲスト履歴の保存期限", exact=False)).to_be_visible()
