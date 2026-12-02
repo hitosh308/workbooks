@@ -6,6 +6,7 @@ namespace App\Service\Practice;
 use Cake\Database\Driver\Mysql;
 use Cake\Http\Exception\BadRequestException;
 use Cake\Http\Exception\ConflictException;
+use Cake\Http\Exception\ForbiddenException;
 use Cake\Http\Exception\GoneException;
 use Cake\Http\Exception\NotFoundException;
 use Cake\Utility\Text;
@@ -336,21 +337,7 @@ final class Practice
                 'overview' => true, 'write' => !$readOnly, 'recentOnly' => $readOnly,
             ]);
             $stored = $data['sessions'] ?? [];
-            $visible = null;
-            if ($readOnly) {
-                $inclusions = [];
-                foreach ($stored as $session) {
-                    foreach ($session['slots'] as $slot) {
-                        if (!$slot['excluded']) {
-                            $inclusions[$slot['inclusion']] = (int)$slot['inclusion'];
-                        }
-                    }
-                }
-                $visible = $this->catalog->visibleVersionsForExams(
-                    array_values(array_unique(array_map('intval', array_column($stored, 'exam_id')))),
-                    array_values($inclusions),
-                );
-            }
+            $visible = $readOnly ? $this->visibleForSessions($stored) : null;
             $recent = [];
             $sessions = [];
             $history = [];
@@ -407,6 +394,114 @@ final class Practice
         } finally {
             $this->store->abort();
         }
+    }
+
+    /**
+     * @param array{certification:string,version:string,mode:string,page:int} $filters History filters.
+     * @return array<string,mixed> Server-rendered history page.
+     */
+    public function history(array $filters): array
+    {
+        $store = $this->store;
+        if (!$store instanceof MemberStore) {
+            throw new ForbiddenException('学習履歴の閲覧には会員ログインが必要です。');
+        }
+        $data = $store->open(expire: false, scope: ['history' => $filters]);
+        try {
+            $sessions = $data['sessions'] ?? [];
+            $visible = $this->visibleForSessions($sessions);
+            $rows = [];
+            foreach ($sessions as $session) {
+                $rows[] = $this->historySummary($session, $visible) + [
+                    'id' => $session['id'], 'certification' => $session['certification'], 'exam' => $session['exam'],
+                    'mode' => $session['mode'], 'started_at' => $session['started_at'],
+                    'certification_code' => $session['certification_code'], 'exam_code' => $session['exam_code'],
+                ];
+            }
+
+            return [
+                'rows' => $rows, 'exams' => $data['history_exams'],
+                'page' => $data['history_page'], 'pages' => $data['history_pages'],
+            ];
+        } finally {
+            $store->abort();
+        }
+    }
+
+    /**
+     * @param string $id Owned exercise identifier.
+     * @return array<string,mixed> Stored result and read-only publication state.
+     */
+    public function historyDetail(string $id): array
+    {
+        $store = $this->store;
+        if (!$store instanceof MemberStore) {
+            throw new ForbiddenException('学習履歴の閲覧には会員ログインが必要です。');
+        }
+        $data = $store->open(expire: false, scope: ['ids' => [$id]]);
+        try {
+            $session = $this->owned($data, $id);
+            $visible = $this->visibleForSessions([$session]);
+            $questions = $this->catalog->historyQuestions(
+                $session['exam_id'],
+                $session['slots'],
+                $visible[$session['exam_id']] ?? [],
+            );
+
+            return [
+                'session' => $session, 'questions' => $questions,
+                'visible' => array_filter(
+                    $session['slots'],
+                    static fn(array $slot): bool => !$slot['excluded']
+                        && ($visible[$session['exam_id']][$slot['inclusion']] ?? null) === $slot['version'],
+                ),
+                'summary' => $this->historySummary($session, $visible),
+            ];
+        } finally {
+            $store->abort();
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $session Original exercise state.
+     * @param array<int,array<int,int>> $visible Pinned versions visible by exam.
+     * @return array<string,mixed>
+     */
+    private function historySummary(array $session, array $visible): array
+    {
+        $storedStatus = $session['status'];
+        $this->refresh($session, visible: $visible[$session['exam_id']] ?? []);
+        foreach ($session['answers'] as $position => $answer) {
+            if (!$answer['valid']) {
+                $session['slots'][$position]['excluded'] = true;
+            }
+        }
+
+        return [
+            'status' => $storedStatus,
+            'resumable' => in_array($session['status'], ['IN_PROGRESS', 'PAUSED'], true),
+        ] + Progress::result($session);
+    }
+
+    /**
+     * @param array<array<string,mixed>> $sessions Stored exercise sessions.
+     * @return array<int,array<int,int>>
+     */
+    private function visibleForSessions(array $sessions): array
+    {
+        $inclusions = [];
+        foreach ($sessions as $session) {
+            foreach ($session['slots'] as $slot) {
+                if (!$slot['excluded']) {
+                    $inclusions[$slot['inclusion']] = (int)$slot['inclusion'];
+                }
+            }
+        }
+
+        return $this->catalog->visibleVersionsForExams(
+            array_values(array_unique(array_map('intval', array_column($sessions, 'exam_id')))),
+            array_values($inclusions),
+        );
     }
 
     /**
@@ -777,7 +872,7 @@ final class Practice
         if (!$remaining && !Progress::terminal($session['status'])) {
             $this->end($session, 'TERMINATED', 'PUBLICATION_STOPPED');
         }
-        if ($session['slots'][$session['position']]['excluded']) {
+        if (!empty($session['slots'][$session['position']]['excluded'])) {
             $next = Progress::next($session);
             if ($next !== null) {
                 $session['position'] = $next;

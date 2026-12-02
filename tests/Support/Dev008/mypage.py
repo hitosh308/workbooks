@@ -17,6 +17,7 @@ def run(origin, container, executable, fixtures, screenshots):
     question = "practice-example-1"
     question_url = f"{origin}/questions/{question}"
     mypage_url = origin + "/mypage"
+    history_url = mypage_url + "/history"
     result_link = "演習結果へ"
 
     with sync_playwright() as playwright:
@@ -44,10 +45,12 @@ def run(origin, container, executable, fixtures, screenshots):
 
         def answer(page):
             page.locator("#question-answer .ui-choices input").first.check()
+            page.locator('input[name=confidence][value=HIGH]').check()
             page.get_by_role("button", name="回答する").click()
             expect(page.get_by_role("heading", name="正解・解説")).to_be_visible()
 
         guest = learner()
+        assert guest.request.get(history_url).status == 401
         guest.goto(origin)
         guest.get_by_role("link", name="マイページ").filter(visible=True).click()
         expect(guest.get_by_text("表示できる学習記録はありません。")).to_be_visible()
@@ -71,6 +74,7 @@ def run(origin, container, executable, fixtures, screenshots):
         guest.get_by_role("button", name="再開", exact=True).click()
         answer(guest)
         show(guest)
+        expect(guest.get_by_text("保持中の演習の回答 1 件", exact=True)).to_be_visible()
         expect(guest.get_by_role("link", name=result_link)).to_have_count(1)
         guest.get_by_role("link", name=result_link).click()
         assert guest.url.endswith(f"/practice/{guest_session}/result")
@@ -98,6 +102,24 @@ def run(origin, container, executable, fixtures, screenshots):
         expect(owner.get_by_role("link", name=result_link)).to_have_attribute(
             "href", f"/practice/{owner_session}/result")
         owner.screenshot(path=screenshots / "s021-member.png", full_page=True)
+        owner.get_by_role("link", name="学習履歴", exact=True).click()
+        expect(owner.get_by_role("heading", name="学習履歴", exact=True)).to_be_visible()
+        owner.select_option("select[name=certification]", "sample-ai")
+        owner.select_option("select[name=version]", "2026")
+        owner.select_option("select[name=mode]", "SINGLE_QUESTION")
+        owner.get_by_role("button", name="絞り込む").click()
+        expect(owner.get_by_role("link", name="履歴詳細")).to_have_count(1)
+        owner.screenshot(path=screenshots / "s023-history.png", full_page=True)
+        owner.get_by_role("link", name="履歴詳細").click()
+        detail_url = owner.url
+        expect(owner.get_by_role("heading", name="学習履歴詳細")).to_be_visible()
+        expect(owner.get_by_text("問題版 1", exact=False)).to_be_visible()
+        expect(owner.get_by_text("高い", exact=True)).to_be_visible()
+        expect(owner.get_by_role("link", name="正解・解説を確認")).to_be_visible()
+        owner.screenshot(path=screenshots / "s023-detail.png", full_page=True)
+        assert owner.request.get(history_url + "?session=invalid").status == 400
+        owner.get_by_role("link", name="学習履歴に戻る").click()
+        expect(owner.locator("select[name=mode]")).to_have_value("SINGLE_QUESTION")
         device = learner(tokens["device"])
         show(device)
         expect(device.get_by_role("link", name=result_link)).to_have_attribute(
@@ -107,6 +129,7 @@ def run(origin, container, executable, fixtures, screenshots):
         show(other)
         expect(other.get_by_role("link", name=result_link)).to_have_count(0)
         assert other.request.get(f"{origin}/practice/{owner_session}/result").status == 404
+        assert other.request.get(detail_url).status == 404
 
         def stored():
             return sql(container, f"""
@@ -121,18 +144,56 @@ def run(origin, container, executable, fixtures, screenshots):
             sql(container, f"UPDATE questions SET status='SUSPENDED' WHERE code='{question}';")
             show(owner)
             expect(owner.get_by_role("link", name=result_link)).to_have_count(0)
-            assert stored() == before, "GET /mypage changed the saved revision or answer validity"
+            owner.goto(detail_url)
+            expect(owner.get_by_text("本文・選択肢・解説は表示できません", exact=False)).to_be_visible()
+            expect(owner.get_by_text("無効・集計対象外", exact=True)).to_be_visible()
+            expect(owner.get_by_text("高い", exact=True)).to_be_visible()
+            expect(owner.get_by_role("link", name="正解・解説を確認")).to_have_count(0)
+            assert stored() == before, "GET changed the saved revision or answer validity"
         finally:
             sql(container, f"UPDATE questions SET status='PUBLISHED' WHERE code='{question}';")
-        show(owner)
+        # Clone one isolated fixture under stable, same-second UUIDs to exercise page boundaries.
+        sql(container, f"""
+            CREATE TEMPORARY TABLE history_numbers (n INT);
+            INSERT INTO history_numbers VALUES {",".join(f"({n})" for n in range(1, 22))};
+            INSERT INTO learning_sessions
+                (id, member_id, exam_version_id, mode, settings, status, current_position, revision,
+                 started_at, completed_at, created, modified)
+                SELECT CONCAT('aaaaaaaa-aaaa-4aaa-8aaa-', LPAD(n, 12, '0')),
+                    s.member_id, s.exam_version_id, s.mode, s.settings, s.status,
+                    s.current_position, s.revision, s.started_at, s.completed_at, s.created, s.modified
+                FROM learning_sessions s CROSS JOIN history_numbers WHERE s.id='{owner_session}';
+            INSERT INTO learning_session_items
+                (learning_session_id, exam_question_id, question_version_id, position, choice_order,
+                 status, created, modified)
+                SELECT CONCAT('aaaaaaaa-aaaa-4aaa-8aaa-', LPAD(n, 12, '0')), i.exam_question_id,
+                    i.question_version_id, i.position, i.choice_order, 'UNANSWERED', i.created, i.modified
+                FROM learning_session_items i CROSS JOIN history_numbers WHERE i.learning_session_id='{owner_session}';
+        """)
+        response = owner.goto(history_url + "?certification=sample-ai&version=2026&mode=SINGLE_QUESTION")
+        assert response.status == 200
+        assert response.headers["cache-control"] == "private, no-store"
+        assert response.headers["x-robots-tag"] == "noindex"
+        links = owner.get_by_role("link", name="履歴詳細")
+        expect(links).to_have_count(20)
+        first_page = [link.get_attribute("href").split("&session=")[1] for link in links.all()]
+        owner.get_by_role("link", name="次のページ").click()
+        expect(links).to_have_count(2)
+        expect(owner.locator("select[name=certification]")).to_have_value("sample-ai")
+        expect(owner.locator("select[name=version]")).to_have_value("2026")
+        expect(owner.locator("select[name=mode]")).to_have_value("SINGLE_QUESTION")
+        page_ids = first_page + [link.get_attribute("href").split("&session=")[1] for link in links.all()]
+        assert len(set(page_ids)) == 22
+        assert page_ids == sorted(page_ids, reverse=True)
         owner.get_by_role("button", name="ログアウト").click()
         show(owner)
         expect(owner.get_by_role("link", name=result_link)).to_have_count(0)
+        assert owner.request.get(detail_url).status == 401
 
         sql(container, "UPDATE member_sessions SET revoked_at=UTC_TIMESTAMP(6) "
                        "WHERE member_id=(SELECT MIN(id) FROM members);")
         assert device.request.get(mypage_url).status == 401
-    print("DEV-013 S021 PASS: guest expiry, resume, results, bookmarks, mock member, device, isolation and read-only GET")
+    print("DEV-013 S021/S023 PASS: guest expiry, resume, results, bookmarks, mock member, device, isolation, pinned history, paging and read-only GET")
 
 
 if __name__ == "__main__":

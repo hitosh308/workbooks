@@ -117,6 +117,7 @@ return function (RouteBuilder $routes): void {
         $builder->post('/account/logout', 'MemberAccess::logout');
 
         $builder->get('/mypage', 'Practice::mypage');
+        $builder->get('/mypage/history', 'Practice::history');
         $builder->get('/review', 'Practice::review');
         $builder->get('/review/bookmarks', [
             'controller' => 'Practice', 'action' => 'review', 'bookmarkList' => true,

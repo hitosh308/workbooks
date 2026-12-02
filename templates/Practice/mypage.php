@@ -19,11 +19,14 @@ usort($results, static fn(array $a, array $b): int =>
     <?= $this->element('ui/message', ['message' => $learningNotice]) ?>
 <?php endif; ?>
 <?php if ($guest) : ?>
+    <p>保持中の演習の回答 <?= h(array_sum(array_column($history, 'answered_count'))) ?> 件</p>
     <?php if (isset($learning['expires_at'])) : ?>
         <p>ゲスト履歴の保存期限 <?= h((new \DateTimeImmutable('@' . $learning['expires_at']))
             ->setTimezone(new \DateTimeZone('Asia/Tokyo'))->format('Y/m/d H:i')) ?>（日本時間）</p>
     <?php endif; ?>
     <p><?= $this->Html->link('無料会員登録・ログイン', '/account/login') ?></p>
+<?php else : ?>
+    <p><?= $this->Html->link('学習履歴', '/mypage/history') ?></p>
 <?php endif; ?>
 <?php if (!$history) : ?>
     <p>表示できる学習記録はありません。</p>

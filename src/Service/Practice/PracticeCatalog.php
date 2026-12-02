@@ -328,6 +328,53 @@ final class PracticeCatalog
     }
 
     /**
+     * Batch-read prompts and choices for visible pinned versions owned by the learner.
+     *
+     * @param int $exam Stored exam ID.
+     * @param array<int,array<string,mixed>> $slots Stored slots keyed by position.
+     * @param array<int,int> $visible Visible version for each inclusion.
+     * @return array<int,array{body:string,choices:array<int,string>}>
+     */
+    public function historyQuestions(int $exam, array $slots, array $visible): array
+    {
+        $pinned = [];
+        foreach ($slots as $position => $slot) {
+            if (($visible[$slot['inclusion']] ?? null) === $slot['version']) {
+                $pinned[$slot['inclusion']] = $position;
+            }
+        }
+        if (!$pinned) {
+            return [];
+        }
+
+        $query = $this->public->forStartedSlots($exam, array_keys($pinned))->select([
+            'inclusion' => 'ExamQuestions.id', 'version' => 'qv.id', 'body' => 'qv.body',
+        ]);
+        $rows = $this->public->readyRows($query);
+        if (!$rows) {
+            return [];
+        }
+
+        $choices = [];
+        $rowsByVersion = array_values(array_unique(array_column($rows, 'version')));
+        $choiceRows = $this->tables->get('QuestionChoices', ['allowFallbackClass' => true])->find()
+            ->select(['id', 'question_version_id', 'body'])
+            ->where(['question_version_id IN' => $rowsByVersion])->disableHydration()->all();
+        foreach ($choiceRows as $choice) {
+            $choices[(int)$choice['question_version_id']][(int)$choice['id']] = (string)$choice['body'];
+        }
+
+        $questions = [];
+        foreach ($rows as $row) {
+            $questions[$pinned[(int)$row['inclusion']]] = [
+                'body' => (string)$row['body'], 'choices' => $choices[(int)$row['version']] ?? [],
+            ];
+        }
+
+        return $questions;
+    }
+
+    /**
      * Use the catalog connection for publication locking.
      *
      * @return \Cake\Database\Connection

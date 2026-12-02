@@ -19,6 +19,7 @@ use Throwable;
  * Maps the shared practice state to member-owned rows in MySQL.
  *
  * @phpstan-import-type Scope from \App\Service\Practice\PracticeStore
+ * @phpstan-import-type HistoryFilter from \App\Service\Practice\PracticeStore
  */
 final class MemberStore implements PracticeStore
 {
@@ -89,7 +90,17 @@ final class MemberStore implements PracticeStore
                     }
                 }
             }
+            $history = $scope['history'] ?? null;
+            if ($history !== null) {
+                [$ids, $data['history_page'], $data['history_pages'], $data['history_exams']] =
+                    $this->historyPage($history);
+            }
             $data['sessions'] = $this->sessions($ids, $scope['overview'] ?? false, $scope['recentOnly'] ?? false);
+            if ($history !== null) {
+                $data['sessions'] = array_replace(array_fill_keys($ids, null), $data['sessions']);
+
+                return $this->original = $data;
+            }
             if ($op !== null && !isset($data['operations'][$op])) {
                 foreach ($data['sessions'] as $session) {
                     foreach ($session['answers'] as $position => $answer) {
@@ -216,6 +227,40 @@ final class MemberStore implements PracticeStore
     }
 
     /**
+     * Read a page of owned session identifiers and owned filter options under the read transaction.
+     *
+     * @param HistoryFilter $filter Validated filters.
+     * @return array{list<string>,int,int,list<array<string,mixed>>}
+     */
+    private function historyPage(array $filter): array
+    {
+        $from = ' FROM learning_sessions s
+            JOIN exam_versions e ON e.id = s.exam_version_id
+            JOIN certifications c ON c.id = e.certification_id
+            WHERE s.member_id = ?';
+        $exams = $this->db->execute(
+            'SELECT DISTINCT c.code AS certification_code, c.name AS certification,
+                e.code AS exam_code, e.name AS exam' . $from . ' ORDER BY c.code, e.code',
+            [$this->member],
+        )->fetchAll('assoc');
+        $args = [$this->member];
+        foreach (['certification' => 'c.code', 'version' => 'e.code', 'mode' => 's.mode'] as $key => $column) {
+            if ($filter[$key] !== '') {
+                $from .= ' AND ' . $column . ' = ?';
+                $args[] = $filter[$key];
+            }
+        }
+        $pages = max(1, (int)ceil((int)$this->db->execute('SELECT COUNT(*)' . $from, $args)->fetchColumn(0) / 20));
+        $page = min($filter['page'], $pages);
+        $rows = $this->db->execute(
+            'SELECT s.id' . $from . ' ORDER BY s.started_at DESC, s.id DESC LIMIT 20 OFFSET ' . (($page - 1) * 20),
+            $args,
+        )->fetchAll('assoc');
+
+        return [array_column($rows, 'id'), $page, $pages, array_values($exams)];
+    }
+
+    /**
      * @param list<string> $ids Owned exercise UUIDs needed by the operation.
      * @param bool $overview Server-rendered list.
      * @param bool $recentOnly Limit the list to the latest 20 sessions.
@@ -269,7 +314,7 @@ final class MemberStore implements PracticeStore
         $args = array_keys($sessions);
         $marks = implode(',', array_fill(0, count($args), '?'));
         $rows = $this->db->execute(
-            "SELECT i.*, v.question_id, a.id AS answer_id, a.selected_choices, a.is_correct, a.confidence,
+            "SELECT i.*, v.question_id, v.version_no, a.id AS answer_id, a.selected_choices, a.is_correct, a.confidence,
                     a.answered_at, a.accepted_sequence, a.invalidated_at
              FROM learning_session_items i
              JOIN question_versions v ON v.id = i.question_version_id
@@ -288,6 +333,7 @@ final class MemberStore implements PracticeStore
             $slot = [
                 'id' => (int)$row['id'], 'inclusion' => (int)$row['exam_question_id'],
                 'question' => (int)$row['question_id'], 'version' => (int)$row['question_version_id'],
+                'version_no' => (int)$row['version_no'],
                 'choices' => json_decode($row['choice_order'], true, 32, JSON_THROW_ON_ERROR), 'excluded' => $excluded,
             ];
             $session['slots'][$position] = $slot;

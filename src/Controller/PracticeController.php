@@ -61,6 +61,47 @@ final class PracticeController extends AppController
         return $this->render('mypage');
     }
 
+    /** Render the member's own learning history or one stored exercise. */
+    public function history(): Response
+    {
+        $this->request->allowMethod(['get', 'head']);
+        $this->actor->requireMember();
+        $modes = [
+            'PRACTICE' => '通常・クイック演習',
+            'SINGLE_QUESTION' => '個別問題',
+            Practice::BOOKMARK_REVIEW => 'ブックマーク復習',
+        ];
+        $states = [
+            'IN_PROGRESS' => '進行中', 'PAUSED' => '中断', 'COMPLETED' => '完了', 'TERMINATED' => '途中終了',
+        ];
+        $this->set(compact('modes', 'states'));
+
+        $session = $this->request->getQuery('session');
+        if ($session !== null) {
+            $this->set($this->practice->historyDetail(Practice::uuid($session)));
+            $this->set('markdown', new QuestionMarkdown());
+
+            return $this->render('history_detail');
+        }
+
+        $mode = $this->request->getQuery('mode', '');
+        if (!is_string($mode) || ($mode !== '' && !isset($modes[$mode]))) {
+            throw new BadRequestException('演習種別が無効です。');
+        }
+        $certification = $this->request->getQuery('certification', '');
+        $version = $this->request->getQuery('version', '');
+        $filters = [
+            'certification' => $certification === '' ? '' : Practice::code($certification),
+            'version' => $version === '' ? '' : Practice::code($version),
+            'mode' => $mode,
+            'page' => Practice::number($this->request->getQuery('page', 1)),
+        ];
+        $this->set($this->practice->history($filters));
+        $this->set(compact('filters'));
+
+        return $this->render('history');
+    }
+
     /**
      * Render exercise settings for a published exam version.
      *
