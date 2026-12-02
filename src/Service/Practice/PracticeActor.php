@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Practice;
 
+use App\Service\Account\MemberAuthentication;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
 use Cake\Http\ServerRequest;
@@ -20,7 +21,10 @@ final class PracticeActor
     public function __construct(private readonly ServerRequest $request, private readonly PracticeCatalog $catalog)
     {
         $this->token = $request->getCookie(MemberSessions::COOKIE);
-        $auth = (new MemberSessions($catalog->connection()))->authenticate($this->token);
+        $auth = $request->getAttribute('memberAuthentication');
+        if (!$auth instanceof MemberAuthentication) {
+            $auth = (new MemberSessions($catalog->connection()))->authenticate($this->token);
+        }
         $this->member = $auth->status === MemberAuthStatus::Anonymous ? null : $auth->requireMember();
     }
 
@@ -58,5 +62,11 @@ final class PracticeActor
     public function forForm(?ServerRequest $guestRequest = null): string
     {
         return $this->member === null ? GuestStore::forForm($guestRequest ?? $this->request) : $this->context();
+    }
+
+    /** Bind the common navigation's logout to this authenticated session. */
+    public function logoutContext(): ?string
+    {
+        return $this->member === null ? null : MemberSessions::browserContext($this->token);
     }
 }

@@ -185,3 +185,25 @@ dialog::backdrop { background: rgb(14 27 49 / 58%); }
 .question-choice .question-markdown > :last-child {
     margin-bottom: 0;
 }
+.google-sign-in {
+    align-items: center;
+    background: #fff;
+    border: 1px solid #747775;
+    border-radius: 4px;
+    color: #1f1f1f;
+    display: inline-flex;
+    font: 500 14px Roboto, Arial, sans-serif;
+    gap: 8px;
+    letter-spacing: .25px;
+    min-height: 40px;
+    padding: 0 12px;
+}
+
+.google-sign-in:hover {
+    background: #f8faff;
+}
+
+.google-sign-in:focus-visible {
+    outline: 2px solid #1a73e8;
+    outline-offset: 2px;
+}

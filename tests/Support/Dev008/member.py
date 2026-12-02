@@ -67,9 +67,10 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
 
         # The configured account route performs PKCE and state verification.
         guest_page.goto(origin + "/account/login")
-        expect(guest_page.get_by_role("button", name="Googleで続ける")).to_be_visible()
+        expect(guest_page.get_by_role("button", name="Google でログイン")).to_be_visible()
         login_csrf = next(cookie["value"] for cookie in guest.cookies() if cookie["name"] == "csrfToken")
         oauth = guest.request.post(origin + "/account/login/start", headers={"X-CSRF-Token": unquote(login_csrf)},
+                                   form={"account_context": guest_page.locator('input[name="account_context"]').input_value()},
                                    max_redirects=0)
         assert oauth.status == 303, (oauth.status, oauth.text())
         authorization = urlparse(oauth.headers["location"])
@@ -267,12 +268,15 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         assert refreshed.split("\t")[1] == raw_time.split("\t")[1]
         raw_time = refreshed
 
+        device_page.goto(origin + "/account/login")
+        logout_context = device_page.locator('input[name="account_context"]').input_value()
         sql(container, "RENAME TABLE member_sessions TO rev04_unavailable_sessions;")
         try:
             assert item(normal, 503, ctx=device, context=device_actor)["code"] == "SERVICE_UNAVAILABLE"
             assert device_page.request.get(new_url + "/explanation/1").status == 503
             assert device_page.request.get(new_url + "/media/1/problem-diagram").status == 503
             assert device.request.post(origin + "/account/logout", headers={"X-CSRF-Token": unquote(other_csrf)},
+                                       form={"account_context": logout_context},
                                        max_redirects=0).status == 503
             assert any(cookie["name"] == "cw_member" for cookie in device.cookies())
             assert total(f"SELECT COUNT(*) FROM answers WHERE learning_session_id='{new_id}'") == 1

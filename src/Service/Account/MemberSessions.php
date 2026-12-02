@@ -9,6 +9,7 @@ use Cake\Http\Cookie\Cookie;
 use Cake\Http\Exception\ConflictException;
 use Cake\Http\Exception\NotFoundException;
 use Cake\Log\Log;
+use Cake\Utility\Security;
 use Cake\Utility\Text;
 use Closure;
 use DateTimeImmutable;
@@ -56,6 +57,12 @@ final class MemberSessions
             $session = $this->session($hash, $memberId, $lock);
             if ($session === null) {
                 return new MemberAuthentication(MemberAuthStatus::InvalidSession);
+            }
+            if (is_string($token) && str_starts_with($token, 'v1.')) {
+                [, $secret, $proof] = explode('.', $token);
+                if (!hash_equals(self::generationProof($secret, $member['incarnation_uuid']), $proof)) {
+                    return new MemberAuthentication(MemberAuthStatus::InvalidSession);
+                }
             }
             if ($session['revoked_at'] !== null) {
                 return new MemberAuthentication(MemberAuthStatus::RevokedSession);
@@ -193,7 +200,8 @@ final class MemberSessions
                     }
                     $memberId = (int)$value;
                 }
-                if ($memberId !== null && $this->memberRow($memberId, lock: true)['status'] !== 'ACTIVE') {
+                $member = $memberId === null ? null : $this->memberRow($memberId, lock: true);
+                if ($member !== null && $member['status'] !== 'ACTIVE') {
                     throw new MemberAuthException(MemberAuthStatus::AccountDisabled);
                 }
                 $oldSession = $oldOwner === null || $oldHash === null
@@ -207,7 +215,7 @@ final class MemberSessions
                     throw new ConflictException('規約が更新されました。もう一度ご確認ください。');
                 }
                 if (
-                    $memberId === null
+                    $memberId === null || $member === null
                     || ($accepted === null && !$this->policy->hasConsent($memberId, $timeline, true))
                 ) {
                     return null;
@@ -226,7 +234,8 @@ final class MemberSessions
                     'UPDATE members SET email=?, last_login_at=UTC_TIMESTAMP(6), modified=UTC_TIMESTAMP(6) WHERE id=?',
                     [$profile['email'], $memberId],
                 );
-                $token = bin2hex(random_bytes(32));
+                $secret = bin2hex(random_bytes(32));
+                $token = 'v1.' . $secret . '.' . self::generationProof($secret, $member['incarnation_uuid']);
                 $this->db->execute(
                     'INSERT INTO member_sessions
                     (member_id,token_hash,authenticated_at,last_accessed_at,expires_at,created,modified)
@@ -318,7 +327,7 @@ final class MemberSessions
         return $value === false ? null : (int)$value;
     }
 
-    /** @return array{status:string} */
+    /** @return array{status:string,incarnation_uuid:string} */
     private function memberRow(int $id, bool $lock): array
     {
         $row = $this->db->execute(
@@ -327,12 +336,13 @@ final class MemberSessions
         )->fetch('assoc');
         if (
             !$row || !in_array($row['status'], ['ACTIVE', 'SUSPENDED', 'WITHDRAWN'], true)
-            || !preg_match('/\\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\\z/', (string)$row['incarnation_uuid'])
+            || !is_string($row['incarnation_uuid'])
+            || !preg_match('/\\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\\z/', $row['incarnation_uuid'])
         ) {
             throw new MemberAuthException(MemberAuthStatus::CorruptState);
         }
 
-        return ['status' => $row['status']];
+        return ['status' => $row['status'], 'incarnation_uuid' => $row['incarnation_uuid']];
     }
 
     /** @return array{id:int,revoked_at:?string,unexpired:bool}|null */
@@ -403,7 +413,25 @@ final class MemberSessions
     /** Validate and hash the untrusted cookie. */
     private static function tokenHash(mixed $token): ?string
     {
-        return is_string($token) && preg_match('/\\A[0-9a-f]{64}\\z/', $token) ? hash('sha256', $token) : null;
+        // REV-03 sessions issued before DEV-009 remain valid under the existing member FK.
+        return is_string($token) && preg_match('/\A(?:[0-9a-f]{64}|v1\.[0-9a-f]{64}\.[0-9a-f]{64})\z/', $token)
+            ? hash('sha256', $token) : null;
+    }
+
+    /** Bind new sessions to the original registration without putting the UUID in the cookie. */
+    private static function generationProof(string $secret, string $generation): string
+    {
+        return hash_hmac('sha256', 'member-generation:' . $generation . ':' . $secret, Security::getSalt());
+    }
+
+    /**
+     * Bind account POSTs and pending OAuth to the browser's current member cookie.
+     *
+     * @param mixed $token Cookie value, including an absent or expired session.
+     */
+    public static function browserContext(mixed $token): string
+    {
+        return hash_hmac('sha256', 'member-account:' . (is_string($token) ? $token : ''), Security::getSalt());
     }
 
     /** Record only a bounded status. The logger adds a detection timestamp. */

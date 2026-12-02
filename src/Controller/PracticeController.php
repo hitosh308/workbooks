@@ -44,6 +44,7 @@ final class PracticeController extends AppController
         $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store')
             ->withHeader('X-Robots-Tag', 'noindex'));
         $this->set('actor', $this->actor->context());
+        $this->set('memberLogoutContext', $this->actor->logoutContext());
     }
 
     /**

@@ -5,7 +5,10 @@ namespace App\Middleware;
 
 use App\Error\UiExceptionRenderer;
 use App\Service\Account\MemberAuthException;
+use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
+use Cake\Database\Connection;
+use Cake\Datasource\ConnectionManager;
 use Cake\Http\Exception\HttpException;
 use Cake\Http\Response;
 use Cake\Http\ServerRequest;
@@ -30,10 +33,21 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
     {
         $pattern = '~^/(?:account|practice|questions|learning(?:-bookmarks|-preferences)?'
             . '|api/v1/(?:learning-sessions|bookmarks|learning-preferences))(?:/|$)~';
-        if (!$request instanceof ServerRequest || !preg_match($pattern, $request->getPath())) {
+        if (!$request instanceof ServerRequest) {
+            return $handler->handle($request);
+        }
+        $catalog = $request->getParam('controller') === 'Catalog';
+        $token = $request->getCookie(MemberSessions::COOKIE);
+        if ($catalog && $token === null) {
+            return $handler->handle($request)->withAddedHeader('Vary', 'Cookie');
+        }
+        if (!$catalog && !preg_match($pattern, $request->getPath())) {
             return $handler->handle($request);
         }
         try {
+            if ($catalog) {
+                $request = $this->memberNavigation($request, $token);
+            }
             $response = $handler->handle($request);
         } catch (Throwable $exception) {
             $status = $exception instanceof HttpException ? $exception->getCode() : 500;
@@ -76,7 +90,37 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
             }
         }
 
-        return $response->withHeader('Cache-Control', 'private, no-store')
-            ->withHeader('X-Robots-Tag', 'noindex')->withHeader('X-Content-Type-Options', 'nosniff');
+        $response = $response->withHeader('Cache-Control', 'private, no-store')
+            ->withHeader('X-Content-Type-Options', 'nosniff');
+        if (str_starts_with($request->getPath(), '/account/')) {
+            $response = $response->withHeader('Referrer-Policy', 'no-referrer');
+        }
+
+        return $catalog ? $response->withAddedHeader('Vary', 'Cookie')
+            : $response->withHeader('X-Robots-Tag', 'noindex');
+    }
+
+    /**
+     * Verify the account navigation on public pages, without renewing the session.
+     *
+     * @param \Cake\Http\ServerRequest $request Current catalog request.
+     * @param mixed $token The untrusted member cookie.
+     */
+    private function memberNavigation(ServerRequest $request, mixed $token): ServerRequest
+    {
+        $db = ConnectionManager::get('default');
+        if (!$db instanceof Connection) {
+            throw new MemberAuthException(MemberAuthStatus::StorageUnavailable);
+        }
+        $auth = (new MemberSessions($db))->authenticate($token);
+        $error = new MemberAuthException($auth->status);
+        if ($error->getCode() === 503) {
+            throw $error;
+        }
+
+        $request = $request->withAttribute('memberAuthentication', $auth);
+
+        return $auth->status === MemberAuthStatus::Authenticated
+            ? $request->withAttribute('memberLogoutContext', MemberSessions::browserContext($token)) : $request;
     }
 }

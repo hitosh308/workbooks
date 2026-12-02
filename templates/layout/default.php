@@ -6,7 +6,10 @@ $items = $navigation ?? [
     ['label' => '復習'],
     ['label' => 'マイページ'],
 ];
-$account = $accountNavigation ?? ['label' => 'ログイン', 'url' => '/account/login'];
+$memberLogoutContext ??= $this->getRequest()->getAttribute('memberLogoutContext');
+$account = $accountNavigation ?? ['label' => 'ログイン', 'url' => \App\Controller\MemberAccessController::loginUrl(
+    $this->getRequest()->getPath(),
+)];
 ?>
 <?= $this->element('ui/document_start', ['bodyClass' => 'ui-standard']) ?>
 <header class="ui-header">
@@ -15,7 +18,17 @@ $account = $accountNavigation ?? ['label' => 'ログイン', 'url' => '/account/
         <?= $this->element('ui/navigation', [
             'label' => 'メインナビゲーション', 'class' => 'd-none d-md-block', 'items' => $items,
         ]) ?>
-        <?= $this->element('ui/navigation', ['label' => 'アカウント', 'items' => [$account]]) ?>
+        <?php if (is_string($memberLogoutContext)) : ?>
+            <nav aria-label="アカウント" class="d-flex align-items-center flex-wrap">
+                <?= $this->Html->link('アカウント', '/account/login', ['class' => 'nav-link px-2 py-2']) ?>
+                <?= $this->Form->postButton('ログアウト', '/account/logout', [
+                    'class' => 'btn btn-sm btn-outline-secondary',
+                    'data' => ['account_context' => $memberLogoutContext],
+                ]) ?>
+            </nav>
+        <?php else : ?>
+            <?= $this->element('ui/navigation', ['label' => 'アカウント', 'items' => [$account]]) ?>
+        <?php endif; ?>
     </div>
 </header>
 <main id="main-content" class="container ui-main py-4 py-md-5" tabindex="-1">
