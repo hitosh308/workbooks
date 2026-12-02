@@ -1,0 +1,44 @@
+<?php
+declare(strict_types=1);
+
+use App\Service\Account\MemberSessions;
+use Cake\Database\Connection;
+use Cake\Database\Driver\Mysql;
+use Cake\Datasource\ConnectionManager;
+
+require dirname(__DIR__, 3) . '/vendor/autoload.php';
+require dirname(__DIR__, 3) . '/config/bootstrap.php';
+
+$db = ConnectionManager::get('default');
+if (
+    getenv('APP_ENV') !== 'dev004-isolated' || !$db instanceof Connection || !$db->getDriver() instanceof Mysql
+    || $db->config()['database'] !== 'dev004_sandbox' || $db->config()['unix_socket'] !== getenv('DEV004_MYSQL_SOCKET')
+) {
+    throw new RuntimeException('Member fixtures require the isolated practice database.');
+}
+$db->execute(
+    "INSERT INTO policy_versions (policy_type,version_no,effective_from,requires_reconsent,content_hash,created,modified)
+     VALUES ('TERMS','fixture-1',UTC_TIMESTAMP(6),1,UNHEX(SHA2('terms-fixture',256)),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)),
+        ('PRIVACY','fixture-1',UTC_TIMESTAMP(6),1,UNHEX(SHA2('privacy-fixture',256)),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
+);
+$members = new MemberSessions($db);
+$owner = ['subject' => 'rev02-member-owner', 'email' => 'owner@example.invalid'];
+$other = ['subject' => 'rev02-member-other', 'email' => 'other@example.invalid'];
+if ($members->signIn($owner) !== null || (int)$db->execute('SELECT COUNT(*) FROM members')->fetchColumn(0) !== 0) {
+    throw new RuntimeException('Registration before consent.');
+}
+$policies = array_column($members->policies(), 'id');
+$token = $members->signIn($owner, $policies);
+$device = $members->signIn(['subject' => $owner['subject'], 'email' => 'changed@example.invalid']);
+$otherToken = $members->signIn($other, $policies);
+if (
+    $token === null || $device === null || $otherToken === null || $members->member($token) === null
+    || $members->member($token) !== $members->member($device) || $members->member($token) === $members->member($otherToken)
+    || $db->execute('SELECT email FROM members WHERE google_sub=?', [$owner['subject']])->fetchColumn(0)
+        !== 'changed@example.invalid'
+    || (int)$db->execute('SELECT COUNT(*) FROM member_consents')->fetchColumn(0) !== 4
+) {
+    throw new RuntimeException('Fixture login, consent, or stable Google identity failed.');
+}
+
+echo json_encode(['owner' => $token, 'device' => $device, 'other' => $otherToken], JSON_THROW_ON_ERROR);

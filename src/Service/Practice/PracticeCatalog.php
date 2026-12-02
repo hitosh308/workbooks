@@ -5,6 +5,7 @@ namespace App\Service\Practice;
 
 use App\Service\CertificationCatalog;
 use App\Service\PublicQuestions;
+use App\Service\Question\ExplanationService;
 use App\Service\Question\Question;
 use App\Service\Question\QuestionReader;
 use Cake\Database\Connection;
@@ -18,6 +19,7 @@ final class PracticeCatalog
 {
     private PublicQuestions $public;
     private QuestionReader $reader;
+    public readonly ExplanationService $explanations;
 
     /**
      * Use the existing catalog and question services.
@@ -28,6 +30,7 @@ final class PracticeCatalog
     {
         $this->public = new PublicQuestions($tables);
         $this->reader = new QuestionReader($tables);
+        $this->explanations = new ExplanationService($this->connection());
     }
 
     /**
@@ -84,7 +87,7 @@ final class PracticeCatalog
      */
     public function candidates(int $exam, array $codes, ?string $question): array
     {
-        $query = $this->public->forVersions([$exam])->where(['qv.score_invalidated_at IS' => null]);
+        $query = $this->public->forVersions([$exam]);
         if ($question !== null) {
             $query->where(['q.code' => $question], ['q.code' => 'string']);
         }
@@ -106,10 +109,9 @@ final class PracticeCatalog
         $rows = $query->select([
             'inclusion' => 'ExamQuestions.id', 'question' => 'ExamQuestions.question_id',
             'version' => 'ExamQuestions.question_version_id',
-        ])->orderBy(['ExamQuestions.sort_order' => 'ASC', 'ExamQuestions.id' => 'ASC'])
-            ->disableHydration()->all();
+        ])->orderBy(['ExamQuestions.sort_order' => 'ASC', 'ExamQuestions.id' => 'ASC']);
         $candidates = [];
-        foreach ($rows as $row) {
+        foreach ($this->public->readyRows($rows) as $row) {
             $questionId = (int)$row['question'];
             $candidates[$questionId] = [
                 'question' => $questionId, 'inclusion' => (int)$row['inclusion'], 'version' => (int)$row['version'],
@@ -138,6 +140,9 @@ final class PracticeCatalog
         $versions->orderByDesc($versions->newExpr('ExamVersions.id = c.default_exam_version_id'))
             ->orderByDesc('ExamVersions.valid_from')->orderByDesc('ExamVersions.id');
         foreach ($versions->disableHydration()->all() as $version) {
+            if (!$this->candidates((int)$version['id'], [], $code)) {
+                continue;
+            }
             $question = $this->reader->forNewExercise((int)$version['id'], $code);
             if ($question !== null) {
                 return [$version, $question];
@@ -169,7 +174,7 @@ final class PracticeCatalog
     public function eligibility(int $exam, array $slot): SelectQuery
     {
         return $this->public->forStartedSlot($exam, (int)$slot['inclusion'], (int)$slot['version'])
-            ->where(['qv.score_invalidated_at IS' => null])->select(['id' => 'ExamQuestions.id']);
+            ->select(['id' => 'ExamQuestions.id']);
     }
 
     /**
@@ -187,7 +192,7 @@ final class PracticeCatalog
         }
         $query = $this->public->forStartedSlots($exam, $inclusions)
             ->select(['id', 'question_version_id'])
-            ->where(['qv.score_invalidated_at IS' => null])->orderByAsc('ExamQuestions.id');
+            ->orderByAsc('ExamQuestions.id');
         if ($lock && $query->getConnection()->getDriver() instanceof Mysql) {
             $query->epilog('FOR SHARE');
         }

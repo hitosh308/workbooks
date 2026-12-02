@@ -57,9 +57,39 @@ try {
     exit(1);
 }'
 
+if [[ -n "${REV02_OPENAPI:-}" ]]; then
+    docker exec -i "$container" sh -ec '
+        test "$MYSQL_DATABASE" = dev004_sandbox
+        MYSQL_PWD="$MYSQL_PASSWORD" mysql --default-character-set=utf8mb4 --batch --protocol=socket \
+            -S /dev008/mysql.sock -u "$MYSQL_USER" "$MYSQL_DATABASE"
+    ' <docs/rev-02-inventory.sql
+fi
+php -r '
+require "vendor/autoload.php";
+require "config/bootstrap.php";
+exit((new Migrations\Migrations())->seed(["seed" => "DevelopmentQuestionMetadataSeed"]) ? 0 : 1);
+'
+
+server_options=()
+if [[ -n "${REV02_OPENAPI:-}" ]]; then
+    server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/rev02-fault.php")
+    export QUESTION_MEDIA_ROOT="$sandbox/media" QUESTION_YOUTUBE_ENABLED=1
+    mkdir -p "$QUESTION_MEDIA_ROOT/images"
+    cp webroot/img/questions/dev007-diagram.png "$QUESTION_MEDIA_ROOT/images/prompt.png"
+    cp webroot/img/questions/dev007-pair.png "$QUESTION_MEDIA_ROOT/images/explanation.png"
+fi
+
 port=${DEV008_HTTP_PORT:-8769}
 origin="http://127.0.0.1:$port"
-PHP_CLI_SERVER_WORKERS=4 setsid php -S "127.0.0.1:$port" -t webroot >"$sandbox/server.log" 2>&1 &
+if [[ "${REV02_MEMBER:-0}" == 1 ]]; then
+    : "${REV02_OPENAPI:?Provide the official OpenAPI file for member verification}"
+    export MEMBER_GOOGLE_CLIENT_ID=rev02-fixture.apps.googleusercontent.com
+    export MEMBER_GOOGLE_CLIENT_SECRET=fixture-only
+    export MEMBER_GOOGLE_CALLBACK_URL="$origin/account/login/callback"
+    export MEMBER_TERMS_URL=https://example.invalid/terms MEMBER_PRIVACY_URL=https://example.invalid/privacy
+    php tests/Support/Dev008/member-fixtures.php >"$sandbox/members.json"
+fi
+PHP_CLI_SERVER_WORKERS=4 setsid php "${server_options[@]}" -S "127.0.0.1:$port" -t webroot >"$sandbox/server.log" 2>&1 &
 server=$!
 for ((attempt = 0; attempt < 60; attempt++)); do
     kill -0 "$server"
@@ -69,6 +99,17 @@ for ((attempt = 0; attempt < 60; attempt++)); do
     sleep 1
 done
 [[ "$attempt" -lt 60 ]]
+if [[ "${REV02_MEMBER:-0}" == 1 ]]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/member.py "$origin" "$REV02_OPENAPI" "$container" \
+        "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox/members.json" \
+        "${DEV008_SCREENSHOTS:-tmp/rev02-member-screenshots}"
+    exit
+fi
+if [[ -n "${REV02_OPENAPI:-}" ]]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/rev02.py "$origin" "$REV02_OPENAPI" "$container" \
+        "${DEV008_CHROMIUM:-/usr/bin/chromium}" "${DEV008_SCREENSHOTS:-tmp/rev02-screenshots}"
+    exit
+fi
 python3 -u tests/Support/Dev008/browser.py "$origin" \
     "${DEV008_SCREENSHOTS:-tmp/dev008-screenshots}" --container "$container" \
     --executable "${DEV008_CHROMIUM:-/usr/bin/chromium}"

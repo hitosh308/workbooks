@@ -37,6 +37,28 @@ def sql(container, statement):
     result = subprocess.run(mysql(container), input=statement, text=True, capture_output=True)
     if result.returncode:
         raise RuntimeError(result.stderr)
+    return result.stdout
+
+
+def fictional_metadata(condition):
+    """Populate quality metadata only for synthetic versions made by this browser suite."""
+    return f"""
+        INSERT INTO question_version_sources
+            (question_version_id, source_id, reference_location, purpose, created, modified)
+        SELECT v.id, s.id, CONCAT('検証フィクスチャ v', v.version_no), 'ANSWER', UTC_TIMESTAMP(), UTC_TIMESTAMP()
+        FROM question_versions v CROSS JOIN sources s
+        WHERE s.code = 'dev004-example-source' AND ({condition});
+        INSERT INTO quality_reviews
+            (question_version_id, review_type, rule_version, content_hash, reviewed_at, result, created)
+        SELECT v.id, 'INDEPENDENT_AI', 'REV02-FIXTURE', v.content_hash,
+            '2026-12-01 00:00:00.123456', 'PASS', UTC_TIMESTAMP()
+        FROM question_versions v WHERE {condition};
+        INSERT INTO quality_review_items (quality_review_id, check_code, result, created, modified)
+        SELECT r.id, 'ANSWER', 'PASS', UTC_TIMESTAMP(), UTC_TIMESTAMP()
+        FROM quality_reviews r JOIN question_versions v ON v.id=r.question_version_id WHERE {condition};
+        UPDATE question_versions v JOIN quality_reviews r ON r.question_version_id=v.id
+        SET v.approved_quality_review_id=r.id WHERE {condition};
+    """
 
 
 def run(origin, screenshots, executable, container):
@@ -355,7 +377,7 @@ def run(origin, screenshots, executable, container):
         item = api_request(ctx, origin, scope + "/items/1", actor=actor).json()["data"]["item"]
         assert item["question_version"] == 1
         try:
-            sql(container, """START TRANSACTION;
+            sql(container, f"""START TRANSACTION;
             SET @question = (SELECT id FROM questions WHERE code='practice-example-1');
             SET @old = (SELECT id FROM question_versions WHERE question_id=@question AND version_no=1);
             SET @exam = (SELECT exam_version_id FROM exam_questions WHERE question_version_id=@old);
@@ -371,7 +393,9 @@ def run(origin, screenshots, executable, container):
             SELECT @new, code, body, is_correct, explanation, sort_order, created, modified
             FROM question_choices WHERE question_version_id=@old;
             INSERT INTO exam_questions (exam_version_id, question_id, question_version_id, status, sort_order, created, modified)
-            VALUES (@exam, @question, @new, 'ACTIVE', 11, UTC_TIMESTAMP(), UTC_TIMESTAMP()); COMMIT;""")
+            VALUES (@exam, @question, @new, 'ACTIVE', 11, UTC_TIMESTAMP(), UTC_TIMESTAMP());
+            {fictional_metadata('v.id = @new')}
+            COMMIT;""")
             pinned = api_request(ctx, origin, scope + "/items/1", actor=actor).json()["data"]["item"]
             assert item["choices"] == pinned["choices"] and pinned["question_version"] == 1
             fresh = page.request.get(origin + "/questions/practice-example-1")
@@ -382,6 +406,11 @@ def run(origin, screenshots, executable, container):
             SET @new = (SELECT id FROM question_versions WHERE question_id=@question AND version_no=2);
             DELETE FROM exam_questions WHERE question_version_id=@new;
             DELETE FROM question_choices WHERE question_version_id=@new;
+            SET @review = (SELECT approved_quality_review_id FROM question_versions WHERE id=@new);
+            UPDATE question_versions SET approved_quality_review_id=NULL WHERE id=@new;
+            DELETE FROM quality_review_items WHERE quality_review_id=@review;
+            DELETE FROM quality_reviews WHERE id=@review;
+            DELETE FROM question_version_sources WHERE question_version_id=@new;
             DELETE FROM question_versions WHERE id=@new;
             UPDATE exam_questions SET status='ACTIVE' WHERE question_id=@question; COMMIT;""")
         print("通常の版更新 PASS: 演習中の問題版・選択肢順固定と個別問題の新版反映")
@@ -412,7 +441,9 @@ def run(origin, screenshots, executable, container):
         INSERT INTO exam_questions (exam_version_id, question_id, question_version_id, status, sort_order, created, modified)
         SELECT @bulk, q.id, qv.id, 'ACTIVE', CAST(RIGHT(q.code,3) AS UNSIGNED), UTC_TIMESTAMP(), UTC_TIMESTAMP()
         FROM question_versions qv JOIN questions q ON q.id=qv.question_id
-        WHERE q.certification_id=@cert AND q.code LIKE 'dev008-bulk-%'; COMMIT;""")
+        WHERE q.certification_id=@cert AND q.code LIKE 'dev008-bulk-%';
+        {fictional_metadata("v.question_id IN (SELECT id FROM questions WHERE code LIKE 'dev008-bulk-%')")}
+        COMMIT;""")
         settings_url = origin + "/practice/setup?certification_code=sample-ai&exam_version_code=bulk"
         page.goto(settings_url)
         actor = page.locator('input[name="actor"]').input_value()

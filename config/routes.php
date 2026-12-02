@@ -108,9 +108,17 @@ return function (RouteBuilder $routes): void {
             ->setPatterns(['code' => '(?!search(?:/|$))[^/]+'])->setPass(['code']);
         $builder->get('/certifications/{code}/{version}', 'Catalog::version')->setPass(['code', 'version']);
 
+        $builder->get('/account/login', 'MemberAccess::index');
+        $builder->post('/account/login/start', 'MemberAccess::start');
+        $builder->get('/account/login/callback', 'MemberAccess::callback');
+        $builder->post('/account/login/consent', 'MemberAccess::consent');
+        $builder->post('/account/logout', 'MemberAccess::logout');
+
         $builder->get('/practice/setup', 'Practice::setup');
         $builder->get('/practice/{id}', 'Practice::show')->setPass(['id']);
         $builder->get('/practice/{id}/explanation/{position}', 'Practice::explanation')->setPass(['id', 'position']);
+        $builder->get('/practice/{id}/media/{position}/{code}', 'Practice::media')
+            ->setPass(['id', 'position', 'code']);
         $builder->get('/practice/{id}/result', 'Practice::result')->setPass(['id']);
         $builder->get('/questions/{code}', 'Practice::individual')->setPass(['code']);
         $builder->post('/learning', 'Practice::start');

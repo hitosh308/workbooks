@@ -6,20 +6,20 @@ namespace App\Service\Practice;
 use Cake\Database\Driver\Mysql;
 use Cake\Http\Exception\BadRequestException;
 use Cake\Http\Exception\ConflictException;
-use Cake\Http\Exception\GoneException;
 use Cake\Http\Exception\NotFoundException;
 use Cake\Utility\Text;
+use Closure;
 use InvalidArgumentException;
 
-final class GuestPractice
+final class Practice
 {
     /**
-     * Connect guest persistence and the publication catalog.
+     * Connect learner persistence and the publication catalog.
      *
-     * @param \App\Service\Practice\GuestStore $store Store.
+     * @param \App\Service\Practice\PracticeStore $store Store.
      * @param \App\Service\Practice\PracticeCatalog $catalog Catalog.
      */
-    public function __construct(private GuestStore $store, public readonly PracticeCatalog $catalog)
+    public function __construct(private PracticeStore $store, public readonly PracticeCatalog $catalog)
     {
     }
 
@@ -134,7 +134,10 @@ final class GuestPractice
         $fingerprint = $this->fingerprint([
             'start', $cert, $exam, $settings, $mode, $question, $quick, $repeat, $exclude,
         ]);
-        $data = $this->store->open(true);
+        $data = $this->store->open(true, scope: [
+            'ids' => array_values(array_filter([$repeat, $exclude])),
+            'operation' => $idempotency, 'write' => true,
+        ]);
         if ($data === null) {
             throw new NotFoundException('ゲスト学習データが見つかりません。');
         }
@@ -192,7 +195,7 @@ final class GuestPractice
                 shuffle($eligible);
             }
 
-            return $this->catalog->connection()->transactional(function () use (
+            return $this->withPublicationLock(function () use (
                 $requested,
                 $eligible,
                 $examRow,
@@ -211,6 +214,7 @@ final class GuestPractice
                     if (!$this->eligible((int)$examRow['id'], $candidate, true, starting: true)) {
                         throw new ConflictException('出題可能な問題が変更されました。もう一度確認してください。');
                     }
+                    $this->catalog->explanations->requireReady($candidate['version']);
                     $item = $this->catalog->slot((int)$examRow['id'], $candidate);
                     if ($item === null) {
                         throw new ConflictException('出題可能な問題が変更されました。');
@@ -249,17 +253,20 @@ final class GuestPractice
      * Read the owned exercise and apply current publication restrictions.
      *
      * @param string $id Exercise UUID.
+     * @param bool $reconcile Save publication changes when rendering session navigation.
      * @return array{array<string,mixed>, array<int,int>}
      */
-    public function read(string $id): array
+    public function read(string $id, bool $reconcile = true): array
     {
-        $data = $this->store->open();
+        $data = $this->store->open(expire: $reconcile, scope: ['ids' => [$id], 'write' => $reconcile]);
         try {
             $session = $this->owned($data, $id);
-            [$session, $changed] = $this->current($session);
-            if ($changed && $data !== null) {
-                $data['sessions'][$session['id']] = $session;
-                $this->store->save($data, false);
+            if ($reconcile && $data !== null) {
+                [$session, $changed] = $this->current($session);
+                if ($changed) {
+                    $data['sessions'][$session['id']] = $session;
+                    $this->store->save($data, false);
+                }
             }
 
             return [$session, $data['bookmarks'] ?? []];
@@ -286,7 +293,7 @@ final class GuestPractice
     }
 
     /**
-     * Return recent qualifications and resumable exercises for the guest.
+     * Return recent qualifications and resumable exercises for the current learner.
      *
      * @return array{sessions:list<array<string,mixed>>,recent:array<string,string>,
      *     history:list<array<string,mixed>>,expires_at:int|null}
@@ -294,7 +301,7 @@ final class GuestPractice
     public function overview(): array
     {
         try {
-            $data = $this->store->open();
+            $data = $this->store->open(scope: ['overview' => true, 'write' => true]);
             $recent = [];
             $sessions = [];
             $history = [];
@@ -322,7 +329,7 @@ final class GuestPractice
                 $this->store->save($data, false);
             }
 
-            $expires = $data === null ? null : min(
+            $expires = !$this->store instanceof GuestStore || $data === null ? null : min(
                 (int)$data['created_at'] + 604800,
                 (int)$data['activity_at'] + 86400,
             );
@@ -334,7 +341,7 @@ final class GuestPractice
     }
 
     /**
-     * Apply a revision-checked operation under the guest storage lock.
+     * Apply a revision-checked operation under the learner storage lock.
      *
      * @param string $id Exercise UUID.
      * @param string $action Requested operation.
@@ -358,12 +365,12 @@ final class GuestPractice
             sort($selected);
         }
         $hash = $this->fingerprint([$id, $action, $position, $selected, $confidence]);
-        $data = $this->store->open();
+        $data = $this->store->open(scope: ['ids' => [$id], 'operation' => $op, 'write' => true]);
         if ($data === null) {
             throw new NotFoundException('演習が見つかりません。');
         }
         try {
-            $session = $this->catalog->connection()->transactional(function () use (
+            $session = $this->withPublicationLock(function () use (
                 $data,
                 $id,
                 $op,
@@ -389,7 +396,7 @@ final class GuestPractice
                     return $session;
                 }
                 if ($action === 'answer' && !empty($session['slots'][$position]['excluded'])) {
-                    throw new GoneException('この問題は公開を停止しました。');
+                    throw new ContentSuspended('この問題は公開を停止しました。');
                 }
                 if ($session['revision'] !== $revision) {
                     throw new ConflictException('別の操作が先に保存されました。最新の状態を確認してください。');
@@ -405,11 +412,17 @@ final class GuestPractice
                         throw new ConflictException('この問題は公開を停止しました。');
                     }
                     try {
-                        $grade = $question->grade($selected, $confidence);
+                        $grade = $question->grade(
+                            $selected,
+                            $confidence,
+                            fn() => $this->catalog->explanations->requireReady($slot['version']),
+                        );
                     } catch (InvalidArgumentException $exception) {
                         throw new BadRequestException($exception->getMessage());
                     }
-                    Progress::makeAnswerSpace($data);
+                    if ($this->store instanceof GuestStore) {
+                        Progress::makeAnswerSpace($data);
+                    }
                     $session['answers'][$position] = $grade + [
                         'id' => $op, 'session_id' => $id, 'slot_id' => $slot['id'], 'question_id' => $slot['question'],
                         'certification_id' => $session['certification_id'], 'answered_at' => gmdate('c'),
@@ -445,7 +458,7 @@ final class GuestPractice
             });
             if (!empty($session['publication_changed']) && $session['reason'] !== 'PUBLICATION_STOPPED') {
                 if ($action === 'answer' && !empty($session['slots'][$position]['excluded'])) {
-                    throw new GoneException('この問題は公開を停止しました。');
+                    throw new ContentSuspended('この問題は公開を停止しました。');
                 }
                 throw new ConflictException('出題内容が変更されました。最新の状態を確認してください。');
             }
@@ -467,12 +480,12 @@ final class GuestPractice
     public function bookmark(string $code, bool $enabled, array $input): void
     {
         $op = self::uuid($input['operation_id'] ?? null);
-        $data = $this->store->open();
+        $data = $this->store->open(scope: ['operation' => $op, 'write' => true]);
         try {
             if ($data === null) {
                 throw new NotFoundException();
             }
-            $this->catalog->connection()->transactional(function () use ($code, $enabled, $data, $op): void {
+            $this->withPublicationLock(function () use ($code, $enabled, $data, $op): void {
                 [$exam, $question] = $this->catalog->individual($code);
                 $item = $question->beforeAnswer($question->newOrder(false));
                 if (
@@ -485,7 +498,10 @@ final class GuestPractice
                 $hash = $this->fingerprint(['bookmark', $code, $enabled]);
                 if ($this->receipt($data, $op, $hash) === null) {
                     $key = $item['id'];
-                    if ($enabled && !isset($data['bookmarks'][$key]) && count($data['bookmarks']) >= 100) {
+                    if (
+                        $this->store instanceof GuestStore
+                        && $enabled && !isset($data['bookmarks'][$key]) && count($data['bookmarks']) >= 100
+                    ) {
                         throw new ConflictException('ブックマークは100件までです。登録済みの問題を解除してください。');
                     }
                     if ($enabled) {
@@ -522,7 +538,7 @@ final class GuestPractice
         if (array_diff($settings['domain_codes'], array_column($this->catalog->domains($examId), 'code'))) {
             throw new BadRequestException('出題分野が無効です。');
         }
-        $data = $this->store->open(true);
+        $data = $this->store->open(true, scope: ['operation' => $op, 'write' => true]);
         if ($data === null) {
             throw new NotFoundException('ゲスト学習データが見つかりません。');
         }
@@ -536,6 +552,22 @@ final class GuestPractice
         } finally {
             $this->store->abort();
         }
+    }
+
+    /**
+     * Member writes already have a transaction spanning the persisted snapshot and publication gate.
+     *
+     * @template T
+     * @param \Closure():T $operation Request operation.
+     * @return T
+     */
+    private function withPublicationLock(Closure $operation): mixed
+    {
+        if ($this->store instanceof MemberStore) {
+            return $operation();
+        }
+
+        return $this->catalog->connection()->transactional($operation);
     }
 
     /**

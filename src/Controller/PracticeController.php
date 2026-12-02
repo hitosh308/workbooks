@@ -3,39 +3,46 @@ declare(strict_types=1);
 
 namespace App\Controller;
 
-use App\Service\Practice\GuestPractice;
+use App\Service\Practice\ContentSuspended;
 use App\Service\Practice\GuestStore;
+use App\Service\Practice\Practice;
+use App\Service\Practice\PracticeActor;
 use App\Service\Practice\PracticeCatalog;
 use App\Service\Practice\Progress;
 use App\Service\Question\QuestionMarkdown;
+use App\Service\Question\QuestionMedia;
 use Cake\Http\Exception\BadRequestException;
 use Cake\Http\Exception\ConflictException;
 use Cake\Http\Exception\ForbiddenException;
 use Cake\Http\Exception\GoneException;
 use Cake\Http\Exception\HttpException;
 use Cake\Http\Exception\NotFoundException;
+use Cake\Http\Exception\ServiceUnavailableException;
 use Cake\Http\Response;
 use Cake\Utility\Text;
 
+/**
+ * @phpstan-import-type Explanation from \App\Service\Question\ExplanationService
+ * @phpstan-import-type Asset from \App\Service\Question\QuestionMedia
+ */
 final class PracticeController extends AppController
 {
-    private GuestPractice $practice;
+    private Practice $practice;
+    private PracticeActor $actor;
 
     /**
-     * Configure guest exercise services and response headers.
+     * Configure learner exercise services and response headers.
      *
      * @return void
      */
     public function initialize(): void
     {
         parent::initialize();
-        $this->practice = new GuestPractice(
-            new GuestStore($this->request),
-            new PracticeCatalog($this->getTableLocator()),
-        );
+        $this->actor = new PracticeActor($this->request, new PracticeCatalog($this->getTableLocator()));
+        $this->practice = $this->actor->practice();
         $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store')
             ->withHeader('X-Robots-Tag', 'noindex'));
-        $this->set('actor', GuestStore::actor($this->request->getCookie(GuestStore::COOKIE)));
+        $this->set('actor', $this->actor->context());
     }
 
     /**
@@ -51,11 +58,11 @@ final class PracticeController extends AppController
         if ($cert === null || $version === null) {
             return $this->response->withLocation('/certifications');
         }
-        $exam = $this->practice->catalog->exam(GuestPractice::code($cert), GuestPractice::code($version));
+        $exam = $this->practice->catalog->exam(Practice::code($cert), Practice::code($version));
         try {
             $settings = $this->practice->preferences((int)$exam['id']);
         } catch (GoneException $exception) {
-            $settings = GuestPractice::settings([]);
+            $settings = Practice::settings([]);
             $this->set('warning', $exception->getMessage());
         }
         $identityRequest = isset($exception)
@@ -65,7 +72,8 @@ final class PracticeController extends AppController
             ))
             : $this->request;
         $this->set([
-            'actor' => GuestStore::forForm($identityRequest), 'exam' => $exam, 'cert' => $cert, 'settings' => $settings,
+            'actor' => $this->actor->forForm($identityRequest), 'exam' => $exam, 'cert' => $cert,
+            'settings' => $settings,
             'domains' => $this->practice->catalog->domains((int)$exam['id']), 'operation' => Text::uuid(),
         ]);
 
@@ -81,10 +89,10 @@ final class PracticeController extends AppController
     public function individual(string $code): Response
     {
         $this->request->allowMethod(['get', 'head']);
-        [$version, $question] = $this->practice->catalog->individual(GuestPractice::code($code));
+        [$version, $question] = $this->practice->catalog->individual(Practice::code($code));
         $this->set([
             'question' => $question->beforeAnswer($question->newOrder(false)),
-            'actor' => GuestStore::forForm($this->request), 'version' => $version,
+            'actor' => $this->actor->forForm(), 'version' => $version,
             'markdown' => new QuestionMarkdown(), 'operation' => Text::uuid(),
         ]);
 
@@ -144,7 +152,61 @@ final class PracticeController extends AppController
     {
         $this->request->allowMethod(['get', 'head']);
 
-        return $this->questionPage($id, GuestPractice::number($position), true);
+        $id = Practice::uuid($id);
+        $number = Practice::number($position);
+        try {
+            return $this->questionPage($id, $number, true);
+        } catch (ServiceUnavailableException $exception) {
+            $this->setResponse($this->response->withStatus(503));
+            $this->set([
+                'title' => '解説を表示できません',
+                'answerError' => $exception->getMessage(),
+                'continueUrl' => '/practice/' . $id . '/explanation/' . $number,
+                'continueLabel' => '解説を再読み込み',
+            ]);
+
+            return $this->render('conflict');
+        }
+    }
+
+    /**
+     * Authorize the media again when it is requested, including after the video button is pressed.
+     *
+     * @param string $id Exercise UUID.
+     * @param string $position One-based exercise position.
+     * @param string $code Media reference code.
+     * @return \Cake\Http\Response
+     */
+    public function media(string $id, string $position, string $code): Response
+    {
+        $this->request->allowMethod(['get', 'head']);
+        if (!preg_match('/\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z/', $code)) {
+            throw new NotFoundException();
+        }
+        [$session] = $this->practice->read($id, reconcile: false);
+        [$question, $explanation] = $this->visibleQuestion($session, Practice::number($position));
+        $media = new QuestionMedia($this->practice->catalog->connection());
+        $asset = $this->visibleMedia($media, $question, $explanation)[$code] ?? null;
+        if ($asset === null) {
+            throw new NotFoundException();
+        }
+
+        return $media->respond($this->response, $asset);
+    }
+
+    /**
+     * @param \App\Service\Question\QuestionMedia $media Media resolver.
+     * @param array<string,mixed> $question Public question.
+     * @param Explanation|null $explanation Authorized saved explanation.
+     * @return array<string,Asset>
+     */
+    private function visibleMedia(QuestionMedia $media, array $question, ?array $explanation): array
+    {
+        $public = [$question['body'], ...array_column($question['choices'], 'body')];
+        $revealed = $explanation === null ? []
+            : [$explanation['explanation'], ...array_column($explanation['choices'], 'explanation')];
+
+        return $media->visible($question['version_id'], $public, $revealed);
     }
 
     /**
@@ -212,9 +274,9 @@ final class PracticeController extends AppController
         $this->request->allowMethod(['post']);
         $this->actorCheck();
         $input = (array)$this->request->getData();
-        $id = GuestPractice::uuid($input['session_id'] ?? null);
+        $id = Practice::uuid($input['session_id'] ?? null);
         [$session] = $this->practice->read($id);
-        $this->practice->bookmark(GuestPractice::code($code), ($input['enabled'] ?? '') === '1', $input);
+        $this->practice->bookmark(Practice::code($code), ($input['enabled'] ?? '') === '1', $input);
 
         return $this->response->withStatus(303)->withLocation($this->destination($session));
     }
@@ -230,7 +292,7 @@ final class PracticeController extends AppController
         $this->request->allowMethod(['post']);
         $this->actorCheck();
         $input = (array)$this->request->getData();
-        $this->practice->savePreferences(GuestPractice::code($exam), $input);
+        $this->practice->savePreferences(Practice::code($exam), $input);
 
         return $this->response->withStatus(303)->withLocation('/practice/setup?' . http_build_query([
             'certification_code' => $input['certification_code'], 'exam_version_code' => $exam, 'saved' => 1,
@@ -238,7 +300,7 @@ final class PracticeController extends AppController
     }
 
     /**
-     * Handle one guest learning API operation.
+     * Handle one learning API operation.
      *
      * @param string|null $id Exercise UUID.
      * @param string|null $position One-based exercise position.
@@ -270,7 +332,7 @@ final class PracticeController extends AppController
                 return $this->json(['data' => $this->sessionData($outcome['session'])]);
             }
             if (in_array($action, ['register', 'remove', 'preferences'], true)) {
-                $code = GuestPractice::code($id);
+                $code = Practice::code($id);
                 if ($action === 'preferences') {
                     $this->practice->savePreferences($code, $input);
                 } else {
@@ -279,7 +341,7 @@ final class PracticeController extends AppController
 
                 return $this->json(['data' => ['operation_id' => $input['operation_id'], 'saved' => true]]);
             }
-            $id = GuestPractice::uuid($id);
+            $id = Practice::uuid($id);
             if ($methods[$action] === 'post') {
                 $session = $this->practice->mutate($id, $action, $input);
                 if ($action !== 'answer') {
@@ -289,16 +351,17 @@ final class PracticeController extends AppController
 
                     return $this->json(['data' => $this->sessionData($session)]);
                 }
-                $position = GuestPractice::number($input['position'] ?? null);
+                $position = Practice::number($input['position'] ?? null);
                 $answer = $session['answers'][$position] ?? null;
-                if (($answer['id'] ?? null) !== GuestPractice::uuid($input['answer_id'] ?? null)) {
-                    throw new GoneException('この問題は公開を停止しました。');
+                if (($answer['id'] ?? null) !== Practice::uuid($input['answer_id'] ?? null)) {
+                    throw new ContentSuspended('この問題は公開を停止しました。');
                 }
                 $slot = $session['slots'][$position] ?? null;
                 $explanation = null;
                 if ($slot && !$slot['excluded'] && $answer !== null) {
                     $question = $this->practice->catalog->slot($session['exam_id'], $slot);
-                    $explanation = $question?->afterAnswer(static fn() => $answer, $slot['choices']);
+                    $explanation = $question === null ? null
+                        : $this->practice->catalog->explanations->forSavedAnswer($question, $slot['choices'], $answer);
                 }
 
                 return $this->json(['data' => [
@@ -307,9 +370,9 @@ final class PracticeController extends AppController
                     'excluded' => $explanation === null,
                 ]]);
             }
-            [$session, $bookmarks] = $this->practice->read($id);
+            [$session, $bookmarks] = $this->practice->read($id, reconcile: $action !== 'item');
             if ($action === 'item') {
-                $position = GuestPractice::number($position);
+                $position = Practice::number($position);
                 [$item, $explanation] = $this->visibleQuestion($session, $position);
                 $answer = $session['answers'][$position] ?? null;
 
@@ -330,8 +393,9 @@ final class PracticeController extends AppController
                 ? $this->resultData($session) : $this->sessionData($session)]);
         } catch (HttpException $exception) {
             $code = match ($exception->getCode()) {
-                403 => 'ACCESS_DENIED', 404 => 'NOT_FOUND', 409 => 'REVISION_CONFLICT',
-                410 => 'SESSION_EXPIRED', 503 => 'SERVICE_UNAVAILABLE', default => 'INVALID_REQUEST',
+                401 => 'AUTH_REQUIRED', 403 => 'ACCESS_DENIED', 404 => 'NOT_FOUND', 409 => 'REVISION_CONFLICT',
+                410 => $exception instanceof ContentSuspended ? 'CONTENT_SUSPENDED' : 'SESSION_EXPIRED',
+                503 => 'SERVICE_UNAVAILABLE', default => 'INVALID_REQUEST',
             };
 
             return $this->apiError($exception->getCode(), $code, $exception->getMessage());
@@ -381,14 +445,33 @@ final class PracticeController extends AppController
     private function questionPage(string $id, int $position, bool $explaining): Response
     {
         [$session, $bookmarks] = $this->practice->read($id);
-        [$question, $explanation] = $this->visibleQuestion($session, $position);
+        [$question, $explanation] = $this->visibleQuestion($session, $position, $explaining);
         if ($explaining && $explanation === null) {
             throw new NotFoundException('回答確定後に解説を確認できます。');
         }
+        $media = new QuestionMedia($this->practice->catalog->connection());
+        $mediaPrefix = '/practice/' . $session['id'] . '/media/' . $position . '/';
+        $images = [];
+        $videos = [];
+        foreach ($this->visibleMedia($media, $question, $explanation) as $code => $asset) {
+            $url = $mediaPrefix . $code;
+            if ($asset['media_type'] === 'VIDEO') {
+                $videos[$code] = $url;
+            } else {
+                $images[$code] = ['url' => $url, 'alt' => (string)$asset['alt_text']];
+            }
+        }
+        $frameSource = $videos ? "'self' https://www.youtube-nocookie.com" : "'none'";
+        $this->setResponse($this->response->withHeader(
+            'Content-Security-Policy',
+            "frame-src $frameSource; object-src 'none'",
+        ));
         $this->viewBuilder()->setLayout('exercise');
         $this->set([
             'session' => $session, 'position' => $position, 'question' => $question,
-            'explaining' => $explaining, 'explanation' => $explanation, 'markdown' => new QuestionMarkdown(),
+            'explaining' => $explaining, 'explanation' => $explanation,
+            'markdown' => new QuestionMarkdown($images, array_map('strval', array_keys($videos))),
+            'videos' => array_values($videos),
             'bookmarked' => isset($bookmarks[$question['id']]), 'next' => Progress::next($session),
             'exercise' => ['certification' => $session['certification'], 'version' => $session['exam'],
                 'completed' => Progress::result($session)['answered_count'], 'total' => count($session['slots'])],
@@ -402,9 +485,10 @@ final class PracticeController extends AppController
      *
      * @param array<string, mixed> $session Stored exercise snapshot.
      * @param int $position One-based exercise position.
-     * @return array{array<string, mixed>, array<string, mixed>|null}
+     * @param bool $includeExplanation Whether the caller needs a saved explanation.
+     * @return array{array<string,mixed>,Explanation|null}
      */
-    private function visibleQuestion(array $session, int $position): array
+    private function visibleQuestion(array $session, int $position, bool $includeExplanation = true): array
     {
         if ($session['position'] !== $position || $session['status'] === 'TERMINATED') {
             throw new NotFoundException('現在の出題位置を確認してください。');
@@ -412,7 +496,7 @@ final class PracticeController extends AppController
         $slot = $session['slots'][$position];
         $item = $slot['excluded'] ? null : $this->practice->catalog->slot($session['exam_id'], $slot);
         if ($item === null) {
-            throw new GoneException('この問題は公開を停止しました。');
+            throw new ContentSuspended('この問題は公開を停止しました。');
         }
         $answer = $session['answers'][$position] ?? null;
         if ($session['status'] === 'PAUSED' && $answer === null) {
@@ -421,7 +505,8 @@ final class PracticeController extends AppController
 
         return [
             $item->beforeAnswer($slot['choices']),
-            $item->afterAnswer(static fn() => $answer, $slot['choices']),
+            $includeExplanation ? $this->practice->catalog->explanations
+                ->forSavedAnswer($item, $slot['choices'], $answer) : null,
         ];
     }
 
@@ -480,7 +565,7 @@ final class PracticeController extends AppController
     /**
      * Map a visible explanation to the API schema.
      *
-     * @param array<string, mixed>|null $explanation Explanation.
+     * @param Explanation|null $explanation Explanation.
      * @return array<string, mixed>|null
      */
     private function explanationData(?array $explanation): ?array
@@ -514,7 +599,7 @@ final class PracticeController extends AppController
         $provided = $api ? $this->request->getHeaderLine('X-Actor-Context') : $this->request->getData('actor');
         if (
             !is_string($provided) || !hash_equals(
-                GuestStore::actor($this->request->getCookie(GuestStore::COOKIE)),
+                $this->actor->context(),
                 $provided,
             )
         ) {

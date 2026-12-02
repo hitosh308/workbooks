@@ -6,7 +6,7 @@ $items = $navigation ?? [
     ['label' => '復習'],
     ['label' => 'マイページ'],
 ];
-$account = $accountNavigation ?? ['label' => 'ログイン'];
+$account = $accountNavigation ?? ['label' => 'ログイン', 'url' => '/account/login'];
 ?>
 <?= $this->element('ui/document_start', ['bodyClass' => 'ui-standard']) ?>
 <header class="ui-header">

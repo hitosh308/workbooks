@@ -83,6 +83,21 @@ MARKDOWN);
         ];
     }
 
+    public function testMediaReferencesAreResolvedOnlyFromMarkdownImageNodes(): void
+    {
+        $renderer = new QuestionMarkdown();
+        self::assertSame(['diagram', 'another-diagram'], $renderer->mediaCodes(<<<'MARKDOWN'
+![画像](media:diagram) ![同じ画像](media:diagram)
+
+![参照画像][local]
+[説明](media:link) `![コード](media:code)`
+<img src="media:html">
+![不正](media:diagram/path)
+
+[local]: media:another-diagram
+MARKDOWN));
+    }
+
     public function testVideoIsDisabledUnlessCandidateAndIdentifierAreAllowed(): void
     {
         $renderer = new QuestionMarkdown();

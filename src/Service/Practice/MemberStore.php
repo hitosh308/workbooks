@@ -1,0 +1,425 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Service\Practice;
+
+use App\Service\Account\MemberSessions;
+use Cake\Database\Connection;
+use Cake\Http\Exception\ConflictException;
+use Cake\Http\Exception\ServiceUnavailableException;
+use Cake\Http\Exception\UnauthorizedException;
+use PDOException;
+use RuntimeException;
+use Throwable;
+
+/**
+ * Maps the shared practice state to member-owned rows in MySQL.
+ *
+ * @phpstan-import-type Scope from \App\Service\Practice\PracticeStore
+ */
+final class MemberStore implements PracticeStore
+{
+    /**
+     * @var array<string,mixed>
+     */
+    private array $original = [];
+    private bool $transaction = false;
+    private bool $writing = false;
+
+    /**
+     * @param \Cake\Database\Connection $db Connection shared with the publication gate.
+     * @param int $member Authenticated account ID.
+     * @param string $token Cookie checked again under the write lock.
+     */
+    public function __construct(
+        private readonly Connection $db,
+        private readonly int $member,
+        private readonly string $token,
+    ) {
+    }
+
+    /**
+     * @param bool $create Allow new state.
+     * @param bool $expire Guest expiration.
+     * @param Scope $scope Member data and lock scope.
+     * @return array<string,mixed>
+     */
+    public function open(bool $create = false, bool $expire = true, array $scope = []): array
+    {
+        try {
+            if ($this->db->inTransaction()) {
+                throw new RuntimeException('Member practice requires its own transaction.');
+            }
+            $this->db->begin();
+            $this->transaction = true;
+            $this->writing = $scope['write'] ?? false;
+            if ($this->writing && (new MemberSessions($this->db))->member($this->token, true) !== $this->member) {
+                throw new UnauthorizedException('ログインし直してください。');
+            }
+
+            $ids = $scope['ids'] ?? [];
+            $data = ['operations' => [], 'shortage_offers' => []];
+            $op = $scope['operation'] ?? null;
+            if ($op !== null) {
+                $record = $this->db->execute(
+                    'SELECT member_id, HEX(request_hash) AS fingerprint, operation_type, result_reference,
+                        expires_at > UTC_TIMESTAMP(6) AS pending
+                     FROM operation_receipts WHERE operation_uuid = ?',
+                    [$op],
+                )->fetch('assoc');
+                if ($record && (int)$record['member_id'] !== $this->member) {
+                    // The UUID is already assigned. The other account's data stays outside the state.
+                    $data['operations'][$op] = ['', ''];
+                } elseif ($record) {
+                    $hash = strtolower($record['fingerprint']);
+                    $value = json_decode($record['result_reference'], true, 32, JSON_THROW_ON_ERROR);
+                    if ($record['operation_type'] === 'SHORTAGE') {
+                        if ($record['pending']) {
+                            $data['shortage_offers'][$op] = [$hash, $value];
+                        }
+                    } else {
+                        $data['operations'][$op] = [$hash, $value];
+                        if ($record['operation_type'] === 'PRACTICE' && !in_array($value, $ids, true)) {
+                            $ids[] = $value;
+                        }
+                    }
+                }
+            }
+            $data['sessions'] = $this->sessions($ids, $scope['overview'] ?? false);
+            if ($op !== null && !isset($data['operations'][$op])) {
+                foreach ($data['sessions'] as $session) {
+                    foreach ($session['answers'] as $position => $answer) {
+                        if ($answer['id'] === $op) {
+                            $data['operations'][$op] = [hash('sha256', serialize([
+                                $session['id'], 'answer', $position, $answer['selected'], $answer['confidence'],
+                            ])), $session['id']];
+                        }
+                    }
+                }
+            }
+
+            $data['bookmarks'] = [];
+            foreach (
+                $this->db->execute(
+                    'SELECT question_id, UNIX_TIMESTAMP(created) AS marked FROM bookmarks WHERE member_id = ?',
+                    [$this->member],
+                )->fetchAll('assoc') as $bookmark
+            ) {
+                $data['bookmarks'][(int)$bookmark['question_id']] = (int)$bookmark['marked'];
+            }
+            $data['preferences'] = [];
+            foreach (
+                $this->db->execute(
+                    'SELECT exam_version_id, settings FROM learning_preferences WHERE member_id = ?',
+                    [$this->member],
+                )->fetchAll('assoc') as $preference
+            ) {
+                $data['preferences'][(int)$preference['exam_version_id']] = json_decode(
+                    $preference['settings'],
+                    true,
+                    32,
+                    JSON_THROW_ON_ERROR,
+                );
+            }
+
+            return $this->original = $data;
+        } catch (Throwable $exception) {
+            $this->abort();
+            throw $exception;
+        }
+    }
+
+    /** @inheritDoc */
+    public function save(array $data, bool $touch = true): void
+    {
+        if (!$this->writing || !$this->db->inTransaction()) {
+            throw new RuntimeException('Member practice transaction is missing.');
+        }
+        try {
+            $this->persist($data, $touch);
+        } catch (PDOException $exception) {
+            $cause = $exception->getPrevious();
+            $mysqlCode = ($cause instanceof PDOException ? $cause : $exception)->errorInfo[1] ?? null;
+            if ($mysqlCode === 1062) {
+                throw new ConflictException('同じ操作IDまたは出題枠がすでに確定しています。');
+            }
+            throw new ServiceUnavailableException('学習データを保存できませんでした。もう一度お試しください。');
+        }
+
+        try {
+            $committed = $this->db->commit();
+        } catch (Throwable) {
+            $committed = false;
+        }
+        if (!$committed) {
+            // A failed commit leaves the connection's transaction state uncertain.
+            $this->db->getDriver()->disconnect();
+            throw new ServiceUnavailableException('学習データの保存を確認できません。もう一度お試しください。');
+        }
+        $this->transaction = false;
+        $this->writing = false;
+    }
+
+    /**
+     * @param array<string,mixed> $data Updated practice state.
+     * @param bool $touch Record authenticated activity.
+     */
+    private function persist(array $data, bool $touch): void
+    {
+        $now = gmdate('Y-m-d H:i:s');
+        foreach ($data['sessions'] as $id => $session) {
+            $previous = $this->original['sessions'][$id] ?? null;
+            if ($previous !== $session) {
+                $this->saveSession($session, $previous, $now);
+            }
+        }
+
+        $this->savePreferences($data, $now);
+        foreach ($data['operations'] as $op => $receipt) {
+            if (!isset($this->original['operations'][$op])) {
+                $type = in_array($receipt[1], ['bookmark', 'preferences'], true) ? 'PREFERENCE' : 'PRACTICE';
+                $this->saveReceipt($op, $receipt, $type, $now);
+            }
+        }
+        foreach ($data['shortage_offers'] ?? [] as $op => $receipt) {
+            if (($this->original['shortage_offers'][$op] ?? null) !== $receipt) {
+                $this->saveReceipt($op, $receipt, 'SHORTAGE', $now);
+            }
+        }
+        if ($touch) {
+            (new MemberSessions($this->db))->touch($this->token);
+        }
+    }
+
+    /** @inheritDoc */
+    public function abort(): void
+    {
+        if ($this->transaction && $this->db->inTransaction()) {
+            $this->db->rollback();
+        }
+        $this->original = [];
+        $this->transaction = false;
+        $this->writing = false;
+    }
+
+    /**
+     * @param list<string> $ids Owned exercise UUIDs needed by the operation.
+     * @param bool $overview Server-rendered list.
+     * @return array<string,array<string,mixed>>
+     */
+    private function sessions(array $ids, bool $overview): array
+    {
+        if (!$ids && !$overview) {
+            return [];
+        }
+
+        $sql = 'SELECT s.*, UNIX_TIMESTAMP(s.started_at) AS started, UNIX_TIMESTAMP(s.completed_at) AS ended,
+                    e.certification_id, e.code AS exam_code, e.name AS exam_name,
+                    c.code AS certification_code, c.name AS certification_name
+                FROM learning_sessions s
+                JOIN exam_versions e ON e.id = s.exam_version_id
+                JOIN certifications c ON c.id = e.certification_id
+                WHERE s.member_id = ?';
+        $args = [$this->member];
+        if ($overview) {
+            $sql .= ' ORDER BY s.started_at ASC, s.id ASC';
+        } else {
+            $sql .= ' AND s.id IN (' . implode(',', array_fill(0, count($ids), '?')) . ')';
+            array_push($args, ...$ids);
+        }
+        $sessions = [];
+        foreach ($this->db->execute($sql, $args)->fetchAll('assoc') as $row) {
+            $settings = json_decode($row['settings'], true, 32, JSON_THROW_ON_ERROR);
+            $session = [
+                'id' => $row['id'], 'exam_id' => (int)$row['exam_version_id'],
+                'certification_id' => (int)$row['certification_id'], 'certification_code' => $row['certification_code'],
+                'certification' => $row['certification_name'], 'exam_code' => $row['exam_code'],
+                'exam' => $row['exam_name'], 'question_code' => $settings['question_code'] ?? null,
+                'mode' => $row['mode'], 'reason' => $settings['end_reason'] ?? null,
+                'slots' => [], 'answers' => [], 'revision' => (int)$row['revision'],
+                'position' => (int)$row['current_position'], 'screen' => 'question', 'status' => $row['status'],
+                'started_at' => (int)$row['started'], 'ended_at' => $row['ended'] === null ? null : (int)$row['ended'],
+            ];
+            unset($settings['question_code'], $settings['end_reason']);
+            $session['settings'] = $settings;
+            $sessions[$row['id']] = $session;
+        }
+        if (!$sessions) {
+            return [];
+        }
+
+        $args = array_keys($sessions);
+        $marks = implode(',', array_fill(0, count($args), '?'));
+        $rows = $this->db->execute(
+            "SELECT i.*, v.question_id, a.id AS answer_id, a.selected_choices, a.is_correct, a.confidence,
+                    a.answered_at, a.accepted_sequence, a.invalidated_at
+             FROM learning_session_items i
+             JOIN question_versions v ON v.id = i.question_version_id
+             JOIN learning_sessions s ON s.id = i.learning_session_id
+             LEFT JOIN answers a ON a.learning_session_item_id = i.id AND a.learning_session_id = s.id
+                AND a.member_id = s.member_id AND a.exam_version_id = s.exam_version_id
+                AND a.question_version_id = i.question_version_id
+             WHERE i.learning_session_id IN ($marks) AND s.member_id = ?
+             ORDER BY i.learning_session_id, i.position",
+            [...$args, $this->member],
+        )->fetchAll('assoc');
+        foreach ($rows as $row) {
+            $session = &$sessions[$row['learning_session_id']];
+            $position = (int)$row['position'];
+            $excluded = $row['status'] === 'EXCLUDED';
+            $slot = [
+                'id' => (int)$row['id'], 'inclusion' => (int)$row['exam_question_id'],
+                'question' => (int)$row['question_id'], 'version' => (int)$row['question_version_id'],
+                'choices' => json_decode($row['choice_order'], true, 32, JSON_THROW_ON_ERROR), 'excluded' => $excluded,
+            ];
+            $session['slots'][$position] = $slot;
+            if ($row['answer_id'] !== null) {
+                $session['answers'][$position] = [
+                    'id' => $row['answer_id'], 'exam_id' => $session['exam_id'], 'session_id' => $session['id'],
+                    'inclusion_id' => $slot['inclusion'], 'version_id' => $slot['version'],
+                    'slot_id' => $slot['id'], 'question_id' => $slot['question'],
+                    'certification_id' => $session['certification_id'],
+                    'selected' => json_decode($row['selected_choices'], true, 32, JSON_THROW_ON_ERROR),
+                    'correct' => (bool)$row['is_correct'], 'confidence' => $row['confidence'],
+                    'answered_at' => $row['answered_at'], 'sequence' => (int)$row['accepted_sequence'],
+                    'valid' => $row['invalidated_at'] === null,
+                ];
+                if ($position === $session['position'] && !$excluded) {
+                    $session['screen'] = 'explanation';
+                }
+            }
+            unset($session);
+        }
+
+        return $sessions;
+    }
+
+    /**
+     * @param array<string,mixed> $session Shared state for one exercise.
+     * @param array<string,mixed>|null $previous Original owned state.
+     * @param string $now Current UTC date-time.
+     * @return void
+     */
+    private function saveSession(array $session, ?array $previous, string $now): void
+    {
+        $id = $session['id'];
+        $fields = [
+            'status' => $session['status'], 'revision' => $session['revision'],
+            'current_position' => $session['position'], 'modified' => $now,
+            'completed_at' => $session['ended_at'] === null ? null : gmdate('Y-m-d H:i:s', $session['ended_at']),
+            'settings' => json_encode($session['settings'] + [
+                'question_code' => $session['question_code'], 'end_reason' => $session['reason'],
+            ], JSON_THROW_ON_ERROR),
+        ];
+        if ($previous === null) {
+            $this->db->insert('learning_sessions', $fields + [
+                'id' => $id, 'member_id' => $this->member, 'exam_version_id' => $session['exam_id'],
+                'mode' => $session['mode'], 'started_at' => gmdate('Y-m-d H:i:s', $session['started_at']),
+                'created' => $now,
+            ]);
+        } else {
+            $updated = $this->db->update('learning_sessions', $fields, [
+                'id' => $id, 'member_id' => $this->member, 'revision' => $previous['revision'],
+            ]);
+            if ($updated->rowCount() !== 1) {
+                throw new RuntimeException('Member practice revision changed during the locked write.');
+            }
+        }
+        foreach ($session['slots'] as $position => $slot) {
+            $answer = $session['answers'][$position] ?? null;
+            $before = $previous['answers'][$position] ?? null;
+            $status = $slot['excluded'] ? 'EXCLUDED' : ($answer ? 'ANSWERED' : 'UNANSWERED');
+            if ($previous === null) {
+                $this->db->insert('learning_session_items', [
+                    'learning_session_id' => $id, 'exam_question_id' => $slot['inclusion'],
+                    'question_version_id' => $slot['version'], 'position' => $position,
+                    'choice_order' => json_encode($slot['choices'], JSON_THROW_ON_ERROR),
+                    'status' => $status, 'created' => $now, 'modified' => $now,
+                ]);
+            } elseif ($slot['excluded'] !== $previous['slots'][$position]['excluded'] || ($answer && !$before)) {
+                $this->db->update('learning_session_items', ['status' => $status, 'modified' => $now], [
+                    'id' => $slot['id'], 'learning_session_id' => $id,
+                ]);
+            }
+
+            if ($answer && !$before) {
+                $this->insertAnswer($session, $slot, $answer, $now);
+            } elseif ($before && $before['valid'] && !$answer['valid']) {
+                $this->db->update('answers', ['invalidated_at' => $now], [
+                    'id' => $before['id'], 'member_id' => $this->member, 'learning_session_id' => $id,
+                ]);
+            }
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $session Owned exercise.
+     * @param array<string,mixed> $slot Fixed exercise item.
+     * @param array<string,mixed> $answer Server-graded answer.
+     * @param string $now Current UTC date-time.
+     */
+    private function insertAnswer(array $session, array $slot, array $answer, string $now): void
+    {
+        // The member lock serializes sequence allocation across the member's exercises.
+        $sequence = (int)$this->db->execute(
+            'SELECT COALESCE(MAX(accepted_sequence), 0) FROM answers WHERE member_id = ?',
+            [$this->member],
+        )->fetchColumn(0) + 1;
+        $this->db->insert('answers', [
+            'id' => $answer['id'], 'learning_session_item_id' => $slot['id'],
+            'member_id' => $this->member, 'learning_session_id' => $session['id'],
+            'exam_version_id' => $session['exam_id'],
+            'question_id' => $slot['question'], 'question_version_id' => $slot['version'],
+            'selected_choices' => json_encode($answer['selected'], JSON_THROW_ON_ERROR),
+            'is_correct' => (int)$answer['correct'], 'confidence' => $answer['confidence'],
+            'answered_at' => $now, 'accepted_sequence' => $sequence, 'created' => $now,
+        ]);
+    }
+
+    /**
+     * @param array<string,mixed> $data Updated practice state.
+     * @param string $now Current UTC date-time.
+     */
+    private function savePreferences(array $data, string $now): void
+    {
+        foreach (array_diff_key($this->original['bookmarks'], $data['bookmarks']) as $id => $time) {
+            $this->db->delete('bookmarks', ['member_id' => $this->member, 'question_id' => $id]);
+        }
+        foreach (array_diff_key($data['bookmarks'], $this->original['bookmarks']) as $id => $time) {
+            $this->db->insert('bookmarks', [
+                'member_id' => $this->member, 'question_id' => $id, 'created' => $now, 'modified' => $now,
+            ]);
+        }
+        foreach ($data['preferences'] as $exam => $settings) {
+            if (($this->original['preferences'][$exam] ?? null) === $settings) {
+                continue;
+            }
+            $this->db->execute(
+                'INSERT INTO learning_preferences (member_id,exam_version_id,settings,revision,created,modified)
+                 VALUES (?,?,?,1,?,?) AS incoming
+                 ON DUPLICATE KEY UPDATE settings=incoming.settings,
+                     revision=learning_preferences.revision+1, modified=incoming.modified',
+                [$this->member, $exam, json_encode($settings, JSON_THROW_ON_ERROR), $now, $now],
+            );
+        }
+    }
+
+    /**
+     * @param string $op Idempotency UUID.
+     * @param array{string,string|int} $receipt Fingerprint and result.
+     * @param string $type Operation class.
+     * @param string $now Current UTC date-time.
+     */
+    private function saveReceipt(string $op, array $receipt, string $type, string $now): void
+    {
+        $this->db->delete('operation_receipts', [
+            'operation_uuid' => $op, 'member_id' => $this->member, 'operation_type' => 'SHORTAGE',
+        ]);
+        $this->db->execute(
+            'INSERT INTO operation_receipts
+             (operation_uuid,member_id,operation_type,request_hash,result_reference,expires_at,created,modified)
+             VALUES (?,?,?,UNHEX(?),?,UTC_TIMESTAMP(6) + INTERVAL 30 DAY,?,?)',
+            [$op, $this->member, $type, $receipt[0], json_encode($receipt[1], JSON_THROW_ON_ERROR), $now, $now],
+        );
+    }
+}

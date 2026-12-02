@@ -60,9 +60,9 @@ $this->end();
         'confirmed' => true, 'status' => $explanation['correct'] ? 'correct' : 'incorrect',
         'explanation' => $explanation['explanation'], 'sources' => $explanation['sources'], 'markdown' => $markdown,
         'versionContext' => $question['exam'] . ' / 問題版 ' . $explanation['version_no']
-            . ($explanation['verified_date'] ? ' / 収録適合性確認日 ' .
-                (new DateTimeImmutable($explanation['verified_date']))->setTimezone(new DateTimeZone('Asia/Tokyo'))
-                    ->format('Y/m/d') : ''),
+            . ' / 問題検証日 '
+            . (new DateTimeImmutable($explanation['verified_date']))->setTimezone(new DateTimeZone('Asia/Tokyo'))
+                ->format('Y年n月j日'),
     ]) ?>
     <h2 class="h5 mt-4">選択肢別の解説</h2>
     <ol>
@@ -77,6 +77,11 @@ $this->end();
             </li>
         <?php endforeach; ?>
     </ol>
+    <?php foreach ($videos as $index => $url) : ?>
+        <button type="button" class="btn btn-outline-secondary my-2" data-question-video="<?= h($url) ?>">
+            <?= count($videos) === 1 ? '解説動画を読み込む' : '解説動画 ' . ($index + 1) . ' を読み込む' ?>
+        </button>
+    <?php endforeach; ?>
     <?php if ($active && $next !== null) : ?>
         <?= $this->element('ui/practice_post', [
             'url' => $learningUrl . '/navigate', 'label' => '次の問題',

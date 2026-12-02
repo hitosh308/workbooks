@@ -227,13 +227,15 @@ final class CertificationCatalog
             ->all();
         /** @var array<int, array{id: int, parent_id: int|null, name: string, count?: int}> $tree */
         $tree = array_column(iterator_to_array($rows), null, 'id');
-        $questions = (new PublicQuestions($this->tables))->forVersions([$versionId])
+        $public = new PublicQuestions($this->tables);
+        $questions = $public->forVersions([$versionId])
             ->innerJoin(['d' => 'exam_question_domains'], 'd.exam_question_id = ExamQuestions.id')
-            ->select(['domain_id' => 'd.exam_domain_id', 'question_id' => 'ExamQuestions.question_id'])
-            ->disableHydration()
-            ->all();
+            ->select([
+                'domain_id' => 'd.exam_domain_id', 'question_id' => 'ExamQuestions.question_id',
+                'version' => 'ExamQuestions.question_version_id',
+            ]);
         $byDomain = [];
-        foreach ($questions as $row) {
+        foreach ($public->readyRows($questions) as $row) {
             $byDomain[$row['domain_id']][] = $row['question_id'];
         }
 

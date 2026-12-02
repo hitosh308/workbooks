@@ -13,7 +13,7 @@ use LogicException;
  * @phpstan-type Choice array{id:int, body:string, is_correct:bool, explanation:string}
  * @phpstan-type QuestionData array{id:int, version_id:int, version_no:int, exam_id:int, inclusion_id:int, exam:string,
  *     certification_id:int, certification:string, code:string, type:string, body:string, explanation:string,
- *     difficulty:string, required:?int, shuffle:bool, status:string, verified_at?:?string}
+ *     difficulty:string, required:?int, shuffle:bool, status:string}
  * @phpstan-type ResultChoice array{id:int, body:string, is_correct:bool, explanation:string, selected:bool}
  * @phpstan-type Grade array{exam_id:int, inclusion_id:int, version_id:int, selected:list<int>, correct:bool, confidence:?string}
  * @phpstan-type Source array{title:string, url:?string, reference:string}
@@ -113,9 +113,10 @@ final class Question
     /**
      * @param mixed $selected Strict integer IDs. HTML adapters convert decimal strings before calling.
      * @param mixed $confidence Optional confidence.
+     * @param callable():void|null $beforeGrading Gate checked after validation and before evaluating correctness.
      * @return Grade
      */
-    public function grade(mixed $selected, mixed $confidence = null): array
+    public function grade(mixed $selected, mixed $confidence = null, ?callable $beforeGrading = null): array
     {
         if (!is_array($selected) || !array_is_list($selected) || !$selected) {
             throw new InvalidArgumentException('回答を選択してください。');
@@ -134,6 +135,9 @@ final class Question
         }
         if ($confidence !== null && !in_array($confidence, ['LOW', 'NORMAL', 'HIGH'], true)) {
             throw new InvalidArgumentException('自信度が無効です。');
+        }
+        if ($beforeGrading !== null) {
+            $beforeGrading();
         }
         sort($selected);
         $correct = $this->correctIds;
@@ -191,7 +195,7 @@ final class Question
             ),
             'explanation' => $this->data['explanation'],
             'sources' => $sources,
-            'verified_date' => $verifiedDate ?? ($this->data['verified_at'] ?? null),
+            'verified_date' => $verifiedDate,
             'version_no' => $this->data['version_no'],
         ];
     }
