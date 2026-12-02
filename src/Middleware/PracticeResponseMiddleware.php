@@ -31,7 +31,7 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
      */
     public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
     {
-        $pattern = '~^/(?:account|practice|questions|learning(?:-bookmarks|-preferences)?'
+        $pattern = '~^/(?:account|practice|review|questions|learning(?:-bookmarks|-preferences)?'
             . '|api/v1/(?:learning-sessions|bookmarks|learning-preferences))(?:/|$)~';
         if (!$request instanceof ServerRequest) {
             return $handler->handle($request);

@@ -61,10 +61,20 @@ final class PracticeController extends AppController
             return $this->response->withLocation('/certifications');
         }
         $exam = $this->practice->catalog->exam(Practice::code($cert), Practice::code($version));
+        $mode = $this->request->getQuery('mode', 'PRACTICE');
+        if (!in_array($mode, ['PRACTICE', Practice::BOOKMARK_REVIEW], true)) {
+            throw new BadRequestException('演習モードが無効です。');
+        }
+        $review = $mode === Practice::BOOKMARK_REVIEW;
+        $this->set(['mode' => $mode, 'review' => $review]);
         try {
-            $settings = $this->practice->preferences((int)$exam['id']);
+            $settings = $review ? Practice::settings([]) : $this->practice->preferences((int)$exam['id']);
+            if ($review) {
+                $this->set('available', $this->practice->bookmarkReview((int)$exam['id'])['available']);
+            }
         } catch (GoneException $exception) {
             $settings = Practice::settings([]);
+            $this->set('available', 0);
             $this->set('warning', $exception->getMessage());
         }
         $identityRequest = isset($exception)
@@ -76,10 +86,52 @@ final class PracticeController extends AppController
         $this->set([
             'actor' => $this->actor->forForm($identityRequest), 'exam' => $exam, 'cert' => $cert,
             'settings' => $settings,
-            'domains' => $this->practice->catalog->domains((int)$exam['id']), 'operation' => Text::uuid(),
+            'domains' => $review ? [] : $this->practice->catalog->domains((int)$exam['id']),
+            'operation' => Text::uuid(),
         ]);
 
         return $this->render('setup');
+    }
+
+    /** Render the review menu or the private bookmark list. */
+    public function review(): Response
+    {
+        $this->request->allowMethod(['get', 'head']);
+        $listing = $this->request->getParam('bookmarkList') === true;
+        $selection = $this->reviewSelection((array)$this->request->getQueryParams());
+        $exam = $selection ? $this->practice->catalog->exam(
+            $selection['certification_code'],
+            $selection['exam_version_code'],
+        ) : null;
+        $page = $listing ? Practice::number($this->request->getQuery('page', 1)) : null;
+        try {
+            $bookmarks = $this->practice->bookmarkReview($exam === null ? null : (int)$exam['id'], $page);
+        } catch (GoneException $exception) {
+            $this->set('warning', $exception->getMessage());
+            $bookmarks = ['available' => 0, 'total' => 0, 'page' => 1, 'pages' => 1, 'items' => []];
+        }
+        $this->set(compact('listing', 'selection', 'exam', 'bookmarks'));
+        $this->set('exams', $this->practice->catalog->reviewExams());
+
+        return $this->render('review');
+    }
+
+    /**
+     * Validate the pair of public IDs used in review navigation.
+     *
+     * @param array<string,mixed> $input Submitted codes.
+     * @return array{certification_code:string,exam_version_code:string}|array{}
+     */
+    private function reviewSelection(array $input): array
+    {
+        if (!isset($input['certification_code']) && !isset($input['exam_version_code'])) {
+            return [];
+        }
+
+        return [
+            'certification_code' => Practice::code($input['certification_code'] ?? null),
+            'exam_version_code' => Practice::code($input['exam_version_code'] ?? null),
+        ];
     }
 
     /**
@@ -279,9 +331,26 @@ final class PracticeController extends AppController
         $this->request->allowMethod(['post']);
         $this->actorCheck();
         $input = (array)$this->request->getData();
+        $code = Practice::code($code);
+        $enabled = ($input['enabled'] ?? '') === '1';
+        $return = $input['return_to'] ?? null;
+        if ($return === 'bookmarks' && !$enabled) {
+            $selection = $this->reviewSelection($input);
+            $page = Practice::number($input['page'] ?? 1);
+            $this->practice->bookmark($code, false, $input);
+
+            return $this->response->withStatus(303)->withLocation(
+                '/review/bookmarks?' . http_build_query($selection + ['page' => $page]),
+            );
+        }
+        if ($return === 'individual') {
+            $this->practice->bookmark($code, $enabled, $input);
+
+            return $this->response->withStatus(303)->withLocation('/questions/' . rawurlencode($code));
+        }
         $id = Practice::uuid($input['session_id'] ?? null);
         [$session] = $this->practice->read($id);
-        $this->practice->bookmark(Practice::code($code), ($input['enabled'] ?? '') === '1', $input);
+        $this->practice->bookmark($code, $enabled, $input);
 
         return $this->response->withStatus(303)->withLocation($this->destination($session));
     }

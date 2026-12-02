@@ -134,3 +134,11 @@ GoogleボタンのロゴはGoogleの公式FirebaseUI配布素材をPNGに変換�
 ### DEV-011 ゲスト回答容量の検証
 
 `vendor/bin/phpunit tests/TestCase/Service/Practice/ProgressTest.php` で、一括確定分の容量確保、容量不足時の履歴・仮回答の保持、全問未回答の0%と有効出題数0件の未測定を確認できる。画面・APIの接続にはTB30〜32の物理定義、履歴移行にはTB26と正式な移行契約が必要。[DB設計差分](docs/db-design-delta.md) · [移行検証記録](docs/poc-results.md#dev-010でのpoc-0304再検証)
+
+## DEV-012 ブックマーク復習
+
+`/review` で資格・試験版を選ぶと、出題できるブックマーク件数を確認できる。`/review/bookmarks` では公開停止中の登録も確認・解除できる。復習は既存の演習設定と開始 API を `REVIEW_BOOKMARK` で利用する。
+
+`DEV012_REVIEW=1 bash tests/Support/Dev008/run.sh` で隔離 MySQL と Chromium を使って検証する。会員は隔離環境のセッションフィクスチャを使用する。画面キャプチャの既定出力先は `tmp/dev012-screenshots`。
+
+不正解・未回答の抽出と API13 は、有効回答の版継承ルール、および DEV-010 の正式な履歴移行と DEV-011 の実力テスト確定回答への依存が残る。[DB設計と承認状況](docs/db-schema.md) · [DB設計差分](docs/db-design-delta.md)

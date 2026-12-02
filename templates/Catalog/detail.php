@@ -35,6 +35,11 @@ $official = $certification['official_url'];
 <h2 class="h4 mt-4"><?= $version ? '収録問題' : '標準公開版' ?></h2>
 <?php if ($selected) : ?>
     <p><?= h($selected['name']) ?>　公開 <?= h($count) ?>問</p>
+    <?php if (!$stopped) : ?>
+        <p><?= $this->Html->link('復習メニュー', '/review?' . http_build_query([
+            'certification_code' => $certification['code'], 'exam_version_code' => $selected['code'],
+        ])) ?></p>
+    <?php endif; ?>
     <?php if (!$stopped && $count > 0) : ?>
         <section aria-label="学習メニュー">
             <div class="d-flex flex-wrap gap-2">

@@ -1,0 +1,186 @@
+"""Bookmark review acceptance checks on isolated MySQL and Chromium."""
+
+import json
+from pathlib import Path
+import sys
+
+from playwright.sync_api import expect, sync_playwright
+
+from browser import api_request, fictional_metadata, sql, uuid4
+
+
+def run(origin, container, executable, fixtures, screenshots):
+    screenshots.mkdir(parents=True, exist_ok=True)
+    tokens = json.loads(fixtures.read_text())
+    question = "practice-example-1"
+    parameters = "?certification_code=sample-ai&exam_version_code=2026"
+    menu = origin + "/review" + parameters
+    listing = origin + "/review/bookmarks" + parameters
+    setup = origin + "/practice/setup" + parameters
+    endpoint = "/bookmarks/" + question
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=executable, args=["--no-sandbox"])
+
+        def learner(token=None):
+            context = browser.new_context(viewport={"width": 390, "height": 844})
+            if token is not None:
+                context.add_cookies([{"name": "cw_member", "value": token, "url": origin, "httpOnly": True}])
+            page = context.new_page()
+            page.goto(setup)
+            return context, page, page.locator("input[name=actor]").input_value()
+
+        guest, page, actor = learner()
+        page.goto(menu)
+        expect(page.locator("main")).to_contain_text("出題可能 0問")
+        expect(page.get_by_role("link", name="ブックマーク復習の設定へ")).to_have_count(0)
+        payload = {"operation_id": uuid4(), "certification_code": "sample-ai", "exam_version_code": "2026",
+                   "mode": "REVIEW_BOOKMARK", "question_count": 5}
+        empty = api_request(guest, origin, "/learning-sessions", "POST", payload, actor)
+        assert empty.status == 409 and empty.json()["error"]["code"] == "INSUFFICIENT_QUESTIONS"
+
+        page.goto(origin + "/questions/" + question)
+        page.get_by_role("button", name="ブックマーク登録").click()
+        expect(page.get_by_role("button", name="ブックマーク解除")).to_be_visible()
+        page.goto(menu)
+        expect(page.locator("main")).to_contain_text("出題可能 1問")
+        page.screenshot(path=screenshots / "s015-review.png", full_page=True)
+        response = page.goto(listing)
+        assert response.headers["cache-control"] == "private, no-store"
+        expect(page.locator("main")).to_contain_text("登録総数 1件")
+        expect(page.locator("main")).to_contain_text("公開中・演習可能")
+        page.screenshot(path=screenshots / "s016-bookmarks.png", full_page=True)
+
+        page.get_by_role("link", name="ブックマーク復習の設定へ").click()
+        expect(page.locator("select[name=question_count]")).to_have_value("10")
+        page.get_by_role("button", name="演習を開始").click()
+        expect(page.get_by_role("heading", name="出題数の確認")).to_be_visible()
+        page.get_by_role("button", name="1問で開始").click()
+        expect(page.get_by_role("heading", name="問題演習")).to_be_visible()
+        path = "/learning-sessions/" + page.url.rsplit("/", 1)[-1]
+        state = api_request(guest, origin, path, actor=actor).json()["data"]
+        assert state["mode"] == "REVIEW_BOOKMARK"
+        assert not page.request.get(origin + "/api/v1" + endpoint).ok
+        before = api_request(guest, origin, path + "/items/1", actor=actor).json()["data"]
+        assert before["item"]["question_code"] == question and before["explanation"] is None
+        page.get_by_role("button", name="中断", exact=True).click()
+        page.goto(origin + "/practice/" + state["session_id"])
+        page.get_by_role("button", name="再開", exact=True).click()
+        after = api_request(guest, origin, path + "/items/1", actor=actor).json()["data"]
+        assert before["item"]["choices"] == after["item"]["choices"]
+        correct_choice = sql(container, f"""
+            SELECT qc.id FROM question_choices qc
+            JOIN question_versions qv ON qv.id=qc.question_version_id
+            JOIN questions q ON q.id=qv.question_id
+            WHERE q.code='{question}' AND qv.version_no=1 AND qc.is_correct=1;
+        """).strip()
+        page.locator(f'#question-answer .ui-choices input[value="{correct_choice}"]').check()
+        page.get_by_role("button", name="回答する").click()
+        expect(page.get_by_role("heading", name="正解・解説")).to_be_visible()
+        result = api_request(guest, origin, path + "/result", actor=actor).json()["data"]
+        assert result["correct_count"] == 1
+        assert sql(container, f"SELECT COUNT(*) FROM learning_sessions WHERE id='{state['session_id']}';").strip() == "0"
+        page.goto(listing)
+        expect(page.locator("main")).to_contain_text("登録総数 1件")
+
+        prompt = page.locator(".list-group-item p").nth(2).inner_text().split("公開中")[0].strip()
+        assert prompt
+        try:
+            sql(container, f"UPDATE questions SET status='SUSPENDED' WHERE code='{question}';")
+            page.reload()
+            expect(page.locator("main")).to_contain_text("登録総数 1件")
+            expect(page.locator("main")).to_contain_text("公開停止・利用不可")
+            expect(page.locator("main")).to_contain_text("出題可能 0問")
+            expect(page.locator("main")).not_to_contain_text(prompt)
+            page.screenshot(path=screenshots / "s016-unavailable.png", full_page=True)
+        finally:
+            sql(container, f"UPDATE questions SET status='PUBLISHED' WHERE code='{question}';")
+        page.reload()
+        expect(page.locator("main")).to_contain_text("出題可能 1問")
+        sql(container, f"UPDATE questions SET status='SUSPENDED' WHERE code='{question}';")
+        try:
+            page.reload()
+            page.get_by_role("button", name="ブックマーク解除").click()
+            expect(page.locator("main")).to_contain_text("登録総数 0件")
+        finally:
+            sql(container, f"UPDATE questions SET status='PUBLISHED' WHERE code='{question}';")
+        print("DEV-012 PASS: guest bookmark review, shortage, pause/resume, review answer, suspension and removal")
+
+        member, member_page, member_actor = learner(tokens["owner"])
+        device, device_page, device_actor = learner(tokens["device"])
+        other, other_page, _ = learner(tokens["other"])
+        registration = {"operation_id": uuid4()}
+        assert api_request(member, origin, endpoint, "PUT", registration, member_actor).ok
+        conflict = api_request(member, origin, endpoint, "DELETE", registration, member_actor)
+        assert conflict.status == 409
+        device_page.goto(listing)
+        expect(device_page.locator("main")).to_contain_text("登録総数 1件")
+        other_page.goto(listing)
+        expect(other_page.locator("main")).to_contain_text("登録総数 0件")
+        start = api_request(member, origin, "/learning-sessions", "POST", payload, member_actor)
+        assert start.status == 409
+        start = api_request(member, origin, "/learning-sessions", "POST",
+                            {**payload, "accept_adjusted_count": True}, member_actor)
+        assert start.ok, start.text()
+        member_path = "/learning-sessions/" + start.json()["data"]["session_id"]
+        pinned = api_request(member, origin, member_path + "/items/1", actor=member_actor).json()["data"]
+        plan = sql(container, f"""
+            EXPLAIN SELECT b.question_id FROM bookmarks b
+            JOIN questions q ON q.id=b.question_id
+            WHERE b.member_id=(SELECT MIN(id) FROM members) AND q.code='{question}';
+        """).strip()
+        assert "PRIMARY" in plan, plan
+        sql(container, f"""
+            START TRANSACTION;
+            SET @question = (SELECT id FROM questions WHERE code='{question}');
+            SET @old = (SELECT id FROM question_versions WHERE question_id=@question AND version_no=1);
+            SET @exam = (SELECT exam_version_id FROM exam_questions WHERE question_version_id=@old);
+            UPDATE exam_questions SET status='SUPERSEDED' WHERE question_version_id=@old;
+            INSERT INTO question_versions
+                (question_id,version_no,knowledge_item_id,question_type,body,explanation,difficulty,
+                 required_selection_count,shuffle_enabled,status,content_hash,created,modified)
+            SELECT @question,2,knowledge_item_id,question_type,'DEV012_PUBLIC_V2',explanation,difficulty,
+                required_selection_count,shuffle_enabled,status,UNHEX(SHA2('DEV012_V2',256)),
+                UTC_TIMESTAMP(),UTC_TIMESTAMP()
+            FROM question_versions WHERE id=@old;
+            SET @new=LAST_INSERT_ID();
+            INSERT INTO question_choices
+                (question_version_id,code,body,is_correct,explanation,sort_order,created,modified)
+            SELECT @new,code,body,is_correct,explanation,sort_order,UTC_TIMESTAMP(),UTC_TIMESTAMP()
+            FROM question_choices WHERE question_version_id=@old;
+            INSERT INTO exam_questions
+                (exam_version_id,question_id,question_version_id,status,sort_order,created,modified)
+            VALUES (@exam,@question,@new,'ACTIVE',11,UTC_TIMESTAMP(),UTC_TIMESTAMP());
+            {fictional_metadata('v.id = @new')}
+            COMMIT;
+        """)
+        device_page.reload()
+        expect(device_page.locator("main")).to_contain_text("DEV012_PUBLIC_V2")
+        expect(device_page.locator("main")).to_contain_text("登録総数 1件")
+        retry = {**payload, "operation_id": uuid4()}
+        assert api_request(device, origin, "/learning-sessions", "POST", retry, device_actor).status == 409
+        next_start = api_request(device, origin, "/learning-sessions", "POST",
+                                 {**retry, "accept_adjusted_count": True}, device_actor)
+        assert next_start.ok, next_start.text()
+        next_path = "/learning-sessions/" + next_start.json()["data"]["session_id"]
+        next_item = api_request(device, origin, next_path + "/items/1", actor=device_actor).json()["data"]["item"]
+        assert next_item["question_version"] != pinned["item"]["question_version"]
+        assert api_request(device, origin, endpoint, "DELETE", {"operation_id": uuid4()}, device_actor).ok
+        assert api_request(member, origin, endpoint, "PUT", registration, member_actor).ok
+        member_page.goto(listing)
+        expect(member_page.locator("main")).to_contain_text("登録総数 0件")
+        current = api_request(member, origin, member_path + "/items/1", actor=member_actor).json()["data"]
+        assert pinned["item"]["choices"] == current["item"]["choices"]
+        assert current["item"]["question_code"] == question
+        expect(page.locator("main")).to_contain_text("登録総数 0件")
+        device.close()
+        other.close()
+        sql(container, "UPDATE member_sessions SET revoked_at=UTC_TIMESTAMP() WHERE member_id=(SELECT MIN(id) FROM members);")
+        denied = api_request(member, origin, endpoint, "PUT", {"operation_id": uuid4()}, member_actor)
+        assert denied.status == 401, denied.text()
+        browser.close()
+        print("DEV-012 PASS: isolated member sessions, separate account, second device, replay, version update, pinned exercise and expired authorization")
+
+
+if __name__ == "__main__":
+    run(sys.argv[1], sys.argv[2], sys.argv[3], Path(sys.argv[4]), Path(sys.argv[5]))

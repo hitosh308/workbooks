@@ -1,0 +1,88 @@
+<?php
+$title = $listing ? 'ブックマーク一覧' : '復習メニュー';
+$this->assign('title', $title);
+$path = $listing ? '/review/bookmarks' : '/review';
+$query = $selection ? '?' . http_build_query($selection) : '';
+?>
+<h1><?= h($title) ?></h1>
+<?php if (isset($warning)) : ?>
+    <?= $this->element('ui/message', ['message' => $warning]) ?>
+<?php endif; ?>
+<?php if ($memberLogoutContext === null) : ?>
+    <p>ゲストの学習データは利用開始から7日間、または最後の学習操作から24時間の早い方まで保持されます。</p>
+<?php endif; ?>
+<?php if ($exam) : ?>
+    <p><?= h($exam['certification']) ?> ／ <?= h($exam['name']) ?></p>
+<?php endif; ?>
+<details class="mb-3" <?= $exam ? '' : 'open' ?>>
+    <summary>資格・試験版を選ぶ</summary>
+    <ul>
+        <?php foreach ($exams as $choice) : ?>
+            <li><?= $this->Html->link($choice['certification'] . ' ／ ' . $choice['name'], $path . '?'
+                . http_build_query([
+                    'certification_code' => $choice['certification_code'], 'exam_version_code' => $choice['code'],
+                ])) ?></li>
+        <?php endforeach; ?>
+    </ul>
+</details>
+<p><?= $this->Html->link($listing ? '復習メニュー' : 'ブックマーク一覧',
+    ($listing ? '/review' : '/review/bookmarks') . $query) ?></p>
+<?php if (!$listing) : ?>
+    <h2 class="h4">不正解問題の復習</h2>
+    <p>最新の有効な回答が不正解だった問題を復習します。現在は利用できません。</p>
+    <h2 class="h4">未回答問題の演習</h2>
+    <p>有効な回答がない問題を演習します。現在は利用できません。</p>
+<?php endif; ?>
+<h2 class="h4">ブックマーク復習</h2>
+<?php if ($exam) : ?>
+    <p>出題可能 <?= h($bookmarks['available']) ?>問</p>
+    <?php if ($bookmarks['available'] > 0) : ?>
+        <p><?= $this->Html->link('ブックマーク復習の設定へ', '/practice/setup?' . http_build_query(
+            $selection + ['mode' => \App\Service\Practice\Practice::BOOKMARK_REVIEW],
+        ), ['class' => 'btn btn-primary']) ?></p>
+    <?php else : ?>
+        <p>この試験版に出題可能なブックマークはありません。</p>
+    <?php endif; ?>
+<?php else : ?>
+    <p>復習する資格・試験版を選んでください。</p>
+<?php endif; ?>
+<?php if ($listing) : ?>
+    <p>登録総数 <?= h($bookmarks['total']) ?>件</p>
+    <ul class="list-group mb-3">
+        <?php foreach ($bookmarks['items'] as $item) : ?>
+            <li class="list-group-item">
+                <p class="mb-1"><?= h($item['code']) ?> ／ <?= h($item['certification']) ?></p>
+                <p class="mb-1">登録日時 <?= h((new DateTimeImmutable('@' . $item['marked']))
+                    ->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y/m/d H:i:s')) ?> JST</p>
+                <?php if ($item['prompt'] !== null) : ?>
+                    <p><?= h($item['prompt']) ?> <span class="text-muted">公開中・演習可能</span></p>
+                <?php elseif ($item['status'] !== 'PUBLISHED' || $item['certification_status'] !== 'PUBLISHED') : ?>
+                    <p>公開停止・利用不可</p>
+                <?php elseif ($exam) : ?>
+                    <p><?= $item['included'] ? 'この試験版では利用不可' : '選択中の試験版に未収録' ?></p>
+                <?php endif; ?>
+                <?= $this->element('ui/practice_post', [
+                    'url' => '/learning-bookmarks/' . rawurlencode($item['code']),
+                    'label' => 'ブックマーク解除', 'variant' => 'secondary',
+                    'fields' => $selection + ['actor' => $actor, 'operation_id' => \Cake\Utility\Text::uuid(),
+                        'return_to' => 'bookmarks', 'enabled' => 0, 'page' => $bookmarks['page']],
+                ]) ?>
+            </li>
+        <?php endforeach; ?>
+    </ul>
+    <?php if ($bookmarks['pages'] > 1) : ?>
+        <nav aria-label="ブックマーク一覧のページ">
+            <?php if ($bookmarks['page'] > 1) : ?>
+                <?= $this->Html->link('前へ', $path . '?' . http_build_query(
+                    $selection + ['page' => $bookmarks['page'] - 1],
+                )) ?>
+            <?php endif; ?>
+            <span><?= h($bookmarks['page']) ?> / <?= h($bookmarks['pages']) ?></span>
+            <?php if ($bookmarks['page'] < $bookmarks['pages']) : ?>
+                <?= $this->Html->link('次へ', $path . '?' . http_build_query(
+                    $selection + ['page' => $bookmarks['page'] + 1],
+                )) ?>
+            <?php endif; ?>
+        </nav>
+    <?php endif; ?>
+<?php endif; ?>

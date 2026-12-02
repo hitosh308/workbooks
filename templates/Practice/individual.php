@@ -26,4 +26,10 @@ $this->Html->script(['/vendor/katex-0.19.1/katex.min.js', 'question-content'], [
         'question_code' => $question['code'], 'question_count' => 1,
     ],
 ]) ?>
+<?= $this->element('ui/practice_post', [
+    'url' => '/learning-bookmarks/' . rawurlencode($question['code']),
+    'label' => $bookmarked ? 'ブックマーク解除' : 'ブックマーク登録', 'variant' => 'secondary',
+    'fields' => ['actor' => $actor, 'operation_id' => \Cake\Utility\Text::uuid(),
+        'return_to' => 'individual', 'enabled' => (int)!$bookmarked],
+]) ?>
 <?= $this->Html->link('資格詳細に戻る', '/certifications/' . rawurlencode($version['certification_code'])) ?>

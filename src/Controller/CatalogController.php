@@ -308,7 +308,7 @@ final class CatalogController extends AppController
         $navigation = [
             ['label' => 'ホーム', 'url' => '/', 'active' => $canonical === '/'],
             ['label' => '資格検索', 'url' => '/certifications', 'active' => $canonical !== '/'],
-            ['label' => '復習'],
+            ['label' => '復習', 'url' => '/review'],
             ['label' => 'マイページ'],
         ];
         $this->set(compact('title', 'canonical', 'breadcrumbs', 'noindex', 'navigation'));

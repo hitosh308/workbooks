@@ -148,7 +148,8 @@ def run(origin, container, executable, output):
 
         public_question = origin + "/questions/practice-example-1"
         page_b.goto(public_question)
-        actor_b = page_b.locator('input[name="actor"]').input_value()
+        individual = page_b.locator("form").filter(has=page_b.get_by_role("button", name="この問題を解く"))
+        actor_b = individual.locator('input[name="actor"]').input_value()
         saved = api_request(device_b, origin, "/bookmarks/practice-example-1", "PUT",
                             {"operation_id": uuid4()}, actor_b)
         assert saved.ok, saved.text()

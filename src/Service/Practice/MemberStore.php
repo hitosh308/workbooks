@@ -109,7 +109,7 @@ final class MemberStore implements PracticeStore
                     [$this->member],
                 )->fetchAll('assoc') as $bookmark
             ) {
-                $data['bookmarks'][(int)$bookmark['question_id']] = (int)$bookmark['marked'];
+                $data['bookmarks'][(int)$bookmark['question_id']] = (float)$bookmark['marked'];
             }
             $data['preferences'] = [];
             foreach (

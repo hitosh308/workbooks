@@ -35,3 +35,7 @@ $certUrl = '/certifications/' . rawurlencode($session['certification_code']);
     ])) ?>
 <?php endif; ?>
 <?= $this->Html->link('資格詳細に戻る', $certUrl) ?>
+
+<?= $this->Html->link('復習メニュー', '/review?' . http_build_query([
+    'certification_code' => $session['certification_code'], 'exam_version_code' => $session['exam_code'],
+])) ?>
