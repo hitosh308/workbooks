@@ -146,6 +146,16 @@ def run(origin, container, executable, output):
         assert token_b != cookie(device_a, "cw_member")
         print("B PASS: same sub, updated email, no redundant consent, and unsafe return URL rejected")
 
+        public_question = origin + "/questions/practice-example-1"
+        page_b.goto(public_question)
+        actor_b = page_b.locator('input[name="actor"]').input_value()
+        saved = api_request(device_b, origin, "/bookmarks/practice-example-1", "PUT",
+                            {"operation_id": uuid4()}, actor_b)
+        assert saved.ok, saved.text()
+        assert page_a.goto(public_question).ok
+        expect(page_a.get_by_text("ブックマーク登録済み", exact=True)).to_be_visible()
+        assert page_b.goto(origin + "/").ok
+
         logout_csrf = unquote(cookie(device_b, "csrfToken"))
         logout_fields = {"account_context": page_b.locator('input[name="account_context"]').input_value()}
         assert device_b.request.post(origin + "/account/logout", form=logout_fields, max_redirects=0).status == 403
@@ -157,6 +167,8 @@ def run(origin, container, executable, output):
         assert cookie(device_a, "cw_member") is None
         assert cookie(device_a, "cw_guest") == guest_cookie and cookie(device_a, admin_name) == "reserved"
         assert cookie(device_b, "cw_member") == token_b
+        assert page_a.goto(public_question).ok
+        expect(page_a.get_by_text("ブックマーク登録済み", exact=True)).to_have_count(0)
         assert page_a.goto(guest_explanation).status == 200
         expect(page_a.get_by_role("heading", name="正解・解説")).to_be_visible()
         assert page_b.reload().status == 200

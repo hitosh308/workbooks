@@ -15,6 +15,9 @@ $this->Html->script(['/vendor/katex-0.19.1/katex.min.js', 'question-content'], [
         <li><?= $this->element('ui/question_markdown', ['text' => $choice['body'], 'markdown' => $markdown]) ?></li>
     <?php endforeach; ?>
 </ol>
+<?php if ($bookmarked) : ?>
+    <p>ブックマーク登録済み</p>
+<?php endif; ?>
 <?= $this->element('ui/practice_post', [
     'url' => '/learning', 'label' => 'この問題を解く',
     'fields' => [

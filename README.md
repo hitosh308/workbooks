@@ -126,3 +126,7 @@ S019は `GET /account/login`。承認済みの `POST /account/login/start`、`GE
 `DEV009_AUTH=1 bash tests/Support/Dev008/run.sh` は、隔離MySQL・ChromiumでGoogleの署名済み応答を模擬し、S019から登録・ログイン・同意・ログアウトを検証する。その後、既存ゲスト演習回帰を実行する。アプリは当該試験でだけPHPのCLIサーバーに注入されるテストアダプターを使う。実Google接続は手順6で確認する。
 
 GoogleボタンのロゴはGoogleの公式FirebaseUI配布素材をPNGに変換し、サイト内で配信する。[ブランドガイドライン](https://developers.google.com/identity/branding-guidelines) · [素材](https://github.com/firebase/firebaseui-web/blob/master/image/google.svg)
+
+### DEV-010 個別問題のブックマーク表示
+
+個別問題（S017）は、会員のブックマークをMySQLから、ゲストのブックマークを独立したゲストSessionから表示する。既存の `DEV009_AUTH=1` の隔離試験で、別端末での登録の反映とログアウト後の表示分離を確認できる。
