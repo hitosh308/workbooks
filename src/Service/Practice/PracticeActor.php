@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Practice;
 
+use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
 use Cake\Http\ServerRequest;
 use Cake\Utility\Security;
@@ -19,7 +20,8 @@ final class PracticeActor
     public function __construct(private readonly ServerRequest $request, private readonly PracticeCatalog $catalog)
     {
         $this->token = $request->getCookie(MemberSessions::COOKIE);
-        $this->member = (new MemberSessions($catalog->connection()))->member($this->token);
+        $auth = (new MemberSessions($catalog->connection()))->authenticate($this->token);
+        $this->member = $auth->status === MemberAuthStatus::Anonymous ? null : $auth->requireMember();
     }
 
     /** Resolve practice persistence for the authenticated learner. */
@@ -30,6 +32,19 @@ final class PracticeActor
             : new MemberStore($this->catalog->connection(), $this->member, (string)$this->token);
 
         return new Practice($store, $this->catalog);
+    }
+
+    /** Record successful top-level member exercise views. */
+    public function recordView(): void
+    {
+        if (
+            $this->member !== null && is_string($this->token) && $this->request->is('get')
+            && !in_array($this->request->getHeaderLine('Sec-Purpose'), ['prefetch', 'prefetch;prerender'], true)
+            && $this->request->getHeaderLine('Purpose') !== 'prefetch'
+            && in_array($this->request->getHeaderLine('Sec-Fetch-Mode'), ['', 'navigate'], true)
+        ) {
+            (new MemberSessions($this->catalog->connection()))->touch($this->token, $this->member);
+        }
     }
 
     /** Use a different actor context for each login and guest identity. */

@@ -16,6 +16,21 @@ if (
 ) {
     throw new RuntimeException('Member fixtures require the isolated practice database.');
 }
+$command = $argv[1] ?? '';
+if ($command === 'register') {
+    $members = new MemberSessions($db);
+    $profile = ['subject' => 'rev0304-racing', 'email' => 'racing@example.invalid'];
+    if ($members->signIn($profile, array_column($members->policies(), 'id')) === null) {
+        throw new RuntimeException('Concurrent fixture registration failed.');
+    }
+    exit(0);
+}
+if ($command === 'suspend') {
+    $id = $db->execute("SELECT id FROM members WHERE google_sub='rev02-member-owner'")->fetchColumn(0);
+    (new MemberSessions($db))->revokeAll((int)$id, suspend: true);
+    exit(0);
+}
+
 $db->execute(
     "INSERT INTO policy_versions (policy_type,version_no,effective_from,requires_reconsent,content_hash,created,modified)
      VALUES ('TERMS','fixture-1',UTC_TIMESTAMP(6),1,UNHEX(SHA2('terms-fixture',256)),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)),
@@ -32,8 +47,9 @@ $token = $members->signIn($owner, $policies);
 $device = $members->signIn(['subject' => $owner['subject'], 'email' => 'changed@example.invalid']);
 $otherToken = $members->signIn($other, $policies);
 if (
-    $token === null || $device === null || $otherToken === null || $members->member($token) === null
-    || $members->member($token) !== $members->member($device) || $members->member($token) === $members->member($otherToken)
+    $token === null || $device === null || $otherToken === null || $members->authenticate($token)->memberId === null
+    || $members->authenticate($token)->memberId !== $members->authenticate($device)->memberId
+    || $members->authenticate($token)->memberId === $members->authenticate($otherToken)->memberId
     || $db->execute('SELECT email FROM members WHERE google_sub=?', [$owner['subject']])->fetchColumn(0)
         !== 'changed@example.invalid'
     || (int)$db->execute('SELECT COUNT(*) FROM member_consents')->fetchColumn(0) !== 4

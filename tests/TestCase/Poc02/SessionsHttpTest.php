@@ -25,6 +25,9 @@ final class SessionsHttpTest extends TestCase
     {
         $this->directory = sys_get_temp_dir() . '/poc02-' . bin2hex(random_bytes(8));
         mkdir($this->directory, 0700);
+        foreach ([SessionKind::Member, SessionKind::Admin] as $kind) {
+            (new SessionStore($this->directory . '/sessions', $kind))->provisionAccounts();
+        }
         $this->start = time();
         $this->clock();
         $this->mode('enabled');
@@ -222,6 +225,53 @@ final class SessionsHttpTest extends TestCase
             self::assertSame(403, $this->post($jar, 'admin', 'login', ['subject' => 'sample-a'])['code']);
             $this->assertActive($this->request($other), ['admin']);
         }
+    }
+
+    public static function damagedAccountRecords(): array
+    {
+        return [
+            'null' => ['null'],
+            'invalid JSON' => ['{'],
+            'scalar' => ['1'],
+            'list' => ['[]'],
+            'missing field' => ['{}'],
+            'incorrect type' => ['{"generation":false,"disabled":"false"}'],
+            'missing generation file' => [null],
+            'unreadable record' => [false],
+        ];
+    }
+
+    #[DataProvider('damagedAccountRecords')]
+    public function testInvalidAccountRecordCannotRestoreRevokedSession(string|bool|null $damaged): void
+    {
+        $jar = $second = [];
+        $this->begin($jar, SessionKind::Member);
+        $this->begin($second, SessionKind::Member);
+        self::assertSame(200, $this->post($jar, 'member', 'disable')['code']);
+        $account = $this->directory . '/sessions/member/account-sample-a.json';
+        $session = dirname($account) . '/' . hash('sha256', $second[SessionKind::Member->cookie()]) . '.json';
+        $original = file_get_contents($account);
+        $oldSession = file_get_contents($session);
+        if (is_string($damaged)) {
+            file_put_contents($account, $damaged);
+        } else {
+            unlink($account);
+            if ($damaged === false) {
+                mkdir($account, 0700);
+            }
+        }
+
+        $page = $this->request($second);
+        self::assertSame(503, $page['code']);
+        self::assertStringNotContainsString('data-kind="member" data-active="1"', $page['body']);
+        self::assertSame(503, $this->post($jar, 'member', 'login', ['subject' => 'sample-a'])['code']);
+        self::assertSame($oldSession, file_get_contents($session));
+        if ($damaged === false) {
+            rmdir($account);
+        }
+        file_put_contents($account, $original);
+        $this->assertActive($this->request($second), []);
+        self::assertSame(403, $this->post($jar, 'member', 'login', ['subject' => 'sample-a'])['code']);
     }
 
     public function testSchemaResetPreservesOtherSessionsAndRejectsStaleRevision(): void

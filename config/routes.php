@@ -112,6 +112,8 @@ return function (RouteBuilder $routes): void {
         $builder->post('/account/login/start', 'MemberAccess::start');
         $builder->get('/account/login/callback', 'MemberAccess::callback');
         $builder->post('/account/login/consent', 'MemberAccess::consent');
+        $builder->get('/account/login/policy/{id}/{hash}', 'MemberAccess::policy')
+            ->setPatterns(['id' => '[1-9][0-9]*', 'hash' => '[0-9a-f]{64}'])->setPass(['id', 'hash']);
         $builder->post('/account/logout', 'MemberAccess::logout');
 
         $builder->get('/practice/setup', 'Practice::setup');

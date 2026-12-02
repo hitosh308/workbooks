@@ -26,6 +26,15 @@ def free_port():
 
 
 def run(directory):
+    from secrets import token_hex
+
+    for kind in ("member", "admin"):
+        account_dir = directory / "sessions" / kind
+        account_dir.mkdir(parents=True)
+        for subject in ("sample-a", "sample-b"):
+            (account_dir / f"account-{subject}.json").write_text(
+                '{"generation":"' + token_hex(16) + '","disabled":false}', encoding="ascii"
+            )
     (directory / "mode").write_text("enabled")
     (directory / "clock").write_text(str(int(time.time())))
     certificate, key = directory / "cert.pem", directory / "key.pem"

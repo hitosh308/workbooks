@@ -15,7 +15,7 @@
             <li>
                 <?= $this->Html->link(
                     $type === 'TERMS' ? '利用規約' : 'プライバシーポリシー',
-                    $policyUrls[$type],
+                    '/account/login/policy/' . $policy['id'] . '/' . $policy['hash'],
                     ['target' => '_blank', 'rel' => 'noopener noreferrer'],
                 ) ?>
                 <?= h($policy['version']) ?>（<?= h((new DateTimeImmutable(

@@ -4,212 +4,419 @@ declare(strict_types=1);
 namespace App\Service\Account;
 
 use Cake\Database\Connection;
+use Cake\Database\Exception\MissingConnectionException;
 use Cake\Http\Cookie\Cookie;
 use Cake\Http\Exception\ConflictException;
-use Cake\Http\Exception\ForbiddenException;
-use Cake\Http\Exception\ServiceUnavailableException;
+use Cake\Http\Exception\NotFoundException;
+use Cake\Log\Log;
+use Cake\Utility\Text;
+use Closure;
 use DateTimeImmutable;
+use DateTimeZone;
+use PDOException;
+use Throwable;
 
+/**
+ * @phpstan-import-type Policy from \App\Service\Account\MemberPolicies
+ */
 final class MemberSessions
 {
     public const COOKIE = 'cw_member';
 
-    /** @param \Cake\Database\Connection $db Application connection. */
+    private readonly MemberPolicies $policy;
+
+    /** Use a single connection for authorization, consent and revocation. */
     public function __construct(private readonly Connection $db)
     {
+        $this->policy = new MemberPolicies($db);
     }
 
     /**
-     * @param mixed $token Untrusted cookie value.
-     * @param bool $lock Lock account and login session before writing learning state.
-     * @return int|null Authenticated member ID.
+     * Resolve a cookie without creating or renewing a session.
+     *
+     * @param mixed $token Untrusted cookie.
+     * @param bool $lock Use current reads inside an open transaction.
+     * @param int|null $knownMember Previously resolved member to lock before any snapshot read.
      */
-    public function member(mixed $token, bool $lock = false): ?int
+    public function authenticate(mixed $token, bool $lock = false, ?int $knownMember = null): MemberAuthentication
     {
-        if (!is_string($token) || !preg_match('/\A[0-9a-f]{64}\z/', $token)) {
-            return null;
+        if ($token === null) {
+            return new MemberAuthentication(MemberAuthStatus::Anonymous);
         }
+        $hash = self::tokenHash($token);
+        if ($hash === null) {
+            return new MemberAuthentication(MemberAuthStatus::InvalidSession);
+        }
+        try {
+            $memberId = $knownMember ?? $this->owner($hash);
+            if ($memberId === null) {
+                return new MemberAuthentication(MemberAuthStatus::InvalidSession);
+            }
+            $member = $this->memberRow($memberId, $lock);
+            $session = $this->session($hash, $memberId, $lock);
+            if ($session === null) {
+                return new MemberAuthentication(MemberAuthStatus::InvalidSession);
+            }
+            if ($session['revoked_at'] !== null) {
+                return new MemberAuthentication(MemberAuthStatus::RevokedSession);
+            }
+            if (!$session['unexpired']) {
+                return new MemberAuthentication(MemberAuthStatus::ExpiredSession);
+            }
+            if ($member['status'] !== 'ACTIVE') {
+                return new MemberAuthentication(MemberAuthStatus::AccountDisabled);
+            }
+            $timeline = $this->policy->timeline($lock);
+            $this->policy->current($timeline);
+            if (!$this->policy->hasConsent($memberId, $timeline, $lock)) {
+                return new MemberAuthentication(MemberAuthStatus::ReconsentRequired);
+            }
+
+            return new MemberAuthentication(MemberAuthStatus::Authenticated, $memberId);
+        } catch (MemberAuthException $error) {
+            return new MemberAuthentication($error->status);
+        } catch (PDOException | MissingConnectionException) {
+            return new MemberAuthentication(MemberAuthStatus::StorageUnavailable);
+        }
+    }
+
+    /**
+     * Extend idle time only on an active session, never past its original lifetime.
+     *
+     * @param string $token Authenticated member cookie.
+     * @param int|null $knownMember Previously resolved member.
+     */
+    public function touch(string $token, ?int $knownMember = null): void
+    {
+        $record = function () use ($token, $knownMember): void {
+            $memberId = $this->authenticate($token, lock: true, knownMember: $knownMember)->requireMember();
+            $updated = $this->db->execute(
+                'UPDATE member_sessions SET last_accessed_at=GREATEST(last_accessed_at, UTC_TIMESTAMP(6)),
+                    modified=GREATEST(modified, UTC_TIMESTAMP(6))
+                 WHERE token_hash=UNHEX(?) AND member_id=? AND revoked_at IS NULL
+                    AND expires_at>UTC_TIMESTAMP(6) AND last_accessed_at>UTC_TIMESTAMP(6)-INTERVAL 7 DAY',
+                [hash('sha256', $token), $memberId],
+            );
+            if ($updated->rowCount() === 0) {
+                $this->authenticate($token, lock: true, knownMember: $memberId)->requireMember();
+            }
+        };
+        if ($this->db->inTransaction()) {
+            $record();
+
+            return;
+        }
+        try {
+            $this->transaction($record);
+        } catch (PDOException | MissingConnectionException) {
+            throw new MemberAuthException(MemberAuthStatus::StorageUnavailable);
+        }
+    }
+
+    /** @return array<string,Policy> */
+    public function policies(): array
+    {
+        try {
+            return $this->policy->current($this->policy->timeline());
+        } catch (PDOException | MissingConnectionException) {
+            throw new MemberAuthException(MemberAuthStatus::StorageUnavailable);
+        }
+    }
+
+    /** Serve the same bytes and version referred to by the consent form. */
+    public function policyDocument(int $id, string $hash): string
+    {
+        try {
+            foreach ($this->policy->timeline() as $policy) {
+                if ($policy['id'] === $id && hash_equals($policy['hash'], $hash)) {
+                    return $this->policy->document($hash);
+                }
+            }
+        } catch (PDOException | MissingConnectionException) {
+            throw new MemberAuthException(MemberAuthStatus::StorageUnavailable);
+        }
+
+        throw new NotFoundException();
+    }
+
+    /**
+     * Fingerprint the displayed versions, dates and document hashes.
+     *
+     * @param array<string,Policy> $policies Policies that were displayed.
+     */
+    public static function policyFingerprint(array $policies): string
+    {
+        return hash('sha256', json_encode($policies, JSON_THROW_ON_ERROR));
+    }
+
+    /**
+     * Register, consent, issue and rotate tokens atomically.
+     *
+     * @param array{subject:string,email:string} $profile Verified Google identity.
+     * @param list<int>|null $accepted Explicitly accepted current policy IDs.
+     * @param mixed $previousToken Current browser cookie, if present.
+     * @param string|null $displayed Fingerprint recorded when the consent form was rendered.
+     */
+    public function signIn(
+        array $profile,
+        ?array $accepted = null,
+        mixed $previousToken = null,
+        ?string $displayed = null,
+    ): ?string {
+        try {
+            return $this->transaction(function () use ($profile, $accepted, $previousToken, $displayed): ?string {
+                $oldHash = self::tokenHash($previousToken);
+                $oldOwner = $oldHash === null ? null : $this->owner($oldHash);
+                $value = $this->db->execute(
+                    'SELECT id FROM members WHERE google_sub=?',
+                    [$profile['subject']],
+                )->fetchColumn(0);
+                $memberId = $value === false ? null : (int)$value;
+                $owners = array_unique(array_filter([$memberId, $oldOwner]));
+                sort($owners);
+                foreach ($owners as $owner) {
+                    $this->memberRow($owner, lock: true);
+                }
+                if ($memberId === null && $accepted !== null) {
+                    $this->db->execute(
+                        "INSERT INTO members (google_sub,email,incarnation_uuid,status,created,modified)
+                         VALUES (?,?,?,'ACTIVE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
+                         ON DUPLICATE KEY UPDATE id=members.id",
+                        [$profile['subject'], $profile['email'], Text::uuid()],
+                    );
+                    $value = $this->db->execute(
+                        'SELECT id FROM members WHERE google_sub=? FOR UPDATE',
+                        [$profile['subject']],
+                    )->fetchColumn(0);
+                    if ($value === false) {
+                        throw new MemberAuthException(MemberAuthStatus::CorruptState);
+                    }
+                    $memberId = (int)$value;
+                }
+                if ($memberId !== null && $this->memberRow($memberId, lock: true)['status'] !== 'ACTIVE') {
+                    throw new MemberAuthException(MemberAuthStatus::AccountDisabled);
+                }
+                $oldSession = $oldOwner === null || $oldHash === null
+                    ? null : $this->session($oldHash, $oldOwner, lock: true);
+                $timeline = $this->policy->timeline(lock: true);
+                $policies = $this->policy->current($timeline);
+                if (
+                    $accepted !== null && ($accepted !== array_column($policies, 'id')
+                    || ($displayed !== null && !hash_equals($displayed, self::policyFingerprint($policies))))
+                ) {
+                    throw new ConflictException('規約が更新されました。もう一度ご確認ください。');
+                }
+                if (
+                    $memberId === null
+                    || ($accepted === null && !$this->policy->hasConsent($memberId, $timeline, true))
+                ) {
+                    return null;
+                }
+                foreach ($accepted ?? [] as $policyId) {
+                    $this->db->execute(
+                        'INSERT INTO member_consents (member_id,policy_version_id,consented_at,created)
+                         VALUES (?,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE id=member_consents.id',
+                        [$memberId, $policyId],
+                    );
+                }
+                if ($oldSession !== null && $oldSession['revoked_at'] === null) {
+                    $this->revokeLocked($oldSession['id']);
+                }
+                $this->db->execute(
+                    'UPDATE members SET email=?, last_login_at=UTC_TIMESTAMP(6), modified=UTC_TIMESTAMP(6) WHERE id=?',
+                    [$profile['email'], $memberId],
+                );
+                $token = bin2hex(random_bytes(32));
+                $this->db->execute(
+                    'INSERT INTO member_sessions
+                    (member_id,token_hash,authenticated_at,last_accessed_at,expires_at,created,modified)
+                    VALUES (?,UNHEX(?),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)+INTERVAL 30 DAY,
+                        UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))',
+                    [$memberId, hash('sha256', $token)],
+                );
+
+                return $token;
+            });
+        } catch (PDOException | MissingConnectionException) {
+            throw new MemberAuthException(MemberAuthStatus::StorageUnavailable);
+        }
+    }
+
+    /** Commit revocation of the current session before calling the response successful. */
+    public function revoke(mixed $token): void
+    {
+        $hash = self::tokenHash($token);
+        if ($hash === null) {
+            return;
+        }
+        try {
+            $this->transaction(function () use ($hash): void {
+                $owner = $this->owner($hash);
+                if ($owner === null) {
+                    return;
+                }
+                $this->memberRow($owner, lock: true);
+                $session = $this->session($hash, $owner, lock: true);
+                if ($session !== null && $session['revoked_at'] === null) {
+                    $this->revokeLocked($session['id']);
+                }
+            });
+        } catch (PDOException | MissingConnectionException) {
+            throw new MemberAuthException(MemberAuthStatus::StorageUnavailable);
+        }
+    }
+
+    /** Revoke every device, optionally setting the member to SUSPENDED in the same transaction. */
+    public function revokeAll(int $memberId, bool $suspend = false): void
+    {
+        try {
+            $this->transaction(function () use ($memberId, $suspend): void {
+                $member = $this->memberRow($memberId, lock: true);
+                $hashes = $this->db->execute(
+                    'SELECT HEX(token_hash) FROM member_sessions WHERE member_id=? ORDER BY id',
+                    [$memberId],
+                )->fetchAll('num');
+                foreach ($hashes as [$hash]) {
+                    $session = $this->session((string)$hash, $memberId, lock: true);
+                    if ($session !== null && $session['revoked_at'] === null) {
+                        $this->revokeLocked($session['id']);
+                    }
+                }
+                if ($suspend && $member['status'] === 'ACTIVE') {
+                    $this->db->execute(
+                        "UPDATE members SET status='SUSPENDED', modified=UTC_TIMESTAMP(6) WHERE id=?",
+                        [$memberId],
+                    );
+                }
+            });
+        } catch (PDOException | MissingConnectionException) {
+            throw new MemberAuthException(MemberAuthStatus::StorageUnavailable);
+        }
+    }
+
+    /** Set the revocation timestamp under the owning member and session locks. */
+    private function revokeLocked(int $id): void
+    {
+        $this->db->execute(
+            'UPDATE member_sessions SET revoked_at=UTC_TIMESTAMP(6), modified=UTC_TIMESTAMP(6)
+             WHERE id=? AND revoked_at IS NULL',
+            [$id],
+        );
+    }
+
+    /** Discover which member to lock before re-reading the session. */
+    private function owner(string $hash): ?int
+    {
         $value = $this->db->execute(
-            "SELECT m.id FROM member_sessions s JOIN members m ON m.id=s.member_id
-             WHERE s.token_hash=UNHEX(?) AND s.revoked_at IS NULL AND m.status='ACTIVE'
-                 AND s.expires_at>UTC_TIMESTAMP(6)
-                 AND s.last_accessed_at>UTC_TIMESTAMP(6) - INTERVAL 7 DAY
-                 AND NOT EXISTS (
-                     SELECT 1 FROM policy_versions p
-                     WHERE p.policy_type IN ('TERMS','PRIVACY')
-                         AND p.requires_reconsent=1 AND p.effective_from<=UTC_TIMESTAMP(6)
-                         AND NOT EXISTS (
-                             SELECT 1 FROM policy_versions newer WHERE newer.policy_type=p.policy_type
-                                 AND newer.effective_from<=UTC_TIMESTAMP(6)
-                                 AND (newer.effective_from, newer.id)>(p.effective_from, p.id)
-                         )
-                         AND NOT EXISTS (SELECT 1 FROM member_consents c
-                             WHERE c.member_id=m.id AND c.policy_version_id=p.id)
-                 )" . ($lock ? ' FOR UPDATE' : ''),
-            [hash('sha256', $token)],
+            'SELECT member_id FROM member_sessions WHERE token_hash=UNHEX(?)',
+            [$hash],
         )->fetchColumn(0);
+        if ($value !== false && (int)$value < 1) {
+            throw new MemberAuthException(MemberAuthStatus::CorruptState);
+        }
 
         return $value === false ? null : (int)$value;
     }
 
-    /**
-     * Extend the idle deadline inside the successful learning transaction.
-     *
-     * @param string $token Authenticated member cookie.
-     */
-    public function touch(string $token): void
+    /** @return array{status:string} */
+    private function memberRow(int $id, bool $lock): array
     {
-        $this->db->execute(
-            'UPDATE member_sessions SET last_accessed_at=UTC_TIMESTAMP(6), modified=UTC_TIMESTAMP(6)
-             WHERE token_hash=UNHEX(?)',
-            [hash('sha256', $token)],
-        );
-    }
-
-    /** @return array<string,array{id:int,version:string,effective_from:string,reconsent:bool}> */
-    public function policies(): array
-    {
-        $current = [];
-        $rows = $this->db->execute(
-            "SELECT id, policy_type, version_no, effective_from, requires_reconsent FROM policy_versions
-             WHERE policy_type IN ('TERMS','PRIVACY') AND effective_from<=UTC_TIMESTAMP(6)
-             ORDER BY policy_type, effective_from DESC, id DESC",
-        )->fetchAll('assoc');
-        foreach ($rows as $row) {
-            $current[$row['policy_type']] ??= [
-                'id' => (int)$row['id'], 'version' => (string)$row['version_no'],
-                'effective_from' => (string)$row['effective_from'], 'reconsent' => (bool)$row['requires_reconsent'],
-            ];
+        $row = $this->db->execute(
+            'SELECT status, incarnation_uuid FROM members WHERE id=?' . ($lock ? ' FOR UPDATE' : ''),
+            [$id],
+        )->fetch('assoc');
+        if (
+            !$row || !in_array($row['status'], ['ACTIVE', 'SUSPENDED', 'WITHDRAWN'], true)
+            || !preg_match('/\\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\\z/', (string)$row['incarnation_uuid'])
+        ) {
+            throw new MemberAuthException(MemberAuthStatus::CorruptState);
         }
 
-        return isset($current['TERMS'], $current['PRIVACY']) ? $current : [];
+        return ['status' => $row['status']];
     }
 
-    /**
-     * Sign in using a profile verified by the server's Google OIDC client.
-     * Return null when the current policy versions still need explicit consent.
-     *
-     * @param array{subject:string,email:string} $profile Verified Google identity.
-     * @param list<int>|null $accepted Current policy version IDs shown on the consent form.
-     * @return string|null New authentication token.
-     */
-    public function signIn(array $profile, ?array $accepted = null): ?string
+    /** @return array{id:int,revoked_at:?string,unexpired:bool}|null */
+    private function session(string $hash, int $owner, bool $lock): ?array
     {
-        $db = $this->db;
-        $db->begin();
+        $row = $this->db->execute(
+            'SELECT id, member_id, authenticated_at, last_accessed_at, expires_at, revoked_at,
+                (authenticated_at<=last_accessed_at AND last_accessed_at<=UTC_TIMESTAMP(6)
+                 AND last_accessed_at<expires_at AND expires_at=authenticated_at+INTERVAL 30 DAY
+                 AND (revoked_at IS NULL OR revoked_at BETWEEN last_accessed_at AND UTC_TIMESTAMP(6))) AS coherent,
+                (expires_at>UTC_TIMESTAMP(6) AND last_accessed_at>UTC_TIMESTAMP(6)-INTERVAL 7 DAY) AS unexpired
+             FROM member_sessions WHERE token_hash=UNHEX(?)' . ($lock ? ' FOR UPDATE' : ''),
+            [$hash],
+        )->fetch('assoc');
+        if (!$row) {
+            return null;
+        }
+        if (
+            (int)$row['id'] < 1 || (int)$row['member_id'] !== $owner || (int)$row['coherent'] !== 1
+            || !self::validDate($row['authenticated_at']) || !self::validDate($row['last_accessed_at'])
+            || !self::validDate($row['expires_at'])
+            || ($row['revoked_at'] !== null && !self::validDate($row['revoked_at']))
+        ) {
+            throw new MemberAuthException(MemberAuthStatus::CorruptState);
+        }
+
+        return ['id' => (int)$row['id'], 'revoked_at' => $row['revoked_at'], 'unexpired' => (bool)$row['unexpired']];
+    }
+
+    /** Validate dates even when the server allows zero or incomplete MySQL dates. */
+    public static function validDate(mixed $value): bool
+    {
+        if (!is_string($value)) {
+            return false;
+        }
+        $date = DateTimeImmutable::createFromFormat('!Y-m-d H:i:s.u', $value, new DateTimeZone('UTC'));
+
+        return $date !== false && $date->format('Y-m-d H:i:s.u') === $value && $value >= '1000-01-01';
+    }
+
+    /** Return only after the database has acknowledged the commit. */
+    private function transaction(Closure $operation): mixed
+    {
+        if ($this->db->inTransaction()) {
+            throw new MemberAuthException(MemberAuthStatus::StorageUnavailable);
+        }
+        $this->db->begin();
         try {
-            $policies = $this->policies();
-            if (!$policies) {
-                throw new ServiceUnavailableException('利用規約とプライバシーポリシーを確認できません。');
+            $result = $operation();
+            try {
+                $committed = $this->db->commit();
+            } catch (Throwable) {
+                $committed = false;
             }
-            $ids = array_column($policies, 'id');
-            if ($accepted !== null && $accepted !== $ids) {
-                throw new ConflictException('規約が更新されました。もう一度ご確認ください。');
-            }
-            if ($accepted !== null) {
-                $db->execute(
-                    "INSERT INTO members (google_sub,email,status,created,modified)
-                     VALUES (?,?,'ACTIVE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE id=members.id",
-                    [$profile['subject'], $profile['email']],
-                );
-            }
-            $member = $db->execute(
-                'SELECT id,status FROM members WHERE google_sub=? FOR UPDATE',
-                [$profile['subject']],
-            )->fetch('assoc');
-            if (!$member) {
-                return null;
-            }
-            if ($member['status'] !== 'ACTIVE') {
-                throw new ForbiddenException('このアカウントではログインできません。');
-            }
-            $memberId = (int)$member['id'];
-            if ($accepted === null && !$this->hasConsent($memberId, $policies)) {
-                return null;
-            }
-            foreach ($accepted ?? [] as $policy) {
-                $db->execute(
-                    'INSERT INTO member_consents (member_id,policy_version_id,consented_at,created)
-                     VALUES (?,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE id=member_consents.id',
-                    [$memberId, $policy],
-                );
-            }
-            $db->execute(
-                'UPDATE members SET email=?, last_login_at=UTC_TIMESTAMP(6), modified=UTC_TIMESTAMP(6) WHERE id=?',
-                [$profile['email'], $memberId],
-            );
-            $token = bin2hex(random_bytes(32));
-            $db->execute(
-                'INSERT INTO member_sessions
-                 (member_id,token_hash,authenticated_at,last_accessed_at,expires_at,created,modified)
-                 VALUES (?,UNHEX(?),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6) + INTERVAL 30 DAY,
-                    UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))',
-                [$memberId, hash('sha256', $token)],
-            );
-            if (!$db->commit()) {
-                throw new ServiceUnavailableException('ログインを確認できません。もう一度お試しください。');
+            if (!$committed) {
+                $this->db->getDriver()->disconnect();
+                throw new MemberAuthException(MemberAuthStatus::StorageUnavailable);
             }
 
-            return $token;
+            return $result;
         } finally {
-            if ($db->inTransaction()) {
-                $db->rollback();
+            if ($this->db->inTransaction()) {
+                $this->db->rollback();
             }
         }
     }
 
-    /**
-     * @param int $member Member ID.
-     * @param array<string,array{id:int,version:string,effective_from:string,reconsent:bool}> $policies Current policies.
-     */
-    private function hasConsent(int $member, array $policies): bool
+    /** Validate and hash the untrusted cookie. */
+    private static function tokenHash(mixed $token): ?string
     {
-        $consented = $this->db->execute(
-            'SELECT p.policy_type,p.id FROM member_consents c JOIN policy_versions p ON p.id=c.policy_version_id
-             WHERE c.member_id=?',
-            [$member],
-        )->fetchAll('assoc');
-        foreach ($policies as $kind => $policy) {
-            $ids = array_column(
-                array_filter($consented, static fn(array $row): bool => $row['policy_type'] === $kind),
-                'id',
-            );
-            if (!$ids || ($policy['reconsent'] && !in_array($policy['id'], array_map('intval', $ids), true))) {
-                return false;
-            }
-        }
-
-        return true;
+        return is_string($token) && preg_match('/\\A[0-9a-f]{64}\\z/', $token) ? hash('sha256', $token) : null;
     }
 
-    /** @param mixed $token Current member cookie. */
-    public function revoke(mixed $token): void
+    /** Record only a bounded status. The logger adds a detection timestamp. */
+    public static function logFailure(MemberAuthStatus $status): void
     {
-        if (is_string($token) && preg_match('/\A[0-9a-f]{64}\z/', $token)) {
-            $this->db->execute(
-                'UPDATE member_sessions SET revoked_at=UTC_TIMESTAMP(6), modified=UTC_TIMESTAMP(6)
-                 WHERE token_hash=UNHEX(?) AND revoked_at IS NULL',
-                [hash('sha256', $token)],
-            );
+        if (in_array($status, [MemberAuthStatus::CorruptState, MemberAuthStatus::StorageUnavailable], true)) {
+            Log::warning('Member authentication rejected: ' . $status->value);
         }
     }
 
-    /**
-     * @param string $token Member session token.
-     * @param bool $secure Whether the response uses HTTPS.
-     * @return \Cake\Http\Cookie\Cookie
-     */
+    /** Create a host-only member cookie for the original 30-day lifetime. */
     public static function cookie(string $token, bool $secure): Cookie
     {
-        return new Cookie(
-            self::COOKIE,
-            $token,
-            new DateTimeImmutable('+30 days'),
-            '/',
-            '',
-            $secure,
-            true,
-            'lax',
-        );
+        return new Cookie(self::COOKIE, $token, new DateTimeImmutable('+30 days'), '/', '', $secure, true, 'lax');
     }
 }

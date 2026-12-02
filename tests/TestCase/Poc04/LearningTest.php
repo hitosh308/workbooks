@@ -65,7 +65,9 @@ final class LearningTest extends TestCase
     {
         $root = sys_get_temp_dir() . '/' . $this->database;
         $kind = SessionKind::Member;
-        $members = new Sessions(new SessionStore($root, $kind), $kind);
+        $store = new SessionStore($root, $kind);
+        $store->provisionAccounts();
+        $members = new Sessions($store, $kind);
         try {
             $deviceA = $members->handle(null, 'login', ['subject' => 'sample-a'])['cookie']->getValue();
             $deviceB = $members->handle(null, 'login', ['subject' => 'sample-a'])['cookie']->getValue();

@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Controller;
 
+use App\Service\Account\MemberAuthException;
 use App\Service\Practice\ContentSuspended;
 use App\Service\Practice\GuestStore;
 use App\Service\Practice\Practice;
@@ -135,10 +136,10 @@ final class PracticeController extends AppController
             }
             $this->set('session', $session);
 
-            return $this->render('paused');
+            return $this->memberView($this->render('paused'));
         }
 
-        return $this->questionPage($session['id'], $session['position'], false);
+        return $this->memberView($this->questionPage($session['id'], $session['position'], false));
     }
 
     /**
@@ -155,7 +156,7 @@ final class PracticeController extends AppController
         $id = Practice::uuid($id);
         $number = Practice::number($position);
         try {
-            return $this->questionPage($id, $number, true);
+            return $this->memberView($this->questionPage($id, $number, true));
         } catch (ServiceUnavailableException $exception) {
             $this->setResponse($this->response->withStatus(503));
             $this->set([
@@ -221,7 +222,7 @@ final class PracticeController extends AppController
         [$session] = $this->practice->read($id);
         $this->set(['session' => $session, 'result' => $this->resultData($session), 'operation' => Text::uuid()]);
 
-        return $this->render('result');
+        return $this->memberView($this->render('result'));
     }
 
     /**
@@ -242,6 +243,8 @@ final class PracticeController extends AppController
         }
         try {
             $session = $this->practice->mutate($id, $action, $input);
+        } catch (MemberAuthException $exception) {
+            throw $exception;
         } catch (HttpException $exception) {
             if ($action !== 'answer' || !in_array($exception->getCode(), [400, 409, 410, 503], true)) {
                 throw $exception;
@@ -391,6 +394,8 @@ final class PracticeController extends AppController
 
             return $this->json(['data' => $action === 'result'
                 ? $this->resultData($session) : $this->sessionData($session)]);
+        } catch (MemberAuthException $exception) {
+            throw $exception;
         } catch (HttpException $exception) {
             $code = match ($exception->getCode()) {
                 401 => 'AUTH_REQUIRED', 403 => 'ACCESS_DENIED', 404 => 'NOT_FOUND', 409 => 'REVISION_CONFLICT',
@@ -605,6 +610,16 @@ final class PracticeController extends AppController
         ) {
             throw new ForbiddenException('学習する利用者が変わりました。画面を開き直してください。');
         }
+    }
+
+    /** Touch idle time only after producing an authorized exercise page. */
+    private function memberView(Response $response): Response
+    {
+        if ($response->getStatusCode() === 200) {
+            $this->actor->recordView();
+        }
+
+        return $response;
     }
 
     /**

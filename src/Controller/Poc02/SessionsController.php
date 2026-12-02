@@ -7,8 +7,10 @@ use App\Controller\AppController;
 use App\Middleware\Poc02AccessMiddleware;
 use App\Poc02\SessionKind;
 use App\Poc02\Sessions;
+use App\Poc02\SessionStorageError;
 use App\Poc02\SessionStore;
 use Cake\Http\Response;
+use Cake\Log\Log;
 use Exception;
 
 final class SessionsController extends AppController
@@ -46,9 +48,10 @@ final class SessionsController extends AppController
             $kinds = [$kind];
         } else {
             $operation = 'status';
-            $kinds = SessionKind::cases();
+            $kinds = [SessionKind::Member, SessionKind::Admin, SessionKind::Guest];
         }
 
+        $initialResponse = $response;
         try {
             foreach ($kinds as $kind) {
                 $sessions = new Sessions(SessionStore::forKind($kind), $kind);
@@ -65,7 +68,10 @@ final class SessionsController extends AppController
                 $notice = $state['notice'] ?: $notice;
                 $states[$kind->value] = $state;
             }
-        } catch (Exception) {
+        } catch (Exception $exception) {
+            $reason = $exception instanceof SessionStorageError ? $exception->classification : 'STORAGE_UNAVAILABLE';
+            Log::warning('POC-02 session storage rejected: ' . $reason);
+            $response = $initialResponse;
             $status = 503;
             $notice = 'セッションの読み書きに失敗しました。画面を開き直してから再試行してください。';
             $states = [];

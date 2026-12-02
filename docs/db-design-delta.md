@@ -38,3 +38,8 @@
 ## 2026-12-01に承認されたREV-02
 
 TB10に `approved_quality_review_id BIGINT UNSIGNED NULL` を追加した。DB設計Ver.0.4の設計値は46表・404列（従来403列）、TB10は23列。 `idx_qv_approved_quality_review` を追加し、`fk_qv_approved_quality_review` はTB19の `quality_reviews.id` を参照する。DELETE・UPDATEともにRESTRICT。旧版を含め採用レビューの再選択は行わない。運用上の不備の分類と既存版の補完条件は [REV-02実装記録](rev-02.md) に記載した。[正式DB設計](https://docs.google.com/spreadsheets/d/1wOqsPWlHV3zj5_8zH6_O9-b-aCGkWnDx/edit)
+
+
+## REV-03・REV-04（2026年12月2日承認）
+
+DB-05の承認を反映。TB22に登録UUIDを1列追加し、論理設計をREV-02時点の46表・404列から**46表・405列**に更新した。DB-01〜04の承認状態は維持する。認証4表のPK・FKを維持し、TB23の失効・絶対期限索引と認証日時の整合性を物理化した。登録・同意・発行・ローテーションを同一トランザクションで扱う。退会・外部削除記録・復元の実装は後続。[REV-03](rev-03.md) · [REV-04](rev-04.md)

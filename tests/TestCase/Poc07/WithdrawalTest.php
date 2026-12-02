@@ -87,8 +87,12 @@ final class WithdrawalTest extends TestCase
             return $now;
         };
         $guests = new Sessions(new SessionStore($this->directory, SessionKind::Guest), SessionKind::Guest, $clock);
-        $members = new Sessions(new SessionStore($this->directory, SessionKind::Member), SessionKind::Member);
-        $admins = new Sessions(new SessionStore($this->directory, SessionKind::Admin), SessionKind::Admin);
+        $memberStore = new SessionStore($this->directory, SessionKind::Member);
+        $adminStore = new SessionStore($this->directory, SessionKind::Admin);
+        $memberStore->provisionAccounts();
+        $adminStore->provisionAccounts();
+        $members = new Sessions($memberStore, SessionKind::Member);
+        $admins = new Sessions($adminStore, SessionKind::Admin);
         $guest = $guests->handle(null, 'create')['cookie']->getValue();
         $records = Sandbox::records();
         $failAt = 'before-commit';
