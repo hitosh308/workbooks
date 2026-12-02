@@ -2,7 +2,7 @@
 $serviceName = (string)\Cake\Core\Configure::read('App.serviceName', '資格試験問題集');
 $items = $navigation ?? [
     ['label' => 'ホーム', 'url' => '/', 'active' => $this->getRequest()->getPath() === '/'],
-    ['label' => '資格検索', 'url' => '/certifications'],
+    ['label' => '資格検索'],
     ['label' => '復習', 'url' => '/review',
         'active' => str_starts_with($this->getRequest()->getPath(), '/review')],
     ['label' => 'マイページ', 'url' => '/mypage',

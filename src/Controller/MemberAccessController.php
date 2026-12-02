@@ -64,6 +64,12 @@ final class MemberAccessController extends AppController
         ]);
         $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store')
             ->withHeader('Referrer-Policy', 'no-referrer')->withHeader('X-Robots-Tag', 'noindex'));
+        $this->set('navigation', [
+            ['label' => 'ホーム', 'url' => '/'],
+            ['label' => '資格検索', 'url' => '/certifications'],
+            ['label' => '復習', 'url' => '/review'],
+            ['label' => 'マイページ', 'url' => '/mypage'],
+        ]);
     }
 
     /** Show the login or consent screen. */
@@ -99,12 +105,6 @@ final class MemberAccessController extends AppController
             'memberLogoutContext' => $signedIn ? $this->browserContext() : null,
             'signedIn' => $signedIn, 'hasGuestHistory' => $signedIn && $this->hasGuestHistory(),
             'returnTo' => self::returnPath($this->request->getQuery('return_to')),
-            'navigation' => [
-                ['label' => 'ホーム', 'url' => '/'],
-                ['label' => '資格検索', 'url' => '/certifications'],
-                ['label' => '復習'],
-                ['label' => 'マイページ'],
-            ],
             'notice' => $notice
                 ?? ($auth->status === MemberAuthStatus::ReconsentRequired ? $error->getMessage() : null),
         ]);
