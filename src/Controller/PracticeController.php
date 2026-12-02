@@ -47,6 +47,20 @@ final class PracticeController extends AppController
         $this->set('memberLogoutContext', $this->actor->logoutContext());
     }
 
+    /** Render the current learner’s My Page without writing learning data. */
+    public function mypage(): Response
+    {
+        $this->request->allowMethod(['get', 'head']);
+        try {
+            $this->set('learning', $this->practice->overview(readOnly: true));
+        } catch (GoneException $exception) {
+            $this->set('learningNotice', $exception->getMessage());
+        }
+        $this->set('title', 'マイページ');
+
+        return $this->render('mypage');
+    }
+
     /**
      * Render exercise settings for a published exam version.
      *

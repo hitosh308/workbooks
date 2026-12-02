@@ -325,37 +325,68 @@ final class Practice
     /**
      * Return recent qualifications and resumable exercises for the current learner.
      *
+     * @param bool $readOnly Use a bounded, non-persisting overview for My Page.
      * @return array{sessions:list<array<string,mixed>>,recent:array<string,string>,
-     *     history:list<array<string,mixed>>,expires_at:int|null}
+     *     history:list<array<string,mixed>>,expires_at:int|null,bookmarks:array<int,int>}
      */
-    public function overview(): array
+    public function overview(bool $readOnly = false): array
     {
         try {
-            $data = $this->store->open(scope: ['overview' => true, 'write' => true]);
+            $data = $this->store->open(expire: !$readOnly, scope: [
+                'overview' => true, 'write' => !$readOnly, 'recentOnly' => $readOnly,
+            ]);
+            $stored = $data['sessions'] ?? [];
+            $visible = null;
+            if ($readOnly) {
+                $inclusions = [];
+                foreach ($stored as $session) {
+                    foreach ($session['slots'] as $slot) {
+                        if (!$slot['excluded']) {
+                            $inclusions[$slot['inclusion']] = (int)$slot['inclusion'];
+                        }
+                    }
+                }
+                $visible = $this->catalog->visibleVersionsForExams(
+                    array_values(array_unique(array_map('intval', array_column($stored, 'exam_id')))),
+                    array_values($inclusions),
+                );
+            }
             $recent = [];
             $sessions = [];
             $history = [];
             $save = false;
-            foreach (array_reverse($data['sessions'] ?? [], true) as $session) {
-                [$session, $changed] = $this->current($session);
+            foreach (array_reverse($stored, true) as $session) {
+                [$session, $changed] = $this->current(
+                    $session,
+                    $visible === null ? null : ($visible[$session['exam_id']] ?? []),
+                );
                 if ($changed) {
                     $data['sessions'][$session['id']] = $session;
                     $save = true;
                 }
-                if ($session['reason'] === 'PUBLICATION_STOPPED') {
+                if (
+                    $session['reason'] === 'PUBLICATION_STOPPED'
+                    || ($readOnly && !array_filter(
+                        $session['slots'],
+                        static fn(array $slot): bool => !$slot['excluded'],
+                    ))
+                ) {
                     continue;
                 }
                 $recent[$session['certification_code']] ??= $session['certification'];
                 $history[] = Progress::result($session) + [
                     'started_at' => $session['started_at'], 'certification' => $session['certification'],
                     'exam' => $session['exam'], 'mode' => $session['mode'],
+                    'exam_id' => $session['exam_id'], 'exam_code' => $session['exam_code'],
+                    'certification_code' => $session['certification_code'],
+                    'ended_at' => $session['ended_at'],
                 ];
                 if (in_array($session['status'], ['IN_PROGRESS', 'PAUSED'], true)) {
                     $sessions[] = $session;
                 }
             }
 
-            if ($save && $data !== null) {
+            if (!$readOnly && $save && $data !== null) {
                 $this->store->save($data, false);
             }
 
@@ -364,7 +395,15 @@ final class Practice
                 (int)$data['activity_at'] + 86400,
             );
 
-            return ['sessions' => $sessions, 'recent' => $recent, 'history' => $history, 'expires_at' => $expires];
+            $bookmarks = $readOnly ? $this->catalog->availableBookmarkCounts(
+                array_values(array_unique(array_map('intval', array_column($history, 'exam_id')))),
+                array_map('intval', array_keys($data['bookmarks'] ?? [])),
+            ) : [];
+
+            return [
+                'sessions' => $sessions, 'recent' => $recent, 'history' => $history,
+                'expires_at' => $expires, 'bookmarks' => $bookmarks,
+            ];
         } finally {
             $this->store->abort();
         }
@@ -568,7 +607,7 @@ final class Practice
         $data = $this->store->open(expire: false);
         try {
             $bookmarks = $data['bookmarks'] ?? [];
-            $eligible = $exam === null || !$bookmarks ? [] : self::bookmarkedCandidates(
+            $eligible = $page === null || $exam === null || !$bookmarks ? [] : self::bookmarkedCandidates(
                 $this->catalog->candidates($exam, [], null),
                 $bookmarks,
             );
@@ -591,7 +630,13 @@ final class Practice
                 }
             }
 
-            return ['available' => count($eligible), 'total' => $total, 'page' => $current,
+            $available = count($eligible);
+            if ($page === null && $exam !== null) {
+                $counts = $this->catalog->availableBookmarkCounts([$exam], array_map('intval', array_keys($bookmarks)));
+                $available = $counts[$exam] ?? 0;
+            }
+
+            return ['available' => $available, 'total' => $total, 'page' => $current,
                 'pages' => $pages, 'items' => $items];
         } finally {
             $this->store->abort();
@@ -689,12 +734,13 @@ final class Practice
      * Reconcile newly discovered publication restrictions.
      *
      * @param array<string, mixed> $session Stored exercise snapshot.
+     * @param array<int,int>|null $visible Publication snapshot for an overview.
      * @return array{array<string, mixed>, bool}
      */
-    private function current(array $session): array
+    private function current(array $session, ?array $visible = null): array
     {
         $before = $session;
-        $this->refresh($session);
+        $this->refresh($session, visible: $visible);
         $changed = $session !== $before;
         if ($changed) {
             $session['revision']++;
@@ -708,11 +754,12 @@ final class Practice
      *
      * @param array<string, mixed> $session Stored exercise snapshot.
      * @param bool $lock Lock.
+     * @param array<int,int>|null $visible Publication snapshot for an overview.
      * @return void
      */
-    private function refresh(array &$session, bool $lock = false): void
+    private function refresh(array &$session, bool $lock = false, ?array $visible = null): void
     {
-        $visible = $this->catalog->visibleVersions($session['exam_id'], array_column(
+        $visible ??= $this->catalog->visibleVersions($session['exam_id'], array_column(
             array_filter($session['slots'], static fn(array $slot): bool => !$slot['excluded']),
             'inclusion',
         ), $lock);

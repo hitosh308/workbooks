@@ -52,7 +52,17 @@ final class PublicQuestions
      */
     public function forStartedSlots(int $examId, array $inclusionIds): SelectQuery
     {
-        return $this->published([$examId])->where([
+        return $this->forStartedExams([$examId], $inclusionIds);
+    }
+
+    /**
+     * @param list<int> $examIds Exam versions represented in saved sessions.
+     * @param list<int> $inclusionIds Saved inclusion IDs.
+     * @return \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface>
+     */
+    public function forStartedExams(array $examIds, array $inclusionIds): SelectQuery
+    {
+        return $this->published($examIds)->where([
             'ExamQuestions.id IN' => $inclusionIds,
             'ExamQuestions.status IN' => ['ACTIVE', 'SUPERSEDED'],
             'qv.score_invalidated_at IS' => null,

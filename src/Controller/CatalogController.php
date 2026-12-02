@@ -309,7 +309,7 @@ final class CatalogController extends AppController
             ['label' => 'ホーム', 'url' => '/', 'active' => $canonical === '/'],
             ['label' => '資格検索', 'url' => '/certifications', 'active' => $canonical !== '/'],
             ['label' => '復習', 'url' => '/review'],
-            ['label' => 'マイページ'],
+            ['label' => 'マイページ', 'url' => '/mypage'],
         ];
         $this->set(compact('title', 'canonical', 'breadcrumbs', 'noindex', 'navigation'));
 

@@ -175,7 +175,7 @@ def run(origin, container, executable, fixtures, screenshots):
         expect(page.locator("main")).to_contain_text("登録総数 0件")
         device.close()
         other.close()
-        sql(container, "UPDATE member_sessions SET revoked_at=UTC_TIMESTAMP() WHERE member_id=(SELECT MIN(id) FROM members);")
+        sql(container, "UPDATE member_sessions SET revoked_at=UTC_TIMESTAMP(6) WHERE member_id=(SELECT MIN(id) FROM members);")
         denied = api_request(member, origin, endpoint, "PUT", {"operation_id": uuid4()}, member_actor)
         assert denied.status == 401, denied.text()
         browser.close()

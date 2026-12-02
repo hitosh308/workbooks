@@ -142,3 +142,11 @@ GoogleボタンのロゴはGoogleの公式FirebaseUI配布素材をPNGに変換�
 `DEV012_REVIEW=1 bash tests/Support/Dev008/run.sh` で隔離 MySQL と Chromium を使って検証する。会員は隔離環境のセッションフィクスチャを使用する。画面キャプチャの既定出力先は `tmp/dev012-screenshots`。
 
 不正解・未回答の抽出と API13 は、有効回答の版継承ルール、および DEV-010 の正式な履歴移行と DEV-011 の実力テスト確定回答への依存が残る。[DB設計と承認状況](docs/db-schema.md) · [DB設計差分](docs/db-design-delta.md)
+
+## DEV-013 マイページ
+
+`GET /mypage` では、ゲストの保持中の演習と、会員本人の最新20セッションの範囲で、最近利用した資格・試験版、演習結果、再開導線、ブックマークから出題可能な件数を表示する。ゲストには保存期限を表示する。ページの表示では学習データと保存期限を更新しない。
+
+`DEV013_MYPAGE=1 bash tests/Support/Dev008/run.sh` で隔離 MySQL、Chromium、会員のモック認証を使って検証する。画面キャプチャの既定出力先は `tmp/dev013-screenshots`。
+
+S022・S023、進捗・回答分析、履歴移行の表示は、DEV-012 における有効回答・最新有効回答の共通処理、DEV-010 の正式な履歴移行、DEV-011 の実力テスト確定保存に依存する。

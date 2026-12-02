@@ -89,7 +89,7 @@ final class MemberStore implements PracticeStore
                     }
                 }
             }
-            $data['sessions'] = $this->sessions($ids, $scope['overview'] ?? false);
+            $data['sessions'] = $this->sessions($ids, $scope['overview'] ?? false, $scope['recentOnly'] ?? false);
             if ($op !== null && !isset($data['operations'][$op])) {
                 foreach ($data['sessions'] as $session) {
                     foreach ($session['answers'] as $position => $answer) {
@@ -218,9 +218,10 @@ final class MemberStore implements PracticeStore
     /**
      * @param list<string> $ids Owned exercise UUIDs needed by the operation.
      * @param bool $overview Server-rendered list.
+     * @param bool $recentOnly Limit the list to the latest 20 sessions.
      * @return array<string,array<string,mixed>>
      */
-    private function sessions(array $ids, bool $overview): array
+    private function sessions(array $ids, bool $overview, bool $recentOnly): array
     {
         if (!$ids && !$overview) {
             return [];
@@ -235,7 +236,8 @@ final class MemberStore implements PracticeStore
                 WHERE s.member_id = ?';
         $args = [$this->member];
         if ($overview) {
-            $sql .= ' ORDER BY s.started_at ASC, s.id ASC';
+            $sql .= $recentOnly ? ' ORDER BY s.started_at DESC, s.id DESC LIMIT 20'
+                : ' ORDER BY s.started_at ASC, s.id ASC';
         } else {
             $sql .= ' AND s.id IN (' . implode(',', array_fill(0, count($ids), '?')) . ')';
             array_push($args, ...$ids);
@@ -259,6 +261,9 @@ final class MemberStore implements PracticeStore
         }
         if (!$sessions) {
             return [];
+        }
+        if ($recentOnly) {
+            $sessions = array_reverse($sessions, true);
         }
 
         $args = array_keys($sessions);

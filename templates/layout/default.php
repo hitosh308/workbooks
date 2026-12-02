@@ -5,7 +5,8 @@ $items = $navigation ?? [
     ['label' => '資格検索'],
     ['label' => '復習', 'url' => '/review',
         'active' => str_starts_with($this->getRequest()->getPath(), '/review')],
-    ['label' => 'マイページ'],
+    ['label' => 'マイページ', 'url' => '/mypage',
+        'active' => $this->getRequest()->getPath() === '/mypage'],
 ];
 $memberLogoutContext ??= $this->getRequest()->getAttribute('memberLogoutContext');
 $account = $accountNavigation ?? ['label' => 'ログイン', 'url' => \App\Controller\MemberAccessController::loginUrl(

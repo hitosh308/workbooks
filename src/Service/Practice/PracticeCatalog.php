@@ -122,6 +122,33 @@ final class PracticeCatalog
     }
 
     /**
+     * Count bookable questions using the public exercise and explanation eligibility gates.
+     *
+     * @param list<int> $exams Exam versions displayed to the learner.
+     * @param list<int> $questions Owned bookmarked question IDs.
+     * @return array<int,int>
+     */
+    public function availableBookmarkCounts(array $exams, array $questions): array
+    {
+        if (!$exams || !$questions) {
+            return [];
+        }
+
+        $rows = $this->public->forVersions($exams)
+            ->select([
+                'exam' => 'ExamQuestions.exam_version_id',
+                'question' => 'ExamQuestions.question_id',
+                'version' => 'ExamQuestions.question_version_id',
+            ])->where(['ExamQuestions.question_id IN' => $questions]);
+        $eligible = [];
+        foreach ($this->public->readyRows($rows) as $row) {
+            $eligible[(int)$row['exam']][(int)$row['question']] = true;
+        }
+
+        return array_map('count', $eligible);
+    }
+
+    /**
      * Published qualification and exam choices for the review menu.
      *
      * @return list<array<string,mixed>>
@@ -272,18 +299,29 @@ final class PracticeCatalog
      */
     public function visibleVersions(int $exam, array $inclusions, bool $lock): array
     {
+        return $this->visibleVersionsForExams([$exam], $inclusions, $lock)[$exam] ?? [];
+    }
+
+    /**
+     * @param list<int> $exams Saved exam version IDs.
+     * @param list<int> $inclusions Saved inclusion IDs.
+     * @param bool $lock Whether to take shared locks.
+     * @return array<int,array<int,int>>
+     */
+    public function visibleVersionsForExams(array $exams, array $inclusions, bool $lock = false): array
+    {
         if (!$inclusions) {
             return [];
         }
-        $query = $this->public->forStartedSlots($exam, $inclusions)
-            ->select(['id', 'question_version_id'])
+        $query = $this->public->forStartedExams($exams, $inclusions)
+            ->select(['id', 'question_version_id', 'exam_version_id'])
             ->orderByAsc('ExamQuestions.id');
         if ($lock && $query->getConnection()->getDriver() instanceof Mysql) {
             $query->epilog('FOR SHARE');
         }
         $versions = [];
         foreach ($query->disableHydration()->all() as $row) {
-            $versions[(int)$row['id']] = (int)$row['question_version_id'];
+            $versions[(int)$row['exam_version_id']][(int)$row['id']] = (int)$row['question_version_id'];
         }
 
         return $versions;
