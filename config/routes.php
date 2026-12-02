@@ -116,6 +116,10 @@ return function (RouteBuilder $routes): void {
             ->setPatterns(['id' => '[1-9][0-9]*', 'hash' => '[0-9a-f]{64}'])->setPass(['id', 'hash']);
         $builder->post('/account/logout', 'MemberAccess::logout');
 
+        $builder->get('/review', 'Practice::review');
+        $builder->get('/review/bookmarks', [
+            'controller' => 'Practice', 'action' => 'review', 'bookmarkList' => true,
+        ]);
         $builder->get('/practice/setup', 'Practice::setup');
         $builder->get('/practice/{id}', 'Practice::show')->setPass(['id']);
         $builder->get('/practice/{id}/explanation/{position}', 'Practice::explanation')->setPass(['id', 'position']);

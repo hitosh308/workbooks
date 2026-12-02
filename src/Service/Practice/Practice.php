@@ -14,6 +14,8 @@ use InvalidArgumentException;
 
 final class Practice
 {
+    public const BOOKMARK_REVIEW = 'REVIEW_BOOKMARK';
+
     /**
      * Connect learner persistence and the publication catalog.
      *
@@ -118,10 +120,12 @@ final class Practice
         $exam = self::code($input['exam_version_code'] ?? null);
         $settings = self::settings($input);
         $mode = $input['mode'] ?? null;
+        $bookmarkReview = $mode === self::BOOKMARK_REVIEW;
         if (
-            !in_array($mode, ['PRACTICE', 'SINGLE_QUESTION'], true)
+            !in_array($mode, ['PRACTICE', 'SINGLE_QUESTION', self::BOOKMARK_REVIEW], true)
             || ($settings['question_count'] === 1) !== ($mode === 'SINGLE_QUESTION')
             || ($mode === 'SINGLE_QUESTION' && $settings['domain_codes'])
+            || ($bookmarkReview && ($settings['order'] !== 'RANDOM' || $settings['domain_codes']))
         ) {
             throw new BadRequestException('演習モードが無効です。');
         }
@@ -155,6 +159,9 @@ final class Practice
                 return ['session' => $session];
             }
             $eligible = $this->catalog->candidates((int)$examRow['id'], $settings['domain_codes'], $question);
+            if ($bookmarkReview) {
+                $eligible = self::bookmarkedCandidates($eligible, $data['bookmarks']);
+            }
             if ($repeat !== null || $exclude !== null) {
                 $finished = $this->owned($data, $repeat ?? $exclude);
                 if (!Progress::terminal($finished['status']) || $finished['exam_id'] !== (int)$examRow['id']) {
@@ -175,6 +182,9 @@ final class Practice
                 }
                 $eligible = array_values($eligible);
             }
+            if (!$eligible && $bookmarkReview) {
+                return ['available' => 0];
+            }
             if (!$eligible) {
                 throw new ConflictException('出題可能な問題がありません。');
             }
@@ -192,7 +202,7 @@ final class Practice
                     return ['available' => $available];
                 }
             }
-            if ($settings['order'] === 'RANDOM' && $repeat === null) {
+            if ($settings['order'] === 'RANDOM' && ($repeat === null || $bookmarkReview)) {
                 shuffle($eligible);
             }
 
@@ -500,24 +510,32 @@ final class Practice
     public function bookmark(string $code, bool $enabled, array $input): void
     {
         $op = self::uuid($input['operation_id'] ?? null);
-        $data = $this->store->open(scope: ['operation' => $op, 'write' => true]);
+        $data = $this->store->open(create: $enabled, scope: ['operation' => $op, 'write' => true]);
         try {
             if ($data === null) {
                 throw new NotFoundException();
             }
             $this->withPublicationLock(function () use ($code, $enabled, $data, $op): void {
-                [$exam, $question] = $this->catalog->individual($code);
-                $item = $question->beforeAnswer($question->newOrder(false));
-                if (
-                    !$this->eligible((int)$exam['id'], [
-                    'inclusion' => $item['inclusion_id'], 'version' => $item['version_id'],
-                    ], true)
-                ) {
-                    throw new NotFoundException('公開中の問題が見つかりません。');
-                }
                 $hash = $this->fingerprint(['bookmark', $code, $enabled]);
                 if ($this->receipt($data, $op, $hash) === null) {
-                    $key = $item['id'];
+                    if ($enabled) {
+                        [$exam, $question] = $this->catalog->individual($code);
+                        $item = $question->beforeAnswer($question->newOrder(false));
+                        $slot = ['inclusion' => $item['inclusion_id'], 'version' => $item['version_id']];
+                        if (!$this->eligible((int)$exam['id'], $slot, true)) {
+                            throw new NotFoundException('公開中の問題が見つかりません。');
+                        }
+                        $key = $item['id'];
+                    } else {
+                        $key = $this->catalog->bookmarkIdentity($code);
+                        if ($key === null) {
+                            throw new NotFoundException('ブックマーク対象の問題が見つかりません。');
+                        }
+                        if (!isset($data['bookmarks'][$key])) {
+                            // Preserve the existing visibility requirement when no owned bookmark exists.
+                            $this->catalog->individual($code);
+                        }
+                    }
                     if (
                         $this->store instanceof GuestStore
                         && $enabled && !isset($data['bookmarks'][$key]) && count($data['bookmarks']) >= 100
@@ -536,6 +554,61 @@ final class Practice
         } finally {
             $this->store->abort();
         }
+    }
+
+    /**
+     * Read bookmark counts and a page of identities for the current learner.
+     *
+     * @param int|null $exam Selected exam version.
+     * @param int|null $page Requested page, or null for counts only.
+     * @return array{available:int,total:int,page:int,pages:int,items:list<array<string,mixed>>}
+     */
+    public function bookmarkReview(?int $exam, ?int $page = null): array
+    {
+        $data = $this->store->open(expire: false);
+        try {
+            $bookmarks = $data['bookmarks'] ?? [];
+            $eligible = $exam === null || !$bookmarks ? [] : self::bookmarkedCandidates(
+                $this->catalog->candidates($exam, [], null),
+                $bookmarks,
+            );
+            $total = count($bookmarks);
+            $pageSize = 20;
+            $pages = max(1, (int)ceil($total / $pageSize));
+            $current = min($page ?? 1, $pages);
+            $items = [];
+            if ($page !== null && $bookmarks) {
+                ksort($bookmarks, SORT_NUMERIC);
+                arsort($bookmarks, SORT_NUMERIC);
+                $selected = array_slice($bookmarks, ($current - 1) * $pageSize, $pageSize, true);
+                $identities = $this->catalog->bookmarkIdentities(array_keys($selected), $exam);
+                $versions = array_intersect_key(array_column($eligible, 'version', 'question'), $selected);
+                $prompts = $exam === null ? [] : $this->catalog->bookmarkPrompts($exam, $versions);
+                foreach ($selected as $id => $marked) {
+                    if (isset($identities[$id])) {
+                        $items[] = $identities[$id] + ['marked' => (int)$marked, 'prompt' => $prompts[$id] ?? null];
+                    }
+                }
+            }
+
+            return ['available' => count($eligible), 'total' => $total, 'page' => $current,
+                'pages' => $pages, 'items' => $items];
+        } finally {
+            $this->store->abort();
+        }
+    }
+
+    /**
+     * @param list<array{inclusion:int,question:int,version:int}> $candidates Public candidates.
+     * @param array<int,int|float> $bookmarks Owned bookmark timestamps.
+     * @return list<array{inclusion:int,question:int,version:int}>
+     */
+    private static function bookmarkedCandidates(array $candidates, array $bookmarks): array
+    {
+        return array_values(array_filter(
+            $candidates,
+            static fn(array $candidate): bool => isset($bookmarks[$candidate['question']]),
+        ));
     }
 
     /**

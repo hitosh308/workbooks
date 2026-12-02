@@ -1,6 +1,7 @@
 <?php $this->assign('title', '出題数の確認'); ?>
 <h1>出題数の確認</h1>
 <p>指定の<?= h($input['question_count']) ?>問に対し、出題可能な問題は<?= h($available) ?>問です。</p>
+<?php if ($available > 0) : ?>
 <?= $this->element('ui/practice_post', [
     'url' => '/learning', 'fields' => ['confirmed_count' => $available, 'actor' => $actor]
         + array_intersect_key($input, array_flip([
@@ -10,6 +11,8 @@
         ])),
     'label' => $available . '問で開始',
 ]) ?>
+<?php endif; ?>
 <?= $this->Html->link('演習設定に戻る', '/practice/setup?' . http_build_query([
     'certification_code' => $input['certification_code'], 'exam_version_code' => $input['exam_version_code'],
+    'mode' => $input['mode'],
 ])) ?>

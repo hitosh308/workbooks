@@ -492,6 +492,25 @@ def run(origin, screenshots, executable, container):
         received = api_request(ctx, origin, "/bookmarks/dev008-bulk-001", "PUT", first_registration, actor)
         assert received.ok and not api_request(ctx, origin, first_scope + "/items/1", actor=actor).json()["data"]["item"]["bookmarked"]
         assert api_request(ctx, origin, "/bookmarks/dev008-bulk-101", "PUT", {"operation_id": uuid4()}, actor).ok
+        review_url = origin + "/review/bookmarks?certification_code=sample-ai&exam_version_code=bulk"
+        page.goto(review_url)
+        expect(page.locator("main")).to_contain_text("登録総数 100件")
+        expect(page.locator("main")).to_contain_text("出題可能 100問")
+        first_page = page.locator(".list-group-item p:first-child").all_text_contents()
+        assert len(first_page) == 20
+        page.get_by_role("link", name="次へ").click()
+        second_page = page.locator(".list-group-item p:first-child").all_text_contents()
+        assert len(second_page) == 20 and not set(first_page) & set(second_page)
+        page.get_by_role("link", name="前へ").click()
+        assert first_page == page.locator(".list-group-item p:first-child").all_text_contents()
+        for count in (5, 10, 20, 50):
+            review = first | {"operation_id": uuid4(), "mode": "REVIEW_BOOKMARK",
+                              "order": "RANDOM", "question_count": count}
+            opened = api_request(ctx, origin, "/learning-sessions", "POST", review, actor)
+            assert opened.ok and opened.json()["data"]["question_count"] == count, opened.text()
+        review_slots = re.findall(rb's:8:"question";i:(\d+);', bulk_file.read_bytes())
+        assert len(set(review_slots[-50:])) == 50
+        print("DEV-012 PASS: 100件の一覧ページング、5/10/20/50問のブックマーク復習と重複出題防止")
         settings = {"operation_id": uuid4(), "certification_code": "sample-ai", "domain_codes": [],
                     "question_count": 5, "order": "REGISTERED", "shuffle_choices": False}
         later = settings | {"operation_id": uuid4(), "question_count": 20}
@@ -500,7 +519,7 @@ def run(origin, screenshots, executable, container):
         page.goto(settings_url)
         expect(page.locator('select[name="question_count"]')).to_have_value("20")
         print("ブックマーク・設定 PASS: 100件上限、解除後登録、古い操作の再送で逆戻りなし")
-        print("実測: 4並行演習、計85枠、100件ブックマーク", bulk_file.stat().st_size, "bytes")
+        print("実測: 通常・復習各4演習、計170枠、100件ブックマーク", bulk_file.stat().st_size, "bytes")
         ctx.close()
         browser.close()
 
