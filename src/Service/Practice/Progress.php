@@ -60,13 +60,18 @@ final class Progress
     }
 
     /**
-     * Free capacity from eligible completed history before storing a new answer.
+     * Reserve capacity for all answers in one save.
      *
      * @param array<string, mixed> $data Guest data within the current storage lock.
+     * @param int<0, 50> $incoming Number of new confirmed answers.
      * @return void
      */
-    public static function makeAnswerSpace(array &$data): void
+    public static function makeAnswerSpace(array &$data, int $incoming = 1): void
     {
+        if ($incoming === 0) {
+            return;
+        }
+
         $count = 0;
         $evictable = [];
         foreach ($data['sessions'] as $id => $session) {
@@ -77,15 +82,19 @@ final class Progress
             }
         }
         asort($evictable);
-        foreach ($evictable as $id => $ended) {
-            if ($count < 500) {
+        $remove = [];
+        foreach (array_keys($evictable) as $id) {
+            if ($count + $incoming <= 500) {
                 break;
             }
             $count -= count($data['sessions'][$id]['answers']);
-            unset($data['sessions'][$id]);
+            $remove[] = $id;
         }
-        if ($count >= 500) {
+        if ($count + $incoming > 500) {
             throw new ConflictException('回答履歴が上限に達しました。進行中または中断中の演習を終了してから再試行してください。');
+        }
+        foreach ($remove as $id) {
+            unset($data['sessions'][$id]);
         }
     }
 }

@@ -60,6 +60,63 @@ final class ProgressTest extends TestCase
         Progress::makeAnswerSpace($data);
     }
 
+    /** Reserve the entire batch before storing any of its answers. */
+    public function testBatchCapacityEvictsOnlyEnoughCompletedHistory(): void
+    {
+        $data = ['sessions' => [
+            'ongoing' => ['status' => 'IN_PROGRESS', 'answers' => array_fill(0, 477, [])],
+            'paused' => ['status' => 'PAUSED', 'answers' => [[]]],
+            'old' => ['status' => 'COMPLETED', 'answers' => array_fill(0, 10, []), 'ended_at' => 10],
+            'new' => ['status' => 'COMPLETED', 'answers' => [[], []], 'ended_at' => 20],
+        ]];
+
+        Progress::makeAnswerSpace($data, 20);
+
+        self::assertSame(['ongoing', 'paused', 'new'], array_keys($data['sessions']));
+        self::assertCount(480, array_merge(...array_column($data['sessions'], 'answers')));
+    }
+
+    /** Failed reservations leave both evictable history and active drafts intact. */
+    public function testBatchCapacityFailurePreservesTheSnapshot(): void
+    {
+        $data = ['sessions' => [
+            'ongoing' => ['status' => 'IN_PROGRESS', 'answers' => array_fill(0, 495, []), 'drafts' => [[42]]],
+            'old' => ['status' => 'COMPLETED', 'answers' => [[], []], 'ended_at' => 10],
+        ]];
+        $original = $data;
+
+        Progress::makeAnswerSpace($data, 0);
+        self::assertSame($original, $data);
+        try {
+            Progress::makeAnswerSpace($data, 10);
+            self::fail('Expected the batch reservation to fail.');
+        } catch (ConflictException) {
+            self::assertSame($original, $data);
+        }
+    }
+
+    /** Distinguish an unanswered test from a test with no eligible questions. */
+    public function testUnansweredTestResultsDistinguishZeroFromUnmeasured(): void
+    {
+        $session = [
+            'id' => 'example',
+            'mode' => 'MOCK_TEST',
+            'status' => 'COMPLETED',
+            'slots' => [1 => ['excluded' => false], ['excluded' => true]],
+            'answers' => [],
+        ];
+        $result = Progress::result($session);
+        self::assertEquals(0, $result['accuracy']);
+        self::assertSame(1, $result['unanswered_count']);
+        self::assertSame(0, $result['incorrect_count']);
+        self::assertSame(1, $result['excluded_count']);
+
+        $session['slots'][1]['excluded'] = true;
+        $result = Progress::result($session);
+        self::assertNull($result['accuracy']);
+        self::assertSame(0, $result['denominator']);
+    }
+
     /** The approved counts and default settings are available on both transports. */
     public function testPracticeSettings(): void
     {

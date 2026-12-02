@@ -130,3 +130,7 @@ GoogleボタンのロゴはGoogleの公式FirebaseUI配布素材をPNGに変換�
 ### DEV-010 個別問題のブックマーク表示
 
 個別問題（S017）は、会員のブックマークをMySQLから、ゲストのブックマークを独立したゲストSessionから表示する。既存の `DEV009_AUTH=1` の隔離試験で、別端末での登録の反映とログアウト後の表示分離を確認できる。
+
+### DEV-011 ゲスト回答容量の検証
+
+`vendor/bin/phpunit tests/TestCase/Service/Practice/ProgressTest.php` で、一括確定分の容量確保、容量不足時の履歴・仮回答の保持、全問未回答の0%と有効出題数0件の未測定を確認できる。画面・APIの接続にはTB30〜32の物理定義、履歴移行にはTB26と正式な移行契約が必要。[DB設計差分](docs/db-design-delta.md) · [移行検証記録](docs/poc-results.md#dev-010でのpoc-0304再検証)
