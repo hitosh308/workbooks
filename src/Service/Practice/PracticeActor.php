@@ -8,7 +8,6 @@ use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
 use Cake\Http\ServerRequest;
-use Cake\Utility\Security;
 
 final class PracticeActor
 {
@@ -64,7 +63,7 @@ final class PracticeActor
     public function context(): string
     {
         return $this->member === null ? GuestStore::actor($this->request->getCookie(GuestStore::COOKIE))
-            : hash_hmac('sha256', 'member-practice:' . $this->token, Security::getSalt());
+            : MemberSessions::actorContext($this->token);
     }
 
     /** Issue the guest context on a form if needed, or return the member form context. */

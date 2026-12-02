@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Controller;
 
 use App\Poc\GoogleOidc;
+use App\Service\Account\AnalyticsConsent;
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
@@ -107,6 +108,42 @@ final class MemberAccessController extends AppController
             'notice' => $notice
                 ?? ($auth->status === MemberAuthStatus::ReconsentRequired ? $error->getMessage() : null),
         ]);
+    }
+
+    /** Display the current member's account and policy details. */
+    public function settings(): void
+    {
+        $this->request->allowMethod(['get']);
+        $token = $this->request->getCookie(MemberSessions::COOKIE);
+        $this->set([
+            'account' => $this->members->account($token),
+            'policies' => $this->members->policies(),
+            'analytics' => AnalyticsConsent::read($this->request),
+            'actorContext' => MemberSessions::actorContext($token),
+            'memberLogoutContext' => $this->browserContext(),
+        ]);
+    }
+
+    /** Explain the effects of withdrawal while the destructive path is blocked. */
+    public function withdrawal(): void
+    {
+        $this->request->allowMethod(['get']);
+        $account = $this->members->account($this->request->getCookie(MemberSessions::COOKIE));
+        $this->set([
+            'account' => $account,
+            'privacy' => $this->members->policies()['PRIVACY'],
+            'memberLogoutContext' => $this->browserContext(),
+        ]);
+    }
+
+    /** Fail closed for both withdrawal POST routes until the prerequisites are verified. */
+    public function withdrawalUnavailable(): never
+    {
+        $this->request->allowMethod(['post']);
+        $this->members->authenticate($this->request->getCookie(MemberSessions::COOKIE))->requireMember();
+        $this->requireBrowserContext();
+
+        throw new ServiceUnavailableException('現在、退会手続きを開始できません。');
     }
 
     /** Start a bound OAuth authorization request. */

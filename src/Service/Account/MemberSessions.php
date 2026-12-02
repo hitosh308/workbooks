@@ -130,6 +130,57 @@ final class MemberSessions
         }
     }
 
+    /**
+     * Read the account and its latest consented version of each document in the authorization snapshot.
+     *
+     * @param mixed $token Untrusted member cookie.
+     * @return array{email:string,registered:string,consents:array<string,array{version:string,at:string}>}
+     */
+    public function account(mixed $token): array
+    {
+        try {
+            return $this->db->transactional(function () use ($token): array {
+                $id = $this->authenticate($token)->requireMember();
+                $member = $this->db->execute('SELECT email, created FROM members WHERE id=?', [$id])->fetch('assoc');
+                if ($member === false) {
+                    throw new MemberAuthException(MemberAuthStatus::InvalidSession);
+                }
+                $rows = $this->db->execute(
+                    'SELECT p.policy_type, p.version_no, c.consented_at
+                     FROM member_consents c JOIN policy_versions p ON p.id=c.policy_version_id
+                     WHERE c.member_id=? AND p.effective_from<=UTC_TIMESTAMP(6)
+                     ORDER BY p.effective_from DESC, p.id DESC',
+                    [$id],
+                )->fetchAll('assoc');
+                $consents = [];
+                foreach ($rows as $row) {
+                    $consents[(string)$row['policy_type']] ??= [
+                        'version' => (string)$row['version_no'], 'at' => (string)$row['consented_at'],
+                    ];
+                }
+
+                return ['email' => (string)$member['email'], 'registered' => (string)$member['created'],
+                    'consents' => $consents];
+            });
+        } catch (PDOException | MissingConnectionException) {
+            throw new MemberAuthException(MemberAuthStatus::StorageUnavailable);
+        }
+    }
+
+    /**
+     * Bind mutations to the member session that rendered the form.
+     *
+     * @param mixed $token Current authenticated member cookie.
+     */
+    public static function actorContext(mixed $token): string
+    {
+        if (!is_string($token)) {
+            throw new MemberAuthException(MemberAuthStatus::InvalidSession);
+        }
+
+        return hash_hmac('sha256', 'member-practice:' . $token, Security::getSalt());
+    }
+
     /** Serve the same bytes and version referred to by the consent form. */
     public function policyDocument(int $id, string $hash): string
     {

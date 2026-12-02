@@ -115,6 +115,10 @@ return function (RouteBuilder $routes): void {
         $builder->get('/account/login/policy/{id}/{hash}', 'MemberAccess::policy')
             ->setPatterns(['id' => '[1-9][0-9]*', 'hash' => '[0-9a-f]{64}'])->setPass(['id', 'hash']);
         $builder->post('/account/logout', 'MemberAccess::logout');
+        $builder->get('/account/settings', 'MemberAccess::settings');
+        $builder->get('/account/withdrawal', 'MemberAccess::withdrawal');
+        $builder->post('/account/withdrawal/reauth', 'MemberAccess::withdrawalUnavailable');
+        $builder->post('/account/withdrawal/confirm', 'MemberAccess::withdrawalUnavailable');
 
         $builder->get('/mypage', 'Practice::mypage');
         $builder->get('/mypage/history', 'Practice::history');
@@ -135,6 +139,7 @@ return function (RouteBuilder $routes): void {
         $builder->post('/learning-bookmarks/{code}', 'Practice::bookmark')->setPass(['code']);
         $builder->post('/learning-preferences/{exam}', 'Practice::saveSettings')->setPass(['exam']);
         $builder->scope('/api/v1', function (RouteBuilder $api): void {
+            $api->put('/analytics-consent', 'AnalyticsConsent::update');
             $api->post('/learning-sessions', ['controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'start']);
             $api->get('/learning-sessions/{id}', ['controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'state'])
                 ->setPass(['id']);
