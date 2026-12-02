@@ -6,6 +6,7 @@ namespace App\Service\Practice;
 use Cake\Database\Driver\Mysql;
 use Cake\Http\Exception\BadRequestException;
 use Cake\Http\Exception\ConflictException;
+use Cake\Http\Exception\ForbiddenException;
 use Cake\Http\Exception\GoneException;
 use Cake\Http\Exception\NotFoundException;
 use Cake\Utility\Text;
@@ -325,37 +326,64 @@ final class Practice
     /**
      * Return recent qualifications and resumable exercises for the current learner.
      *
+     * @param bool $readOnly Use a bounded, non-persisting overview.
+     * @param int|null $exam Restrict the overview to resumable exercises of one exam.
      * @return array{sessions:list<array<string,mixed>>,recent:array<string,string>,
-     *     history:list<array<string,mixed>>,expires_at:int|null}
+     *     history:list<array<string,mixed>>,expires_at:int|null,bookmarks:array<int,int>}
      */
-    public function overview(): array
+    public function overview(bool $readOnly = false, ?int $exam = null): array
     {
+        $scope = ['overview' => true, 'write' => !$readOnly, 'recentOnly' => $readOnly];
+        if ($exam !== null) {
+            $scope['overviewExam'] = $exam;
+        }
         try {
-            $data = $this->store->open(scope: ['overview' => true, 'write' => true]);
+            $data = $this->store->open(expire: !$readOnly, scope: $scope);
+            $stored = $data['sessions'] ?? [];
+            if ($exam !== null && $this->store instanceof GuestStore) {
+                $stored = array_filter(
+                    $stored,
+                    static fn(array $session): bool => $session['exam_id'] === $exam
+                        && in_array($session['status'], ['IN_PROGRESS', 'PAUSED'], true),
+                );
+            }
+            $visible = $readOnly ? $this->visibleForSessions($stored) : null;
             $recent = [];
             $sessions = [];
             $history = [];
             $save = false;
-            foreach (array_reverse($data['sessions'] ?? [], true) as $session) {
-                [$session, $changed] = $this->current($session);
+            foreach (array_reverse($stored, true) as $session) {
+                [$session, $changed] = $this->current(
+                    $session,
+                    $visible === null ? null : ($visible[$session['exam_id']] ?? []),
+                );
                 if ($changed) {
                     $data['sessions'][$session['id']] = $session;
                     $save = true;
                 }
-                if ($session['reason'] === 'PUBLICATION_STOPPED') {
+                if (
+                    $session['reason'] === 'PUBLICATION_STOPPED'
+                    || ($readOnly && !array_filter(
+                        $session['slots'],
+                        static fn(array $slot): bool => !$slot['excluded'],
+                    ))
+                ) {
                     continue;
                 }
                 $recent[$session['certification_code']] ??= $session['certification'];
                 $history[] = Progress::result($session) + [
                     'started_at' => $session['started_at'], 'certification' => $session['certification'],
                     'exam' => $session['exam'], 'mode' => $session['mode'],
+                    'exam_id' => $session['exam_id'], 'exam_code' => $session['exam_code'],
+                    'certification_code' => $session['certification_code'],
+                    'ended_at' => $session['ended_at'],
                 ];
                 if (in_array($session['status'], ['IN_PROGRESS', 'PAUSED'], true)) {
                     $sessions[] = $session;
                 }
             }
 
-            if ($save && $data !== null) {
+            if (!$readOnly && $save && $data !== null) {
                 $this->store->save($data, false);
             }
 
@@ -364,10 +392,127 @@ final class Practice
                 (int)$data['activity_at'] + 86400,
             );
 
-            return ['sessions' => $sessions, 'recent' => $recent, 'history' => $history, 'expires_at' => $expires];
+            $bookmarks = $readOnly ? $this->catalog->availableBookmarkCounts(
+                $exam === null ? array_values(array_unique(array_map('intval', array_column($history, 'exam_id'))))
+                    : [$exam],
+                array_map('intval', array_keys($data['bookmarks'] ?? [])),
+            ) : [];
+
+            return [
+                'sessions' => $sessions, 'recent' => $recent, 'history' => $history,
+                'expires_at' => $expires, 'bookmarks' => $bookmarks,
+            ];
         } finally {
             $this->store->abort();
         }
+    }
+
+    /**
+     * @param array{certification:string,version:string,mode:string,page:int} $filters History filters.
+     * @return array<string,mixed> Server-rendered history page.
+     */
+    public function history(array $filters): array
+    {
+        $store = $this->store;
+        if (!$store instanceof MemberStore) {
+            throw new ForbiddenException('学習履歴の閲覧には会員ログインが必要です。');
+        }
+        $data = $store->open(expire: false, scope: ['history' => $filters]);
+        try {
+            $sessions = $data['sessions'] ?? [];
+            $visible = $this->visibleForSessions($sessions);
+            $rows = [];
+            foreach ($sessions as $session) {
+                $rows[] = $this->historySummary($session, $visible) + [
+                    'id' => $session['id'], 'certification' => $session['certification'], 'exam' => $session['exam'],
+                    'mode' => $session['mode'], 'started_at' => $session['started_at'],
+                    'certification_code' => $session['certification_code'], 'exam_code' => $session['exam_code'],
+                ];
+            }
+
+            return [
+                'rows' => $rows, 'exams' => $data['history_exams'],
+                'page' => $data['history_page'], 'pages' => $data['history_pages'],
+            ];
+        } finally {
+            $store->abort();
+        }
+    }
+
+    /**
+     * @param string $id Owned exercise identifier.
+     * @return array<string,mixed> Stored result and read-only publication state.
+     */
+    public function historyDetail(string $id): array
+    {
+        $store = $this->store;
+        if (!$store instanceof MemberStore) {
+            throw new ForbiddenException('学習履歴の閲覧には会員ログインが必要です。');
+        }
+        $data = $store->open(expire: false, scope: ['ids' => [$id]]);
+        try {
+            $session = $this->owned($data, $id);
+            $visible = $this->visibleForSessions([$session]);
+            $questions = $this->catalog->historyQuestions(
+                $session['exam_id'],
+                $session['slots'],
+                $visible[$session['exam_id']] ?? [],
+            );
+
+            return [
+                'session' => $session, 'questions' => $questions,
+                'visible' => array_filter(
+                    $session['slots'],
+                    static fn(array $slot): bool => !$slot['excluded']
+                        && ($visible[$session['exam_id']][$slot['inclusion']] ?? null) === $slot['version'],
+                ),
+                'summary' => $this->historySummary($session, $visible),
+            ];
+        } finally {
+            $store->abort();
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $session Original exercise state.
+     * @param array<int,array<int,int>> $visible Pinned versions visible by exam.
+     * @return array<string,mixed>
+     */
+    private function historySummary(array $session, array $visible): array
+    {
+        $storedStatus = $session['status'];
+        $this->refresh($session, visible: $visible[$session['exam_id']] ?? []);
+        foreach ($session['answers'] as $position => $answer) {
+            if (!$answer['valid']) {
+                $session['slots'][$position]['excluded'] = true;
+            }
+        }
+
+        return [
+            'status' => $storedStatus,
+            'resumable' => in_array($session['status'], ['IN_PROGRESS', 'PAUSED'], true),
+        ] + Progress::result($session);
+    }
+
+    /**
+     * @param array<array<string,mixed>> $sessions Stored exercise sessions.
+     * @return array<int,array<int,int>>
+     */
+    private function visibleForSessions(array $sessions): array
+    {
+        $inclusions = [];
+        foreach ($sessions as $session) {
+            foreach ($session['slots'] as $slot) {
+                if (!$slot['excluded']) {
+                    $inclusions[$slot['inclusion']] = (int)$slot['inclusion'];
+                }
+            }
+        }
+
+        return $this->catalog->visibleVersionsForExams(
+            array_values(array_unique(array_map('intval', array_column($sessions, 'exam_id')))),
+            array_values($inclusions),
+        );
     }
 
     /**
@@ -568,7 +713,7 @@ final class Practice
         $data = $this->store->open(expire: false);
         try {
             $bookmarks = $data['bookmarks'] ?? [];
-            $eligible = $exam === null || !$bookmarks ? [] : self::bookmarkedCandidates(
+            $eligible = $page === null || $exam === null || !$bookmarks ? [] : self::bookmarkedCandidates(
                 $this->catalog->candidates($exam, [], null),
                 $bookmarks,
             );
@@ -591,7 +736,13 @@ final class Practice
                 }
             }
 
-            return ['available' => count($eligible), 'total' => $total, 'page' => $current,
+            $available = count($eligible);
+            if ($page === null && $exam !== null) {
+                $counts = $this->catalog->availableBookmarkCounts([$exam], array_map('intval', array_keys($bookmarks)));
+                $available = $counts[$exam] ?? 0;
+            }
+
+            return ['available' => $available, 'total' => $total, 'page' => $current,
                 'pages' => $pages, 'items' => $items];
         } finally {
             $this->store->abort();
@@ -689,12 +840,13 @@ final class Practice
      * Reconcile newly discovered publication restrictions.
      *
      * @param array<string, mixed> $session Stored exercise snapshot.
+     * @param array<int,int>|null $visible Publication snapshot for an overview.
      * @return array{array<string, mixed>, bool}
      */
-    private function current(array $session): array
+    private function current(array $session, ?array $visible = null): array
     {
         $before = $session;
-        $this->refresh($session);
+        $this->refresh($session, visible: $visible);
         $changed = $session !== $before;
         if ($changed) {
             $session['revision']++;
@@ -708,11 +860,12 @@ final class Practice
      *
      * @param array<string, mixed> $session Stored exercise snapshot.
      * @param bool $lock Lock.
+     * @param array<int,int>|null $visible Publication snapshot for an overview.
      * @return void
      */
-    private function refresh(array &$session, bool $lock = false): void
+    private function refresh(array &$session, bool $lock = false, ?array $visible = null): void
     {
-        $visible = $this->catalog->visibleVersions($session['exam_id'], array_column(
+        $visible ??= $this->catalog->visibleVersions($session['exam_id'], array_column(
             array_filter($session['slots'], static fn(array $slot): bool => !$slot['excluded']),
             'inclusion',
         ), $lock);
@@ -730,7 +883,7 @@ final class Practice
         if (!$remaining && !Progress::terminal($session['status'])) {
             $this->end($session, 'TERMINATED', 'PUBLICATION_STOPPED');
         }
-        if ($session['slots'][$session['position']]['excluded']) {
+        if (!empty($session['slots'][$session['position']]['excluded'])) {
             $next = Progress::next($session);
             if ($next !== null) {
                 $session['position'] = $next;

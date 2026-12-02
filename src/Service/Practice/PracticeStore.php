@@ -4,7 +4,9 @@ declare(strict_types=1);
 namespace App\Service\Practice;
 
 /**
- * @phpstan-type Scope array{ids?:list<string>,operation?:string,write?:bool,overview?:bool}
+ * @phpstan-type HistoryFilter array{certification:string,version:string,mode:string,page:int}
+ * @phpstan-type Scope array{ids?:list<string>,operation?:string,write?:bool,overview?:bool,
+ *   recentOnly?:bool,overviewExam?:int,history?:HistoryFilter}
  */
 interface PracticeStore
 {

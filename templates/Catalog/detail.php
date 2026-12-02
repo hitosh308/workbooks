@@ -36,6 +36,14 @@ $official = $certification['official_url'];
 <?php if ($selected) : ?>
     <p><?= h($selected['name']) ?>　公開 <?= h($count) ?>問</p>
     <?php if (!$stopped) : ?>
+        <p>ブックマークから出題可能 <?= h($examLearning['bookmarks'][$selected['id']] ?? 0) ?> 問</p>
+        <?php if (!empty($examLearning['sessions'])) : ?>
+            <p><?= $this->Html->link(
+                'この試験版の演習の続きへ',
+                '/practice/' . rawurlencode($examLearning['sessions'][0]['id']),
+                ['class' => 'btn btn-outline-primary'],
+            ) ?></p>
+        <?php endif; ?>
         <p><?= $this->Html->link('復習メニュー', '/review?' . http_build_query([
             'certification_code' => $certification['code'], 'exam_version_code' => $selected['code'],
         ])) ?></p>

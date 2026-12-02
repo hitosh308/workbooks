@@ -122,6 +122,33 @@ final class PracticeCatalog
     }
 
     /**
+     * Count bookable questions using the public exercise and explanation eligibility gates.
+     *
+     * @param list<int> $exams Exam versions displayed to the learner.
+     * @param list<int> $questions Owned bookmarked question IDs.
+     * @return array<int,int>
+     */
+    public function availableBookmarkCounts(array $exams, array $questions): array
+    {
+        if (!$exams || !$questions) {
+            return [];
+        }
+
+        $rows = $this->public->forVersions($exams)
+            ->select([
+                'exam' => 'ExamQuestions.exam_version_id',
+                'question' => 'ExamQuestions.question_id',
+                'version' => 'ExamQuestions.question_version_id',
+            ])->where(['ExamQuestions.question_id IN' => $questions]);
+        $eligible = [];
+        foreach ($this->public->readyRows($rows) as $row) {
+            $eligible[(int)$row['exam']][(int)$row['question']] = true;
+        }
+
+        return array_map('count', $eligible);
+    }
+
+    /**
      * Published qualification and exam choices for the review menu.
      *
      * @return list<array<string,mixed>>
@@ -272,21 +299,79 @@ final class PracticeCatalog
      */
     public function visibleVersions(int $exam, array $inclusions, bool $lock): array
     {
+        return $this->visibleVersionsForExams([$exam], $inclusions, $lock)[$exam] ?? [];
+    }
+
+    /**
+     * @param list<int> $exams Saved exam version IDs.
+     * @param list<int> $inclusions Saved inclusion IDs.
+     * @param bool $lock Whether to take shared locks.
+     * @return array<int,array<int,int>>
+     */
+    public function visibleVersionsForExams(array $exams, array $inclusions, bool $lock = false): array
+    {
         if (!$inclusions) {
             return [];
         }
-        $query = $this->public->forStartedSlots($exam, $inclusions)
-            ->select(['id', 'question_version_id'])
+        $query = $this->public->forStartedExams($exams, $inclusions)
+            ->select(['id', 'question_version_id', 'exam_version_id'])
             ->orderByAsc('ExamQuestions.id');
         if ($lock && $query->getConnection()->getDriver() instanceof Mysql) {
             $query->epilog('FOR SHARE');
         }
         $versions = [];
         foreach ($query->disableHydration()->all() as $row) {
-            $versions[(int)$row['id']] = (int)$row['question_version_id'];
+            $versions[(int)$row['exam_version_id']][(int)$row['id']] = (int)$row['question_version_id'];
         }
 
         return $versions;
+    }
+
+    /**
+     * Batch-read prompts and choices for visible pinned versions owned by the learner.
+     *
+     * @param int $exam Stored exam ID.
+     * @param array<int,array<string,mixed>> $slots Stored slots keyed by position.
+     * @param array<int,int> $visible Visible version for each inclusion.
+     * @return array<int,array{body:string,choices:array<int,string>}>
+     */
+    public function historyQuestions(int $exam, array $slots, array $visible): array
+    {
+        $pinned = [];
+        foreach ($slots as $position => $slot) {
+            if (($visible[$slot['inclusion']] ?? null) === $slot['version']) {
+                $pinned[$slot['inclusion']] = $position;
+            }
+        }
+        if (!$pinned) {
+            return [];
+        }
+
+        $query = $this->public->forStartedSlots($exam, array_keys($pinned))->select([
+            'inclusion' => 'ExamQuestions.id', 'version' => 'qv.id', 'body' => 'qv.body',
+        ]);
+        $rows = $this->public->readyRows($query);
+        if (!$rows) {
+            return [];
+        }
+
+        $choices = [];
+        $rowsByVersion = array_values(array_unique(array_column($rows, 'version')));
+        $choiceRows = $this->tables->get('QuestionChoices', ['allowFallbackClass' => true])->find()
+            ->select(['id', 'question_version_id', 'body'])
+            ->where(['question_version_id IN' => $rowsByVersion])->disableHydration()->all();
+        foreach ($choiceRows as $choice) {
+            $choices[(int)$choice['question_version_id']][(int)$choice['id']] = (string)$choice['body'];
+        }
+
+        $questions = [];
+        foreach ($rows as $row) {
+            $questions[$pinned[(int)$row['inclusion']]] = [
+                'body' => (string)$row['body'], 'choices' => $choices[(int)$row['version']] ?? [],
+            ];
+        }
+
+        return $questions;
     }
 
     /**

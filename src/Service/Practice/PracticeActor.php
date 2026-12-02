@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Practice;
 
 use App\Service\Account\MemberAuthentication;
+use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
 use Cake\Http\ServerRequest;
@@ -26,6 +27,14 @@ final class PracticeActor
             $auth = (new MemberSessions($catalog->connection()))->authenticate($this->token);
         }
         $this->member = $auth->status === MemberAuthStatus::Anonymous ? null : $auth->requireMember();
+    }
+
+    /** Require a member actor before reading permanent learning history. */
+    public function requireMember(): void
+    {
+        if ($this->member === null) {
+            throw new MemberAuthException(MemberAuthStatus::Anonymous);
+        }
     }
 
     /** Resolve practice persistence for the authenticated learner. */
