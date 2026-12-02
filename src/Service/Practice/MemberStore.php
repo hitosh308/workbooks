@@ -3,8 +3,11 @@ declare(strict_types=1);
 
 namespace App\Service\Practice;
 
+use App\Service\Account\MemberAuthException;
+use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
 use Cake\Database\Connection;
+use Cake\Database\Exception\MissingConnectionException;
 use Cake\Http\Exception\ConflictException;
 use Cake\Http\Exception\ServiceUnavailableException;
 use Cake\Http\Exception\UnauthorizedException;
@@ -53,7 +56,8 @@ final class MemberStore implements PracticeStore
             $this->db->begin();
             $this->transaction = true;
             $this->writing = $scope['write'] ?? false;
-            if ($this->writing && (new MemberSessions($this->db))->member($this->token, true) !== $this->member) {
+            $auth = (new MemberSessions($this->db))->authenticate($this->token, lock: true, knownMember: $this->member);
+            if ($auth->requireMember() !== $this->member) {
                 throw new UnauthorizedException('ログインし直してください。');
             }
 
@@ -123,6 +127,9 @@ final class MemberStore implements PracticeStore
             }
 
             return $this->original = $data;
+        } catch (PDOException | MissingConnectionException) {
+            $this->abort();
+            throw new MemberAuthException(MemberAuthStatus::StorageUnavailable);
         } catch (Throwable $exception) {
             $this->abort();
             throw $exception;
@@ -187,19 +194,25 @@ final class MemberStore implements PracticeStore
             }
         }
         if ($touch) {
-            (new MemberSessions($this->db))->touch($this->token);
+            (new MemberSessions($this->db))->touch($this->token, $this->member);
         }
     }
 
     /** @inheritDoc */
     public function abort(): void
     {
-        if ($this->transaction && $this->db->inTransaction()) {
-            $this->db->rollback();
+        try {
+            if ($this->transaction && $this->db->inTransaction()) {
+                $this->db->rollback();
+            }
+        } catch (PDOException | MissingConnectionException) {
+            $this->db->getDriver()->disconnect();
+            throw new MemberAuthException(MemberAuthStatus::StorageUnavailable);
+        } finally {
+            $this->original = [];
+            $this->transaction = false;
+            $this->writing = false;
         }
-        $this->original = [];
-        $this->transaction = false;
-        $this->writing = false;
     }
 
     /**

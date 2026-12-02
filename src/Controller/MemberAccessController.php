@@ -4,11 +4,13 @@ declare(strict_types=1);
 namespace App\Controller;
 
 use App\Poc\GoogleOidc;
+use App\Service\Account\MemberAuthException;
+use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
-use App\Service\Question\QuestionMarkdown;
 use Cake\Database\Connection;
 use Cake\Datasource\ConnectionManager;
 use Cake\Http\Exception\BadRequestException;
+use Cake\Http\Exception\ConflictException;
 use Cake\Http\Exception\NotFoundException;
 use Cake\Http\Exception\ServiceUnavailableException;
 use Cake\Http\Response;
@@ -60,14 +62,25 @@ final class MemberAccessController extends AppController
     public function index(): void
     {
         $this->request->allowMethod(['get']);
-        $policies = $this->members->policies();
-        $urls = $this->policyUrls();
+        $auth = $this->members->authenticate($this->request->getCookie(MemberSessions::COOKIE));
+        $error = new MemberAuthException($auth->status);
+        if ($error->getCode() === 503) {
+            throw $error;
+        }
+        if ($error->clearCookie()) {
+            $this->setResponse($this->response->withExpiredCookie(MemberSessions::cookie('', $this->secure)));
+        }
+        $enabled = GoogleOidc::forMembers()->configured() && $this->callbackConfigured();
+        $pending = $this->pending() !== null;
+        $policies = $enabled ? $this->members->policies() : [];
+        if ($pending && $enabled) {
+            $this->loginSession->write('displayedPolicies', MemberSessions::policyFingerprint($policies));
+        }
         $this->set([
-            'enabled' => GoogleOidc::forMembers()->configured() && $this->callbackConfigured() && $policies && $urls,
-            'signedIn' => $this->members->member($this->request->getCookie(MemberSessions::COOKIE)) !== null,
-            'pending' => $this->pending() !== null,
-            'policies' => $policies, 'policyUrls' => $urls,
-            'notice' => $this->loginSession->consume('notice'),
+            'enabled' => $enabled, 'policies' => $policies, 'pending' => $pending,
+            'signedIn' => $auth->status === MemberAuthStatus::Authenticated && !$pending,
+            'notice' => $this->loginSession->consume('notice')
+                ?? ($auth->status === MemberAuthStatus::ReconsentRequired ? $error->getMessage() : null),
         ]);
     }
 
@@ -77,13 +90,14 @@ final class MemberAccessController extends AppController
         $this->request->allowMethod(['post']);
         $this->loginSession->delete('profile');
         $this->loginSession->delete('transaction');
+        $this->loginSession->delete('displayedPolicies');
         $google = GoogleOidc::forMembers();
         if (
             !$google->configured() || !$this->callbackConfigured()
-            || !$this->policyUrls() || !$this->members->policies()
         ) {
             return $this->failed('Googleログインを利用できません。ゲストで学習を続けられます。');
         }
+        $this->members->policies();
         $this->loginSession->renew();
         $transaction = $google->transaction(null);
         $this->loginSession->write('transaction', $transaction);
@@ -101,7 +115,7 @@ final class MemberAccessController extends AppController
         $issuer = $this->request->getQuery('iss');
         $google = GoogleOidc::forMembers();
         if (
-            !$google->configured() || !$this->callbackConfigured() || !$this->policyUrls()
+            !$google->configured() || !$this->callbackConfigured()
             || !is_array($transaction) || !is_string($transaction['state'] ?? null)
             || !is_string($transaction['nonce'] ?? null) || !is_string($transaction['verifier'] ?? null)
             || !is_int($transaction['startedAt'] ?? null) || $transaction['startedAt'] > time()
@@ -124,7 +138,7 @@ final class MemberAccessController extends AppController
             return $this->failed('Googleアカウントを確認できませんでした。');
         }
         $profile = ['subject' => $result['subject'], 'email' => $result['email']];
-        $token = $this->members->signIn($profile);
+        $token = $this->members->signIn($profile, previousToken: $this->request->getCookie(MemberSessions::COOKIE));
         if ($token !== null) {
             return $this->signedIn($token);
         }
@@ -139,8 +153,9 @@ final class MemberAccessController extends AppController
     {
         $this->request->allowMethod(['post']);
         $profile = $this->pending();
-        if ($profile === null || !$this->policyUrls() || $this->request->getData('consent') !== '1') {
+        if ($profile === null || $this->request->getData('consent') !== '1') {
             $this->loginSession->delete('profile');
+            $this->loginSession->delete('displayedPolicies');
 
             return $this->failed('規約に同意すると会員登録できます。ゲストでの学習も利用できます。');
         }
@@ -158,7 +173,16 @@ final class MemberAccessController extends AppController
 
             return (int)$value;
         }, $raw);
-        $token = $this->members->signIn($profile, $ids);
+        $displayed = $this->loginSession->read('displayedPolicies');
+        if (!is_string($displayed)) {
+            throw new ConflictException('ログイン画面で規約をもう一度ご確認ください。');
+        }
+        $token = $this->members->signIn(
+            $profile,
+            $ids,
+            $this->request->getCookie(MemberSessions::COOKIE),
+            $displayed,
+        );
         if ($token === null) {
             throw new RuntimeException('A member session was not issued after consent.');
         }
@@ -189,12 +213,13 @@ final class MemberAccessController extends AppController
             && parse_url($url, PHP_URL_PORT) === $uri->getPort();
     }
 
-    /** @return array<string,string> Approved policy URLs from configuration. */
-    private function policyUrls(): array
+    /** Present the versioned, verified document using its exact UTF-8 text. */
+    public function policy(string $id, string $hash): Response
     {
-        $urls = ['TERMS' => (string)env('MEMBER_TERMS_URL', ''), 'PRIVACY' => (string)env('MEMBER_PRIVACY_URL', '')];
+        $this->request->allowMethod(['get', 'head']);
+        $document = $this->members->policyDocument((int)$id, $hash);
 
-        return array_filter($urls, QuestionMarkdown::isAllowedLink(...)) === $urls ? $urls : [];
+        return $this->response->withType('txt')->withCharset('UTF-8')->withStringBody($document);
     }
 
     /** @return array{subject:string,email:string}|null Verified and still valid pending profile. */
@@ -222,7 +247,6 @@ final class MemberAccessController extends AppController
     /** @param string $token Newly issued member cookie. */
     private function signedIn(string $token): Response
     {
-        $this->members->revoke($this->request->getCookie(MemberSessions::COOKIE));
         $this->loginSession->destroy();
 
         return $this->response->withCookie(MemberSessions::cookie($token, $this->secure))

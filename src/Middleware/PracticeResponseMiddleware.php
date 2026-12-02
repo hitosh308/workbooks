@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace App\Middleware;
 
 use App\Error\UiExceptionRenderer;
+use App\Service\Account\MemberAuthException;
+use App\Service\Account\MemberSessions;
 use Cake\Http\Exception\HttpException;
 use Cake\Http\Response;
 use Cake\Http\ServerRequest;
@@ -35,7 +37,9 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
             $response = $handler->handle($request);
         } catch (Throwable $exception) {
             $status = $exception instanceof HttpException ? $exception->getCode() : 500;
-            if ($status >= 500 && $status !== 503) {
+            if ($exception instanceof MemberAuthException) {
+                MemberSessions::logFailure($exception->status);
+            } elseif ($status >= 500 && $status !== 503) {
                 Log::error('Learning or account request failed.', ['exceptionType' => $exception::class]);
             }
             if (str_starts_with($request->getPath(), '/api/v1/')) {
@@ -48,7 +52,8 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
                     default => 'INTERNAL_ERROR',
                 };
                 $response = (new Response())->withType('json')->withStatus($status)->withStringBody(json_encode([
-                    'error' => ['code' => $code, 'message' => 'リクエストを処理できませんでした。',
+                    'error' => ['code' => $code, 'message' => $exception instanceof MemberAuthException
+                        ? $exception->getMessage() : 'リクエストを処理できませんでした。',
                         'request_id' => Text::uuid()],
                 ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
                 if ($exception instanceof HttpException) {
@@ -59,8 +64,15 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
             } else {
                 $response = (new UiExceptionRenderer(
                     $exception,
-                    $request->withAttribute('practiceSafeError', $exception instanceof HttpException),
+                    $request->withAttribute('practiceSafeError', $exception instanceof HttpException)
+                        ->withAttribute('memberAuthError', $exception instanceof MemberAuthException),
                 ))->render();
+            }
+            if (
+                $exception instanceof MemberAuthException && $exception->clearCookie() && $response instanceof Response
+            ) {
+                $secure = $request->getUri()->getScheme() === 'https';
+                $response = $response->withExpiredCookie(MemberSessions::cookie('', $secure));
             }
         }
 

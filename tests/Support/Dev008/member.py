@@ -1,5 +1,7 @@
 """Exercise the REV-02 member application through HTTP with isolated MySQL."""
+from hashlib import sha256
 import json
+import subprocess
 from pathlib import Path
 import sys
 from urllib.parse import parse_qs, unquote, urlparse
@@ -7,7 +9,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from playwright.sync_api import expect, sync_playwright
 import yaml
 
-from browser import api_request, sql, uuid4
+from browser import api_request, mysql, sql, uuid4
 from rev02 import API03, API04, EXAMPLE, FORMATS, SETUP, VERIFIED, V1, publish_new_fixture, setup_media, validator
 
 
@@ -223,6 +225,115 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         assert item(normal, ctx=device, context=device_actor)["explanation"] is not None
         assert page.request.get(new_url + "/explanation/1").status == 404
         print("Member resume, formal stop, per-device logout and guest separation PASS")
+        def fixture(operation):
+            return subprocess.Popen(["php", str(Path(__file__).with_name("member-fixtures.php")), operation])
+
+        processes = [fixture("register"), fixture("register")]
+        assert all(process.wait(timeout=15) == 0 for process in processes)
+        assert total("SELECT COUNT(*) FROM members WHERE google_sub='rev0304-racing'") == 1
+        assert total("""SELECT COUNT(*) FROM member_sessions s JOIN members m ON m.id=s.member_id
+            WHERE m.google_sub='rev0304-racing'""") == 2
+        print("REV03-AC04: simultaneous accepted registrations created one member and two sessions")
+
+        invalid, invalid_page, _ = learner()
+        invalid.add_cookies([{"name": "cw_member", "value": "5" * 64, "url": origin}])
+        assert item(normal, 401, ctx=invalid, context=device_actor)["code"] == "AUTH_REQUIRED"
+        assert not any(cookie["name"] == "cw_member" for cookie in invalid.cookies())
+        invalid.add_cookies([{"name": "cw_member", "value": "6" * 64, "url": origin}])
+        error = invalid_page.goto(origin + "/practice/" + normal.rsplit("/", 1)[-1])
+        assert error.status == 401
+        expect(invalid_page.get_by_role("link", name="ログイン画面へ")).to_be_visible()
+        guest_count = total("SELECT COUNT(*) FROM learning_sessions")
+        attempted = api_request(invalid, origin, "/learning-sessions", "POST", {
+            "operation_id": uuid4(), "certification_code": "sample-ai", "exam_version_code": "2026",
+            "mode": "PRACTICE", "question_count": 5, "order": "REGISTERED",
+        }, device_actor)
+        assert attempted.status == 403 and total("SELECT COUNT(*) FROM learning_sessions") == guest_count
+        print("REV04-AC01/09: missing member cookie record is rejected and stale actor cannot start guest work")
+
+        device_hash = sha256(tokens["device"].encode()).hexdigest()
+        predicate = f"token_hash=UNHEX('{device_hash}')"
+        raw_time = sql(container, f"SELECT last_accessed_at,expires_at FROM member_sessions WHERE {predicate}")
+        # API03 and media never extend the idle window.
+        assert item(normal, ctx=device, context=device_actor)["explanation"] is not None
+        device_page.request.get(new_url + "/media/1/problem-diagram")
+        assert sql(container, f"SELECT last_accessed_at,expires_at FROM member_sessions WHERE {predicate}") == raw_time
+        practice_url = origin + "/practice/" + normal.rsplit("/", 1)[-1]
+        assert device_page.request.get(practice_url, headers={"Sec-Purpose": "prefetch"}).status == 200
+        assert sql(container, f"SELECT last_accessed_at,expires_at FROM member_sessions WHERE {predicate}") == raw_time
+        assert device_page.goto(practice_url).status == 200
+        refreshed = sql(container, f"SELECT last_accessed_at,expires_at FROM member_sessions WHERE {predicate}")
+        assert refreshed.split("\t")[0] > raw_time.split("\t")[0]
+        assert refreshed.split("\t")[1] == raw_time.split("\t")[1]
+        raw_time = refreshed
+
+        sql(container, "RENAME TABLE member_sessions TO rev04_unavailable_sessions;")
+        try:
+            assert item(normal, 503, ctx=device, context=device_actor)["code"] == "SERVICE_UNAVAILABLE"
+            assert device_page.request.get(new_url + "/explanation/1").status == 503
+            assert device_page.request.get(new_url + "/media/1/problem-diagram").status == 503
+            assert device.request.post(origin + "/account/logout", headers={"X-CSRF-Token": unquote(other_csrf)},
+                                       max_redirects=0).status == 503
+            assert any(cookie["name"] == "cw_member" for cookie in device.cookies())
+            assert total(f"SELECT COUNT(*) FROM answers WHERE learning_session_id='{new_id}'") == 1
+        finally:
+            sql(container, "RENAME TABLE rev04_unavailable_sessions TO member_sessions;")
+        assert sql(container, f"SELECT last_accessed_at,expires_at FROM member_sessions WHERE {predicate}") == raw_time
+        assert item(normal, ctx=device, context=device_actor)["explanation"] is not None
+
+        # The test connection alone violates FK checks, producing an orphan that normal DDL rejects.
+        old_id = total(f"SELECT member_id FROM member_sessions WHERE {predicate}")
+        sql(container, f"SET FOREIGN_KEY_CHECKS=0; UPDATE member_sessions SET member_id=999999 WHERE {predicate}")
+        try:
+            assert item(normal, 503, ctx=device, context=device_actor)["code"] == "SERVICE_UNAVAILABLE"
+            assert total(f"SELECT member_id FROM member_sessions WHERE {predicate}") == 999999
+        finally:
+            sql(container, f"UPDATE member_sessions SET member_id={old_id} WHERE {predicate}")
+        sql(container, f"UPDATE member_sessions SET last_accessed_at=UTC_TIMESTAMP(6)+INTERVAL 1 DAY WHERE {predicate}")
+        try:
+            assert item(normal, 503, ctx=device, context=device_actor)["code"] == "SERVICE_UNAVAILABLE"
+            assert any(cookie["name"] == "cw_member" for cookie in device.cookies())
+        finally:
+            sql(container, f"UPDATE member_sessions SET last_accessed_at=UTC_TIMESTAMP(6) WHERE {predicate}")
+        assert item(normal, ctx=device, context=device_actor)["explanation"] is not None
+        print("REV04-AC04/05/06/11/12: invalid dates and references, store outage, logout refusal and recovery")
+
+        device_page.goto(origin + "/questions/practice-example-1")
+        device_page.get_by_role("button", name="この問題を解く").click()
+        race_url = device_page.url
+        race_id = race_url.rsplit("/", 1)[-1]
+        race_path = "/learning-sessions/" + race_id
+        pending_answer = selection(item(race_path, ctx=device, context=device_actor))
+        with subprocess.Popen(mysql(container), text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as revoking:
+            revoking.stdin.write(f"START TRANSACTION; SELECT 'locked' FROM members WHERE id={old_id} FOR UPDATE;\n")
+            revoking.stdin.flush()
+            assert revoking.stdout.readline().strip() == "locked"
+            device_page.evaluate("""args => {
+                window.finished = false;
+                window.pending = fetch(args[0], {
+                    method: 'POST', headers: {'Content-Type':'application/json',
+                    'X-CSRF-Token':args[1], 'X-Actor-Context':args[2]}, body:JSON.stringify(args[3])
+                }).then(async response => [response.status, await response.json()])
+                  .finally(() => {window.finished = true;});
+            }""", [origin + "/api/v1" + race_path + "/answers", unquote(other_csrf), device_actor, pending_answer])
+            device_page.wait_for_timeout(200)
+            assert not device_page.evaluate("window.finished")
+            revoking.stdin.write(f"UPDATE member_sessions SET revoked_at=UTC_TIMESTAMP(6) "
+                                 f"WHERE {predicate}; COMMIT;\n")
+            revoking.stdin.close()
+            assert revoking.wait(timeout=5) == 0
+        refused = device_page.evaluate("() => window.pending")
+        assert refused[0] == 401 and refused[1]["error"]["code"] == "AUTH_REQUIRED", refused
+        assert total(f"SELECT COUNT(*) FROM answers WHERE learning_session_id='{race_id}'") == 0
+
+        assert fixture("suspend").wait(timeout=15) == 0
+        assert sql(container, f"SELECT status FROM members WHERE id={old_id}").strip() == "SUSPENDED"
+        assert total(f"SELECT COUNT(*) FROM member_sessions WHERE member_id={old_id} AND revoked_at IS NULL") == 0
+        sql(container, f"UPDATE members SET status='ACTIVE' WHERE id={old_id}")
+        for old in ("owner", "device"):
+            invalid.add_cookies([{"name": "cw_member", "value": tokens[old], "url": origin}])
+            assert item(normal, 401, ctx=invalid, context=device_actor)["code"] == "AUTH_REQUIRED"
+        print("REV04-AC07/08/10: delayed answer did not persist after revocation and old cookies stayed revoked")
         browser.close()
 
 

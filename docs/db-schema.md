@@ -88,3 +88,17 @@ CakePHP Migrationsの `20261201000002` が、従来物理カタログに未実�
 ### 会員通常演習の先行実装
 
 `20261201000003` がDB設計のTB22〜25・27〜29・33〜34・44を物理化する。隔離MySQLではCakePHP管理表を除いて28表・248列。採用レビューを含む論理設計値は46表・404列。回答UUID、会員内の採番、出題枠一意制約、所有権と固定版を照合するサービス、保存とコミットの境界は [REV-02実装記録](rev-02.md) を参照。
+
+
+## REV-03 認証4表の差分
+
+`20261202000001` を隔離MySQL 8.4.13へ適用。CakePHP管理表を除き **28表・249列**（REV-02の28表・248列から1列追加）。論理設計は **46表・405列**。
+
+| テーブル | 実測列数 | 物理制約・索引 |
+| --- | ---: | --- |
+| members | 8 | 数値PK。既存 `google_sub VARCHAR(255) COLLATE utf8mb4_0900_bin` の一意制約。追加 `incarnation_uuid CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE`、状態CHECK |
+| member_sessions | 9 | 数値PK、`token_hash BINARY(32) NOT NULL UNIQUE`、会員FK。既存 `(member_id,expires_at)`、追加 `(member_id,revoked_at)` と `(expires_at)`。認証・最終アクセス・絶対期限・失効の日時CHECK |
+| member_consents | 5 | 数値PK、`(member_id,policy_version_id)` の複合UQ、会員とポリシー版へのFK |
+| policy_versions | 8 | 数値PK、`(policy_type,version_no)` の複合UQ、`content_hash BINARY(32) NOT NULL` |
+
+認証4表のFK 3本はInnoDBの `NO ACTION`（RESTRICT相当）。日時はUTCの `DATETIME(6)`。絶対期限は認証時刻＋30日。稼働データの復旧でUUIDを維持するため、差分の `down` の前に復元計画を確認する。[マイグレーション適用・復旧手順](rev-03.md#移行と復旧)

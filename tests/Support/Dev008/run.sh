@@ -86,7 +86,12 @@ if [[ "${REV02_MEMBER:-0}" == 1 ]]; then
     export MEMBER_GOOGLE_CLIENT_ID=rev02-fixture.apps.googleusercontent.com
     export MEMBER_GOOGLE_CLIENT_SECRET=fixture-only
     export MEMBER_GOOGLE_CALLBACK_URL="$origin/account/login/callback"
-    export MEMBER_TERMS_URL=https://example.invalid/terms MEMBER_PRIVACY_URL=https://example.invalid/privacy
+    export MEMBER_POLICY_ROOT="$sandbox/policies"
+    mkdir "$MEMBER_POLICY_ROOT"
+    for policy in terms-fixture privacy-fixture; do
+        digest=$(printf '%s' "$policy" | sha256sum | cut -d ' ' -f 1)
+        printf '%s' "$policy" >"$MEMBER_POLICY_ROOT/$digest.txt"
+    done
     php tests/Support/Dev008/member-fixtures.php >"$sandbox/members.json"
 fi
 PHP_CLI_SERVER_WORKERS=4 setsid php "${server_options[@]}" -S "127.0.0.1:$port" -t webroot >"$sandbox/server.log" 2>&1 &

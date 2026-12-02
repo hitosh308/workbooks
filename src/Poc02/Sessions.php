@@ -105,7 +105,7 @@ final class Sessions
             $newId = null;
             if ($record === null || $operation === 'login') {
                 $subject = $operation === 'login' ? ($input['subject'] ?? null) : null;
-                if ($operation === 'login' && !in_array($subject, ['sample-a', 'sample-b'], true)) {
+                if ($operation === 'login' && !in_array($subject, SessionStore::SUBJECTS, true)) {
                     return ['status' => 422, 'notice' => '検証用アカウントを選択してください。'];
                 }
                 $account = $subject === null ? null : $this->account($subject);
@@ -194,15 +194,12 @@ final class Sessions
      */
     private function valid(array $record, int $now): bool
     {
+        $account = $this->kind === SessionKind::Guest ? null : $this->account($record['subject']);
         if ($now >= $record['expires'] || $now >= $record['seen'] + $this->kind->idle()) {
             return false;
         }
-        if ($this->kind === SessionKind::Guest) {
-            return true;
-        }
-        $account = $this->account($record['subject']);
 
-        return !$account['disabled'] && $record['generation'] === $account['generation'];
+        return $account === null || (!$account['disabled'] && $record['generation'] === $account['generation']);
     }
 
     /**
@@ -214,7 +211,7 @@ final class Sessions
     {
         $account = $this->store->read('account-' . $subject);
         if ($account === null) {
-            return ['generation' => '', 'disabled' => false];
+            throw new SessionStorageError('MISSING_ACCOUNT_GENERATION');
         }
         if (!is_string($account['generation'] ?? null) || !is_bool($account['disabled'] ?? null)) {
             throw new RuntimeException('Invalid account record');
