@@ -32,7 +32,7 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
     public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
     {
         $pattern = '~^/(?:account|practice|review|mypage|questions|learning(?:-bookmarks|-preferences)?'
-            . '|api/v1/(?:learning-sessions|bookmarks|learning-preferences))(?:/|$)~';
+            . '|api/v1/(?:learning-sessions|bookmarks|learning-preferences|analytics-consent))(?:/|$)~';
         if (!$request instanceof ServerRequest) {
             return $handler->handle($request);
         }
@@ -58,6 +58,7 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
             }
             if (str_starts_with($request->getPath(), '/api/v1/')) {
                 $code = match ($status) {
+                    400 => 'INVALID_REQUEST',
                     401 => 'AUTH_REQUIRED',
                     403 => 'ACCESS_DENIED',
                     404 => 'NOT_FOUND',

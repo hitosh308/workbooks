@@ -81,7 +81,8 @@ fi
 
 port=${DEV008_HTTP_PORT:-8769}
 origin="http://127.0.0.1:$port"
-if [[ "${REV02_MEMBER:-0}" == 1 || "${DEV009_AUTH:-0}" == 1 || "${DEV012_REVIEW:-0}" == 1 || "${DEV013_MYPAGE:-0}" == 1 ]]; then
+if [[ "${REV02_MEMBER:-0}" == 1 || "${DEV009_AUTH:-0}" == 1 || "${DEV012_REVIEW:-0}" == 1 ||
+    "${DEV013_MYPAGE:-0}" == 1 || "${DEV014_SETTINGS:-0}" == 1 ]]; then
     export MEMBER_GOOGLE_CLIENT_ID=rev02-fixture.apps.googleusercontent.com
     export MEMBER_GOOGLE_CLIENT_SECRET=fixture-only
     export MEMBER_GOOGLE_CALLBACK_URL="$origin/account/login/callback"
@@ -113,6 +114,12 @@ for ((attempt = 0; attempt < 60; attempt++)); do
     sleep 1
 done
 [[ "$attempt" -lt 60 ]]
+if [[ "${DEV014_SETTINGS:-0}" == 1 ]]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/settings.py "$origin" "$container" \
+        "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox/members.json" \
+        "${DEV008_SCREENSHOTS:-tmp/dev014-screenshots}"
+    exit
+fi
 if [[ "${DEV009_AUTH:-0}" == 1 ]]; then
     PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/account.py "$origin" "$container" \
         "${DEV008_CHROMIUM:-/usr/bin/chromium}" "${DEV008_SCREENSHOTS:-tmp/dev009-screenshots}"

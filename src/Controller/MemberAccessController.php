@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Controller;
 
 use App\Poc\GoogleOidc;
+use App\Service\Account\AnalyticsConsent;
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
@@ -63,6 +64,12 @@ final class MemberAccessController extends AppController
         ]);
         $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store')
             ->withHeader('Referrer-Policy', 'no-referrer')->withHeader('X-Robots-Tag', 'noindex'));
+        $this->set('navigation', [
+            ['label' => 'ホーム', 'url' => '/'],
+            ['label' => '資格検索', 'url' => '/certifications'],
+            ['label' => '復習', 'url' => '/review'],
+            ['label' => 'マイページ', 'url' => '/mypage'],
+        ]);
     }
 
     /** Show the login or consent screen. */
@@ -98,15 +105,45 @@ final class MemberAccessController extends AppController
             'memberLogoutContext' => $signedIn ? $this->browserContext() : null,
             'signedIn' => $signedIn, 'hasGuestHistory' => $signedIn && $this->hasGuestHistory(),
             'returnTo' => self::returnPath($this->request->getQuery('return_to')),
-            'navigation' => [
-                ['label' => 'ホーム', 'url' => '/'],
-                ['label' => '資格検索', 'url' => '/certifications'],
-                ['label' => '復習'],
-                ['label' => 'マイページ'],
-            ],
             'notice' => $notice
                 ?? ($auth->status === MemberAuthStatus::ReconsentRequired ? $error->getMessage() : null),
         ]);
+    }
+
+    /** Display the current member's account and policy details. */
+    public function settings(): void
+    {
+        $this->request->allowMethod(['get']);
+        $token = $this->request->getCookie(MemberSessions::COOKIE);
+        $this->set([
+            'account' => $this->members->account($token),
+            'policies' => $this->members->policies(),
+            'analytics' => AnalyticsConsent::read($this->request),
+            'actorContext' => MemberSessions::actorContext($token),
+            'memberLogoutContext' => $this->browserContext(),
+        ]);
+    }
+
+    /** Explain the effects of withdrawal while the destructive path is blocked. */
+    public function withdrawal(): void
+    {
+        $this->request->allowMethod(['get']);
+        $account = $this->members->account($this->request->getCookie(MemberSessions::COOKIE));
+        $this->set([
+            'account' => $account,
+            'privacy' => $this->members->policies()['PRIVACY'],
+            'memberLogoutContext' => $this->browserContext(),
+        ]);
+    }
+
+    /** Fail closed for both withdrawal POST routes until the prerequisites are verified. */
+    public function withdrawalUnavailable(): never
+    {
+        $this->request->allowMethod(['post']);
+        $this->members->authenticate($this->request->getCookie(MemberSessions::COOKIE))->requireMember();
+        $this->requireBrowserContext();
+
+        throw new ServiceUnavailableException('現在、退会手続きを開始できません。');
     }
 
     /** Start a bound OAuth authorization request. */

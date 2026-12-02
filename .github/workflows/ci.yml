@@ -106,6 +106,24 @@ jobs:
           name: dev013-screenshots
           path: ${{ runner.temp }}/dev013-screenshots/*.png
 
+      - name: DEV-014 account settings (isolated MySQL and Chromium)
+        id: account_settings
+        if: ${{ !cancelled() && steps.guest_practice.outcome != 'skipped' }}
+        env:
+          DEV014_SETTINGS: '1'
+          DEV008_CHROMIUM: /usr/bin/google-chrome
+          DEV008_SCREENSHOTS: ${{ runner.temp }}/dev014-screenshots
+        run: |
+          source "$RUNNER_TEMP/dev008-python/bin/activate"
+          bash tests/Support/Dev008/run.sh
+
+      - name: Upload DEV-014 screenshots
+        if: ${{ !cancelled() && steps.account_settings.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev014-screenshots
+          path: ${{ runner.temp }}/dev014-screenshots/*.png
+
       - name: POC-03 (isolated MySQL)
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: bash tests/Support/Poc03/run-mysql.sh

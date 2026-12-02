@@ -22,7 +22,7 @@ $account = $accountNavigation ?? ['label' => 'ログイン', 'url' => \App\Contr
         ]) ?>
         <?php if (is_string($memberLogoutContext)) : ?>
             <nav aria-label="アカウント" class="d-flex align-items-center flex-wrap">
-                <?= $this->Html->link('アカウント', '/account/login', ['class' => 'nav-link px-2 py-2']) ?>
+                <?= $this->Html->link('会員設定', '/account/settings', ['class' => 'nav-link px-2 py-2']) ?>
                 <?= $this->Form->postButton('ログアウト', '/account/logout', [
                     'class' => 'btn btn-sm btn-outline-secondary',
                     'data' => ['account_context' => $memberLogoutContext],
