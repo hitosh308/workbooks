@@ -264,18 +264,20 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
             AND operation_uuid='{registration['operation_id']}'""") == 2
 
         settings_path = "/learning-preferences/2026"
-        settings = {"operation_id": uuid4(), "certification_code": "sample-ai", "question_count": 5,
-                    "order": "REGISTERED"}
-        assert api_request(owner, origin, settings_path, "PUT", settings, actor).ok
+        settings = {"operation_id": uuid4(), "certification_code": "sample-ai", "domain_codes": [],
+                    "question_count": 5, "order": "REGISTERED", "shuffle_choices": False}
+        saved = api_request(owner, origin, settings_path, "PUT", settings, actor)
+        assert saved.ok, saved.text()
         newer_settings = settings | {"operation_id": uuid4(), "order": "RANDOM"}
-        assert api_request(owner, origin, settings_path, "PUT", newer_settings, actor).ok
+        saved = api_request(owner, origin, settings_path, "PUT", newer_settings, actor)
+        assert saved.ok, saved.text()
         persisted = sql(container, f"SELECT * FROM learning_preferences WHERE member_id={owner_id}")
         expire(settings["operation_id"])
         conflict(api_request(owner, origin, settings_path, "PUT", settings, actor))
         assert sql(container, f"SELECT * FROM learning_preferences WHERE member_id={owner_id}") == persisted
 
         shortage = settings | {"operation_id": uuid4(), "exam_version_code": "2026", "mode": "PRACTICE",
-                               "question_count": 30}
+                               "question_count": 20}
         offered = api_request(owner, origin, "/learning-sessions", "POST", shortage, actor)
         assert offered.status == 409, offered.text()
         assert total(f"""SELECT COUNT(*) FROM operation_receipts WHERE member_id={owner_id}
