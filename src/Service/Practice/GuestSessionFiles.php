@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Practice;
 
+use Closure;
 use RuntimeException;
 use SessionHandlerInterface;
 
@@ -20,9 +21,13 @@ final class GuestSessionFiles implements SessionHandlerInterface
      *
      * @param string $directory Private session directory.
      * @param string $key Server-derived session identifier.
+     * @param (\Closure():void)|null $beforePublish Final operation deadline check.
      */
-    public function __construct(private string $directory, private string $key)
-    {
+    public function __construct(
+        private string $directory,
+        private string $key,
+        private ?Closure $beforePublish = null,
+    ) {
     }
 
     /**
@@ -102,6 +107,9 @@ final class GuestSessionFiles implements SessionHandlerInterface
                 }
             } finally {
                 fclose($stream);
+            }
+            if ($this->beforePublish !== null) {
+                ($this->beforePublish)();
             }
             if (!rename($temp, $this->recordPath($id))) {
                 return false;

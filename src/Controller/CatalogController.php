@@ -14,7 +14,6 @@ use Cake\Http\Exception\BadRequestException;
 use Cake\Http\Exception\GoneException;
 use Cake\Http\Exception\NotFoundException;
 use Cake\Http\Response;
-use Cake\Utility\Text;
 
 final class CatalogController extends AppController
 {
@@ -106,6 +105,7 @@ final class CatalogController extends AppController
         ) {
             $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store'));
             $actor = new PracticeActor($this->request, new PracticeCatalog($this->getTableLocator()));
+            $this->set('operationFields', $actor->formFields(...));
             $practice = $actor->practice();
             try {
                 $this->set('learning', $practice->overview());
@@ -272,7 +272,10 @@ final class CatalogController extends AppController
                 // Expired guest history has no resumable exercises or available bookmarks.
             }
         }
-        $this->set(['actor' => $practiceActor?->forForm(), 'quickOperation' => Text::uuid()]);
+        $this->set('actor', $practiceActor?->forForm());
+        if ($practiceActor !== null) {
+            $this->set('operationFields', $practiceActor->formFields(...));
+        }
         $title = $certification['name'] . ($version ? ' ' . $version['name'] : '');
 
         return $this->page(

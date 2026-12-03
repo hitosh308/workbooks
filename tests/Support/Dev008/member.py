@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from playwright.sync_api import expect, sync_playwright
 import yaml
 
-from browser import api_request, mysql, sql, uuid4
+from browser import api_request, mysql, signed_update, sql, uuid4
 from rev02 import API03, API04, EXAMPLE, FORMATS, SETUP, VERIFIED, V1, publish_new_fixture, setup_media, validator
 
 
@@ -127,9 +127,10 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         csrf = next(cookie["value"] for cookie in owner.cookies() if cookie["name"] == "csrfToken")
 
         def fault(payload, kind):
-            return owner.request.post(origin + "/api/v1" + path + "/answers", data=payload, headers={
-                "X-CSRF-Token": unquote(csrf), "X-Actor-Context": actor, "X-REV02-TEST-FAULT": kind,
-            })
+            headers, failure = signed_update(owner, origin, path + "/answers", "POST", payload, actor)
+            assert failure is None, failure.text()
+            return owner.request.post(origin + "/api/v1" + path + "/answers", data=payload,
+                                      headers=headers | {"X-REV02-TEST-FAULT": kind})
 
         assert checked(fault(data, "member-commit"), "post", 503)["code"] == "SERVICE_UNAVAILABLE"
         assert Path(fixture_path).with_name("rev02-commit-disconnected").read_text() == "1"
@@ -176,15 +177,18 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         second_write = selection(newer, 1)
         other_csrf = next(cookie["value"] for cookie in device.cookies() if cookie["name"] == "csrfToken")
         requests = []
-        for tab, form, token, csrf_header in [
-            (page, first_write, actor, csrf), (device_page, second_write, device_actor, other_csrf),
+        for ctx, tab, form, token in [
+            (owner, page, first_write, actor), (device, device_page, second_write, device_actor),
         ]:
+            proof, failure = signed_update(ctx, origin, new_path + "/answers", "POST", form, token)
+            assert failure is None, failure.text()
             tab.evaluate("""args => {
                 window.outcome = fetch(args[0], {
                     method: 'POST', headers: {'Content-Type':'application/json',
-                    'X-CSRF-Token':args[1], 'X-Actor-Context':args[2]}, body:JSON.stringify(args[3])
+                    'X-CSRF-Token':args[1], 'X-Actor-Context':args[2], 'X-Operation-Context':args[4]},
+                    body:JSON.stringify(args[3])
                 }).then(async response => [response.status, await response.json()]);
-            }""", [origin + "/api/v1" + new_path + "/answers", unquote(csrf_header), token, form])
+            }""", [origin + "/api/v1" + new_path + "/answers", proof["X-CSRF-Token"], token, form, proof["X-Operation-Context"]])
             requests.append(tab)
         page.evaluate("""([url, actor]) => {
             window.concurrentState = fetch(url, {headers: {'X-Actor-Context': actor}})
@@ -213,10 +217,11 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         answered = submit(normal, selection(item(normal)))
         pause_id = uuid4()
         for action in ("pause", "resume"):
-            response = api_request(device, origin, normal + "/" + action, "POST", {
-                "operation_id": pause_id if action == "pause" else uuid4(),
-                "revision": answered["session"]["revision"],
-            }, device_actor)
+            mutation = {"operation_id": pause_id if action == "pause" else uuid4(),
+                        "revision": answered["session"]["revision"]}
+            response = api_request(device, origin, normal + "/" + action, "POST", mutation, device_actor)
+            if action == "pause":
+                pause_id = mutation["operation_id"]
             assert response.ok, response.text()
             answered = {"session": response.json()["data"]}
         assert item(normal, ctx=device, context=device_actor)["explanation"] is not None
@@ -254,14 +259,15 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
             assert response.status == 409, (response.status, response.text())
             assert response.json()["error"]["code"] == "REVISION_CONFLICT"
 
-        conflict(api_request(owner, origin, bookmark_path, "DELETE", registration, actor))
+        assert api_request(owner, origin, bookmark_path, "DELETE", registration, actor).status == 403
         expire(registration["operation_id"])
         conflict(api_request(owner, origin, bookmark_path, "PUT", registration, actor))
         assert total(f"SELECT COUNT(*) FROM bookmarks WHERE member_id={owner_id}") == 0
-        assert api_request(stranger, origin, bookmark_path, "PUT", registration, other_actor).ok
+        assert api_request(stranger, origin, bookmark_path, "PUT", registration, other_actor).status == 403
+        independent = {"operation_id": uuid4()}
+        assert api_request(stranger, origin, bookmark_path, "PUT", independent, other_actor).ok
         assert total(f"SELECT COUNT(*) FROM bookmarks WHERE member_id={other_id}") == 1
-        assert total(f"""SELECT COUNT(*) FROM operation_receipts WHERE member_id IN ({owner_id},{other_id})
-            AND operation_uuid='{registration['operation_id']}'""") == 2
+        assert independent["operation_id"] != registration["operation_id"]
 
         settings_path = "/learning-preferences/2026"
         settings = {"operation_id": uuid4(), "certification_code": "sample-ai", "domain_codes": [],
@@ -421,6 +427,8 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         race_id = race_url.rsplit("/", 1)[-1]
         race_path = "/learning-sessions/" + race_id
         pending_answer = selection(item(race_path, ctx=device, context=device_actor))
+        proof, failure = signed_update(device, origin, race_path + "/answers", "POST", pending_answer, device_actor)
+        assert failure is None, failure.text()
         with subprocess.Popen(mysql(container), text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as revoking:
             revoking.stdin.write(f"START TRANSACTION; SELECT 'locked' FROM members WHERE id={old_id} FOR UPDATE;\n")
             revoking.stdin.flush()
@@ -429,10 +437,12 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
                 window.finished = false;
                 window.pending = fetch(args[0], {
                     method: 'POST', headers: {'Content-Type':'application/json',
-                    'X-CSRF-Token':args[1], 'X-Actor-Context':args[2]}, body:JSON.stringify(args[3])
+                    'X-CSRF-Token':args[1], 'X-Actor-Context':args[2], 'X-Operation-Context':args[4]},
+                    body:JSON.stringify(args[3])
                 }).then(async response => [response.status, await response.json()])
                   .finally(() => {window.finished = true;});
-            }""", [origin + "/api/v1" + race_path + "/answers", unquote(other_csrf), device_actor, pending_answer])
+            }""", [origin + "/api/v1" + race_path + "/answers", unquote(other_csrf), device_actor, pending_answer,
+                  proof["X-Operation-Context"]])
             device_page.wait_for_timeout(200)
             assert not device_page.evaluate("window.finished")
             revoking.stdin.write(f"UPDATE member_sessions SET revoked_at=UTC_TIMESTAMP(6) "

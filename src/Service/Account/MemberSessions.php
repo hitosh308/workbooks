@@ -79,7 +79,7 @@ final class MemberSessions
                 return new MemberAuthentication(MemberAuthStatus::ReconsentRequired);
             }
 
-            return new MemberAuthentication(MemberAuthStatus::Authenticated, $memberId);
+            return new MemberAuthentication(MemberAuthStatus::Authenticated, $memberId, $member['incarnation_uuid']);
         } catch (MemberAuthException $error) {
             return new MemberAuthentication($error->status);
         } catch (PDOException | MissingConnectionException) {
@@ -102,7 +102,7 @@ final class MemberSessions
                     modified=GREATEST(modified, UTC_TIMESTAMP(6))
                  WHERE token_hash=UNHEX(?) AND member_id=? AND revoked_at IS NULL
                     AND expires_at>UTC_TIMESTAMP(6) AND last_accessed_at>UTC_TIMESTAMP(6)-INTERVAL 7 DAY',
-                [hash('sha256', $token), $memberId],
+                [self::tokenHash($token), $memberId],
             );
             if ($updated->rowCount() === 0) {
                 $this->authenticate($token, lock: true, knownMember: $memberId)->requireMember();
@@ -292,7 +292,7 @@ final class MemberSessions
                     (member_id,token_hash,authenticated_at,last_accessed_at,expires_at,created,modified)
                     VALUES (?,UNHEX(?),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)+INTERVAL 30 DAY,
                         UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))',
-                    [$memberId, hash('sha256', $token)],
+                    [$memberId, self::tokenHash($token)],
                 );
 
                 return $token;
@@ -464,9 +464,11 @@ final class MemberSessions
     /** Validate and hash the untrusted cookie. */
     private static function tokenHash(mixed $token): ?string
     {
-        // REV-03 sessions issued before DEV-009 remain valid under the existing member FK.
+        // An external restore epoch invalidates tokens even if their rows were restored.
+        $epoch = getenv('LEARNING_SESSION_EPOCH');
+
         return is_string($token) && preg_match('/\A(?:[0-9a-f]{64}|v1\.[0-9a-f]{64}\.[0-9a-f]{64})\z/', $token)
-            ? hash('sha256', $token) : null;
+            ? hash('sha256', is_string($epoch) && $epoch !== '' ? 'restored:' . $epoch . ':' . $token : $token) : null;
     }
 
     /** Bind new sessions to the original registration without putting the UUID in the cookie. */

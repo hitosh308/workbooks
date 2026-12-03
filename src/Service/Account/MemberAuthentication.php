@@ -6,8 +6,11 @@ namespace App\Service\Account;
 final class MemberAuthentication
 {
     /** Hold the resolved identity only for authenticated sessions. */
-    public function __construct(public readonly MemberAuthStatus $status, public readonly ?int $memberId = null)
-    {
+    public function __construct(
+        public readonly MemberAuthStatus $status,
+        public readonly ?int $memberId = null,
+        public readonly ?string $incarnationUuid = null,
+    ) {
     }
 
     /** Require a valid identity for member reads and writes. */

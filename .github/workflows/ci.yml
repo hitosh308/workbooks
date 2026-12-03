@@ -60,7 +60,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk
           python3 -m venv "$RUNNER_TEMP/dev008-python"
           source "$RUNNER_TEMP/dev008-python/bin/activate"
-          python3 -m pip install 'playwright==1.58.0'
+          python3 -m pip install 'playwright==1.58.0' 'PyYAML==6.0.3' 'jsonschema==4.26.0'
           bash tests/Support/Dev008/run.sh
 
       - name: Upload DEV-008 screenshots
@@ -123,6 +123,15 @@ jobs:
         with:
           name: dev014-screenshots
           path: ${{ runner.temp }}/dev014-screenshots/*.png
+
+      - name: GAP-007 signed operation contexts and physical receipt purge
+        if: ${{ !cancelled() && steps.guest_practice.outcome != 'skipped' }}
+        env:
+          GAP007_OPERATIONS: '1'
+          DEV008_CHROMIUM: /usr/bin/google-chrome
+        run: |
+          source "$RUNNER_TEMP/dev008-python/bin/activate"
+          bash tests/Support/Dev008/run.sh
 
       - name: POC-03 (isolated MySQL)
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}

@@ -20,13 +20,13 @@ $certUrl = '/certifications/' . rawurlencode($session['certification_code']);
     <?php $restart = ['actor' => $actor,
         'certification_code' => $session['certification_code'], 'exam_version_code' => $session['exam_code']]; ?>
     <?= $this->element('ui/practice_post', [
-        'url' => '/learning', 'label' => 'もう一度演習',
-        'fields' => $restart + ['operation_id' => $operation, 'mode' => $session['mode'],
+        'url' => '/learning', 'operationKind' => 'start', 'label' => 'もう一度演習',
+        'fields' => $restart + ['mode' => $session['mode'],
             'repeat_from' => $session['id'], 'question_code' => $session['question_code']] + $session['settings'],
     ]) ?>
     <?= $this->element('ui/practice_post', [
-        'url' => '/learning', 'label' => '別問題で演習', 'variant' => 'secondary',
-        'fields' => $restart + ['operation_id' => \Cake\Utility\Text::uuid(), 'mode' => 'PRACTICE',
+        'url' => '/learning', 'operationKind' => 'start', 'label' => '別問題で演習', 'variant' => 'secondary',
+        'fields' => $restart + ['mode' => 'PRACTICE',
             'exclude_from' => $session['id'], 'question_count' => $session['mode'] === 'SINGLE_QUESTION'
                 ? 5 : $session['settings']['question_count']],
     ]) ?>

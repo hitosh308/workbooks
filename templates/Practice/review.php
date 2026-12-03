@@ -63,8 +63,9 @@ $query = $selection ? '?' . http_build_query($selection) : '';
                 <?php endif; ?>
                 <?= $this->element('ui/practice_post', [
                     'url' => '/learning-bookmarks/' . rawurlencode($item['code']),
+                    'operationKind' => 'remove', 'operationTarget' => $item['code'],
                     'label' => 'ブックマーク解除', 'variant' => 'secondary',
-                    'fields' => $selection + ['actor' => $actor, 'operation_id' => \Cake\Utility\Text::uuid(),
+                    'fields' => $selection + ['actor' => $actor,
                         'return_to' => 'bookmarks', 'enabled' => 0, 'page' => $bookmarks['page']],
                 ]) ?>
             </li>

@@ -19,10 +19,16 @@ $this->assign('title', $title);
     <?= $this->element('ui/message', ['message' => '学習設定を保存しました。']) ?>
 <?php endif; ?>
 <?= $this->Form->create(null, ['url' => '/learning']) ?>
-<?= $this->element('ui/practice_fields', ['fields' => [
-    'certification_code' => $cert, 'exam_version_code' => $exam['code'], 'mode' => $mode,
-    'operation_id' => $operation, 'actor' => $actor,
-]]) ?>
+<?php
+$target = ['certification_code' => $cert, 'exam_version_code' => $exam['code'], 'mode' => $mode, 'actor' => $actor];
+$proof = $operationFields('start', $target);
+if (!$review) {
+    foreach ($operationFields('preferences', $target, $exam['code']) as $name => $value) {
+        $proof['preferences_' . $name] = $value;
+    }
+}
+?>
+<?= $this->element('ui/practice_fields', ['fields' => $target + $proof]) ?>
 <?php if (!$review) : ?>
 <fieldset class="mb-3">
     <legend>出題分野</legend>

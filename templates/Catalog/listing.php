@@ -18,8 +18,8 @@ require __DIR__ . '/seo.php';
                 <?php if ($session['status'] === 'PAUSED') : ?>
                     <?= $this->element('ui/practice_post', [
                         'url' => '/learning/' . $session['id'] . '/resume', 'label' => '再開',
-                        'fields' => ['actor' => $actor, 'revision' => $session['revision'],
-                            'operation_id' => \Cake\Utility\Text::uuid()],
+                        'operationKind' => 'resume', 'operationTarget' => $session['id'],
+                        'fields' => ['actor' => $actor, 'revision' => $session['revision']],
                     ]) ?>
                 <?php else : ?>
                     <?= $this->Html->link('続きから', '/practice/' . $session['id']) ?>

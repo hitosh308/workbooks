@@ -112,11 +112,12 @@ def run(origin, container, executable, fixtures, screenshots):
         registration = {"operation_id": uuid4()}
         assert api_request(member, origin, endpoint, "PUT", registration, member_actor).ok
         conflict = api_request(member, origin, endpoint, "DELETE", registration, member_actor)
-        assert conflict.status == 409
+        assert conflict.status == 403
         device_page.goto(listing)
         expect(device_page.locator("main")).to_contain_text("登録総数 1件")
         other_page.goto(listing)
         expect(other_page.locator("main")).to_contain_text("登録総数 0件")
+        payload = payload | {"operation_id": uuid4()}
         start = api_request(member, origin, "/learning-sessions", "POST", payload, member_actor)
         assert start.status == 409
         start = api_request(member, origin, "/learning-sessions", "POST",

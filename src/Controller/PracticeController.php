@@ -44,6 +44,7 @@ final class PracticeController extends AppController
         $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store')
             ->withHeader('X-Robots-Tag', 'noindex'));
         $this->set('actor', $this->actor->context());
+        $this->set('operationFields', $this->actor->formFields(...));
         $this->set('memberLogoutContext', $this->actor->logoutContext());
     }
 
@@ -142,7 +143,6 @@ final class PracticeController extends AppController
             'actor' => $this->actor->forForm($identityRequest), 'exam' => $exam, 'cert' => $cert,
             'settings' => $settings,
             'domains' => $review ? [] : $this->practice->catalog->domains((int)$exam['id']),
-            'operation' => Text::uuid(),
         ]);
 
         return $this->render('setup');
@@ -203,7 +203,7 @@ final class PracticeController extends AppController
         $this->set([
             'question' => $item, 'bookmarked' => $this->practice->isBookmarked($item['id']),
             'actor' => $this->actor->forForm(), 'version' => $version,
-            'markdown' => new QuestionMarkdown(), 'operation' => Text::uuid(),
+            'markdown' => new QuestionMarkdown(),
         ]);
 
         return $this->render('individual');
@@ -219,6 +219,7 @@ final class PracticeController extends AppController
         $this->request->allowMethod(['post']);
         $this->actorCheck();
         $input = (array)$this->request->getData();
+        $this->actor->authorize('start', $input, $input['operation_context'] ?? null);
         $outcome = $this->practice->start($input);
         if (isset($outcome['available'])) {
             $this->set(['input' => $input, 'available' => $outcome['available']]);
@@ -333,7 +334,7 @@ final class PracticeController extends AppController
     {
         $this->request->allowMethod(['get', 'head']);
         [$session] = $this->practice->read($id);
-        $this->set(['session' => $session, 'result' => $this->resultData($session), 'operation' => Text::uuid()]);
+        $this->set(['session' => $session, 'result' => $this->resultData($session)]);
 
         return $this->memberView($this->render('result'));
     }
@@ -355,6 +356,7 @@ final class PracticeController extends AppController
             $input['confidence'] = ($input['confidence'] ?? '') === '' ? null : $input['confidence'];
         }
         try {
+            $this->actor->authorize($action, $input, $input['operation_context'] ?? null, $id);
             $session = $this->practice->mutate($id, $action, $input);
         } catch (MemberAuthException $exception) {
             throw $exception;
@@ -392,6 +394,7 @@ final class PracticeController extends AppController
         $input = (array)$this->request->getData();
         $code = Practice::code($code);
         $enabled = ($input['enabled'] ?? '') === '1';
+        $this->actor->authorize($enabled ? 'register' : 'remove', $input, $input['operation_context'] ?? null, $code);
         $return = $input['return_to'] ?? null;
         if ($return === 'bookmarks' && !$enabled) {
             $selection = $this->reviewSelection($input);
@@ -425,11 +428,115 @@ final class PracticeController extends AppController
         $this->request->allowMethod(['post']);
         $this->actorCheck();
         $input = (array)$this->request->getData();
+        $input['operation_id'] = $input['preferences_operation_id'] ?? null;
+        $this->actor->authorize('preferences', $input, $input['preferences_operation_context'] ?? null, $exam);
         $this->practice->savePreferences(Practice::code($exam), $input);
 
         return $this->response->withStatus(303)->withLocation('/practice/setup?' . http_build_query([
             'certification_code' => $input['certification_code'], 'exam_version_code' => $exam, 'saved' => 1,
         ]));
+    }
+
+    /** Issue API21 after checking the actual actor and the target's current visibility or ownership. */
+    public function issueOperation(): Response
+    {
+        if ($this->request->getPath() !== '/api/v1/operation-contexts') {
+            throw new NotFoundException();
+        }
+        $this->request->allowMethod(['post']);
+        try {
+            $this->actorCheck(true);
+            $media = strtolower(trim(explode(';', $this->request->getHeaderLine('Content-Type'), 2)[0]));
+            if ($media !== 'application/json') {
+                throw new BadRequestException('JSONで操作対象を指定してください。');
+            }
+            $body = (array)$this->request->getData();
+            $operation = $body['operation'] ?? null;
+            $input = $body['target'] ?? null;
+            if (count($body) !== 2 || !is_string($operation) || !is_array($input) || array_is_list($input)) {
+                throw new BadRequestException('操作対象を確認してください。');
+            }
+            $fields = match ($operation) {
+                'start' => ['certification_code', 'exam_version_code', 'mode', 'question_code'],
+                'preferences' => ['certification_code', 'exam_version_code'],
+                'register', 'remove' => ['question_code'],
+                'answer', 'navigate' => ['session_id', 'position'],
+                'pause', 'resume', 'terminate' => ['session_id'],
+                default => throw new BadRequestException('操作種別が無効です。'),
+            };
+            if (array_diff(array_keys($input), $fields)) {
+                throw new BadRequestException('操作対象を確認してください。');
+            }
+            $this->actor->limitIssuance();
+            $id = $this->authorizeIssueTarget($operation, $input);
+
+            return $this->json(['data' => $this->actor->issue($operation, $input, $id)], 201);
+        } catch (MemberAuthException $exception) {
+            throw $exception;
+        } catch (HttpException $exception) {
+            return $this->learningError($exception);
+        }
+    }
+
+    /**
+     * Resolve only currently visible or owned targets for API issuance.
+     *
+     * @param string $operation Validated operation.
+     * @param array<string,mixed> $input Allowed target fields.
+     * @return string|null Target code/UUID when the route identifies a single object.
+     */
+    private function authorizeIssueTarget(string $operation, array $input): ?string
+    {
+        if (in_array($operation, ['start', 'preferences'], true)) {
+            $cert = Practice::code($input['certification_code'] ?? null);
+            $exam = Practice::code($input['exam_version_code'] ?? null);
+            $examRow = $this->practice->catalog->exam($cert, $exam);
+            if ($operation === 'preferences') {
+                return $exam;
+            }
+            $mode = $input['mode'] ?? null;
+            if (
+                !in_array($mode, ['PRACTICE', Practice::BOOKMARK_REVIEW, 'SINGLE_QUESTION'], true)
+                || ($mode === 'SINGLE_QUESTION') !== array_key_exists('question_code', $input)
+            ) {
+                throw new BadRequestException('演習モードと操作対象を確認してください。');
+            }
+            if ($mode === 'SINGLE_QUESTION') {
+                if (
+                    !$this->practice->catalog->candidates(
+                        (int)$examRow['id'],
+                        [],
+                        Practice::code($input['question_code']),
+                    )
+                ) {
+                    throw new NotFoundException();
+                }
+            }
+
+            return null;
+        }
+        if (in_array($operation, ['register', 'remove'], true)) {
+            $code = Practice::code($input['question_code'] ?? null);
+            $question = $this->practice->catalog->bookmarkIdentity($code);
+            if ($operation === 'register' || $question === null || !$this->practice->isBookmarked($question)) {
+                $this->practice->catalog->individual($code);
+            }
+
+            return $code;
+        }
+        $id = Practice::uuid($input['session_id'] ?? null);
+        [$session] = $this->practice->read($id, clearExpiredCookie: false);
+        if (in_array($operation, ['answer', 'navigate'], true)) {
+            $position = $input['position'] ?? null;
+            if (!is_int($position) || $position < 1) {
+                throw new BadRequestException('出題位置を確認してください。');
+            }
+            if (!isset($session['slots'][$position])) {
+                throw new NotFoundException();
+            }
+        }
+
+        return $id;
     }
 
     /**
@@ -454,6 +561,9 @@ final class PracticeController extends AppController
         try {
             $this->actorCheck(true);
             $input = $this->apiInput($action);
+            if ($methods[$action] !== 'get') {
+                $this->actor->authorize($action, $input, $this->request->getHeaderLine('X-Operation-Context'), $id);
+            }
             if ($action === 'start') {
                 $outcome = $this->practice->start($input);
                 if (isset($outcome['available'])) {
@@ -534,14 +644,20 @@ final class PracticeController extends AppController
         } catch (MemberAuthException $exception) {
             throw $exception;
         } catch (HttpException $exception) {
-            $code = match ($exception->getCode()) {
-                401 => 'AUTH_REQUIRED', 403 => 'ACCESS_DENIED', 404 => 'NOT_FOUND', 409 => 'REVISION_CONFLICT',
-                410 => $exception instanceof ContentSuspended ? 'CONTENT_SUSPENDED' : 'SESSION_EXPIRED',
-                503 => 'SERVICE_UNAVAILABLE', default => 'INVALID_REQUEST',
-            };
-
-            return $this->apiError($exception->getCode(), $code, $exception->getMessage());
+            return $this->learningError($exception);
         }
+    }
+
+    /** Return the shared learning error contract for update and issuance failures. */
+    private function learningError(HttpException $exception): Response
+    {
+        $code = match ($exception->getCode()) {
+            401 => 'AUTH_REQUIRED', 403 => 'ACCESS_DENIED', 404 => 'NOT_FOUND', 409 => 'REVISION_CONFLICT',
+            410 => $exception instanceof ContentSuspended ? 'CONTENT_SUSPENDED' : 'SESSION_EXPIRED',
+            429 => 'RATE_LIMIT_EXCEEDED', 503 => 'SERVICE_UNAVAILABLE', default => 'INVALID_REQUEST',
+        };
+
+        return $this->apiError($exception->getCode(), $code, $exception->getMessage());
     }
 
     /**

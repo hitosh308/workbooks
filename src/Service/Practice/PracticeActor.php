@@ -7,12 +7,17 @@ use App\Service\Account\MemberAuthentication;
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
+use Cake\Http\Exception\ForbiddenException;
+use Cake\Http\Exception\ServiceUnavailableException;
 use Cake\Http\ServerRequest;
 
 final class PracticeActor
 {
     private mixed $token;
     private ?int $member;
+    private ?string $incarnation;
+    private ?string $formActor = null;
+    private OperationContext $operations;
 
     /**
      * @param \Cake\Http\ServerRequest $request Current browser.
@@ -26,6 +31,8 @@ final class PracticeActor
             $auth = (new MemberSessions($catalog->connection()))->authenticate($this->token);
         }
         $this->member = $auth->status === MemberAuthStatus::Anonymous ? null : $auth->requireMember();
+        $this->incarnation = $auth->incarnationUuid;
+        $this->operations = new OperationContext($catalog->connection());
     }
 
     /** Require a member actor before reading permanent learning history. */
@@ -40,8 +47,8 @@ final class PracticeActor
     public function practice(): Practice
     {
         $store = $this->member === null
-            ? new GuestStore($this->request)
-            : new MemberStore($this->catalog->connection(), $this->member, (string)$this->token);
+            ? new GuestStore($this->request, $this->operations)
+            : new MemberStore($this->catalog->connection(), $this->member, (string)$this->token, $this->operations);
 
         return new Practice($store, $this->catalog);
     }
@@ -69,7 +76,88 @@ final class PracticeActor
     /** Issue the guest context on a form if needed, or return the member form context. */
     public function forForm(?ServerRequest $guestRequest = null): string
     {
-        return $this->member === null ? GuestStore::forForm($guestRequest ?? $this->request) : $this->context();
+        return $this->formActor ??= $this->member === null
+            ? GuestStore::forForm($guestRequest ?? $this->request) : $this->context();
+    }
+
+    /**
+     * Issue a context after the controller has authorized the target.
+     *
+     * @param array<string,mixed> $input Target fields.
+     * @return array{operation_id:string,operation_context:string,expires_at:string}
+     */
+    public function issue(string $operation, array $input, mixed $id = null): array
+    {
+        $subject = $this->subject();
+        if ($subject[0] === 'guest') {
+            $guest = new GuestStore($this->request);
+            try {
+                $guest->open(expire: false);
+            } finally {
+                $guest->abort();
+            }
+        }
+
+        return $this->operations->issue($subject, $operation, OperationContext::target($operation, $input, $id));
+    }
+
+    /**
+     * Populate a form already authorized for display, without creating a learning session.
+     *
+     * @param array<string,mixed> $input Form fields.
+     * @return array<string,string>
+     */
+    public function formFields(string $operation, array $input, mixed $id = null): array
+    {
+        try {
+            $issued = $this->operations->issue(
+                $this->subject($this->formActor),
+                $operation,
+                OperationContext::target($operation, $input, $id),
+            );
+        } catch (ServiceUnavailableException | ForbiddenException) {
+            return [];
+        }
+
+        return [
+            $operation === 'answer' ? 'answer_id' : 'operation_id' => $issued['operation_id'],
+            'operation_context' => $issued['operation_context'],
+        ];
+    }
+
+    /**
+     * Bind an update to the actual authenticated actor, route, target and submitted UUID.
+     *
+     * @param array<string,mixed> $input Submitted operation fields.
+     */
+    public function authorize(string $operation, array $input, mixed $token, mixed $id = null): void
+    {
+        $this->operations->authorize(
+            $token,
+            Practice::uuid($input[$operation === 'answer' ? 'answer_id' : 'operation_id'] ?? null),
+            $this->subject(),
+            $operation,
+            OperationContext::target($operation, $input, $id),
+        );
+    }
+
+    /** Rate limit API issuance for the current actor without writing learning data. */
+    public function limitIssuance(): void
+    {
+        [$kind, $id] = $this->subject();
+        OperationIssuanceLimit::check($kind . ':' . $id, OperationContext::now($this->catalog->connection()));
+    }
+
+    /** @return array{string,string,?string} Actor binding, independent of member device. */
+    private function subject(?string $guest = null): array
+    {
+        if ($this->member !== null) {
+            return ['member', (string)$this->member, $this->incarnation
+                ?? throw new ServiceUnavailableException('会員の登録情報を確認できません。')];
+        }
+
+        return ['guest', $guest ?? GuestStore::boundActor($this->request->getCookie(GuestStore::COOKIE))
+            ?? throw new ForbiddenException('学習画面を開き直してください。'), null];
     }
 
     /** Bind the common navigation's logout to this authenticated session. */

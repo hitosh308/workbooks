@@ -19,17 +19,18 @@ $this->Html->script(['/vendor/katex-0.19.1/katex.min.js', 'question-content'], [
     <p>ブックマーク登録済み</p>
 <?php endif; ?>
 <?= $this->element('ui/practice_post', [
-    'url' => '/learning', 'label' => 'この問題を解く',
+    'url' => '/learning', 'operationKind' => 'start', 'label' => 'この問題を解く',
     'fields' => [
-        'actor' => $actor, 'operation_id' => $operation, 'mode' => 'SINGLE_QUESTION',
+        'actor' => $actor, 'mode' => 'SINGLE_QUESTION',
         'certification_code' => $version['certification_code'], 'exam_version_code' => $version['code'],
         'question_code' => $question['code'], 'question_count' => 1,
     ],
 ]) ?>
 <?= $this->element('ui/practice_post', [
     'url' => '/learning-bookmarks/' . rawurlencode($question['code']),
+        'operationKind' => $bookmarked ? 'remove' : 'register', 'operationTarget' => $question['code'],
     'label' => $bookmarked ? 'ブックマーク解除' : 'ブックマーク登録', 'variant' => 'secondary',
-    'fields' => ['actor' => $actor, 'operation_id' => \Cake\Utility\Text::uuid(),
+    'fields' => ['actor' => $actor,
         'return_to' => 'individual', 'enabled' => (int)!$bookmarked],
 ]) ?>
 <?= $this->Html->link('資格詳細に戻る', '/certifications/' . rawurlencode($version['certification_code'])) ?>

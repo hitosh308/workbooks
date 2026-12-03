@@ -34,11 +34,13 @@ final class MemberStore implements PracticeStore
      * @param \Cake\Database\Connection $db Connection shared with the publication gate.
      * @param int $member Authenticated account ID.
      * @param string $token Cookie checked again under the write lock.
+     * @param \App\Service\Practice\OperationContext $operations Request authorization and UTC deadline.
      */
     public function __construct(
         private readonly Connection $db,
         private readonly int $member,
         private readonly string $token,
+        private readonly OperationContext $operations,
     ) {
     }
 
@@ -65,6 +67,9 @@ final class MemberStore implements PracticeStore
             $ids = $scope['ids'] ?? [];
             $data = ['operations' => [], 'shortage_offers' => []];
             $op = $scope['operation'] ?? null;
+            if ($this->writing) {
+                $this->operations->checkWrite($op, $auth->incarnationUuid);
+            }
             if ($op !== null) {
                 $record = $this->db->execute(
                     'SELECT HEX(request_hash) AS fingerprint, operation_type, result_reference,
@@ -166,6 +171,7 @@ final class MemberStore implements PracticeStore
             throw new ServiceUnavailableException('学習データを保存できませんでした。もう一度お試しください。');
         }
 
+        $this->operations->checkDeadline();
         try {
             $committed = $this->db->commit();
         } catch (Throwable) {

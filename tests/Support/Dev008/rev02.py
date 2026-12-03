@@ -10,7 +10,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 from playwright.sync_api import expect, sync_playwright
 import yaml
 
-from browser import api_request, fictional_metadata, sql, uuid4
+from browser import api_request, fictional_metadata, signed_update, sql, uuid4
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -324,10 +324,10 @@ def run(origin, spec_path, container, executable, screenshots):
         # Fail the response after saving by injecting a fault at Controller.shutdown.
         _, fault_path, fault_actor = begin("practice-example-3")
         fault_payload = request_data(get(fault_path, fault_actor))
-        csrf = next(cookie["value"] for cookie in ctx.cookies() if cookie["name"] == "csrfToken")
-        fault = ctx.request.post(origin + "/api/v1" + fault_path + "/answers", data=fault_payload, headers={
-            "X-CSRF-Token": unquote(csrf), "X-Actor-Context": fault_actor, "X-REV02-TEST-FAULT": "after-answer",
-        })
+        headers, failure = signed_update(ctx, origin, fault_path + "/answers", "POST", fault_payload, fault_actor)
+        assert failure is None, failure.text()
+        fault = ctx.request.post(origin + "/api/v1" + fault_path + "/answers", data=fault_payload,
+                                 headers=headers | {"X-REV02-TEST-FAULT": "after-answer"})
         assert checked(fault, True, 500)["code"] == "INTERNAL_ERROR"
         recovered = get(fault_path, fault_actor)
         assert recovered["item"]["item_status"] == "ANSWERED"
