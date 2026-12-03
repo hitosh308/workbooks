@@ -120,7 +120,7 @@ final class GuestStore implements PracticeStore
     /**
      * @param bool $create Allow a new guest session.
      * @param bool $expire Persist a tombstone for expired sessions.
-     * @param array<string,mixed> $scope Member storage parameters.
+     * @param array<string,mixed> $scope Storage scope and guest cookie handling.
      * @return array<string,mixed>|null
      */
     public function open(bool $create = false, bool $expire = true, array $scope = []): ?array
@@ -210,6 +210,9 @@ final class GuestStore implements PracticeStore
         ) {
             if (!$expire) {
                 $this->abort();
+                if ($scope['clearExpiredCookie'] ?? false) {
+                    self::sendCookie($this->request, '', 1);
+                }
                 throw new GoneException('ゲスト学習データの期限が切れたか、保存形式が更新されました。');
             }
             // Keep a tombstone until the browser identity expires. An in-flight request may still have the old cookie.

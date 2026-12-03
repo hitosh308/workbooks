@@ -8,7 +8,7 @@ import time
 
 from playwright.sync_api import expect, sync_playwright
 
-from browser import sql
+from browser import api_request, sql, uuid4
 
 
 def run(origin, container, executable, fixtures, screenshots):
@@ -105,6 +105,7 @@ def run(origin, container, executable, fixtures, screenshots):
 
         owner = learner(tokens["owner"])
         owner_session = start(owner)
+        actor = owner.locator("#question-answer input[name=actor]").input_value()
         answer(owner)
         show(owner)
         expect(owner.get_by_text("会員の学習記録")).to_be_visible()
@@ -141,17 +142,62 @@ def run(origin, container, executable, fixtures, screenshots):
         assert other.request.get(f"{origin}/practice/{owner_session}/result").status == 404
         assert other.request.get(detail_url).status == 404
 
+        setup = origin + "/practice/setup?certification_code=sample-ai&exam_version_code=2026"
+        assert device.goto(setup).ok
+        device_actor = device.locator('input[name="actor"]').input_value()
+        started = api_request(owner.context, origin, "/learning-sessions", "POST", {
+            "operation_id": uuid4(), "certification_code": "sample-ai", "exam_version_code": "2026",
+            "mode": "PRACTICE", "question_count": 5, "order": "REGISTERED",
+        }, actor)
+        assert started.ok, started.text()
+        active = started.json()["data"]
+        active_path = f"/learning-sessions/{active['session_id']}"
+        result_path = f"/learning-sessions/{owner_session}/result"
+
         def stored():
             return sql(container, f"""
-                SELECT s.revision, s.status, a.invalidated_at
-                FROM learning_sessions s JOIN answers a ON a.learning_session_id=s.id
-                WHERE s.id='{owner_session}';
+                SET @owner=(SELECT member_id FROM learning_sessions WHERE id='{owner_session}');
+                SELECT * FROM learning_sessions WHERE member_id=@owner ORDER BY id;
+                SELECT i.* FROM learning_session_items i JOIN learning_sessions s ON s.id=i.learning_session_id
+                WHERE s.member_id=@owner ORDER BY i.learning_session_id,i.position;
+                SELECT * FROM answers WHERE member_id=@owner ORDER BY id;
+                SELECT operation_uuid, operation_type, HEX(request_hash), result_reference, expires_at, created, modified
+                FROM operation_receipts WHERE member_id=@owner ORDER BY operation_uuid;
             """)
 
         before = stored()
         assert before
         try:
-            sql(container, f"UPDATE questions SET status='SUSPENDED' WHERE code='{question}';")
+            sql(container, f"UPDATE questions SET status='SUSPENDED' WHERE code IN ('sample-1','{question}');")
+            result = api_request(owner.context, origin, result_path, actor=actor)
+            assert result.ok, result.text()
+            counts = result.json()["data"]
+            assert counts["excluded_count"] == 1 and counts["answered_count"] == counts["denominator"] == 0
+            assert counts["accuracy"] is None
+            after_result = stored()
+            for page, context in ((owner, actor), (device, device_actor)):
+                page.evaluate("""([url, actor]) => {
+                    window.stateRequest = fetch(url, {headers: {'X-Actor-Context': actor}})
+                        .then(async response => [response.status, await response.json()]);
+                }""", ["/api/v1" + active_path, context])
+            states = [page.evaluate("() => window.stateRequest") for page in (owner, device)]
+            assert states[0] == states[1] and states[0][0] == 200, states
+            after_state = stored()
+            assert before == after_result == after_state, (
+                f"GET saved member rows: result={before != after_result}, state={after_result != after_state}"
+            )
+            current = states[0][1]["data"]
+            assert current["excluded_count"] > 0 and current["current_position"] > 1
+            assert current["revision"] == active["revision"]
+
+            practice_url = f"{origin}/practice/{owner_session}"
+            assert owner.request.get(practice_url).ok
+            assert owner.request.get(practice_url + "/result").ok
+            assert owner.request.get(practice_url + "/explanation/1").status == 410
+            assert owner.request.get(practice_url + "/media/1/problem-diagram").status == 410
+            direct_item = api_request(owner.context, origin, f"/learning-sessions/{owner_session}/items/1", actor=actor)
+            assert direct_item.status == 410 and direct_item.json()["error"]["code"] == "CONTENT_SUSPENDED"
+            assert owner.request.get(origin + "/").ok
             show(owner)
             expect(owner.get_by_role("link", name=result_link)).to_have_count(0)
             owner.goto(detail_url)
@@ -161,7 +207,7 @@ def run(origin, container, executable, fixtures, screenshots):
             expect(owner.get_by_role("link", name="正解・解説を確認")).to_have_count(0)
             assert stored() == before, "GET changed the saved revision or answer validity"
         finally:
-            sql(container, f"UPDATE questions SET status='PUBLISHED' WHERE code='{question}';")
+            sql(container, f"UPDATE questions SET status='PUBLISHED' WHERE code IN ('sample-1','{question}');")
         # Clone one isolated fixture under stable, same-second UUIDs to exercise page boundaries.
         sql(container, f"""
             CREATE TEMPORARY TABLE history_numbers (n INT);

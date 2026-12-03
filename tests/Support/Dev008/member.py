@@ -184,10 +184,21 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
                 }).then(async response => [response.status, await response.json()]);
             }""", [origin + "/api/v1" + new_path + "/answers", unquote(csrf_header), token, form])
             requests.append(tab)
+        page.evaluate("""([url, actor]) => {
+            window.concurrentState = fetch(url, {headers: {'X-Actor-Context': actor}})
+                .then(async response => [response.status, await response.json()]);
+        }""", [origin + "/api/v1" + new_path, actor])
         results = [tab.evaluate("() => window.outcome") for tab in requests]
         assert sorted(result[0] for result in results) == [200, 409], results
         assert all("explanation" not in result[1] for result in results if result[0] == 409)
         assert total(f"SELECT COUNT(*) FROM answers WHERE learning_session_id='{new_id}'") == 1
+        state_status, concurrent_state = page.evaluate("() => window.concurrentState")
+        assert state_status == 200, concurrent_state
+        state = concurrent_state["data"]
+        assert state["answered_count"] in (0, 1)
+        assert state["revision"] == newer["item"]["revision"] + state["answered_count"]
+        committed = api_request(owner, origin, new_path, actor=actor).json()["data"]
+        assert committed["revision"] == newer["item"]["revision"] + 1 and committed["answered_count"] == 1
         print("AC06/11 member: concurrent requests from two devices produced one accepted answer")
 
         # Multi-slot practice uses the same formal endpoints and can resume on a different device.
@@ -228,14 +239,37 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         print("S017 PASS: member bookmark is shared across devices, hidden from guests and not restored by replay")
         assert total("SELECT COUNT(*) FROM learning_preferences") == 1
 
+        def original_grade():
+            return sql(container, f"""
+                SELECT id, selected_choices, is_correct, confidence, answered_at, accepted_sequence
+                FROM answers WHERE learning_session_id='{exercise}';
+            """)
+
+        grade = original_grade()
+        revision = recovered["session"]["revision"]
         sql(container, f"SET @v={V1}; UPDATE question_versions SET content_hidden=1 WHERE id=@v;")
         assert item(path, 410)["code"] == "CONTENT_SUSPENDED"
         assert page.request.get(app_url + "/media/1/explanation-diagram").status == 410
         assert total(f"""SELECT COUNT(*) FROM answers WHERE learning_session_id='{exercise}'
             AND invalidated_at IS NULL""") == 1
+        for suffix, operation in (("", "/api/v1/learning-sessions/{id}"),
+                                  ("/result", "/api/v1/learning-sessions/{id}/result")):
+            response = api_request(owner, origin, path + suffix, actor=actor)
+            assert response.ok, response.text()
+            validator(spec, operation, "get", 200).validate(response.json())
+            result = response.json()["data"]
+            assert result["excluded_count"] == 1 and result["answered_count"] == 0
+            if not suffix:
+                assert result["revision"] == revision
+        assert total(f"SELECT revision FROM learning_sessions WHERE id='{exercise}'") == revision
+        assert original_grade() == grade
         assert submit(path, data)["excluded"]
         assert total(f"""SELECT COUNT(*) FROM answers WHERE learning_session_id='{exercise}'
             AND invalidated_at IS NOT NULL""") == 1
+        assert original_grade() == grade
+        assert total(f"SELECT revision FROM learning_sessions WHERE id='{exercise}'") == revision + 1
+        assert submit(path, data)["excluded"]
+        assert total(f"SELECT revision FROM learning_sessions WHERE id='{exercise}'") == revision + 1
 
         page.goto(origin + "/account/login")
         page.get_by_role("button", name="ログアウト").click()
