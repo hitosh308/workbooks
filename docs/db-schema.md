@@ -102,3 +102,9 @@ CakePHP Migrationsの `20261201000002` が、従来物理カタログに未実�
 | policy_versions | 8 | 数値PK、`(policy_type,version_no)` の複合UQ、`content_hash BINARY(32) NOT NULL` |
 
 認証4表のFK 3本はInnoDBの `NO ACTION`（RESTRICT相当）。日時はUTCの `DATETIME(6)`。絶対期限は認証時刻＋30日。稼働データの復旧でUUIDを維持するため、差分の `down` の前に復元計画を確認する。[マイグレーション適用・復旧手順](rev-03.md#移行と復旧)
+
+## GAP-008の照合基準
+
+2026-12-03 JSTの基準は `origin/main` の `b3715b543ba764eccded249674a8b41a5cdf5a12`。GAP-006のマージで7件の既存マイグレーションに変更はない。業務 **28表・249列** は、このDDLのREV-03およびREVIEW-001における隔離MySQL 8.4.13の実測値（管理表除外）。本作業では実DBへの接続・再計測を行わず、最新mainのDDL・CIと既存実測証跡を突合した。GAP-008反映後の論理設計は **46表・406列**。物理適用はテーブルの担当工程と承認済み範囲に従う。[DB設計差分](db-design-delta.md#gap-008承認反映2026-12-03-jst) · [GAP-007引継ぎ](gap-008-handoff.md) · [REVIEW-001原本](https://drive.google.com/drive/folders/1xYxnqs4YRInwwXD2yJeTNLdX_CkJWxT8)
+
+STEP2でD01〜D05を承認済み。TB26の保存は既存JSONを利用し、実力テストの当時成績と現在分析は既存論理表で分離する。論理46表406列への追加はゼロ。TB44の安全な期限削除の具体化・検証と、索引・制約候補の個別評価はGAP-007以降に引き継ぐ。[STEP2承認記録](db-design-delta.md#gap-008承認反映2026-12-03-jst) · [受入と残課題](gap-008-handoff.md#gap-008受入判定)
