@@ -2,7 +2,7 @@ openapi: 3.1.0
 info:
   title: 資格問題集 内部API
   version: 0.4.1
-  description: レビュー用ドラフト。要件Ver.0.2優先。Cookie/CSRF・本人認可・非公開キャッシュ禁止。GETは読取専用。操作ID再送は認可・停止確認後に既存結果。GAP-007承認でAPI21と対象更新の署名付き操作文脈を追加。通常の画面移動で現在位置を保存する場合はSSR POST（revision・operation_id必須）を利用。コードの組合せは資格内で解決。
+  description: 要件Ver.0.2とGAP-007の承認を反映した内部API。Cookie/CSRF・本人認可・非公開キャッシュ禁止。GETは読取専用。操作ID再送は認可・停止確認後に既存結果。GAP-007承認でAPI21と対象更新の署名付き操作文脈を追加。通常の画面移動で現在位置を保存する場合はSSR POST（revision・operation_id必須）を利用。コードの組合せは資格内で解決。
 servers:
 - url: /
 paths:
@@ -267,7 +267,6 @@ paths:
       security:
       - memberCookie: []
       - guestCookie: []
-      - {}
       parameters:
       - name: X-Actor-Context
         in: header
@@ -642,7 +641,6 @@ paths:
       security:
       - memberCookie: []
       - guestCookie: []
-      - {}
       parameters:
       - name: id
         in: path
@@ -781,7 +779,6 @@ paths:
       security:
       - memberCookie: []
       - guestCookie: []
-      - {}
       parameters:
       - name: id
         in: path
@@ -901,7 +898,6 @@ paths:
       security:
       - memberCookie: []
       - guestCookie: []
-      - {}
       parameters:
       - name: id
         in: path
@@ -1019,7 +1015,6 @@ paths:
       security:
       - memberCookie: []
       - guestCookie: []
-      - {}
       parameters:
       - name: id
         in: path
@@ -1486,7 +1481,6 @@ paths:
       security:
       - memberCookie: []
       - guestCookie: []
-      - {}
       parameters:
       - name: questionCode
         in: path
@@ -1603,7 +1597,6 @@ paths:
       security:
       - memberCookie: []
       - guestCookie: []
-      - {}
       parameters:
       - name: questionCode
         in: path
@@ -1836,7 +1829,6 @@ paths:
       security:
       - memberCookie: []
       - guestCookie: []
-      - {}
       parameters:
       - name: examCode
         in: path
