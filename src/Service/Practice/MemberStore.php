@@ -204,12 +204,12 @@ final class MemberStore implements PracticeStore
         foreach ($data['operations'] as $op => $receipt) {
             if (!isset($this->original['operations'][$op])) {
                 $type = in_array($receipt[1], ['bookmark', 'preferences'], true) ? 'PREFERENCE' : 'PRACTICE';
-                $this->saveReceipt($op, $receipt, $type, $now);
+                $this->saveReceipt($op, $receipt, $type);
             }
         }
         foreach ($data['shortage_offers'] ?? [] as $op => $receipt) {
             if (($this->original['shortage_offers'][$op] ?? null) !== $receipt) {
-                $this->saveReceipt($op, $receipt, 'SHORTAGE', $now);
+                $this->saveReceipt($op, $receipt, 'SHORTAGE');
             }
         }
         if ($touch) {
@@ -481,16 +481,15 @@ final class MemberStore implements PracticeStore
      * @param string $op Idempotency UUID.
      * @param array{string,string|int} $receipt Fingerprint and result.
      * @param string $type Operation class.
-     * @param string $now Current UTC date-time.
      */
-    private function saveReceipt(string $op, array $receipt, string $type, string $now): void
+    private function saveReceipt(string $op, array $receipt, string $type): void
     {
         $result = json_encode($receipt[1], JSON_THROW_ON_ERROR);
         if (isset($this->original['shortage_offers'][$op])) {
             $this->db->execute(
-                "UPDATE operation_receipts SET operation_type = ?, result_reference = ?, modified = ?
+                "UPDATE operation_receipts SET operation_type = ?, result_reference = ?, modified = UTC_TIMESTAMP(6)
                  WHERE member_id = ? AND operation_uuid = ? AND operation_type = 'SHORTAGE'",
-                [$type, $result, $now, $this->member, $op],
+                [$type, $result, $this->member, $op],
             );
 
             return;
@@ -498,8 +497,8 @@ final class MemberStore implements PracticeStore
         $this->db->execute(
             'INSERT INTO operation_receipts
              (operation_uuid,member_id,operation_type,request_hash,result_reference,expires_at,created,modified)
-             VALUES (?,?,?,UNHEX(?),?,UTC_TIMESTAMP(6) + INTERVAL 30 DAY,?,?)',
-            [$op, $this->member, $type, $receipt[0], $result, $now, $now],
+             VALUES (?,?,?,UNHEX(?),?,UTC_TIMESTAMP(6) + INTERVAL 30 DAY,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))',
+            [$op, $this->member, $type, $receipt[0], $result],
         );
     }
 }

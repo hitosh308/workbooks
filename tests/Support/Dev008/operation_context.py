@@ -197,6 +197,8 @@ def run(origin, container, executable, fixture):
         send(owner, SETTINGS, old_settings, status=409, payload=settings | {"question_count": 10})
 
         expiry = query("SELECT expires_at FROM operation_receipts WHERE " + receipt(registration))
+        assert count("SELECT TIMESTAMPDIFF(MICROSECOND,created,expires_at) FROM operation_receipts WHERE "
+                     + receipt(registration)) == LIFETIME * 1_000_000
         send(device, BOOKMARK, registration, at=now + 1)
         assert query("SELECT expires_at FROM operation_receipts WHERE " + receipt(registration)) == expiry
         assert send(owner, BOOKMARK, registration, at=now + 1,
