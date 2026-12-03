@@ -205,6 +205,8 @@ def run(origin, screenshots, executable, container):
         page.goto(practice_url + "/explanation/1")
         expect(page.get_by_role("heading", name="正解・解説")).to_be_visible()
         page.get_by_role("link", name="演習結果を見る").click()
+        finished_url = page.url
+        finished_path = path
         page.get_by_role("link", name="資格詳細に戻る").click()
         assert page.url.endswith("/certifications/sample-ai")
         page.goto(origin + "/questions/practice-example-3")
@@ -230,8 +232,39 @@ def run(origin, screenshots, executable, container):
             unavailable = api_request(ctx, origin, path + "/items/1", actor=actor)
             assert unavailable.status in (404, 410), unavailable.text()
             assert "基礎の架空問題。偶数を選んでください。" not in unavailable.text()
-            page.reload()
+            stored = guest_file.read_bytes()
+            revision = item["revision"]
+            sql(container, "UPDATE questions SET status='SUSPENDED' WHERE code='practice-example-1';")
+            result = api_request(ctx, origin, finished_path + "/result", actor=actor)
+            assert result.ok, result.text()
+            assert result.json()["data"]["excluded_count"] == 1 and result.json()["data"]["accuracy"] is None
+            result_saved = guest_file.read_bytes() != stored
+            assert page.request.get(finished_url).ok
+            assert page.request.get(finished_url.removesuffix("/result") + "/explanation/1").status in (404, 410)
+            sql(container, "UPDATE questions SET status='PUBLISHED' WHERE code='practice-example-1';")
+            before_state = guest_file.read_bytes()
+            state = api_request(ctx, origin, path, actor=actor)
+            assert state.ok and state.json()["data"]["current_position"] == 2, state.text()
+            state_saved = guest_file.read_bytes() != before_state
+            assert not (result_saved or state_saved), f"GET saved guest session: result={result_saved}, state={state_saved}"
+            assert state.json()["data"]["revision"] == revision
+            next_item = api_request(ctx, origin, path + "/items/2", actor=actor)
+            assert next_item.ok and next_item.json()["data"]["item"]["revision"] == revision, next_item.text()
+            stopped_item = api_request(ctx, origin, path + "/items/1", actor=actor)
+            assert stopped_item.status == 410 and stopped_item.json()["error"]["code"] == "CONTENT_SUSPENDED"
+            writes = []
+            page.on("request", lambda request: writes.append(request.url) if request.method == "POST" else None)
+            assert page.reload().ok
             expect(page.locator("main")).to_contain_text("第2問 / 7問")
+            assert page.request.get(origin + "/").ok
+            assert not writes and guest_file.read_bytes() == stored
+            page.locator("#question-answer .ui-choices").first.locator("input").first.check()
+            with page.expect_response(lambda response: response.request.method == "POST") as reconciled:
+                page.get_by_role("button", name="回答する").click()
+            assert reconciled.value.status == 409
+            assert guest_file.read_bytes() != stored
+            latest = api_request(ctx, origin, path, actor=actor).json()["data"]
+            assert latest["revision"] == revision + 1 and latest["answered_count"] == 0
             page.locator("#question-answer .ui-choices").first.locator("input").first.check()
             page.get_by_role("button", name="回答する").click()
             page.get_by_role("button", name="途中終了").click()
@@ -239,7 +272,7 @@ def run(origin, screenshots, executable, container):
             assert result["excluded_count"] == 1 and result["answered_count"] == 1 and result["unanswered_count"] == 5
             assert result["denominator"] == 1 and result["status"] == "TERMINATED"
         finally:
-            sql(container, "UPDATE questions SET status='PUBLISHED' WHERE code='sample-1';")
+            sql(container, "UPDATE questions SET status='PUBLISHED' WHERE code IN ('sample-1','practice-example-1');")
         print("E PASS: 公開停止で本文遮断・出題除外・残りの回答・途中終了の集計")
         page.goto(origin + "/questions/practice-example-1")
         page.get_by_role("button", name="この問題を解く").click()
@@ -277,6 +310,10 @@ def run(origin, screenshots, executable, container):
                                  "WHERE code='practice-example-1'; SELECT 'locked';\n")
                 stop.stdin.flush()
                 assert stop.stdout.readline().strip() == "locked"
+                saved = guest_file.read_bytes()
+                observed = api_request(ctx, origin, path, actor=actor).json()["data"]
+                assert observed["revision"] == response["revision"] and observed["excluded_count"] == 0
+                assert guest_file.read_bytes() == saved
                 page.evaluate("() => { window.sendAnswer = " + send + "; }")
                 page.evaluate("""(args) => {
                     window.finished = false;

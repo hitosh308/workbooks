@@ -52,7 +52,7 @@ final class PracticeController extends AppController
     {
         $this->request->allowMethod(['get', 'head']);
         try {
-            $this->set('learning', $this->practice->overview(readOnly: true));
+            $this->set('learning', $this->practice->overview(bounded: true));
         } catch (GoneException $exception) {
             $this->set('learningNotice', $exception->getMessage());
         }
@@ -293,8 +293,12 @@ final class PracticeController extends AppController
         if (!preg_match('/\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z/', $code)) {
             throw new NotFoundException();
         }
-        [$session] = $this->practice->read($id, reconcile: false);
-        [$question, $explanation] = $this->visibleQuestion($session, Practice::number($position));
+        [$session, , $previousPosition] = $this->practice->read($id, clearExpiredCookie: false);
+        [$question, $explanation] = $this->visibleQuestion(
+            $session,
+            Practice::number($position),
+            previousPosition: $previousPosition,
+        );
         $media = new QuestionMedia($this->practice->catalog->connection());
         $asset = $this->visibleMedia($media, $question, $explanation)[$code] ?? null;
         if ($asset === null) {
@@ -499,10 +503,17 @@ final class PracticeController extends AppController
                     'excluded' => $explanation === null,
                 ]]);
             }
-            [$session, $bookmarks] = $this->practice->read($id, reconcile: $action !== 'item');
+            [$session, $bookmarks, $previousPosition] = $this->practice->read(
+                $id,
+                clearExpiredCookie: $action !== 'item',
+            );
             if ($action === 'item') {
                 $position = Practice::number($position);
-                [$item, $explanation] = $this->visibleQuestion($session, $position);
+                [$item, $explanation] = $this->visibleQuestion(
+                    $session,
+                    $position,
+                    previousPosition: $previousPosition,
+                );
                 $answer = $session['answers'][$position] ?? null;
 
                 return $this->json(['data' => ['item' => [
@@ -617,10 +628,19 @@ final class PracticeController extends AppController
      * @param array<string, mixed> $session Stored exercise snapshot.
      * @param int $position One-based exercise position.
      * @param bool $includeExplanation Whether the caller needs a saved explanation.
+     * @param int|null $previousPosition Previously accessible position for a direct item or media request.
      * @return array{array<string,mixed>,Explanation|null}
      */
-    private function visibleQuestion(array $session, int $position, bool $includeExplanation = true): array
-    {
+    private function visibleQuestion(
+        array $session,
+        int $position,
+        bool $includeExplanation = true,
+        ?int $previousPosition = null,
+    ): array {
+        if ($position === $previousPosition && !empty($session['slots'][$position]['excluded'])) {
+            throw new ContentSuspended('この問題は公開を停止しました。');
+        }
+
         if ($session['position'] !== $position || $session['status'] === 'TERMINATED') {
             throw new NotFoundException('現在の出題位置を確認してください。');
         }

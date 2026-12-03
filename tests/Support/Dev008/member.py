@@ -228,14 +228,37 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         print("S017 PASS: member bookmark is shared across devices, hidden from guests and not restored by replay")
         assert total("SELECT COUNT(*) FROM learning_preferences") == 1
 
+        def original_grade():
+            return sql(container, f"""
+                SELECT id, selected_choices, is_correct, confidence, answered_at, accepted_sequence
+                FROM answers WHERE learning_session_id='{exercise}';
+            """)
+
+        grade = original_grade()
+        revision = recovered["session"]["revision"]
         sql(container, f"SET @v={V1}; UPDATE question_versions SET content_hidden=1 WHERE id=@v;")
         assert item(path, 410)["code"] == "CONTENT_SUSPENDED"
         assert page.request.get(app_url + "/media/1/explanation-diagram").status == 410
         assert total(f"""SELECT COUNT(*) FROM answers WHERE learning_session_id='{exercise}'
             AND invalidated_at IS NULL""") == 1
+        for suffix, operation in (("", "/api/v1/learning-sessions/{id}"),
+                                  ("/result", "/api/v1/learning-sessions/{id}/result")):
+            response = api_request(owner, origin, path + suffix, actor=actor)
+            assert response.ok, response.text()
+            validator(spec, operation, "get", 200).validate(response.json())
+            result = response.json()["data"]
+            assert result["excluded_count"] == 1 and result["answered_count"] == 0
+            if not suffix:
+                assert result["revision"] == revision
+        assert total(f"SELECT revision FROM learning_sessions WHERE id='{exercise}'") == revision
+        assert original_grade() == grade
         assert submit(path, data)["excluded"]
         assert total(f"""SELECT COUNT(*) FROM answers WHERE learning_session_id='{exercise}'
             AND invalidated_at IS NOT NULL""") == 1
+        assert original_grade() == grade
+        assert total(f"SELECT revision FROM learning_sessions WHERE id='{exercise}'") == revision + 1
+        assert submit(path, data)["excluded"]
+        assert total(f"SELECT revision FROM learning_sessions WHERE id='{exercise}'") == revision + 1
 
         page.goto(origin + "/account/login")
         page.get_by_role("button", name="ログアウト").click()

@@ -6,14 +6,14 @@ namespace App\Service\Practice;
 /**
  * @phpstan-type HistoryFilter array{certification:string,version:string,mode:string,page:int}
  * @phpstan-type Scope array{ids?:list<string>,operation?:string,write?:bool,overview?:bool,
- *   recentOnly?:bool,overviewExam?:int,history?:HistoryFilter}
+ *   recentOnly?:bool,overviewExam?:int,history?:HistoryFilter,clearExpiredCookie?:bool}
  */
 interface PracticeStore
 {
     /**
      * @param bool $create Allow a new guest snapshot.
      * @param bool $expire Persist expiration for guest sessions.
-     * @param Scope $scope Member data and lock scope.
+     * @param Scope $scope Storage scope and guest cookie handling.
      * @return array<string,mixed>|null
      */
     public function open(bool $create = false, bool $expire = true, array $scope = []): ?array;

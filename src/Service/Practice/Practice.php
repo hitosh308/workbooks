@@ -151,13 +151,15 @@ final class Practice
             $examRow = $this->catalog->exam($cert, $exam);
             $previous = $this->receipt($data, $idempotency, $fingerprint);
             if ($previous !== null) {
-                [$session, $changed] = $this->current($this->owned($data, $previous));
-                if ($changed) {
-                    $data['sessions'][$previous] = $session;
-                    $this->store->save($data, false);
-                }
+                return $this->withPublicationLock(function () use ($data, $previous): array {
+                    [$session, $changed] = $this->current($this->owned($data, $previous));
+                    if ($changed) {
+                        $data['sessions'][$previous] = $session;
+                        $this->store->save($data, false);
+                    }
 
-                return ['session' => $session];
+                    return ['session' => $session];
+                });
             }
             $eligible = $this->catalog->candidates((int)$examRow['id'], $settings['domain_codes'], $question);
             if ($bookmarkReview) {
@@ -265,23 +267,20 @@ final class Practice
      * Read the owned exercise and apply current publication restrictions.
      *
      * @param string $id Exercise UUID.
-     * @param bool $reconcile Save publication changes when rendering session navigation.
-     * @return array{array<string,mixed>, array<int,int>}
+     * @param bool $clearExpiredCookie Clear an expired guest identity for session navigation.
+     * @return array{array<string,mixed>, array<int,int>, int|null} Projected state, bookmarks, and prior position.
      */
-    public function read(string $id, bool $reconcile = true): array
+    public function read(string $id, bool $clearExpiredCookie = true): array
     {
-        $data = $this->store->open(expire: $reconcile, scope: ['ids' => [$id], 'write' => $reconcile]);
         try {
+            $data = $this->store->open(expire: false, scope: [
+                'ids' => [$id], 'clearExpiredCookie' => $clearExpiredCookie,
+            ]);
             $session = $this->owned($data, $id);
-            if ($reconcile && $data !== null) {
-                [$session, $changed] = $this->current($session);
-                if ($changed) {
-                    $data['sessions'][$session['id']] = $session;
-                    $this->store->save($data, false);
-                }
-            }
+            $previousPosition = $session['status'] === 'TERMINATED' ? null : $session['position'];
+            $this->refresh($session);
 
-            return [$session, $data['bookmarks'] ?? []];
+            return [$session, $data['bookmarks'] ?? [], $previousPosition];
         } finally {
             $this->store->abort();
         }
@@ -296,7 +295,7 @@ final class Practice
     public function preferences(int $exam): array
     {
         try {
-            $data = $this->store->open();
+            $data = $this->store->open(expire: false, scope: ['clearExpiredCookie' => true]);
 
             return $data['preferences'][$exam] ?? self::settings([]);
         } finally {
@@ -326,19 +325,19 @@ final class Practice
     /**
      * Return recent qualifications and resumable exercises for the current learner.
      *
-     * @param bool $readOnly Use a bounded, non-persisting overview.
+     * @param bool $bounded Limit the overview to recent sessions and include bookmark counts.
      * @param int|null $exam Restrict the overview to resumable exercises of one exam.
      * @return array{sessions:list<array<string,mixed>>,recent:array<string,string>,
      *     history:list<array<string,mixed>>,expires_at:int|null,bookmarks:array<int,int>}
      */
-    public function overview(bool $readOnly = false, ?int $exam = null): array
+    public function overview(bool $bounded = false, ?int $exam = null): array
     {
-        $scope = ['overview' => true, 'write' => !$readOnly, 'recentOnly' => $readOnly];
+        $scope = ['overview' => true, 'recentOnly' => $bounded];
         if ($exam !== null) {
             $scope['overviewExam'] = $exam;
         }
         try {
-            $data = $this->store->open(expire: !$readOnly, scope: $scope);
+            $data = $this->store->open(expire: false, scope: $scope + ['clearExpiredCookie' => !$bounded]);
             $stored = $data['sessions'] ?? [];
             if ($exam !== null && $this->store instanceof GuestStore) {
                 $stored = array_filter(
@@ -347,23 +346,15 @@ final class Practice
                         && in_array($session['status'], ['IN_PROGRESS', 'PAUSED'], true),
                 );
             }
-            $visible = $readOnly ? $this->visibleForSessions($stored) : null;
+            $visible = $bounded ? $this->visibleForSessions($stored) : null;
             $recent = [];
             $sessions = [];
             $history = [];
-            $save = false;
             foreach (array_reverse($stored, true) as $session) {
-                [$session, $changed] = $this->current(
-                    $session,
-                    $visible === null ? null : ($visible[$session['exam_id']] ?? []),
-                );
-                if ($changed) {
-                    $data['sessions'][$session['id']] = $session;
-                    $save = true;
-                }
+                $this->refresh($session, visible: $visible === null ? null : ($visible[$session['exam_id']] ?? []));
                 if (
                     $session['reason'] === 'PUBLICATION_STOPPED'
-                    || ($readOnly && !array_filter(
+                    || ($bounded && !array_filter(
                         $session['slots'],
                         static fn(array $slot): bool => !$slot['excluded'],
                     ))
@@ -383,16 +374,12 @@ final class Practice
                 }
             }
 
-            if (!$readOnly && $save && $data !== null) {
-                $this->store->save($data, false);
-            }
-
             $expires = !$this->store instanceof GuestStore || $data === null ? null : min(
                 (int)$data['created_at'] + 604800,
                 (int)$data['activity_at'] + 86400,
             );
 
-            $bookmarks = $readOnly ? $this->catalog->availableBookmarkCounts(
+            $bookmarks = $bounded ? $this->catalog->availableBookmarkCounts(
                 $exam === null ? array_values(array_unique(array_map('intval', array_column($history, 'exam_id'))))
                     : [$exam],
                 array_map('intval', array_keys($data['bookmarks'] ?? [])),
@@ -837,16 +824,15 @@ final class Practice
     }
 
     /**
-     * Reconcile newly discovered publication restrictions.
+     * Prepare publication changes for saving on an exercise start replay.
      *
      * @param array<string, mixed> $session Stored exercise snapshot.
-     * @param array<int,int>|null $visible Publication snapshot for an overview.
      * @return array{array<string, mixed>, bool}
      */
-    private function current(array $session, ?array $visible = null): array
+    private function current(array $session): array
     {
         $before = $session;
-        $this->refresh($session, visible: $visible);
+        $this->refresh($session, lock: true);
         $changed = $session !== $before;
         if ($changed) {
             $session['revision']++;
@@ -856,7 +842,7 @@ final class Practice
     }
 
     /**
-     * Exclude stopped slots and resolve the current screen.
+     * Apply publication restrictions to the supplied snapshot without saving it.
      *
      * @param array<string, mixed> $session Stored exercise snapshot.
      * @param bool $lock Lock.
