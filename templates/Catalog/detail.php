@@ -52,8 +52,8 @@ $official = $certification['official_url'];
         <section aria-label="学習メニュー">
             <div class="d-flex flex-wrap gap-2">
                 <?= $this->element('ui/practice_post', [
-                    'url' => '/learning', 'label' => 'クイック演習（全分野から5問）',
-                    'fields' => ['actor' => $actor, 'operation_id' => $quickOperation, 'mode' => 'PRACTICE',
+                    'url' => '/learning', 'operationKind' => 'start', 'label' => 'クイック演習（全分野から5問）',
+                    'fields' => ['actor' => $actor, 'mode' => 'PRACTICE',
                         'certification_code' => $certification['code'], 'exam_version_code' => $selected['code'],
                         'question_count' => 5, 'quick' => 1],
                 ]) ?>

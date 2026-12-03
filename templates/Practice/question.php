@@ -1,6 +1,4 @@
 <?php
-use Cake\Utility\Text;
-
 $this->assign('title', $explaining ? '正解・解説' : '問題演習');
 $this->Html->script(['/vendor/katex-0.19.1/katex.min.js', 'question-content'], ['block' => true, 'defer' => true]);
 $learningUrl = '/learning/' . $session['id'];
@@ -11,13 +9,15 @@ if ($active) {
     foreach (['pause' => '中断', 'terminate' => '途中終了'] as $action => $label) {
         echo $this->element('ui/practice_post', [
             'url' => $learningUrl . '/' . $action, 'label' => $label, 'variant' => 'secondary',
-            'fields' => $fields + ['operation_id' => Text::uuid()],
+            'operationKind' => $action, 'operationTarget' => $session['id'],
+            'fields' => $fields,
         ]);
     }
 } elseif ($session['status'] === 'PAUSED') {
     echo $this->element('ui/practice_post', [
         'url' => $learningUrl . '/resume', 'label' => '再開',
-        'fields' => $fields + ['operation_id' => Text::uuid()],
+        'operationKind' => 'resume', 'operationTarget' => $session['id'],
+        'fields' => $fields,
     ]);
 }
 $this->end();
@@ -29,8 +29,9 @@ $this->end();
 <div class="my-3">
     <?= $this->element('ui/practice_post', [
         'url' => '/learning-bookmarks/' . rawurlencode($question['code']),
+        'operationKind' => $bookmarked ? 'remove' : 'register', 'operationTarget' => $question['code'],
         'label' => $bookmarked ? 'ブックマーク解除' : 'ブックマーク登録', 'variant' => 'secondary',
-        'fields' => ['actor' => $actor, 'operation_id' => Text::uuid(), 'enabled' => (int)!$bookmarked,
+        'fields' => ['actor' => $actor, 'enabled' => (int)!$bookmarked,
             'session_id' => $session['id']],
     ]) ?>
 </div>
@@ -39,9 +40,10 @@ $this->end();
         <?= $this->element('ui/message', ['tone' => 'error', 'message' => $answerError]) ?>
     <?php endif; ?>
     <?= $this->Form->create(null, ['url' => $learningUrl . '/answer', 'id' => 'question-answer']) ?>
-    <?= $this->element('ui/practice_fields', ['fields' => $fields + [
-        'position' => $position, 'answer_id' => $retry['answer_id'] ?? Text::uuid(),
-    ]]) ?>
+    <?php $proof = isset($retry)
+        ? array_intersect_key($retry, ['answer_id' => true, 'operation_context' => true])
+        : $operationFields('answer', ['position' => $position], $session['id']); ?>
+    <?= $this->element('ui/practice_fields', ['fields' => $fields + ['position' => $position] + $proof]) ?>
     <?= $this->element('ui/choices', [
         'name' => 'selected_choice_ids', 'mode' => $question['type'] === 'MULTIPLE' ? 'multiple' : 'single',
         'legend' => $question['required'] === null ? '該当するものをすべて選んでください。'
@@ -85,7 +87,8 @@ $this->end();
     <?php if ($active && $next !== null) : ?>
         <?= $this->element('ui/practice_post', [
             'url' => $learningUrl . '/navigate', 'label' => '次の問題',
-            'fields' => $fields + ['operation_id' => Text::uuid(), 'position' => $next],
+            'operationKind' => 'navigate', 'operationTarget' => $session['id'],
+            'fields' => $fields + ['position' => $next],
         ]) ?>
     <?php elseif ($session['status'] === 'COMPLETED') : ?>
         <?= $this->Html->link('演習結果を見る', '/practice/' . $session['id'] . '/result', ['class' => 'btn btn-primary']) ?>

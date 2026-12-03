@@ -34,11 +34,13 @@ final class MemberStore implements PracticeStore
      * @param \Cake\Database\Connection $db Connection shared with the publication gate.
      * @param int $member Authenticated account ID.
      * @param string $token Cookie checked again under the write lock.
+     * @param \App\Service\Practice\OperationContext $operations Request authorization and UTC deadline.
      */
     public function __construct(
         private readonly Connection $db,
         private readonly int $member,
         private readonly string $token,
+        private readonly OperationContext $operations,
     ) {
     }
 
@@ -65,23 +67,23 @@ final class MemberStore implements PracticeStore
             $ids = $scope['ids'] ?? [];
             $data = ['operations' => [], 'shortage_offers' => []];
             $op = $scope['operation'] ?? null;
+            if ($this->writing) {
+                $this->operations->checkWrite($op, $auth->incarnationUuid);
+            }
             if ($op !== null) {
                 $record = $this->db->execute(
-                    'SELECT member_id, HEX(request_hash) AS fingerprint, operation_type, result_reference,
-                        expires_at > UTC_TIMESTAMP(6) AS pending
-                     FROM operation_receipts WHERE operation_uuid = ?',
-                    [$op],
+                    'SELECT HEX(request_hash) AS fingerprint, operation_type, result_reference,
+                        expires_at > UTC_TIMESTAMP(6) AS unexpired
+                     FROM operation_receipts WHERE member_id = ? AND operation_uuid = ?',
+                    [$this->member, $op],
                 )->fetch('assoc');
-                if ($record && (int)$record['member_id'] !== $this->member) {
-                    // The UUID is already assigned. The other account's data stays outside the state.
-                    $data['operations'][$op] = ['', ''];
+                if ($record && !$record['unexpired']) {
+                    $data['expired_operation'] = $op;
                 } elseif ($record) {
                     $hash = strtolower($record['fingerprint']);
                     $value = json_decode($record['result_reference'], true, 32, JSON_THROW_ON_ERROR);
                     if ($record['operation_type'] === 'SHORTAGE') {
-                        if ($record['pending']) {
-                            $data['shortage_offers'][$op] = [$hash, $value];
-                        }
+                        $data['shortage_offers'][$op] = [$hash, $value];
                     } else {
                         $data['operations'][$op] = [$hash, $value];
                         if ($record['operation_type'] === 'PRACTICE' && !in_array($value, $ids, true)) {
@@ -106,7 +108,7 @@ final class MemberStore implements PracticeStore
 
                 return $this->original = $data;
             }
-            if ($op !== null && !isset($data['operations'][$op])) {
+            if ($op !== null && !$record) {
                 foreach ($data['sessions'] as $session) {
                     foreach ($session['answers'] as $position => $answer) {
                         if ($answer['id'] === $op) {
@@ -169,6 +171,7 @@ final class MemberStore implements PracticeStore
             throw new ServiceUnavailableException('学習データを保存できませんでした。もう一度お試しください。');
         }
 
+        $this->operations->checkDeadline();
         try {
             $committed = $this->db->commit();
         } catch (Throwable) {
@@ -201,12 +204,12 @@ final class MemberStore implements PracticeStore
         foreach ($data['operations'] as $op => $receipt) {
             if (!isset($this->original['operations'][$op])) {
                 $type = in_array($receipt[1], ['bookmark', 'preferences'], true) ? 'PREFERENCE' : 'PRACTICE';
-                $this->saveReceipt($op, $receipt, $type, $now);
+                $this->saveReceipt($op, $receipt, $type);
             }
         }
         foreach ($data['shortage_offers'] ?? [] as $op => $receipt) {
             if (($this->original['shortage_offers'][$op] ?? null) !== $receipt) {
-                $this->saveReceipt($op, $receipt, 'SHORTAGE', $now);
+                $this->saveReceipt($op, $receipt, 'SHORTAGE');
             }
         }
         if ($touch) {
@@ -355,7 +358,7 @@ final class MemberStore implements PracticeStore
                     'certification_id' => $session['certification_id'],
                     'selected' => json_decode($row['selected_choices'], true, 32, JSON_THROW_ON_ERROR),
                     'correct' => (bool)$row['is_correct'], 'confidence' => $row['confidence'],
-                    'answered_at' => $row['answered_at'], 'sequence' => (int)$row['accepted_sequence'],
+                    'answered_at' => $row['answered_at'], 'sequence' => $row['accepted_sequence'],
                     'valid' => $row['invalidated_at'] === null,
                 ];
                 if ($position === $session['position'] && !$excluded) {
@@ -434,11 +437,7 @@ final class MemberStore implements PracticeStore
      */
     private function insertAnswer(array $session, array $slot, array $answer, string $now): void
     {
-        // The member lock serializes sequence allocation across the member's exercises.
-        $sequence = (int)$this->db->execute(
-            'SELECT COALESCE(MAX(accepted_sequence), 0) FROM answers WHERE member_id = ?',
-            [$this->member],
-        )->fetchColumn(0) + 1;
+        // The member lock preserves relative order; MySQL allocates the global sequence.
         $this->db->insert('answers', [
             'id' => $answer['id'], 'learning_session_item_id' => $slot['id'],
             'member_id' => $this->member, 'learning_session_id' => $session['id'],
@@ -446,7 +445,7 @@ final class MemberStore implements PracticeStore
             'question_id' => $slot['question'], 'question_version_id' => $slot['version'],
             'selected_choices' => json_encode($answer['selected'], JSON_THROW_ON_ERROR),
             'is_correct' => (int)$answer['correct'], 'confidence' => $answer['confidence'],
-            'answered_at' => $now, 'accepted_sequence' => $sequence, 'created' => $now,
+            'answered_at' => $now, 'created' => $now,
         ]);
     }
 
@@ -482,18 +481,24 @@ final class MemberStore implements PracticeStore
      * @param string $op Idempotency UUID.
      * @param array{string,string|int} $receipt Fingerprint and result.
      * @param string $type Operation class.
-     * @param string $now Current UTC date-time.
      */
-    private function saveReceipt(string $op, array $receipt, string $type, string $now): void
+    private function saveReceipt(string $op, array $receipt, string $type): void
     {
-        $this->db->delete('operation_receipts', [
-            'operation_uuid' => $op, 'member_id' => $this->member, 'operation_type' => 'SHORTAGE',
-        ]);
+        $result = json_encode($receipt[1], JSON_THROW_ON_ERROR);
+        if (isset($this->original['shortage_offers'][$op])) {
+            $this->db->execute(
+                "UPDATE operation_receipts SET operation_type = ?, result_reference = ?, modified = UTC_TIMESTAMP(6)
+                 WHERE member_id = ? AND operation_uuid = ? AND operation_type = 'SHORTAGE'",
+                [$type, $result, $this->member, $op],
+            );
+
+            return;
+        }
         $this->db->execute(
             'INSERT INTO operation_receipts
              (operation_uuid,member_id,operation_type,request_hash,result_reference,expires_at,created,modified)
-             VALUES (?,?,?,UNHEX(?),?,UTC_TIMESTAMP(6) + INTERVAL 30 DAY,?,?)',
-            [$op, $this->member, $type, $receipt[0], json_encode($receipt[1], JSON_THROW_ON_ERROR), $now, $now],
+             VALUES (?,?,?,UNHEX(?),?,UTC_TIMESTAMP(6) + INTERVAL 30 DAY,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))',
+            [$op, $this->member, $type, $receipt[0], $result],
         );
     }
 }

@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from playwright.sync_api import expect, sync_playwright
 import yaml
 
-from browser import api_request, mysql, sql, uuid4
+from browser import api_request, mysql, signed_update, sql, uuid4
 from rev02 import API03, API04, EXAMPLE, FORMATS, SETUP, VERIFIED, V1, publish_new_fixture, setup_media, validator
 
 
@@ -127,15 +127,17 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         csrf = next(cookie["value"] for cookie in owner.cookies() if cookie["name"] == "csrfToken")
 
         def fault(payload, kind):
-            return owner.request.post(origin + "/api/v1" + path + "/answers", data=payload, headers={
-                "X-CSRF-Token": unquote(csrf), "X-Actor-Context": actor, "X-REV02-TEST-FAULT": kind,
-            })
+            headers, failure = signed_update(owner, origin, path + "/answers", "POST", payload, actor)
+            assert failure is None, failure.text()
+            return owner.request.post(origin + "/api/v1" + path + "/answers", data=payload,
+                                      headers=headers | {"X-REV02-TEST-FAULT": kind})
 
         assert checked(fault(data, "member-commit"), "post", 503)["code"] == "SERVICE_UNAVAILABLE"
         assert Path(fixture_path).with_name("rev02-commit-disconnected").read_text() == "1"
         assert item(path) == first
         assert total(f"SELECT COUNT(*) FROM answers WHERE learning_session_id='{exercise}'") == 0
-        assert total(f"SELECT COUNT(*) FROM operation_receipts WHERE operation_uuid='{data['answer_id']}'") == 0
+        assert total(f"""SELECT COUNT(*) FROM operation_receipts r JOIN members m ON m.id=r.member_id
+            WHERE m.google_sub='rev02-member-owner' AND r.operation_uuid='{data['answer_id']}'""") == 0
         assert page.request.get(app_url + "/explanation/1").status == 404
         print("AC06 member: MySQL disconnected immediately before PDO COMMIT; no response disclosure or saved rows")
 
@@ -151,7 +153,8 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         assert item(path) == member_view
         assert item(path, 404, ctx=stranger, context=other_actor)["code"] == "NOT_FOUND"
         assert item(path, 404, ctx=guest, context=guest_actor)["code"] == "NOT_FOUND"
-        sql(container, f"DELETE FROM operation_receipts WHERE operation_uuid='{data['answer_id']}';")
+        sql(container, f"""DELETE r FROM operation_receipts r JOIN members m ON m.id=r.member_id
+            WHERE m.google_sub='rev02-member-owner' AND r.operation_uuid='{data['answer_id']}';""")
         assert submit(path, data)["explanation"] == member_view["explanation"]
         assert total(f"SELECT COUNT(*) FROM answers WHERE learning_session_id='{exercise}'") == 1
         page.goto(app_url + "/explanation/1")
@@ -174,15 +177,18 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         second_write = selection(newer, 1)
         other_csrf = next(cookie["value"] for cookie in device.cookies() if cookie["name"] == "csrfToken")
         requests = []
-        for tab, form, token, csrf_header in [
-            (page, first_write, actor, csrf), (device_page, second_write, device_actor, other_csrf),
+        for ctx, tab, form, token in [
+            (owner, page, first_write, actor), (device, device_page, second_write, device_actor),
         ]:
+            proof, failure = signed_update(ctx, origin, new_path + "/answers", "POST", form, token)
+            assert failure is None, failure.text()
             tab.evaluate("""args => {
                 window.outcome = fetch(args[0], {
                     method: 'POST', headers: {'Content-Type':'application/json',
-                    'X-CSRF-Token':args[1], 'X-Actor-Context':args[2]}, body:JSON.stringify(args[3])
+                    'X-CSRF-Token':args[1], 'X-Actor-Context':args[2], 'X-Operation-Context':args[4]},
+                    body:JSON.stringify(args[3])
                 }).then(async response => [response.status, await response.json()]);
-            }""", [origin + "/api/v1" + new_path + "/answers", unquote(csrf_header), token, form])
+            }""", [origin + "/api/v1" + new_path + "/answers", proof["X-CSRF-Token"], token, form, proof["X-Operation-Context"]])
             requests.append(tab)
         page.evaluate("""([url, actor]) => {
             window.concurrentState = fetch(url, {headers: {'X-Actor-Context': actor}})
@@ -209,10 +215,13 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         assert started.ok, started.text()
         normal = "/learning-sessions/" + started.json()["data"]["session_id"]
         answered = submit(normal, selection(item(normal)))
+        pause_id = uuid4()
         for action in ("pause", "resume"):
-            response = api_request(device, origin, normal + "/" + action, "POST", {
-                "operation_id": uuid4(), "revision": answered["session"]["revision"],
-            }, device_actor)
+            mutation = {"operation_id": pause_id if action == "pause" else uuid4(),
+                        "revision": answered["session"]["revision"]}
+            response = api_request(device, origin, normal + "/" + action, "POST", mutation, device_actor)
+            if action == "pause":
+                pause_id = mutation["operation_id"]
             assert response.ok, response.text()
             answered = {"session": response.json()["data"]}
         assert item(normal, ctx=device, context=device_actor)["explanation"] is not None
@@ -238,6 +247,65 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         assert device_page.get_by_text("ブックマーク登録済み", exact=True).count() == 0
         print("S017 PASS: member bookmark is shared across devices, hidden from guests and not restored by replay")
         assert total("SELECT COUNT(*) FROM learning_preferences") == 1
+
+        owner_id = total("SELECT id FROM members WHERE google_sub='rev02-member-owner'")
+        other_id = total("SELECT id FROM members WHERE google_sub='rev02-member-other'")
+
+        def expire(operation):
+            sql(container, f"""UPDATE operation_receipts SET expires_at=UTC_TIMESTAMP(6) - INTERVAL 1 SECOND
+                WHERE member_id={owner_id} AND operation_uuid='{operation}';""")
+
+        def conflict(response):
+            assert response.status == 409, (response.status, response.text())
+            assert response.json()["error"]["code"] == "REVISION_CONFLICT"
+
+        assert api_request(owner, origin, bookmark_path, "DELETE", registration, actor).status == 403
+        expire(registration["operation_id"])
+        conflict(api_request(owner, origin, bookmark_path, "PUT", registration, actor))
+        assert total(f"SELECT COUNT(*) FROM bookmarks WHERE member_id={owner_id}") == 0
+        assert api_request(stranger, origin, bookmark_path, "PUT", registration, other_actor).status == 403
+        independent = {"operation_id": uuid4()}
+        assert api_request(stranger, origin, bookmark_path, "PUT", independent, other_actor).ok
+        assert total(f"SELECT COUNT(*) FROM bookmarks WHERE member_id={other_id}") == 1
+        assert independent["operation_id"] != registration["operation_id"]
+
+        settings_path = "/learning-preferences/2026"
+        settings = {"operation_id": uuid4(), "certification_code": "sample-ai", "domain_codes": [],
+                    "question_count": 5, "order": "REGISTERED", "shuffle_choices": False}
+        saved = api_request(owner, origin, settings_path, "PUT", settings, actor)
+        assert saved.ok, saved.text()
+        newer_settings = settings | {"operation_id": uuid4(), "order": "RANDOM"}
+        saved = api_request(owner, origin, settings_path, "PUT", newer_settings, actor)
+        assert saved.ok, saved.text()
+        persisted = sql(container, f"SELECT * FROM learning_preferences WHERE member_id={owner_id}")
+        expire(settings["operation_id"])
+        conflict(api_request(owner, origin, settings_path, "PUT", settings, actor))
+        assert sql(container, f"SELECT * FROM learning_preferences WHERE member_id={owner_id}") == persisted
+
+        shortage = settings | {"operation_id": uuid4(), "exam_version_code": "2026", "mode": "PRACTICE",
+                               "question_count": 20}
+        offered = api_request(owner, origin, "/learning-sessions", "POST", shortage, actor)
+        assert offered.status == 409, offered.text()
+        assert total(f"""SELECT COUNT(*) FROM operation_receipts WHERE member_id={owner_id}
+            AND operation_uuid='{shortage['operation_id']}' AND operation_type='SHORTAGE'""") == 1
+        conflict(api_request(owner, origin, "/learning-sessions", "POST", shortage | {"order": "RANDOM"}, actor))
+        expire(shortage["operation_id"])
+        session_count = total(f"SELECT COUNT(*) FROM learning_sessions WHERE member_id={owner_id}")
+        conflict(api_request(owner, origin, "/learning-sessions", "POST",
+                             shortage | {"accept_adjusted_count": True}, actor))
+        assert total(f"SELECT COUNT(*) FROM learning_sessions WHERE member_id={owner_id}") == session_count
+
+        payload = first_write if results[0][0] == 200 else second_write
+        expire(payload["answer_id"])
+        before_expired = api_request(owner, origin, new_path, actor=actor).json()["data"]
+        conflict(api_request(owner, origin, new_path + "/answers", "POST", payload, actor))
+        assert api_request(owner, origin, new_path, actor=actor).json()["data"] == before_expired
+        expire(pause_id)
+        active = api_request(owner, origin, normal, actor=actor).json()["data"]
+        conflict(api_request(owner, origin, normal + "/pause", "POST",
+                             {"operation_id": pause_id, "revision": active["revision"]}, actor))
+        assert api_request(owner, origin, normal, actor=actor).json()["data"] == active
+        print("GAP-007 PASS: actor-scoped UUID, changed/expired replay and unchanged bookmark, settings and answers")
 
         def original_grade():
             return sql(container, f"""
@@ -359,6 +427,8 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         race_id = race_url.rsplit("/", 1)[-1]
         race_path = "/learning-sessions/" + race_id
         pending_answer = selection(item(race_path, ctx=device, context=device_actor))
+        proof, failure = signed_update(device, origin, race_path + "/answers", "POST", pending_answer, device_actor)
+        assert failure is None, failure.text()
         with subprocess.Popen(mysql(container), text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as revoking:
             revoking.stdin.write(f"START TRANSACTION; SELECT 'locked' FROM members WHERE id={old_id} FOR UPDATE;\n")
             revoking.stdin.flush()
@@ -367,10 +437,12 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
                 window.finished = false;
                 window.pending = fetch(args[0], {
                     method: 'POST', headers: {'Content-Type':'application/json',
-                    'X-CSRF-Token':args[1], 'X-Actor-Context':args[2]}, body:JSON.stringify(args[3])
+                    'X-CSRF-Token':args[1], 'X-Actor-Context':args[2], 'X-Operation-Context':args[4]},
+                    body:JSON.stringify(args[3])
                 }).then(async response => [response.status, await response.json()])
                   .finally(() => {window.finished = true;});
-            }""", [origin + "/api/v1" + race_path + "/answers", unquote(other_csrf), device_actor, pending_answer])
+            }""", [origin + "/api/v1" + race_path + "/answers", unquote(other_csrf), device_actor, pending_answer,
+                  proof["X-Operation-Context"]])
             device_page.wait_for_timeout(200)
             assert not device_page.evaluate("window.finished")
             revoking.stdin.write(f"UPDATE member_sessions SET revoked_at=UTC_TIMESTAMP(6) "

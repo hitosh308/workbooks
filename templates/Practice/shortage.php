@@ -5,7 +5,7 @@
 <?= $this->element('ui/practice_post', [
     'url' => '/learning', 'fields' => ['confirmed_count' => $available, 'actor' => $actor]
         + array_intersect_key($input, array_flip([
-            'operation_id', 'certification_code', 'exam_version_code', 'mode',
+            'operation_id', 'operation_context', 'certification_code', 'exam_version_code', 'mode',
             'domain_codes', 'question_count', 'quick', 'order', 'shuffle_choices', 'question_code',
             'repeat_from', 'exclude_from',
         ])),

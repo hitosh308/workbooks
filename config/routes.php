@@ -140,6 +140,7 @@ return function (RouteBuilder $routes): void {
         $builder->post('/learning-preferences/{exam}', 'Practice::saveSettings')->setPass(['exam']);
         $builder->scope('/api/v1', function (RouteBuilder $api): void {
             $api->put('/analytics-consent', 'AnalyticsConsent::update');
+            $api->post('/operation-contexts', 'Practice::issueOperation');
             $api->post('/learning-sessions', ['controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'start']);
             $api->get('/learning-sessions/{id}', ['controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'state'])
                 ->setPass(['id']);

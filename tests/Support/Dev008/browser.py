@@ -16,11 +16,55 @@ def uuid4():
     return str(uuid.uuid4())
 
 
-def api_request(ctx, origin, path, method="GET", payload=None, actor=None):
+_contexts = {}
+
+
+def signed_update(ctx, origin, path, method, payload, actor):
+    """Prepare one intent before its first send, preserving the issued pair on every replay."""
     csrf = next(cookie["value"] for cookie in ctx.cookies() if cookie["name"] == "csrfToken")
-    return ctx.request.fetch(origin + "/api/v1" + path, method=method, data=payload, headers={
-        "X-CSRF-Token": unquote(csrf), "X-Actor-Context": actor,
-    }, fail_on_status_code=False)
+    headers = {"X-CSRF-Token": unquote(csrf), "X-Actor-Context": actor}
+    if method == "GET" or payload is None:
+        return headers, None
+    key = "answer_id" if path.endswith("/answers") else "operation_id"
+    attempt = payload.get(key)
+    if attempt is None:
+        return headers, None
+    issued = _contexts.get(attempt)
+    if issued is None:
+        parts = path.split("/")
+        if path == "/learning-sessions":
+            operation = "start"
+            target = {k: payload[k] for k in
+                      ("certification_code", "exam_version_code", "mode", "question_code") if k in payload}
+        elif parts[1] == "learning-preferences":
+            operation = "preferences"
+            target = {"certification_code": payload["certification_code"], "exam_version_code": parts[2]}
+        elif parts[1] == "bookmarks":
+            operation = "register" if method == "PUT" else "remove"
+            target = {"question_code": parts[2]}
+        else:
+            operation = "answer" if key == "answer_id" else parts[3]
+            target = {"session_id": parts[2]}
+            if key == "answer_id":
+                target["position"] = payload["position"]
+        response = ctx.request.post(origin + "/api/v1/operation-contexts", headers=headers, data={
+            "operation": operation, "target": target,
+        })
+        if not response.ok:
+            return headers, response
+        issued = response.json()["data"]
+        _contexts[attempt] = _contexts[issued["operation_id"]] = issued
+    payload[key] = issued["operation_id"]
+    headers["X-Operation-Context"] = issued["operation_context"]
+    return headers, None
+
+
+def api_request(ctx, origin, path, method="GET", payload=None, actor=None):
+    headers, failure = signed_update(ctx, origin, path, method, payload, actor)
+    if failure is not None:
+        return failure
+    return ctx.request.fetch(origin + "/api/v1" + path, method=method, data=payload, headers=headers,
+                             fail_on_status_code=False)
 
 
 def mysql(container):
@@ -177,12 +221,16 @@ def run(origin, screenshots, executable, container):
                      "selected_choice_ids": [item["choices"][0]["id"]]}
         a = candidate | {"answer_id": uuid4()}
         b = candidate | {"answer_id": uuid4()}
-        send = """([url, body, actor, csrf]) => fetch(url, {
+        send = """([url, body, actor, csrf, operation]) => fetch(url, {
           method: 'POST', headers: {
-            'Content-Type': 'application/json', 'X-Actor-Context': actor, 'X-CSRF-Token': csrf
+            'Content-Type': 'application/json', 'X-Actor-Context': actor, 'X-CSRF-Token': csrf,
+            'X-Operation-Context': operation
           }, body: JSON.stringify(body)
         }).then(async r => [r.status, await r.json()])"""
         url = origin + "/api/v1" + path + "/answers"
+        for payload in (a, b):
+            _, failure = signed_update(ctx, origin, path + "/answers", "POST", payload, actor)
+            assert failure is None, failure.text()
         with guest_file.with_name("lock_" + guest_file.name[5:7]).open("rb") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
             for tab, payload in ((page, a), (second, b)):
@@ -190,7 +238,7 @@ def run(origin, screenshots, executable, container):
                 tab.evaluate("""(args) => {
                     window.finished = false;
                     window.pending = window.sendAnswer(args).finally(() => { window.finished = true; });
-                }""", [url, payload, actor, csrf])
+                }""", [url, payload, actor, csrf, _contexts[payload["answer_id"]]["operation_context"]])
             assert not page.evaluate("window.finished") and not second.evaluate("window.finished")
         # Releasing the file lock now lets the requests compete for the same saved revision.
         first_result = page.evaluate("() => window.pending")
@@ -304,6 +352,8 @@ def run(origin, screenshots, executable, container):
         item = api_request(ctx, origin, path + "/items/1", actor=actor).json()["data"]["item"]
         response |= {"revision": item["revision"], "selected_choice_ids": [item["choices"][0]["id"]],
                      "answer_id": uuid4()}
+        proof, failure = signed_update(ctx, origin, path + "/answers", "POST", response, actor)
+        assert failure is None, failure.text()
         with subprocess.Popen(mysql(container), text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as stop:
             try:
                 stop.stdin.write("START TRANSACTION; UPDATE questions SET status='SUSPENDED' "
@@ -318,7 +368,7 @@ def run(origin, screenshots, executable, container):
                 page.evaluate("""(args) => {
                     window.finished = false;
                     window.pending = window.sendAnswer(args).finally(() => { window.finished = true; });
-                }""", [origin + "/api/v1" + path + "/answers", response, actor, csrf])
+                }""", [origin + "/api/v1" + path + "/answers", response, actor, csrf, proof["X-Operation-Context"]])
                 page.wait_for_timeout(150)
                 assert not page.evaluate("window.finished")
                 stop.stdin.write("COMMIT;\n")
@@ -348,6 +398,10 @@ def run(origin, screenshots, executable, container):
             form = page.locator('form[action="/learning"]')
             first_operation = form.locator('input[name=operation_id]').input_value()
             first_actor = form.locator('input[name=actor]').input_value()
+            _contexts[first_operation] = {
+                "operation_id": first_operation,
+                "operation_context": form.locator('input[name=operation_context]').input_value(),
+            }
             page.get_by_role("button", name="この問題を解く").click()
             [expired] = set(storage.glob("sess_*")) - existing_files
             original = expired.read_bytes()
@@ -490,6 +544,8 @@ def run(origin, screenshots, executable, container):
                  "mode": "PRACTICE", "order": "REGISTERED", "question_count": 5}
         second = ctx.new_page()
         second.goto(settings_url)
+        proof, failure = signed_update(ctx, origin, "/learning-sessions", "POST", first, actor)
+        assert failure is None, failure.text()
         with subprocess.Popen(mysql(container), text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as hold:
             hold.stdin.write("START TRANSACTION; SELECT 'locked' FROM exam_versions WHERE code='bulk' FOR UPDATE;\n")
             hold.stdin.flush()
@@ -499,7 +555,7 @@ def run(origin, screenshots, executable, container):
                 tab.evaluate("""(args) => {
                     window.finished = false;
                     window.pending = window.sendAnswer(args).finally(() => { window.finished = true; });
-                }""", [origin + "/api/v1/learning-sessions", first, actor, csrf])
+                }""", [origin + "/api/v1/learning-sessions", first, actor, csrf, proof["X-Operation-Context"]])
             page.wait_for_timeout(100)
             assert not page.evaluate("window.finished") and not second.evaluate("window.finished")
             hold.stdin.write("COMMIT;\n")

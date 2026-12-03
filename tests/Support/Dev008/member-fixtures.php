@@ -17,6 +17,18 @@ if (
     throw new RuntimeException('Member fixtures require the isolated practice database.');
 }
 $command = $argv[1] ?? '';
+if (in_array($command, ['operation-owner', 'operation-other'], true)) {
+    $name = substr($command, strlen('operation-'));
+    $members = new MemberSessions($db);
+    $profile = ['subject' => 'rev02-member-' . $name, 'email' => $name . '@example.invalid'];
+    $token = $members->signIn($profile, array_column($members->policies(), 'id'));
+    if ($token === null) {
+        throw new RuntimeException('The operation fixture could not sign in.');
+    }
+    echo json_encode(['token' => $token], JSON_THROW_ON_ERROR);
+    exit(0);
+}
+
 if ($command === 'register') {
     $members = new MemberSessions($db);
     $profile = ['subject' => 'rev0304-racing', 'email' => 'racing@example.invalid'];

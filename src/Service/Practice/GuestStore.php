@@ -5,6 +5,7 @@ namespace App\Service\Practice;
 
 use Cake\Http\Exception\ForbiddenException;
 use Cake\Http\Exception\GoneException;
+use Cake\Http\Exception\HttpException;
 use Cake\Http\Exception\ServiceUnavailableException;
 use Cake\Http\ServerRequest;
 use Cake\Http\Session;
@@ -22,6 +23,7 @@ final class GuestStore implements PracticeStore
 
     private ?Session $session = null;
     private ?GuestSessionFiles $files = null;
+    private bool $writing = false;
 
     /**
      * @var array<string, string>
@@ -39,7 +41,7 @@ final class GuestStore implements PracticeStore
      *
      * @param \Cake\Http\ServerRequest $request Current application request.
      */
-    public function __construct(private ServerRequest $request)
+    public function __construct(private ServerRequest $request, private ?OperationContext $operations = null)
     {
     }
 
@@ -57,6 +59,12 @@ final class GuestStore implements PracticeStore
         self::sendCookie($request, $cookie, $expires);
 
         return self::actor($cookie);
+    }
+
+    /** Return the authenticated browser binding only when a valid guest identity exists. */
+    public static function boundActor(mixed $cookie): ?string
+    {
+        return self::identity($cookie) === null ? null : self::actor($cookie);
     }
 
     /**
@@ -98,7 +106,10 @@ final class GuestStore implements PracticeStore
      */
     private static function sign(string $purpose, string $input): string
     {
-        return hash_hmac('sha256', 'guest-practice:' . $purpose . ':' . $input, Security::getSalt());
+        $epoch = getenv('LEARNING_SESSION_EPOCH');
+        $namespace = is_string($epoch) && $epoch !== '' ? 'restored:' . $epoch . ':' : '';
+
+        return hash_hmac('sha256', $namespace . 'guest-practice:' . $purpose . ':' . $input, Security::getSalt());
     }
 
     /**
@@ -178,7 +189,9 @@ final class GuestStore implements PracticeStore
             throw new RuntimeException('PHP Session open failed.');
         }, E_WARNING);
         try {
-            $this->files = new GuestSessionFiles($directory, $id);
+            $beforePublish = ($scope['write'] ?? false) && $this->operations !== null
+                ? $this->operations->checkDeadline(...) : null;
+            $this->files = new GuestSessionFiles($directory, $id, $beforePublish);
             $this->session = new Session(['timeout' => 0, 'ini' => $ini, 'handler' => ['engine' => $this->files]]);
             $this->session->id($id);
             if (!$this->session->start()) {
@@ -191,6 +204,15 @@ final class GuestStore implements PracticeStore
             restore_error_handler();
         }
 
+        $this->writing = $scope['write'] ?? false;
+        if ($this->writing) {
+            try {
+                ($this->operations ?? throw new ForbiddenException())->checkWrite($scope['operation'] ?? null);
+            } catch (Throwable $failure) {
+                $this->abort();
+                throw $failure;
+            }
+        }
         $now = time();
         $data = $this->session->read(self::KEY);
         if ($data === null && $create) {
@@ -246,8 +268,8 @@ final class GuestStore implements PracticeStore
     /** @param array<string, mixed> $data Learning data and receipts. */
     public function save(array $data, bool $touch = true): void
     {
-        if ($this->session === null) {
-            throw new RuntimeException('Guest session was not opened.');
+        if (!$this->writing || $this->session === null) {
+            throw new RuntimeException('Guest write session was not opened.');
         }
         if ($touch) {
             $data['activity_at'] = time();
@@ -268,6 +290,9 @@ final class GuestStore implements PracticeStore
             if (!$this->files?->written()) {
                 throw new RuntimeException('The guest session payload was not committed.');
             }
+        } catch (HttpException $exception) {
+            $this->abort();
+            throw $exception;
         } catch (Throwable) {
             $this->abort();
             throw new ServiceUnavailableException('学習データを保存できませんでした。同じ操作を再送してください。');
@@ -297,5 +322,6 @@ final class GuestStore implements PracticeStore
         $this->originalSettings = [];
         $this->session = null;
         $this->files = null;
+        $this->writing = false;
     }
 }

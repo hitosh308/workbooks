@@ -23,6 +23,11 @@ export APP_ENV=dev004-isolated DEBUG=false
 export DEV004_MYSQL_SOCKET="$sandbox/socket/mysql.sock"
 export DEV004_MYSQL_PASSWORD
 DEV004_MYSQL_PASSWORD=$(php -r 'echo bin2hex(random_bytes(20));')
+export OPERATION_CONTEXT_ACTIVE_KEY=browser
+export OPERATION_CONTEXT_EPOCH OPERATION_CONTEXT_KEYS
+OPERATION_CONTEXT_EPOCH=$(php -r 'echo bin2hex(random_bytes(16));')
+OPERATION_CONTEXT_KEYS=$(php -r 'echo json_encode(["browser" => bin2hex(random_bytes(32))]);')
+
 export DATABASE_URL="mysql://dev004_sandbox:${DEV004_MYSQL_PASSWORD}@localhost/dev004_sandbox?unix_socket=${DEV004_MYSQL_SOCKET}&timezone=UTC"
 
 docker run --rm -d --name "$container" --network none --tmpfs /var/lib/mysql:rw,size=512m \
@@ -71,6 +76,12 @@ exit((new Migrations\Migrations())->seed(["seed" => "DevelopmentQuestionMetadata
 '
 
 server_options=()
+if [[ "${GAP007_OPERATIONS:-0}" == 1 ]]; then
+    export OPERATION_TEST_SECOND_KEY OPERATION_TEST_RESTORE_EPOCH
+    OPERATION_TEST_SECOND_KEY=$(php -r 'echo bin2hex(random_bytes(32));')
+    OPERATION_TEST_RESTORE_EPOCH=$(php -r 'echo bin2hex(random_bytes(16));')
+    server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/operation-clock.php")
+fi
 if [[ -n "${REV02_OPENAPI:-}" ]]; then
     server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/rev02-fault.php")
     export QUESTION_MEDIA_ROOT="$sandbox/media" QUESTION_YOUTUBE_ENABLED=1
@@ -82,7 +93,7 @@ fi
 port=${DEV008_HTTP_PORT:-8769}
 origin="http://127.0.0.1:$port"
 if [[ "${REV02_MEMBER:-0}" == 1 || "${DEV009_AUTH:-0}" == 1 || "${DEV012_REVIEW:-0}" == 1 ||
-    "${DEV013_MYPAGE:-0}" == 1 || "${DEV014_SETTINGS:-0}" == 1 ]]; then
+    "${DEV013_MYPAGE:-0}" == 1 || "${DEV014_SETTINGS:-0}" == 1 || "${GAP007_OPERATIONS:-0}" == 1 ]]; then
     export MEMBER_GOOGLE_CLIENT_ID=rev02-fixture.apps.googleusercontent.com
     export MEMBER_GOOGLE_CLIENT_SECRET=fixture-only
     export MEMBER_GOOGLE_CALLBACK_URL="$origin/account/login/callback"
@@ -114,6 +125,11 @@ for ((attempt = 0; attempt < 60; attempt++)); do
     sleep 1
 done
 [[ "$attempt" -lt 60 ]]
+if [[ "${GAP007_OPERATIONS:-0}" == 1 ]]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/operation_context.py "$origin" "$container" \
+        "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox/members.json"
+    exit
+fi
 if [[ "${DEV014_SETTINGS:-0}" == 1 ]]; then
     PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/settings.py "$origin" "$container" \
         "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox/members.json" \

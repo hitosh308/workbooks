@@ -1,0 +1,3664 @@
+openapi: 3.1.0
+info:
+  title: 資格問題集 内部API
+  version: 0.4.1
+  description: 要件Ver.0.2とGAP-007の承認を反映した内部API。Cookie/CSRF・本人認可・非公開キャッシュ禁止。GETは読取専用。操作ID再送は認可・停止確認後に既存結果。GAP-007承認でAPI21と対象更新の署名付き操作文脈を追加。通常の画面移動で現在位置を保存する場合はSSR POST（revision・operation_id必須）を利用。コードの組合せは資格内で解決。
+servers:
+- url: /
+paths:
+  /api/v1/operation-contexts:
+    post:
+      operationId: API21
+      summary: 署名付き操作文脈を発行
+      description: 現在の認証・CSRF・対象の認可を検証する。UUIDは毎回サーバーが生成する。学習データは更新しない。有効なゲストブラウザー識別Cookieまたは会員認証が必要。ゲスト文脈は最長24時間、会員文脈は最長30日。通信障害時は元の更新要求を同じUUID・文脈で再送し、期限切れは最新状態を再取得する。navigateはSSR専用。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      - guestCookie: []
+      parameters:
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+              - type: object
+                properties:
+                  operation:
+                    enum:
+                    - start
+                  target:
+                    type: object
+                    properties:
+                      certification_code:
+                        type: string
+                        minLength: 1
+                        maxLength: 64
+                      exam_version_code:
+                        type: string
+                        minLength: 1
+                        maxLength: 64
+                      mode:
+                        enum:
+                        - PRACTICE
+                        - REVIEW_BOOKMARK
+                    required:
+                    - certification_code
+                    - exam_version_code
+                    - mode
+                    additionalProperties: false
+                required:
+                - operation
+                - target
+                additionalProperties: false
+              - type: object
+                properties:
+                  operation:
+                    enum:
+                    - start
+                  target:
+                    type: object
+                    properties:
+                      certification_code:
+                        type: string
+                        minLength: 1
+                        maxLength: 64
+                      exam_version_code:
+                        type: string
+                        minLength: 1
+                        maxLength: 64
+                      mode:
+                        const: SINGLE_QUESTION
+                      question_code:
+                        type: string
+                        minLength: 1
+                        maxLength: 64
+                    required:
+                    - certification_code
+                    - exam_version_code
+                    - mode
+                    - question_code
+                    additionalProperties: false
+                required:
+                - operation
+                - target
+                additionalProperties: false
+              - type: object
+                properties:
+                  operation:
+                    enum:
+                    - preferences
+                  target:
+                    type: object
+                    properties:
+                      certification_code:
+                        type: string
+                        minLength: 1
+                        maxLength: 64
+                      exam_version_code:
+                        type: string
+                        minLength: 1
+                        maxLength: 64
+                    required:
+                    - certification_code
+                    - exam_version_code
+                    additionalProperties: false
+                required:
+                - operation
+                - target
+                additionalProperties: false
+              - type: object
+                properties:
+                  operation:
+                    enum:
+                    - register
+                    - remove
+                  target:
+                    type: object
+                    properties:
+                      question_code:
+                        type: string
+                        minLength: 1
+                        maxLength: 64
+                    required:
+                    - question_code
+                    additionalProperties: false
+                required:
+                - operation
+                - target
+                additionalProperties: false
+              - type: object
+                properties:
+                  operation:
+                    enum:
+                    - pause
+                    - resume
+                    - terminate
+                  target:
+                    type: object
+                    properties:
+                      session_id:
+                        type: string
+                        format: uuid
+                    required:
+                    - session_id
+                    additionalProperties: false
+                required:
+                - operation
+                - target
+                additionalProperties: false
+              - type: object
+                properties:
+                  operation:
+                    enum:
+                    - answer
+                    - navigate
+                  target:
+                    type: object
+                    properties:
+                      session_id:
+                        type: string
+                        format: uuid
+                      position:
+                        type: integer
+                        minimum: 1
+                    required:
+                    - session_id
+                    - position
+                    additionalProperties: false
+                required:
+                - operation
+                - target
+                additionalProperties: false
+      responses:
+        '201':
+          description: 発行成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      operation_id:
+                        type: string
+                        format: uuid
+                      operation_context:
+                        type: string
+                        maxLength: 2048
+                      expires_at:
+                        type: string
+                        format: date-time
+                    required:
+                    - operation_id
+                    - operation_context
+                    - expires_at
+                    additionalProperties: false
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v1/learning-sessions:
+    post:
+      operationId: API01
+      summary: 学習開始
+      description: モード別必須・件数制約。個別はquestion_code必須、1問。実力テストは全分野ランダム10/20/50。調整同意を再確認。。更新にはAPI21が発行したUUIDと文脈が必須。通信失敗の再送では両方を維持する。期限切れは409とし、最新状態を再取得して利用者が再確認する。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      - guestCookie: []
+      parameters:
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      - $ref: '#/components/parameters/OperationContext'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Session'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                operation_id: &id003
+                  type: string
+                  format: uuid
+                certification_code: &id001
+                  type: string
+                  minLength: 1
+                  maxLength: 64
+                exam_version_code: *id001
+                mode: &id012
+                  type: string
+                  enum:
+                  - PRACTICE
+                  - MOCK_TEST
+                  - REVIEW_INCORRECT
+                  - REVIEW_UNANSWERED
+                  - REVIEW_BOOKMARK
+                  - SINGLE_QUESTION
+                domain_codes:
+                  type: array
+                  items: *id001
+                  uniqueItems: true
+                question_count:
+                  type: integer
+                  enum:
+                  - 1
+                  - 5
+                  - 10
+                  - 20
+                  - 50
+                order:
+                  type: string
+                  enum:
+                  - RANDOM
+                  - REGISTERED
+                shuffle_choices: &id002
+                  type: boolean
+                question_code: *id001
+                accept_adjusted_count: *id002
+              required:
+              - operation_id
+              - certification_code
+              - exam_version_code
+              - mode
+              - question_count
+              additionalProperties: false
+  /api/v1/learning-sessions/{id}:
+    get:
+      operationId: API02
+      summary: 状態取得
+      description: 本人/ゲスト所有者のみ。最新revision。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      - guestCookie: []
+      - {}
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema: *id003
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Session'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v1/learning-sessions/{id}/items/{position}:
+    get:
+      operationId: API03
+      summary: 出題取得
+      description: 読取のみ。未確定・未提出はexplanation=null。停止時本文非返却。通常演習は当該位置のみ、テスト提出後は解説可。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      - guestCookie: []
+      - {}
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema: *id003
+      - name: position
+        in: path
+        required: true
+        schema: &id004
+          type: integer
+          minimum: 1
+          maximum: 50
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      item:
+                        $ref: '#/components/schemas/Item'
+                      explanation:
+                        anyOf:
+                        - $ref: '#/components/schemas/Explanation'
+                        - type: 'null'
+                    required:
+                    - item
+                    - explanation
+                    additionalProperties: false
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v1/learning-sessions/{id}/answers:
+    post:
+      operationId: API04
+      summary: 回答確定
+      description: 回答ID同一内容再送は既存結果。版・位置・選択数・排他確認。停止優先。保存成功後のみ解説。。更新にはAPI21が発行したUUIDと文脈が必須。通信失敗の再送では両方を維持する。期限切れは409とし、最新状態を再取得して利用者が再確認する。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      - guestCookie: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema: *id003
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      - $ref: '#/components/parameters/OperationContext'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Answer'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                answer_id: *id003
+                position: *id004
+                revision: &id005
+                  type: integer
+                  minimum: 1
+                selected_choice_ids: &id007
+                  type: array
+                  items: *id001
+                  uniqueItems: true
+                  maxItems: 20
+                confidence: &id008
+                  anyOf:
+                  - type: string
+                    enum:
+                    - LOW
+                    - NORMAL
+                    - HIGH
+                  - type: 'null'
+              required:
+              - answer_id
+              - position
+              - revision
+              - selected_choice_ids
+              - confidence
+              additionalProperties: false
+  /api/v1/learning-sessions/{id}/pause:
+    post:
+      operationId: API05
+      summary: 中断
+      description: IN_PROGRESS→PAUSED。更新にはAPI21が発行したUUIDと文脈が必須。通信失敗の再送では両方を維持する。期限切れは409とし、最新状態を再取得して利用者が再確認する。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      - guestCookie: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema: *id003
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      - $ref: '#/components/parameters/OperationContext'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Session'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties: &id006
+                operation_id: *id003
+                revision: *id005
+              required:
+              - operation_id
+              - revision
+              additionalProperties: false
+  /api/v1/learning-sessions/{id}/resume:
+    post:
+      operationId: API06
+      summary: 再開
+      description: PAUSED→IN_PROGRESS、停止/期限再確認。更新にはAPI21が発行したUUIDと文脈が必須。通信失敗の再送では両方を維持する。期限切れは409とし、最新状態を再取得して利用者が再確認する。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      - guestCookie: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema: *id003
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      - $ref: '#/components/parameters/OperationContext'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Session'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties: *id006
+              required:
+              - operation_id
+              - revision
+              additionalProperties: false
+  /api/v1/learning-sessions/{id}/terminate:
+    post:
+      operationId: API07
+      summary: 終了
+      description: IN_PROGRESS/PAUSED→TERMINATED、未提出テストは成績対象外。更新にはAPI21が発行したUUIDと文脈が必須。通信失敗の再送では両方を維持する。期限切れは409とし、最新状態を再取得して利用者が再確認する。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      - guestCookie: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema: *id003
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      - $ref: '#/components/parameters/OperationContext'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Session'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties: *id006
+              required:
+              - operation_id
+              - revision
+              additionalProperties: false
+  /api/v1/learning-sessions/{id}/drafts/{position}:
+    put:
+      operationId: API08
+      summary: 仮回答保存
+      description: 実力テストのみ。空配列で選択解除、仮保存は未確定。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      - guestCookie: []
+      - {}
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema: *id003
+      - name: position
+        in: path
+        required: true
+        schema: *id004
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Session'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                operation_id: *id003
+                revision: *id005
+                selected_choice_ids: *id007
+                confidence: *id008
+              required:
+              - operation_id
+              - revision
+              - selected_choice_ids
+              - confidence
+              additionalProperties: false
+  /api/v1/learning-sessions/{id}/submit:
+    post:
+      operationId: API09
+      summary: テスト提出
+      description: 未回答があれば確認必須、停止除外、原子的確定、再提出は確定結果。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      - guestCookie: []
+      - {}
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema: *id003
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Result'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                operation_id: *id003
+                revision: *id005
+                confirmed_unanswered: *id002
+              required:
+              - operation_id
+              - revision
+              - confirmed_unanswered
+              additionalProperties: false
+  /api/v1/learning-sessions/{id}/result:
+    get:
+      operationId: API10
+      summary: 結果取得
+      description: 通常演習は有効回答分母、テストは有効出題分母。未提出テストは結果なし。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      - guestCookie: []
+      - {}
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema: *id003
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Result'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v1/bookmarks/{questionCode}:
+    put:
+      operationId: API11
+      summary: ブックマーク登録
+      description: 登録/解除を明示。古い操作の再送は状態を戻さない。。更新にはAPI21が発行したUUIDと文脈が必須。通信失敗の再送では両方を維持する。期限切れは409とし、最新状態を再取得して利用者が再確認する。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      - guestCookie: []
+      parameters:
+      - name: questionCode
+        in: path
+        required: true
+        schema: *id001
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      - $ref: '#/components/parameters/OperationContext'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Ack'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties: &id009
+                operation_id: *id003
+              required:
+              - operation_id
+              additionalProperties: false
+    delete:
+      operationId: API12
+      summary: ブックマーク解除
+      description: 登録/解除を明示。古い操作の再送は状態を戻さない。。更新にはAPI21が発行したUUIDと文脈が必須。通信失敗の再送では両方を維持する。期限切れは409とし、最新状態を再取得して利用者が再確認する。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      - guestCookie: []
+      parameters:
+      - name: questionCode
+        in: path
+        required: true
+        schema: *id001
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      - $ref: '#/components/parameters/OperationContext'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Ack'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties: *id009
+              required:
+              - operation_id
+              additionalProperties: false
+  /api/v1/review/summary:
+    get:
+      operationId: API13
+      summary: 復習件数
+      description: 最新有効回答、現在有効公開問題。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      - guestCookie: []
+      - {}
+      parameters:
+      - name: certification_code
+        in: query
+        required: true
+        schema: *id001
+      - name: exam_version_code
+        in: query
+        required: true
+        schema: *id001
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      incorrect: &id010
+                        type: integer
+                        minimum: 0
+                      unanswered: *id010
+                      bookmarked: *id010
+                    required:
+                    - incorrect
+                    - unanswered
+                    - bookmarked
+                    additionalProperties: false
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v1/learning-preferences/{examCode}:
+    put:
+      operationId: API14
+      summary: 学習設定保存
+      description: 最後に正常受付した操作を優先。。更新にはAPI21が発行したUUIDと文脈が必須。通信失敗の再送では両方を維持する。期限切れは409とし、最新状態を再取得して利用者が再確認する。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      - guestCookie: []
+      parameters:
+      - name: examCode
+        in: path
+        required: true
+        schema: *id001
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      - $ref: '#/components/parameters/OperationContext'
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Ack'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                operation_id: *id003
+                certification_code: *id001
+                domain_codes:
+                  type: array
+                  items: *id001
+                  uniqueItems: true
+                question_count:
+                  type: integer
+                  enum:
+                  - 5
+                  - 10
+                  - 20
+                  - 50
+                order:
+                  type: string
+                  enum:
+                  - RANDOM
+                  - REGISTERED
+                shuffle_choices: *id002
+              required:
+              - operation_id
+              - certification_code
+              - domain_codes
+              - question_count
+              - order
+              - shuffle_choices
+              additionalProperties: false
+  /api/v1/history-migrations/preview:
+    get:
+      operationId: API15
+      summary: 移行件数確認
+      description: 有効ゲストデータのみ。スナップショット参照を返す。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      parameters:
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/MigrationPreview'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v1/history-migrations:
+    post:
+      operationId: API16
+      summary: 履歴移行
+      description: 全件トランザクション、成功記録同時保存、成功後ゲスト削除、他会員禁止。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      parameters:
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Migration'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                operation_id: *id003
+                snapshot_id: *id003
+                consent:
+                  const: true
+              required:
+              - operation_id
+              - snapshot_id
+              - consent
+              additionalProperties: false
+  /api/v1/history-migrations/{id}:
+    get:
+      operationId: API17
+      summary: 移行結果確認
+      description: 本人限定。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema: *id003
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Migration'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/v1/question-reports:
+    post:
+      operationId: API18
+      summary: 誤り報告
+      description: その他は内容必須、会員IDは認証から、重複・制限、通知失敗でも保存。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      parameters:
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Ack'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                operation_id: *id003
+                certification_code: *id001
+                exam_version_code: *id001
+                question_code: *id001
+                question_version:
+                  type: integer
+                  minimum: 1
+                report_type:
+                  type: string
+                  enum:
+                  - ANSWER
+                  - BODY
+                  - CHOICES
+                  - EXPLANATION
+                  - OUTDATED
+                  - SOURCE
+                  - MEDIA
+                  - OTHER
+                description:
+                  type: string
+                  maxLength: 1000
+              required:
+              - operation_id
+              - certification_code
+              - exam_version_code
+              - question_code
+              - question_version
+              - report_type
+              additionalProperties: false
+  /api/v1/certification-requests:
+    post:
+      operationId: API19
+      summary: 収録資格要望
+      description: 正規化名重複拒否、5件/日暫定。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      parameters:
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Ack'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                operation_id: *id003
+                certification_name:
+                  type: string
+                  minLength: 1
+                  maxLength: 255
+                description:
+                  type: string
+                  maxLength: 1000
+              required:
+              - operation_id
+              - certification_name
+              additionalProperties: false
+  /api/v1/analytics-consent:
+    put:
+      operationId: API20
+      summary: 解析同意更新
+      description: 同意Cookie案。拒否・撤回は即時送信停止。個人識別情報非送信。
+      tags:
+      - 学習・会員
+      security:
+      - memberCookie: []
+      - guestCookie: []
+      - {}
+      parameters:
+      - name: X-Actor-Context
+        in: header
+        required: true
+        schema:
+          type: string
+        description: SSR発行の不透明な利用主体文脈。認証・ゲスト切替時の旧画面からの誤操作を拒否。方式はPoC対象。
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Ack'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                operation_id: *id003
+                analytics_enabled: *id002
+              required:
+              - operation_id
+              - analytics_enabled
+              additionalProperties: false
+  /admin/api/v1/imports/validate:
+    post:
+      operationId: ADM01
+      summary: コンテンツ事前検証
+      description: multipart。管理者専用一時領域。DBの公開内容は変更しない。
+      tags:
+      - 管理
+      security:
+      - adminCookie: []
+      parameters:
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Batch'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+              required:
+              - file
+              additionalProperties: false
+  /admin/api/v1/imports/{id}/commit:
+    post:
+      operationId: ADM02
+      summary: コンテンツ登録
+      description: 管理者・ハッシュ・再検証、全件成功/取消。同期を第一候補。
+      tags:
+      - 管理
+      security:
+      - adminCookie: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema: *id003
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Batch'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                operation_id: *id003
+                package_hash: &id011
+                  type: string
+                  pattern: ^[0-9a-f]{64}$
+              required:
+              - operation_id
+              - package_hash
+              additionalProperties: false
+  /admin/api/v1/imports/{id}:
+    get:
+      operationId: ADM03
+      summary: コンテンツ結果確認
+      description: 実行者/権限検証。検証・登録結果。
+      tags:
+      - 管理
+      security:
+      - adminCookie: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema: *id003
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Batch'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /admin/api/v1/reviews/validate:
+    post:
+      operationId: ADM04
+      summary: レビュー事前検証
+      description: multipart。管理者専用一時領域。DBの公開内容は変更しない。
+      tags:
+      - 管理
+      security:
+      - adminCookie: []
+      parameters:
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Batch'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+              required:
+              - file
+              additionalProperties: false
+  /admin/api/v1/reviews/{id}/commit:
+    post:
+      operationId: ADM05
+      summary: レビュー登録
+      description: 管理者・ハッシュ・再検証、全件成功/取消。同期を第一候補。
+      tags:
+      - 管理
+      security:
+      - adminCookie: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema: *id003
+      - name: X-CSRF-Token
+        in: header
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Batch'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                operation_id: *id003
+                package_hash: *id011
+              required:
+              - operation_id
+              - package_hash
+              additionalProperties: false
+  /admin/api/v1/reviews/{id}:
+    get:
+      operationId: ADM06
+      summary: レビュー結果確認
+      description: 実行者/権限検証。検証・登録結果。
+      tags:
+      - 管理
+      security:
+      - adminCookie: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema: *id003
+      responses:
+        '200':
+          description: 成功
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    $ref: '#/components/schemas/Batch'
+                required:
+                - data
+                additionalProperties: false
+        '400':
+          description: INVALID_REQUEST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: AUTH_REQUIRED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: ACCESS_DENIED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: NOT_FOUND
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: REVISION_CONFLICT / DUPLICATE_CONFLICT / INSUFFICIENT_QUESTIONS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: SESSION_EXPIRED / CONTENT_SUSPENDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: FILE_TOO_LARGE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: VALIDATION_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: RATE_LIMIT_EXCEEDED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: INTERNAL_ERROR
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: SERVICE_UNAVAILABLE
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+components:
+  parameters:
+    OperationContext:
+      name: X-Operation-Context
+      in: header
+      required: true
+      description: API21で発行した署名文脈。欠落は400、署名・主体・操作・対象の不一致は403、期限切れは409。
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 2048
+  securitySchemes:
+    guestCookie:
+      type: apiKey
+      in: cookie
+      name: cw_guest
+    memberCookie:
+      type: apiKey
+      in: cookie
+      name: cw_member
+    adminCookie:
+      type: apiKey
+      in: cookie
+      name: cw_admin
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            details:
+              type: object
+            request_id:
+              type: string
+          required:
+          - code
+          - message
+          - request_id
+          additionalProperties: false
+      required:
+      - error
+      additionalProperties: false
+    Session:
+      type: object
+      properties:
+        session_id: *id003
+        mode: *id012
+        status: &id013
+          type: string
+          enum:
+          - IN_PROGRESS
+          - PAUSED
+          - COMPLETED
+          - TERMINATED
+        revision: *id005
+        question_count: *id010
+        current_position:
+          anyOf:
+          - *id004
+          - type: 'null'
+        answered_count: *id010
+        excluded_count: *id010
+        end_reason:
+          anyOf:
+          - type: string
+          - type: 'null'
+      required:
+      - session_id
+      - mode
+      - status
+      - revision
+      - question_count
+      - current_position
+      - answered_count
+      - excluded_count
+      - end_reason
+      additionalProperties: false
+    Choice:
+      type: object
+      properties:
+        id: *id001
+        body:
+          type: string
+      required:
+      - id
+      - body
+      additionalProperties: false
+    Source:
+      type: object
+      properties:
+        title:
+          type: string
+        url:
+          type: string
+          format: uri
+        reference_location:
+          type: string
+        purpose:
+          type: string
+      required:
+      - title
+      - url
+      - reference_location
+      - purpose
+      additionalProperties: false
+    Explanation:
+      type: object
+      properties:
+        is_correct:
+          anyOf:
+          - *id002
+          - type: 'null'
+        correct_choice_ids: *id007
+        explanation:
+          type: string
+        choice_explanations:
+          type: array
+          items:
+            type: object
+            properties:
+              id: *id001
+              explanation:
+                type: string
+            required:
+            - id
+            - explanation
+            additionalProperties: false
+        sources:
+          type: array
+          items:
+            $ref: '#/components/schemas/Source'
+        question_version:
+          type: integer
+          minimum: 1
+        verified_at: &id014
+          type: string
+          format: date-time
+      required:
+      - is_correct
+      - correct_choice_ids
+      - explanation
+      - choice_explanations
+      - sources
+      - question_version
+      - verified_at
+      additionalProperties: false
+    Item:
+      type: object
+      properties:
+        position: *id004
+        question_code: *id001
+        question_version:
+          type: integer
+          minimum: 1
+        body:
+          type: string
+        choices:
+          type: array
+          items:
+            $ref: '#/components/schemas/Choice'
+          minItems: 2
+          maxItems: 20
+        question_type:
+          type: string
+          enum:
+          - SINGLE
+          - MULTIPLE
+        required_selection_count:
+          anyOf:
+          - type: integer
+            minimum: 1
+            maximum: 20
+          - type: 'null'
+        selected_choice_ids: *id007
+        confidence: *id008
+        bookmarked: *id002
+        item_status:
+          type: string
+          enum:
+          - UNANSWERED
+          - DRAFT
+          - ANSWERED
+          - EXCLUDED
+        revision: *id005
+      required:
+      - position
+      - question_code
+      - question_version
+      - body
+      - choices
+      - question_type
+      - required_selection_count
+      - selected_choice_ids
+      - confidence
+      - bookmarked
+      - item_status
+      - revision
+      additionalProperties: false
+    Answer:
+      type: object
+      properties:
+        answer_id: *id003
+        session:
+          $ref: '#/components/schemas/Session'
+        explanation:
+          anyOf:
+          - $ref: '#/components/schemas/Explanation'
+          - type: 'null'
+        excluded: *id002
+      required:
+      - answer_id
+      - session
+      - explanation
+      - excluded
+      additionalProperties: false
+    Result:
+      type: object
+      properties:
+        question_count: *id010
+        answered_count: *id010
+        correct_count: *id010
+        incorrect_count: *id010
+        unanswered_count: *id010
+        excluded_count: *id010
+        session_id: *id003
+        status: *id013
+        accuracy:
+          anyOf:
+          - type: number
+            minimum: 0
+            maximum: 100
+          - type: 'null'
+        denominator: *id010
+        domains:
+          type: array
+          items:
+            type: object
+            properties:
+              domain_code: *id001
+              question_count: *id010
+              answered_count: *id010
+              correct_count: *id010
+              incorrect_count: *id010
+              unanswered_count: *id010
+              excluded_count: *id010
+              accuracy:
+                anyOf:
+                - type: number
+                  minimum: 0
+                  maximum: 100
+                - type: 'null'
+            required:
+            - domain_code
+            - question_count
+            - answered_count
+            - correct_count
+            - incorrect_count
+            - unanswered_count
+            - excluded_count
+            - accuracy
+            additionalProperties: false
+      required:
+      - question_count
+      - answered_count
+      - correct_count
+      - incorrect_count
+      - unanswered_count
+      - excluded_count
+      - session_id
+      - status
+      - accuracy
+      - denominator
+      - domains
+      additionalProperties: false
+    MigrationPreview:
+      type: object
+      properties:
+        snapshot_id: *id003
+        expires_at: *id014
+        counts:
+          type: object
+          properties:
+            sessions: *id010
+            answers: *id010
+            bookmarks: *id010
+            tests: *id010
+          required:
+          - sessions
+          - answers
+          - bookmarks
+          - tests
+          additionalProperties: false
+        eligible: *id002
+      required:
+      - snapshot_id
+      - expires_at
+      - counts
+      - eligible
+      additionalProperties: false
+    Migration:
+      type: object
+      properties:
+        migration_id: *id003
+        status:
+          type: string
+          enum:
+          - COMPLETED
+        migrated_counts:
+          type: object
+          properties:
+            sessions: *id010
+            answers: *id010
+            bookmarks: *id010
+            tests: *id010
+          required:
+          - sessions
+          - answers
+          - bookmarks
+          - tests
+          additionalProperties: false
+        completed_at: *id014
+        guest_cleanup_pending: *id002
+      required:
+      - migration_id
+      - status
+      - migrated_counts
+      - completed_at
+      - guest_cleanup_pending
+      additionalProperties: false
+    Batch:
+      type: object
+      properties:
+        batch_id: *id003
+        status:
+          type: string
+          enum:
+          - VALIDATED
+          - INVALID
+          - COMMITTED
+          - FAILED
+        package_hash: *id011
+        counts:
+          type: object
+          properties:
+            created: *id010
+            updated: *id010
+            skipped: *id010
+            warnings: *id010
+            errors: *id010
+          required:
+          - created
+          - updated
+          - skipped
+          - warnings
+          - errors
+          additionalProperties: false
+        issues:
+          type: array
+          items:
+            type: object
+            properties:
+              severity:
+                type: string
+                enum:
+                - WARN
+                - ERROR
+              path:
+                type: string
+              code:
+                type: string
+              message:
+                type: string
+            required:
+            - severity
+            - path
+            - code
+            - message
+            additionalProperties: false
+      required:
+      - batch_id
+      - status
+      - package_hash
+      - counts
+      - issues
+      additionalProperties: false
+    Ack:
+      type: object
+      properties:
+        operation_id: *id003
+        saved: *id002
+      required:
+      - operation_id
+      - saved
+      additionalProperties: false
