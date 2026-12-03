@@ -184,10 +184,21 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
                 }).then(async response => [response.status, await response.json()]);
             }""", [origin + "/api/v1" + new_path + "/answers", unquote(csrf_header), token, form])
             requests.append(tab)
+        page.evaluate("""([url, actor]) => {
+            window.concurrentState = fetch(url, {headers: {'X-Actor-Context': actor}})
+                .then(async response => [response.status, await response.json()]);
+        }""", [origin + "/api/v1" + new_path, actor])
         results = [tab.evaluate("() => window.outcome") for tab in requests]
         assert sorted(result[0] for result in results) == [200, 409], results
         assert all("explanation" not in result[1] for result in results if result[0] == 409)
         assert total(f"SELECT COUNT(*) FROM answers WHERE learning_session_id='{new_id}'") == 1
+        state_status, concurrent_state = page.evaluate("() => window.concurrentState")
+        assert state_status == 200, concurrent_state
+        state = concurrent_state["data"]
+        assert state["answered_count"] in (0, 1)
+        assert state["revision"] == newer["item"]["revision"] + state["answered_count"]
+        committed = api_request(owner, origin, new_path, actor=actor).json()["data"]
+        assert committed["revision"] == newer["item"]["revision"] + 1 and committed["answered_count"] == 1
         print("AC06/11 member: concurrent requests from two devices produced one accepted answer")
 
         # Multi-slot practice uses the same formal endpoints and can resume on a different device.
