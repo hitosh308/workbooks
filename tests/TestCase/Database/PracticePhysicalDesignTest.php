@@ -316,17 +316,25 @@ final class PracticePhysicalDesignTest extends TestCase
             [$session],
         )->fetchColumn(0));
         $slots = [];
+        $choiceOrders = [];
         foreach ($questions as $position => $question) {
+            $choiceOrders[$position] = array_map('intval', array_column($db->execute(
+                'SELECT id FROM question_choices WHERE question_version_id=? ORDER BY sort_order, id',
+                [$question['question_version_id']],
+            )->fetchAll('num'), 0));
             $db->insert('learning_session_items', [
                 'learning_session_id' => $session, 'exam_question_id' => $question['id'],
                 'question_version_id' => $question['question_version_id'], 'position' => $position + 1,
-                'choice_order' => '[1, 2]', 'status' => $position === 3 ? 'EXCLUDED' : 'PENDING',
+                'choice_order' => json_encode($choiceOrders[$position], JSON_THROW_ON_ERROR),
+                'status' => $position === 3 ? 'EXCLUDED' : 'UNANSWERED',
                 'created' => self::NOW, 'modified' => self::NOW,
             ]);
             $slots[] = (int)$db->execute('SELECT LAST_INSERT_ID()')->fetchColumn(0);
         }
         $draft = [
-            'learning_session_item_id' => $slots[0], 'selected_choices' => '[1]', 'confidence' => null,
+            'learning_session_item_id' => $slots[0],
+            'selected_choices' => json_encode([$choiceOrders[0][0]], JSON_THROW_ON_ERROR),
+            'confidence' => null,
             'created' => self::NOW, 'modified' => self::NOW,
         ];
         $db->insert('test_draft_answers', $draft);
@@ -358,11 +366,13 @@ final class PracticePhysicalDesignTest extends TestCase
         ] + $counts;
         $db->begin();
         $db->delete('test_draft_answers', ['learning_session_item_id' => $slots[0]]);
+        $selections = [[$choiceOrders[0][0]], [$choiceOrders[1][0], $choiceOrders[1][2]]];
         foreach (array_slice($questions, 0, 2) as $position => $question) {
             $db->insert('answers', [
                 'id' => Text::uuid(), 'learning_session_item_id' => $slots[$position], 'member_id' => $member,
                 'learning_session_id' => $session, 'exam_version_id' => $exam, 'question_id' => $question['question_id'],
-                'question_version_id' => $question['question_version_id'], 'selected_choices' => '[1]',
+                'question_version_id' => $question['question_version_id'],
+                'selected_choices' => json_encode($selections[$position], JSON_THROW_ON_ERROR),
                 'is_correct' => (int)($position === 0), 'answered_at' => self::NOW, 'created' => self::NOW,
             ]);
             $db->update('learning_session_items', ['status' => 'ANSWERED'], ['id' => $slots[$position]]);
