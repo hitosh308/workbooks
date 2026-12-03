@@ -108,3 +108,39 @@ CakePHP Migrationsの `20261201000002` が、従来物理カタログに未実�
 2026-12-03 JSTの基準は `origin/main` の `b3715b543ba764eccded249674a8b41a5cdf5a12`。GAP-006のマージで7件の既存マイグレーションに変更はない。業務 **28表・249列** は、このDDLのREV-03およびREVIEW-001における隔離MySQL 8.4.13の実測値（管理表除外）。本作業では実DBへの接続・再計測を行わず、最新mainのDDL・CIと既存実測証跡を突合した。GAP-008反映後の論理設計は **46表・406列**。物理適用はテーブルの担当工程と承認済み範囲に従う。[DB設計差分](db-design-delta.md#gap-008承認反映2026-12-03-jst) · [GAP-007引継ぎ](gap-008-handoff.md) · [REVIEW-001原本](https://drive.google.com/drive/folders/1xYxnqs4YRInwwXD2yJeTNLdX_CkJWxT8)
 
 STEP2でD01〜D05を承認済み。TB26の保存は既存JSONを利用し、実力テストの当時成績と現在分析は既存論理表で分離する。論理46表406列への追加はゼロ。TB44の安全な期限削除の具体化・検証と、索引・制約候補の個別評価はGAP-007以降に引き継ぐ。[STEP2承認記録](db-design-delta.md#gap-008承認反映2026-12-03-jst) · [受入と残課題](gap-008-handoff.md#gap-008受入判定)
+
+## GAP-007正式アプリの物理スキーマ
+
+MySQL 8.4.13で基準の7件とGAP-007追加適用後を再構築し、`information_schema` で計測した。CakePHPの管理表を除く業務表は、変更前 **28表・249列**、変更後 **28表・249列**。承認済み論理定義は **46表・406列**。物理済み28表の列名はすべて論理定義に対応し、残りは下表の **18表・157列**。Ver.0.4とREV-02/03・GAP-008の追加承認を合わせて、型・桁数・NULL・既定値を照合した。BOOLEANはMySQLの `TINYINT(1)`、NULL可の暗黙既定値はNULLとして比較した。既存のUTC `DATETIME(6)`、UUID `ascii_bin`、キー・生成列・参照規則を確認した。[設計差分と採否](db-design-delta.md#gap-007の実装差分)
+
+| 担当 | 未物理化テーブル | 列数 |
+| --- | --- | ---: |
+| GAP-001 | TB26 `history_migrations`（J01の移行元ハッシュを含む） | 10 |
+| GAP-002/018 | TB30 `test_draft_answers`、TB31 `test_results`、TB32 `test_domain_results` | 24 |
+| DEV-015 | TB35 `admins`、TB36 `admin_sessions`、TB37 `admin_audit_logs` | 27 |
+| DEV-016 | TB08 `exam_domain_knowledge_items`、TB16 `exam_version_sources` | 12 |
+| DEV-017 | TB43 `import_batches` | 11 |
+| DEV-018 | TB21 `publication_events` | 11 |
+| DEV-019 | TB38 `question_reports`、TB39 `certification_requests`、TB45 `notification_outbox`、TB46 `rate_limit_counters` | 37 |
+| DEV-020 | TB40 `materials`、TB41 `material_exam_versions`、TB42 `material_links` | 25 |
+
+`20261203000001_AlignPracticePhysicalDesign` の実測定義は以下のとおり。
+
+| テーブル | 変更 |
+| --- | --- |
+| TB44 | `uq_receipts_member_operation (member_id, operation_uuid)`、`uq_receipts_admin_operation (admin_id, operation_uuid)`、`ck_receipts_one_actor` を追加。旧全体UQを廃止。会員FK・期限IDXを維持。 |
+| TB27 | 親UQ `uq_learning_sessions_scope (id, member_id, exam_version_id)` を追加。 |
+| TB28 | 親UQ `uq_learning_items_scope (id, learning_session_id, question_version_id)` を追加。 |
+| TB29 | UUID PKと枠UQ、問題IDと版の複合FKを維持。会員内UQを全体UQ `uq_answers_sequence` へ置換し、`accepted_sequence BIGINT UNSIGNED NOT NULL AUTO_INCREMENT` に変更。子索引 `ix_answers_session_scope` と `ix_answers_item_scope`、同じ列順の複合FKを追加。両FKは更新・削除ともRESTRICT。 |
+| TB22 | `incarnation_uuid CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE` と既存発行・認証を維持。 |
+
+### 切替と復旧
+
+1. 全書込入口（旧アプリ、バッチ、ワーカーを含む）を停止する。整合した切替前バックアップを取得し、別の隔離MySQLで復元可能か確認する。バックアップと切替記録に旧回答の `id, member_id, accepted_sequence`、新旧のテーブル定義と行数を保全する。適用先で外部キー検査を有効にする。
+2. 既存TB44の主体・会員参照・結果、TB29の親・版・旧連番を検査する。矛盾があれば適用を止め、由来と修復方針を確認する。既存行を個別に書き換えたり削除したりしない。
+3. TB44に新UQ/CHECKを追加し旧全体UQを外す。TB29は旧 `(member_id, accepted_sequence)` の昇順で、UUIDをキーとする新旧番号の一時対応表を作成する。旧UQを外してからUUIDで置換し、対応をトランザクション内で再確認する。番号以外の列を更新しない。全体UQを追加後、AUTO_INCREMENTを有効にし、親UQ・子索引・FKを適用する。
+4. MySQL DDLの暗黙コミットがあるため、途中で失敗したら書込停止を維持する。確認済みのDDL段階から同じマイグレーションを再実行できる。番号置換が確定した後も、その時点の採番順で対応表を再作成すると同じ番号になる。旧版に戻す必要がある場合、書込再開前は別途保全したバックアップから復元する。
+5. 旧アプリを停止したまま、主体付きの操作UUID照合とDB採番を使用するアプリへ切り替える。新定義での検証後に書込を再開する。以後の障害は前進修正を優先し、旧版へ戻す場合は切替後の差分を保全して再適用方針を決める。別主体で同じUUIDが使われた後に全体UQを戻したり、新回答を無断で破棄したりしない。
+6. `down` はTB29とTB44がともに空の場合に限る。空表での取消と再適用、データ保持時の取消拒否を検証する。管理表のマイグレーション状態も併せて確認する。
+
+同時刻は `ORDER BY answered_at, accepted_sequence` を使用する。番号はコミット順を表さず、ロールバックの欠番を許容する。正式な履歴移行は元の日時を保存し同時刻内で元ゲスト順、正式提出は固定位置順でINSERTする。同じ会員は会員行ロックで直列化する。順序比較は符号なし64ビットを扱えるMySQLで行う。GAP-020が有効回答の対象と版継承を定義する。

@@ -933,6 +933,15 @@ final class Practice
      */
     private function receipt(array $data, string $id, string $hash): ?string
     {
+        if (($data['expired_operation'] ?? null) === $id) {
+            throw new ConflictException('この操作IDの有効期限が切れました。最新の状態を確認してください。');
+        }
+        if (
+            $this->store instanceof MemberStore && isset($data['shortage_offers'][$id])
+            && $data['shortage_offers'][$id][0] !== $hash
+        ) {
+            throw new ConflictException('同じ操作IDに異なる内容が指定されました。');
+        }
         $record = $data['operations'][$id] ?? null;
         if ($record === null) {
             return null;

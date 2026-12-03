@@ -135,7 +135,8 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         assert Path(fixture_path).with_name("rev02-commit-disconnected").read_text() == "1"
         assert item(path) == first
         assert total(f"SELECT COUNT(*) FROM answers WHERE learning_session_id='{exercise}'") == 0
-        assert total(f"SELECT COUNT(*) FROM operation_receipts WHERE operation_uuid='{data['answer_id']}'") == 0
+        assert total(f"""SELECT COUNT(*) FROM operation_receipts r JOIN members m ON m.id=r.member_id
+            WHERE m.google_sub='rev02-member-owner' AND r.operation_uuid='{data['answer_id']}'""") == 0
         assert page.request.get(app_url + "/explanation/1").status == 404
         print("AC06 member: MySQL disconnected immediately before PDO COMMIT; no response disclosure or saved rows")
 
@@ -151,7 +152,8 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         assert item(path) == member_view
         assert item(path, 404, ctx=stranger, context=other_actor)["code"] == "NOT_FOUND"
         assert item(path, 404, ctx=guest, context=guest_actor)["code"] == "NOT_FOUND"
-        sql(container, f"DELETE FROM operation_receipts WHERE operation_uuid='{data['answer_id']}';")
+        sql(container, f"""DELETE r FROM operation_receipts r JOIN members m ON m.id=r.member_id
+            WHERE m.google_sub='rev02-member-owner' AND r.operation_uuid='{data['answer_id']}';""")
         assert submit(path, data)["explanation"] == member_view["explanation"]
         assert total(f"SELECT COUNT(*) FROM answers WHERE learning_session_id='{exercise}'") == 1
         page.goto(app_url + "/explanation/1")
@@ -209,9 +211,11 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         assert started.ok, started.text()
         normal = "/learning-sessions/" + started.json()["data"]["session_id"]
         answered = submit(normal, selection(item(normal)))
+        pause_id = uuid4()
         for action in ("pause", "resume"):
             response = api_request(device, origin, normal + "/" + action, "POST", {
-                "operation_id": uuid4(), "revision": answered["session"]["revision"],
+                "operation_id": pause_id if action == "pause" else uuid4(),
+                "revision": answered["session"]["revision"],
             }, device_actor)
             assert response.ok, response.text()
             answered = {"session": response.json()["data"]}
@@ -238,6 +242,62 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         assert device_page.get_by_text("ブックマーク登録済み", exact=True).count() == 0
         print("S017 PASS: member bookmark is shared across devices, hidden from guests and not restored by replay")
         assert total("SELECT COUNT(*) FROM learning_preferences") == 1
+
+        owner_id = total("SELECT id FROM members WHERE google_sub='rev02-member-owner'")
+        other_id = total("SELECT id FROM members WHERE google_sub='rev02-member-other'")
+
+        def expire(operation):
+            sql(container, f"""UPDATE operation_receipts SET expires_at=UTC_TIMESTAMP(6) - INTERVAL 1 SECOND
+                WHERE member_id={owner_id} AND operation_uuid='{operation}';""")
+
+        def conflict(response):
+            assert response.status == 409, (response.status, response.text())
+            assert response.json()["error"]["code"] == "REVISION_CONFLICT"
+
+        conflict(api_request(owner, origin, bookmark_path, "DELETE", registration, actor))
+        expire(registration["operation_id"])
+        conflict(api_request(owner, origin, bookmark_path, "PUT", registration, actor))
+        assert total(f"SELECT COUNT(*) FROM bookmarks WHERE member_id={owner_id}") == 0
+        assert api_request(stranger, origin, bookmark_path, "PUT", registration, other_actor).ok
+        assert total(f"SELECT COUNT(*) FROM bookmarks WHERE member_id={other_id}") == 1
+        assert total(f"""SELECT COUNT(*) FROM operation_receipts WHERE member_id IN ({owner_id},{other_id})
+            AND operation_uuid='{registration['operation_id']}'""") == 2
+
+        settings_path = "/learning-preferences/2026"
+        settings = {"operation_id": uuid4(), "certification_code": "sample-ai", "question_count": 5,
+                    "order": "REGISTERED"}
+        assert api_request(owner, origin, settings_path, "PUT", settings, actor).ok
+        newer_settings = settings | {"operation_id": uuid4(), "order": "RANDOM"}
+        assert api_request(owner, origin, settings_path, "PUT", newer_settings, actor).ok
+        persisted = sql(container, f"SELECT * FROM learning_preferences WHERE member_id={owner_id}")
+        expire(settings["operation_id"])
+        conflict(api_request(owner, origin, settings_path, "PUT", settings, actor))
+        assert sql(container, f"SELECT * FROM learning_preferences WHERE member_id={owner_id}") == persisted
+
+        shortage = settings | {"operation_id": uuid4(), "exam_version_code": "2026", "mode": "PRACTICE",
+                               "question_count": 30}
+        offered = api_request(owner, origin, "/learning-sessions", "POST", shortage, actor)
+        assert offered.status == 409, offered.text()
+        assert total(f"""SELECT COUNT(*) FROM operation_receipts WHERE member_id={owner_id}
+            AND operation_uuid='{shortage['operation_id']}' AND operation_type='SHORTAGE'""") == 1
+        conflict(api_request(owner, origin, "/learning-sessions", "POST", shortage | {"order": "RANDOM"}, actor))
+        expire(shortage["operation_id"])
+        session_count = total(f"SELECT COUNT(*) FROM learning_sessions WHERE member_id={owner_id}")
+        conflict(api_request(owner, origin, "/learning-sessions", "POST",
+                             shortage | {"accept_adjusted_count": True}, actor))
+        assert total(f"SELECT COUNT(*) FROM learning_sessions WHERE member_id={owner_id}") == session_count
+
+        payload = first_write if results[0][0] == 200 else second_write
+        expire(payload["answer_id"])
+        before_expired = api_request(owner, origin, new_path, actor=actor).json()["data"]
+        conflict(api_request(owner, origin, new_path + "/answers", "POST", payload, actor))
+        assert api_request(owner, origin, new_path, actor=actor).json()["data"] == before_expired
+        expire(pause_id)
+        active = api_request(owner, origin, normal, actor=actor).json()["data"]
+        conflict(api_request(owner, origin, normal + "/pause", "POST",
+                             {"operation_id": pause_id, "revision": active["revision"]}, actor))
+        assert api_request(owner, origin, normal, actor=actor).json()["data"] == active
+        print("GAP-007 PASS: actor-scoped UUID, changed/expired replay and unchanged bookmark, settings and answers")
 
         def original_grade():
             return sql(container, f"""
