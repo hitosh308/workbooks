@@ -11,7 +11,6 @@ use Cake\Http\Exception\ForbiddenException;
 use Cake\Http\Exception\GoneException;
 use Cake\Http\Exception\NotFoundException;
 use Cake\Http\Exception\ServiceUnavailableException;
-use Cake\Http\Exception\TooManyRequestsException;
 use Cake\Http\ServerRequest;
 use Cake\Utility\Text;
 use PDOException;
@@ -80,8 +79,13 @@ final class HistoryMigration
                 }
             }
             if ($eligible && !$existing) {
+                // A committed source is never eligible here, so its cleanup reference cannot be evicted.
                 if (count($snapshots) >= 32) {
-                    throw new TooManyRequestsException('このゲスト履歴の確認回数が上限に達しました。');
+                    $stale = array_filter(
+                        $snapshots,
+                        static fn(array $entry): bool => $entry['revision'] !== $revision,
+                    );
+                    unset($snapshots[array_key_first($stale ?: $snapshots)]);
                 }
                 $existing = [
                     'id' => Text::uuid(), 'source' => $source, 'member' => $this->member,

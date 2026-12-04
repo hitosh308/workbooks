@@ -383,10 +383,11 @@ final class MemberStore implements PracticeStore
                 'exam' => $row['exam_name'], 'question_code' => $settings['question_code'] ?? null,
                 'mode' => $row['mode'], 'reason' => $settings['end_reason'] ?? null,
                 'slots' => [], 'answers' => [], 'revision' => (int)$row['revision'],
+                'slot_uuids' => $settings['slot_uuids'] ?? [],
                 'position' => (int)$row['current_position'], 'screen' => 'question', 'status' => $row['status'],
                 'started_at' => (int)$row['started'], 'ended_at' => $row['ended'] === null ? null : (int)$row['ended'],
             ];
-            unset($settings['question_code'], $settings['end_reason']);
+            unset($settings['question_code'], $settings['end_reason'], $settings['slot_uuids']);
             $session['settings'] = $settings;
             $sessions[$row['id']] = $session;
         }
@@ -453,13 +454,25 @@ final class MemberStore implements PracticeStore
     private function saveSession(array $session, ?array $previous, string $now, bool $insertAnswers = true): void
     {
         $id = $session['id'];
+        $settings = $session['settings'] + [
+            'question_code' => $session['question_code'], 'end_reason' => $session['reason'],
+        ];
+        $slotUuids = $session['slot_uuids'] ?? [];
+        if (!$insertAnswers) {
+            foreach ($session['slots'] as $position => $slot) {
+                if (is_string($slot['id'] ?? null)) {
+                    $slotUuids[$position] = $slot['id'];
+                }
+            }
+        }
+        if ($slotUuids) {
+            $settings['slot_uuids'] = $slotUuids;
+        }
         $fields = [
             'status' => $session['status'], 'revision' => $session['revision'],
             'current_position' => $session['position'], 'modified' => $now,
             'completed_at' => $session['ended_at'] === null ? null : gmdate('Y-m-d H:i:s', $session['ended_at']),
-            'settings' => json_encode($session['settings'] + [
-                'question_code' => $session['question_code'], 'end_reason' => $session['reason'],
-            ], JSON_THROW_ON_ERROR),
+            'settings' => json_encode($settings, JSON_THROW_ON_ERROR),
         ];
         if ($previous === null) {
             $this->db->insert('learning_sessions', $fields + [

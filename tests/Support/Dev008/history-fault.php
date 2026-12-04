@@ -8,6 +8,14 @@ use Cake\Event\EventManager;
 
 if (
     PHP_SAPI === 'cli-server' && getenv('APP_ENV') === 'dev004-isolated'
+    && ($_SERVER['HTTP_X_HISTORY_TEST_FAULT'] ?? '') === 'restore-epoch'
+) {
+    putenv('OPERATION_CONTEXT_EPOCH=restored-gap001-fixture');
+    putenv('LEARNING_SESSION_EPOCH=restored-gap001-fixture');
+}
+
+if (
+    PHP_SAPI === 'cli-server' && getenv('APP_ENV') === 'dev004-isolated'
     && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
     && ($_SERVER['REQUEST_URI'] ?? '') === '/api/v1/history-migrations'
 ) {
@@ -22,9 +30,22 @@ if (
             ConnectionManager::setConfig('default', $config);
         });
     }
-    if ($fault === 'restore-epoch') {
-        putenv('OPERATION_CONTEXT_EPOCH=restored-gap001-fixture');
-        putenv('LEARNING_SESSION_EPOCH=restored-gap001-fixture');
+    if ($fault === 'operation-deadline') {
+        require_once dirname(__DIR__, 3) . '/vendor/autoload.php';
+
+        EventManager::instance()->on('Server.buildMiddleware', static function (): void {
+            $config = ConnectionManager::getConfigOrFail('default');
+            $clock = filter_var($_SERVER['HTTP_X_HISTORY_TEST_TIME'] ?? null, FILTER_VALIDATE_INT);
+            if (
+                $clock === false || $config['database'] !== 'dev004_sandbox'
+                || $config['unix_socket'] !== getenv('DEV004_MYSQL_SOCKET')
+            ) {
+                throw new RuntimeException('History deadline fixture requires the isolated MySQL socket.');
+            }
+            ConnectionManager::drop('default');
+            $config['init'][] = 'SET timestamp = ' . $clock;
+            ConnectionManager::setConfig('default', $config);
+        });
     }
     if (in_array($fault, ['observe-worker', 'observe-replay'], true)) {
         $socket = (string)getenv('DEV004_MYSQL_SOCKET');
