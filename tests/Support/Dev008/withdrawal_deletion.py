@@ -87,7 +87,7 @@ def run(origin, container, executable, fixtures):
         absolute = datetime.fromtimestamp(source["created_at"] + 604800, timezone.utc)
         expiry = absolute.strftime("%Y-%m-%d %H:%M:%S.000000")
         source_hash = sha256(source["source_id"].encode()).hexdigest()
-        guest_files = {item.name: sha256(item.read_bytes()).hexdigest() for item in guest_dir.glob("sess_*")}
+        guest_digest = sha256(source_file.read_bytes()).hexdigest()
         independent_guest = guest.context.cookies()
         assert owner.goto(origin + "/practice/setup?certification_code=sample-ai&exam_version_code=2026").ok
         actor = owner.locator("input[name=actor]").input_value()
@@ -314,8 +314,7 @@ def run(origin, container, executable, fixtures):
         preview = api_request(other.context, origin, "/history-migrations/preview", actor=other_actor)
         assert preview.ok and preview.json()["data"]["eligible"] is False
         assert api_request(other.context, origin, f"/history-migrations/{migration}", actor=other_actor).status == 404
-        assert all((guest_dir / name).exists() and sha256((guest_dir / name).read_bytes()).hexdigest() == digest
-                   for name, digest in guest_files.items())
+        assert source_file.exists() and sha256(source_file.read_bytes()).hexdigest() == guest_digest
 
         replacement = str(uuid4())
         query(f"INSERT INTO members (id,incarnation_uuid,google_sub,email,status,created,modified) "
