@@ -70,7 +70,10 @@ final class WithdrawalOidcTest extends TestCase
                 'subject' => 'test-subject', 'startedAt' => 1000,
             ], withdrawalClock: static fn(): int => $now);
             if ($expected === 'accepted') {
-                self::assertSame(['subject' => 'test-subject', 'authenticatedAt' => 1001], $result);
+                self::assertSame([
+                    'subject' => 'test-subject', 'authenticatedAt' => 1001,
+                    'issuedAt' => 1001, 'verifiedAt' => $now,
+                ], $result);
             } else {
                 self::assertSame(['error' => $expected], $result);
             }

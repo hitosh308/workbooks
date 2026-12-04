@@ -79,7 +79,12 @@ final class MemberSessions
                 return new MemberAuthentication(MemberAuthStatus::ReconsentRequired);
             }
 
-            return new MemberAuthentication(MemberAuthStatus::Authenticated, $memberId, $member['incarnation_uuid']);
+            return new MemberAuthentication(
+                MemberAuthStatus::Authenticated,
+                $memberId,
+                $member['incarnation_uuid'],
+                $session['id'],
+            );
         } catch (MemberAuthException $error) {
             return new MemberAuthentication($error->status);
         } catch (PDOException | MissingConnectionException) {

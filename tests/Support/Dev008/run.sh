@@ -9,12 +9,16 @@ python3 -c 'import playwright'
 sandbox=$(mktemp -d /tmp/dev008-ci.XXXXXXXX)
 container="workbooks-${sandbox##*/}"
 server=
+withdrawal_witness=
 cleanup() {
     if [[ -n "$server" ]]; then
         kill -- "-$server" 2>/dev/null || true
     fi
     docker rm -f "$container" >/dev/null 2>&1 || true
     rm -rf "$sandbox"
+    if [[ -n "$withdrawal_witness" ]]; then
+        rm -rf "$withdrawal_witness"
+    fi
 }
 trap cleanup EXIT
 mkdir -m 777 "$sandbox/socket"
@@ -92,6 +96,18 @@ if [[ -n "${REV02_OPENAPI:-}" || "${GAP002_MOCK:-0}" == 1 ]]; then
     cp webroot/img/questions/dev007-pair.png "$QUESTION_MEDIA_ROOT/images/explanation.png"
 fi
 
+if [[ "${DEV009_AUTH:-0}" == 1 ]]; then
+    # Put the latest witness on a separate mount outside the restored state.
+    withdrawal_witness=$(mktemp -d /dev/shm/dev008-withdrawal-witness.XXXXXXXX)
+    export WITHDRAWAL_TEST_STATE="$sandbox/withdrawal" WITHDRAWAL_TEST_WITNESS="$withdrawal_witness"
+    export WITHDRAWAL_TEST_AUTH_EPOCH
+    WITHDRAWAL_TEST_AUTH_EPOCH=$(php -r 'echo bin2hex(random_bytes(16));')
+    mkdir "$WITHDRAWAL_TEST_STATE"
+    printf '%s' '{"version":0,"records":[]}' >"$WITHDRAWAL_TEST_STATE/records"
+    sha256sum "$WITHDRAWAL_TEST_STATE/records" | cut -d ' ' -f 1 | tr -d '\n' >"$withdrawal_witness/latest"
+    touch "$withdrawal_witness/lock"
+fi
+
 port=${DEV008_HTTP_PORT:-8769}
 origin="http://127.0.0.1:$port"
 if [[ "${REV02_MEMBER:-0}" == 1 || "${DEV009_AUTH:-0}" == 1 || "${DEV012_REVIEW:-0}" == 1 ||
@@ -122,7 +138,7 @@ if [[ "${GAP002_MOCK:-0}" == 1 || "${GAP003_REVIEW:-0}" == 1 ]]; then
     export GAP002_MOCK GAP003_REVIEW
     server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/history-fault.php")
 fi
-PHP_CLI_SERVER_WORKERS=4 setsid php "${server_options[@]}" -S "127.0.0.1:$port" -t webroot >"$sandbox/server.log" 2>&1 &
+PHP_CLI_SERVER_WORKERS=4 setsid php "${server_options[@]}" -S "127.0.0.1:$port" -t webroot > >(sed -u -E 's#(/account/login/callback)\?[^ ]*#\1?[redacted]#g' >"$sandbox/server.log") 2>&1 &
 server=$!
 for ((attempt = 0; attempt < 60; attempt++)); do
     kill -0 "$server"

@@ -41,6 +41,12 @@ $claims = [
     'exp' => $now + ($mode === 'expired' ? -1 : 300), 'iat' => $now,
     'nonce' => $mode === 'nonce' ? str_repeat('0', 64) : $fixture['nonce'],
 ];
+if (str_starts_with($mode, 'withdrawal-')) {
+    $claims['auth_time'] = $mode === 'withdrawal-old' ? $now - 60 : $now;
+    if ($mode === 'withdrawal-nonce') {
+        $claims['nonce'] = str_repeat('0', 64);
+    }
+}
 if ($mode === 'missing') {
     unset($claims['sub']);
 }
@@ -55,7 +61,10 @@ Client::addMockResponse(
     $mode === 'unavailable'
         ? new Response(['HTTP/1.1 503 Service Unavailable'])
         : new Response(['HTTP/1.1 200 OK'], json_encode(['id_token' => $idToken], JSON_THROW_ON_ERROR)),
-    ['match' => static function (RequestInterface $request) use ($code, $fixture): bool {
+    ['match' => static function (RequestInterface $request) use ($code, $fixture, $mode): bool {
+        if ($mode === 'withdrawal-race') {
+            usleep(500000);
+        }
         parse_str((string)$request->getBody(), $parameters);
         if (
             ($parameters['code'] ?? null) !== $code
@@ -65,6 +74,13 @@ Client::addMockResponse(
             || JWT::urlsafeB64Encode(hash('sha256', $parameters['code_verifier'], true)) !== $fixture['challenge']
         ) {
             throw new RuntimeException('Missing or mismatched authorization code binding.');
+        }
+
+        if ($mode === 'withdrawal-store-lost' && is_string(getenv('WITHDRAWAL_TEST_STATE'))) {
+            $path = getenv('WITHDRAWAL_TEST_STATE') . '/records';
+            if (!rename($path, $path . '.fault')) {
+                throw new RuntimeException('Withdrawal fault injection failed.');
+            }
         }
 
         return true;

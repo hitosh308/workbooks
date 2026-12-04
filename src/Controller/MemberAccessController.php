@@ -8,6 +8,7 @@ use App\Service\Account\AnalyticsConsent;
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
+use App\Service\Account\WithdrawalReauthentication;
 use App\Service\Practice\GuestStore;
 use Cake\Database\Connection;
 use Cake\Datasource\ConnectionManager;
@@ -28,10 +29,12 @@ final class MemberAccessController extends AppController
 {
     private const CALLBACK = '/account/login/callback';
     private const LOGIN = '/account/login';
+    private const WITHDRAWAL = '/account/withdrawal';
     private const PURPOSE = 'member-login';
     private const LOGIN_COOKIE = 'cw_member_login';
 
     private MemberSessions $members;
+    private Connection $connection;
     private Session $loginSession;
     private bool $secure;
 
@@ -52,6 +55,7 @@ final class MemberAccessController extends AppController
         if (!$connection instanceof Connection) {
             throw new ServiceUnavailableException();
         }
+        $this->connection = $connection;
         $this->members = new MemberSessions($connection);
         $this->loginSession = Session::create([
             'cookie' => self::LOGIN_COOKIE, 'cookiePath' => '/account', 'timeout' => 10, 'defaults' => 'cake',
@@ -128,15 +132,56 @@ final class MemberAccessController extends AppController
     public function withdrawal(): void
     {
         $this->request->allowMethod(['get']);
-        $account = $this->members->account($this->request->getCookie(MemberSessions::COOKIE));
+        $token = $this->request->getCookie(MemberSessions::COOKIE);
+        $account = $this->members->account($token);
+        $reauth = $this->withdrawalReauthentication();
+        $browser = $this->withdrawalBrowser();
         $this->set([
+            'withdrawalEnabled' => $reauth !== null,
+            'withdrawalProof' => $reauth !== null && $browser !== '' && $reauth->hasProof($token, $browser),
             'account' => $account,
             'privacy' => $this->members->policies()['PRIVACY'],
             'memberLogoutContext' => $this->browserContext(),
         ]);
     }
 
-    /** Fail closed for both withdrawal POST routes until the prerequisites are verified. */
+    /** Start or cancel the isolated withdrawal authentication flow. */
+    public function withdrawalReauth(): Response
+    {
+        $this->request->allowMethod(['post']);
+        $this->requireBrowserContext();
+        $token = $this->request->getCookie(MemberSessions::COOKIE);
+        $this->members->authenticate($token)->requireMember();
+        $reauth = $this->withdrawalReauthentication();
+        $google = GoogleOidc::forMembers();
+        if ($reauth === null || !$google->configured() || !$this->callbackConfigured()) {
+            throw new ServiceUnavailableException('現在、退会手続きを開始できません。');
+        }
+        $location = $reauth->start(
+            $token,
+            $this->withdrawalBrowser(),
+            $google,
+            $this->request->getData('intent') === 'cancel',
+        );
+
+        return $this->response->withStatus(303)->withLocation($location ?? self::WITHDRAWAL);
+    }
+
+    /** Resolve the isolated service when the fixture is configured. */
+    private function withdrawalReauthentication(): ?WithdrawalReauthentication
+    {
+        return WithdrawalReauthentication::isolated($this->connection, $this->members);
+    }
+
+    /** Bind the withdrawal challenge to the browser and member session. */
+    private function withdrawalBrowser(): string
+    {
+        $csrf = $this->request->getCookie('csrfToken');
+
+        return is_string($csrf) && $csrf !== '' ? hash('sha256', $csrf . ':' . $this->browserContext()) : '';
+    }
+
+    /** Keep final confirmation closed until the prerequisites are verified. */
     public function withdrawalUnavailable(): never
     {
         $this->request->allowMethod(['post']);
@@ -191,6 +236,34 @@ final class MemberAccessController extends AppController
         $code = $this->request->getQuery('code');
         $issuer = $this->request->getQuery('iss');
         $google = GoogleOidc::forMembers();
+        $reauth = $this->withdrawalReauthentication();
+        if ($reauth !== null && $reauth->matches($state)) {
+            $normalState = is_array($transaction) ? ($transaction['state'] ?? null) : null;
+            $this->loginSession->close();
+            if (
+                !is_string($state) || $normalState === $state || !$google->configured() || !$this->callbackConfigured()
+                || ($issuer !== null && $issuer !== GoogleOidc::ISSUER)
+            ) {
+                throw new ForbiddenException();
+            }
+            $error = $this->request->getQuery('error');
+            $exchangeCode = $error === null && is_string($code) && $code !== '' && strlen($code) <= 4096
+                ? $code
+                : null;
+            try {
+                $reauth->complete(
+                    $this->request->getCookie(MemberSessions::COOKIE),
+                    $this->withdrawalBrowser(),
+                    $google,
+                    $state,
+                    $exchangeCode,
+                );
+            } catch (Throwable) {
+                // Avoid exposing the callback query or provider errors.
+            }
+
+            return $this->response->withStatus(303)->withLocation(self::WITHDRAWAL);
+        }
         $now = time();
         if (
             !$google->configured() || !$this->callbackConfigured()

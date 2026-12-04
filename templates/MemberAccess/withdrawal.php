@@ -1,10 +1,12 @@
 <?php $this->assign('title', '退会'); ?>
 <div class="ui-reading">
     <h1>退会</h1>
+    <?php if (!$withdrawalEnabled) : ?>
     <?= $this->element('ui/message', [
         'tone' => 'warning',
         'message' => '現在、退会手続きを開始できません。',
     ]) ?>
+    <?php endif; ?>
     <p>対象アカウント <strong class="text-break"><?= h($account['email']) ?></strong></p>
     <h2 class="h4">退会すると削除される情報</h2>
     <ul>
@@ -19,5 +21,15 @@
         'プライバシーポリシー',
         '/account/login/policy/' . $privacy['id'] . '/' . $privacy['hash'],
     ) ?>をご確認ください。</p>
+    <?php if ($withdrawalEnabled) : ?>
+        <?php if ($withdrawalProof) : ?>
+            <p role="status">Google で本人確認ができました。退会はまだ確定していません。</p>
+        <?php endif; ?>
+        <?= $this->Form->create(null, ['url' => '/account/withdrawal/reauth']) ?>
+        <?= $this->Form->hidden('account_context', ['value' => $memberLogoutContext]) ?>
+        <?= $this->Form->button('Google で本人確認', ['name' => 'intent', 'value' => 'start', 'class' => 'btn btn-primary']) ?>
+        <?= $this->Form->button('本人確認を取り消す', ['name' => 'intent', 'value' => 'cancel', 'class' => 'btn btn-outline-secondary']) ?>
+        <?= $this->Form->end() ?>
+    <?php endif; ?>
     <p><?= $this->Html->link('会員設定に戻る', '/account/settings', ['class' => 'btn btn-outline-secondary']) ?></p>
 </div>

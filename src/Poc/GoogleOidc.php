@@ -144,7 +144,7 @@ final class GoogleOidc
      * @param array{nonce: string, verifier: string, subject: ?string, startedAt: int} $transaction Consumed server-side transaction.
      * @param bool $email Verify the email claim for member registration.
      * @param (callable(): int)|null $withdrawalClock Trusted DB UTC clock for withdrawal verification.
-     * @return array{subject: string,email?:string,authenticatedAt?:int}|array{error: string}
+     * @return array{subject: string,email?:string,authenticatedAt?:int,issuedAt?:int,verifiedAt?:int}|array{error: string}
      */
     public function verify(
         #[SensitiveParameter] string $code,
@@ -217,7 +217,10 @@ final class GoogleOidc
                     return ['error' => 'freshness-unavailable'];
                 }
 
-                return ['subject' => $claims->sub, 'authenticatedAt' => $authenticated];
+                return [
+                    'subject' => $claims->sub, 'authenticatedAt' => $authenticated,
+                    'issuedAt' => $claims->iat, 'verifiedAt' => $now,
+                ];
             }
             if (!is_int($claims->auth_time ?? null)) {
                 return ['error' => 'freshness-unavailable'];
