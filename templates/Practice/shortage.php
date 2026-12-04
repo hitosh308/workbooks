@@ -12,7 +12,8 @@
     'label' => $available . '問で開始',
 ]) ?>
 <?php endif; ?>
-<?= $this->Html->link('演習設定に戻る', '/practice/setup?' . http_build_query([
+<?php $setup = $input['mode'] === 'MOCK_TEST' ? '/mock-test/setup' : '/practice/setup'; ?>
+<?= $this->Html->link('演習設定に戻る', $setup . '?' . http_build_query([
     'certification_code' => $input['certification_code'], 'exam_version_code' => $input['exam_version_code'],
     'mode' => $input['mode'],
 ])) ?>

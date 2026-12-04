@@ -69,7 +69,7 @@ final class HistoryMigration
             ];
             $preferences = count($items['preferences']);
             $used = $this->sourceRecord($source) !== false;
-            $eligible = !$used && $tests === 0 && ($preferences > 0 || array_sum($counts) > 0);
+            $eligible = !$used && ($preferences > 0 || array_sum($counts) > 0);
             $snapshots = $meta['snapshots'] ?? [];
             $existing = [];
             foreach ($snapshots as $candidate) {

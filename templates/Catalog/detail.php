@@ -61,6 +61,12 @@ $official = $certification['official_url'];
                     'url' => '/practice/setup?' . http_build_query([
                         'certification_code' => $certification['code'], 'exam_version_code' => $selected['code'],
                     ])]) ?>
+                <?php if ($selected['test_enabled']) : ?>
+                    <?= $this->element('ui/button', ['label' => '実力テスト', 'variant' => 'secondary',
+                        'url' => '/mock-test/setup?' . http_build_query([
+                            'certification_code' => $certification['code'], 'exam_version_code' => $selected['code'],
+                        ])]) ?>
+                <?php endif; ?>
             </div>
         </section>
     <?php elseif (!$stopped) : ?>

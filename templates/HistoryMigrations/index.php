@@ -18,6 +18,9 @@ $this->assign('title', 'ゲストの学習履歴を引き継ぐ');
         <dl>
             <dt>回答履歴</dt><dd><?= h($preview['counts']['answers']) ?>件</dd>
             <dt>演習履歴</dt><dd><?= h($preview['counts']['sessions']) ?>件</dd>
+            <?php if ($preview['counts']['tests'] > 0) : ?>
+                <dt>うち実力テスト</dt><dd><?= h($preview['counts']['tests']) ?>件</dd>
+            <?php endif; ?>
             <dt>中断中の演習</dt><dd><?= h($preview['paused']) ?>件</dd>
             <dt>ブックマーク</dt><dd><?= h($preview['counts']['bookmarks']) ?>件</dd>
             <dt>学習設定</dt><dd><?= h($preview['preferences']) ?>件</dd>

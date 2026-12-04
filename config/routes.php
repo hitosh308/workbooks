@@ -129,6 +129,10 @@ return function (RouteBuilder $routes): void {
         $builder->get('/review/bookmarks', [
             'controller' => 'Practice', 'action' => 'review', 'bookmarkList' => true,
         ]);
+        $builder->get('/mock-test/setup', ['controller' => 'Practice', 'action' => 'setup', 'mockScreen' => true]);
+        $builder->get('/mock-test/{id}', 'Practice::show')->setPass(['id']);
+        $builder->get('/mock-test/{id}/explanation/{position}', 'Practice::explanation')->setPass(['id', 'position']);
+        $builder->get('/mock-test/{id}/result', 'Practice::result')->setPass(['id']);
         $builder->get('/practice/setup', 'Practice::setup');
         $builder->get('/practice/{id}', 'Practice::show')->setPass(['id']);
         $builder->get('/practice/{id}/explanation/{position}', 'Practice::explanation')->setPass(['id', 'position']);
@@ -138,7 +142,7 @@ return function (RouteBuilder $routes): void {
         $builder->get('/questions/{code}', 'Practice::individual')->setPass(['code']);
         $builder->post('/learning', 'Practice::start');
         $builder->post('/learning/{id}/{operation}', 'Practice::action')
-            ->setPatterns(['operation' => 'answer|pause|resume|terminate|navigate'])->setPass(['id', 'operation']);
+            ->setPatterns(['operation' => 'answer|pause|resume|terminate|navigate|draft|submit'])->setPass(['id', 'operation']);
         $builder->post('/learning-bookmarks/{code}', 'Practice::bookmark')->setPass(['code']);
         $builder->post('/learning-preferences/{exam}', 'Practice::saveSettings')->setPass(['exam']);
         $builder->scope('/api/v1', function (RouteBuilder $api): void {
@@ -155,6 +159,12 @@ return function (RouteBuilder $routes): void {
             ])->setPass(['id', 'position']);
             $api->get('/learning-sessions/{id}/result', ['controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'result'])
                 ->setPass(['id']);
+            $api->put('/learning-sessions/{id}/drafts/{position}', [
+                'controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'draft',
+            ])->setPass(['id', 'position']);
+            $api->post('/learning-sessions/{id}/submit', [
+                'controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'submit',
+            ])->setPass(['id']);
             foreach (['answers' => 'answer', 'pause' => 'pause', 'resume' => 'resume', 'terminate' => 'terminate']
                 as $path => $action
             ) {

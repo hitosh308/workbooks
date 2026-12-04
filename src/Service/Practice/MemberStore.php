@@ -87,7 +87,12 @@ final class MemberStore implements PracticeStore
                     if ($record['operation_type'] === 'SHORTAGE') {
                         $data['shortage_offers'][$op] = [$hash, $value];
                     } else {
-                        $data['operations'][$op] = [$hash, $value];
+                        if (is_array($value) && isset($value['session_id'], $value['state'])) {
+                            $data['operations'][$op] = [$hash, $value['session_id'], $value['state']];
+                            $value = $value['session_id'];
+                        } else {
+                            $data['operations'][$op] = [$hash, $value];
+                        }
                         if ($record['operation_type'] === 'PRACTICE' && !in_array($value, $ids, true)) {
                             $ids[] = $value;
                         }
@@ -201,10 +206,9 @@ final class MemberStore implements PracticeStore
         }
         $now = gmdate('Y-m-d H:i:s');
         $answers = [];
+        $tests = 0;
         foreach ($data['sessions'] as $session) {
-            if ($session['mode'] === 'MOCK_TEST') {
-                throw new ConflictException('実力テスト履歴の引き継ぎに対応していません。');
-            }
+            $tests += (int)($session['mode'] === Practice::MOCK_TEST);
             $this->saveSession($session, null, $now, insertAnswers: false);
             foreach ($session['answers'] as $position => $answer) {
                 $answer['migration_answered_at'] = (new DateTimeImmutable($answer['answered_at']))
@@ -255,7 +259,7 @@ final class MemberStore implements PracticeStore
 
         return [
             'sessions' => count($data['sessions']), 'answers' => count($answers),
-            'bookmarks' => $bookmarks, 'tests' => 0,
+            'bookmarks' => $bookmarks, 'tests' => $tests,
         ];
     }
 
@@ -435,14 +439,79 @@ final class MemberStore implements PracticeStore
                     'answered_at' => $row['answered_at'], 'sequence' => $row['accepted_sequence'],
                     'valid' => $row['invalidated_at'] === null,
                 ];
-                if ($position === $session['position'] && !$excluded) {
+                if ($session['mode'] !== Practice::MOCK_TEST && $position === $session['position'] && !$excluded) {
                     $session['screen'] = 'explanation';
                 }
             }
             unset($session);
         }
 
+        $this->loadTests($sessions);
+
         return $sessions;
+    }
+
+    /**
+     * @param array<array<string,mixed>> $sessions Owned sessions keyed by UUID.
+     */
+    private function loadTests(array &$sessions): void
+    {
+        $ids = array_keys(array_filter(
+            $sessions,
+            static fn(array $session): bool => $session['mode'] === Practice::MOCK_TEST,
+        ));
+        if (!$ids) {
+            return;
+        }
+        $marks = implode(',', array_fill(0, count($ids), '?'));
+        $drafts = $this->db->execute(
+            "SELECT i.learning_session_id, i.position, d.selected_choices, d.confidence
+             FROM test_draft_answers d JOIN learning_session_items i ON i.id = d.learning_session_item_id
+             WHERE i.learning_session_id IN ($marks)",
+            $ids,
+        )->fetchAll('assoc');
+        foreach ($drafts as $draft) {
+            $sessions[$draft['learning_session_id']]['drafts'][(int)$draft['position']] = [
+                'selected' => json_decode($draft['selected_choices'], true, 32, JSON_THROW_ON_ERROR),
+                'confidence' => $draft['confidence'],
+            ];
+        }
+        $results = $this->db->execute(
+            "SELECT r.*, UNIX_TIMESTAMP(r.submitted_at) AS submitted
+             FROM test_results r WHERE r.learning_session_id IN ($marks)",
+            $ids,
+        )->fetchAll('assoc');
+        foreach ($results as $result) {
+            $sessions[$result['learning_session_id']]['test_result'] = [
+                'id' => $result['id'],
+                'submitted_at' => (int)$result['submitted'],
+                'counts' => self::resultCounts($result),
+                'domains' => [],
+            ];
+        }
+        $domains = $this->db->execute(
+            "SELECT r.learning_session_id, d.code, x.*
+             FROM test_domain_results x JOIN test_results r ON r.id = x.test_result_id
+             JOIN exam_domains d ON d.id = x.exam_domain_id
+             WHERE r.learning_session_id IN ($marks) ORDER BY d.sort_order, d.id",
+            $ids,
+        )->fetchAll('assoc');
+        foreach ($domains as $domain) {
+            $sessions[$domain['learning_session_id']]['test_result']['domains'][(int)$domain['exam_domain_id']] = [
+                'code' => $domain['code'], 'counts' => self::resultCounts($domain),
+            ];
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $row Database result.
+     * @return array<string,int>
+     */
+    private static function resultCounts(array $row): array
+    {
+        return array_map('intval', array_intersect_key($row, array_flip([
+            'question_count', 'answered_count', 'correct_count', 'unanswered_count', 'excluded_count',
+        ])));
     }
 
     /**
@@ -507,11 +576,57 @@ final class MemberStore implements PracticeStore
 
             if ($insertAnswers && $answer && !$before) {
                 $this->insertAnswer($session, $slot, $answer, $now);
-            } elseif ($before && $before['valid'] && !$answer['valid']) {
-                $this->db->update('answers', ['invalidated_at' => $now], [
-                    'id' => $before['id'], 'member_id' => $this->member, 'learning_session_id' => $id,
-                ]);
             }
+        }
+        if ($session['mode'] === Practice::MOCK_TEST) {
+            $this->saveTest($session, $previous, $now);
+        }
+    }
+
+    /**
+     * Persist drafts and append a submitted result under the member write transaction.
+     *
+     * @param array<string,mixed> $session Owned exercise.
+     * @param array<string,mixed>|null $previous Previous state.
+     * @param string $now Current UTC date-time.
+     */
+    private function saveTest(array $session, ?array $previous, string $now): void
+    {
+        $oldDrafts = $previous['drafts'] ?? [];
+        $drafts = $session['drafts'] ?? [];
+        foreach (array_diff_key($oldDrafts, $drafts) as $position => $draft) {
+            $this->db->delete('test_draft_answers', ['learning_session_item_id' => $session['slots'][$position]['id']]);
+        }
+        foreach ($drafts as $position => $draft) {
+            if (($oldDrafts[$position] ?? null) === $draft) {
+                continue;
+            }
+            $slot = $previous === null ? $this->db->execute(
+                'SELECT id FROM learning_session_items WHERE learning_session_id = ? AND position = ?',
+                [$session['id'], $position],
+            )->fetchColumn(0) : $session['slots'][$position]['id'];
+            $this->db->execute(
+                'INSERT INTO test_draft_answers
+                    (learning_session_item_id, selected_choices, confidence, created, modified)
+                 VALUES (?, ?, ?, ?, ?) AS incoming ON DUPLICATE KEY UPDATE
+                 selected_choices = incoming.selected_choices, confidence = incoming.confidence,
+                 modified = incoming.modified',
+                [$slot, json_encode($draft['selected'], JSON_THROW_ON_ERROR),
+                    $draft['confidence'], $now, $now],
+            );
+        }
+        $result = $session['test_result'] ?? null;
+        if ($result === null || isset($previous['test_result'])) {
+            return;
+        }
+        $this->db->insert('test_results', $result['counts'] + [
+            'id' => $result['id'], 'learning_session_id' => $session['id'],
+            'submitted_at' => gmdate('Y-m-d H:i:s', $result['submitted_at']), 'created' => $now,
+        ]);
+        foreach ($result['domains'] as $domainId => $domain) {
+            $this->db->insert('test_domain_results', $domain['counts'] + [
+                'test_result_id' => $result['id'], 'exam_domain_id' => $domainId, 'created' => $now,
+            ]);
         }
     }
 
@@ -531,7 +646,10 @@ final class MemberStore implements PracticeStore
             'question_id' => $slot['question'], 'question_version_id' => $slot['version'],
             'selected_choices' => json_encode($answer['selected'], JSON_THROW_ON_ERROR),
             'is_correct' => (int)$answer['correct'], 'confidence' => $answer['confidence'],
-            'answered_at' => $answer['migration_answered_at'] ?? $now, 'created' => $now,
+            'answered_at' => $answer['migration_answered_at']
+                ?? ($session['mode'] === Practice::MOCK_TEST
+                    ? gmdate('Y-m-d H:i:s', $session['test_result']['submitted_at']) : $now),
+            'created' => $now,
             'invalidated_at' => $answer['valid'] ? null : $now,
         ]);
     }
@@ -566,12 +684,13 @@ final class MemberStore implements PracticeStore
 
     /**
      * @param string $op Idempotency UUID.
-     * @param array{string,string|int} $receipt Fingerprint and result.
+     * @param array{0:string,1:string|int,2?:array<string,mixed>} $receipt Fingerprint and result.
      * @param string $type Operation class.
      */
     private function saveReceipt(string $op, array $receipt, string $type): void
     {
-        $result = json_encode($receipt[1], JSON_THROW_ON_ERROR);
+        $reference = isset($receipt[2]) ? ['session_id' => $receipt[1], 'state' => $receipt[2]] : $receipt[1];
+        $result = json_encode($reference, JSON_THROW_ON_ERROR);
         if (isset($this->original['shortage_offers'][$op])) {
             $this->db->execute(
                 "UPDATE operation_receipts SET operation_type = ?, result_reference = ?, modified = UTC_TIMESTAMP(6)

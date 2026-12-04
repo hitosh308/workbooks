@@ -59,7 +59,7 @@ $this->end();
     <?= $this->Form->end() ?>
 <?php else : ?>
     <?= $this->element('ui/explanation', [
-        'confirmed' => true, 'status' => $explanation['correct'] ? 'correct' : 'incorrect',
+        'confirmed' => true, 'status' => match ($explanation['correct']) { true => 'correct', false => 'incorrect', null => 'unanswered' },
         'explanation' => $explanation['explanation'], 'sources' => $explanation['sources'], 'markdown' => $markdown,
         'versionContext' => $question['exam'] . ' / 問題版 ' . $explanation['version_no']
             . ' / 問題検証日 '
@@ -91,6 +91,7 @@ $this->end();
             'fields' => $fields + ['position' => $next],
         ]) ?>
     <?php elseif ($session['status'] === 'COMPLETED') : ?>
-        <?= $this->Html->link('演習結果を見る', '/practice/' . $session['id'] . '/result', ['class' => 'btn btn-primary']) ?>
+        <?= $this->Html->link('演習結果を見る', ($session['mode'] === 'MOCK_TEST' ? '/mock-test/' : '/practice/') . $session['id'] . '/result',
+            ['class' => 'btn btn-primary']) ?>
     <?php endif; ?>
 <?php endif; ?>

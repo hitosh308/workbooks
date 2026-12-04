@@ -14,10 +14,14 @@ if (
     putenv('LEARNING_SESSION_EPOCH=restored-gap001-fixture');
 }
 
+$testRequest = getenv('GAP002_MOCK') === '1' && preg_match(
+    '~\A/api/v1/learning-sessions/[a-f0-9-]{36}/(?:drafts/[0-9]+|submit|pause|terminate)\z~',
+    $_SERVER['REQUEST_URI'] ?? '',
+);
 if (
     PHP_SAPI === 'cli-server' && getenv('APP_ENV') === 'dev004-isolated'
-    && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
-    && ($_SERVER['REQUEST_URI'] ?? '') === '/api/v1/history-migrations'
+    && ($testRequest || (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
+        && ($_SERVER['REQUEST_URI'] ?? '') === '/api/v1/history-migrations'))
 ) {
     $fault = $_SERVER['HTTP_X_HISTORY_TEST_FAULT'] ?? '';
     if (in_array($fault, ['fail-commit', 'lost-commit', 'hold-commit'], true)) {

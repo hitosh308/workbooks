@@ -43,8 +43,13 @@ $timezone = new \DateTimeZone('Asia/Tokyo');
                 <div class="d-flex flex-wrap gap-2 mt-2">
                     <?= $this->Html->link('履歴詳細', $historyUrl($page) . '&session=' . rawurlencode($row['id']),
                         ['class' => 'btn btn-outline-primary']) ?>
+                    <?php if ($row['mode'] === 'MOCK_TEST' && !$row['resumable']) : ?>
+                        <?= $this->Html->link('実力テスト結果', '/mock-test/' . rawurlencode($row['id']) . '/result',
+                            ['class' => 'btn btn-outline-primary']) ?>
+                    <?php endif; ?>
                     <?php if ($row['resumable']) : ?>
-                        <?= $this->Html->link('演習の続きへ', '/practice/' . rawurlencode($row['id']),
+                        <?php $prefix = $row['mode'] === 'MOCK_TEST' ? '/mock-test/' : '/practice/'; ?>
+                        <?= $this->Html->link('演習の続きへ', $prefix . rawurlencode($row['id']),
                             ['class' => 'btn btn-outline-primary']) ?>
                     <?php endif; ?>
                     <?= $this->Html->link('復習メニュー', '/review?' . http_build_query([

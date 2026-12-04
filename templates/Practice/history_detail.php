@@ -1,6 +1,7 @@
 <?php
 $this->assign('title', '学習履歴詳細');
 $timezone = new \DateTimeZone('Asia/Tokyo');
+$prefix = $session['mode'] === 'MOCK_TEST' ? '/mock-test/' : '/practice/';
 $confidence = ['LOW' => '低い', 'NORMAL' => '普通', 'HIGH' => '高い'];
 $back = array_intersect_key($this->getRequest()->getQueryParams(), array_flip([
     'certification', 'version', 'mode', 'page',
@@ -14,7 +15,7 @@ $back = array_intersect_key($this->getRequest()->getQueryParams(), array_flip([
     ／ <?= h($states[$session['status']] ?? $session['status']) ?></p>
 <?= $this->element('practice/history_counts', compact('summary')) ?>
 <?php if ($summary['resumable']) : ?>
-    <p><?= $this->Html->link('演習の続きへ', '/practice/' . rawurlencode($session['id'])) ?></p>
+    <p><?= $this->Html->link('演習の続きへ', $prefix . rawurlencode($session['id'])) ?></p>
 <?php endif; ?>
 <h2 class="h4 mt-4">問題ごとの履歴</h2>
 <?php foreach ($session['slots'] as $position => $slot) :
@@ -38,8 +39,11 @@ $back = array_intersect_key($this->getRequest()->getQueryParams(), array_flip([
                 <dd><?= h((new \DateTimeImmutable($answer['answered_at'], new \DateTimeZone('UTC')))
                     ->setTimezone($timezone)->format('Y/m/d H:i:s')) ?>（JST）</dd>
                 <dt>回答の有効性</dt>
-                <dd><?= $slot['excluded'] || !$answer['valid'] || !isset($visible[$position])
-                    ? '無効・集計対象外' : '有効' ?></dd>
+                <dd><?= match (true) {
+                    !$answer['valid'] => '無効',
+                    $slot['excluded'] || !isset($visible[$position]) => '現在の集計対象外',
+                    default => '有効',
+                } ?></dd>
                 <dt>選択した回答</dt>
                 <?php if ($question === null) : ?>
                     <dd>表示制限中</dd>
@@ -56,7 +60,7 @@ $back = array_intersect_key($this->getRequest()->getQueryParams(), array_flip([
                 <?php endif; ?>
             </dl>
             <?php if ($question !== null && $answer['valid']) : ?>
-                <?= $this->Html->link('正解・解説を確認', '/practice/' . rawurlencode($session['id'])
+                <?= $this->Html->link('正解・解説を確認', $prefix . rawurlencode($session['id'])
                     . '/explanation/' . rawurlencode((string)$position)) ?>
             <?php endif; ?>
         <?php endif; ?>

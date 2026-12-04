@@ -47,6 +47,9 @@ def signed_update(ctx, origin, path, method, payload, actor):
             target = {"session_id": parts[2]}
             if key == "answer_id":
                 target["position"] = payload["position"]
+            if operation == "drafts":
+                operation = "draft"
+                target["position"] = int(parts[4])
         response = ctx.request.post(origin + "/api/v1/operation-contexts", headers=headers, data={
             "operation": operation, "target": target,
         })
@@ -103,6 +106,36 @@ def fictional_metadata(condition):
         UPDATE question_versions v JOIN quality_reviews r ON r.question_version_id=v.id
         SET v.approved_quality_review_id=r.id WHERE {condition};
     """
+
+
+def bulk_catalog(container, count=101, test_enabled=False):
+    values = ",".join(f"(@cert, 'dev008-bulk-{i:03}', 'PUBLISHED', UTC_TIMESTAMP(), UTC_TIMESTAMP())"
+                      for i in range(1, count + 1))
+    sql(container, f"""START TRANSACTION;
+    SET @cert = (SELECT id FROM certifications WHERE code='sample-ai');
+    SET @knowledge = (SELECT id FROM knowledge_items LIMIT 1);
+    INSERT INTO exam_versions (certification_id, code, name, status, test_enabled, created, modified)
+    VALUES (@cert, 'bulk', '件数検証版', 'PUBLISHED', {int(test_enabled)}, UTC_TIMESTAMP(), UTC_TIMESTAMP());
+    SET @bulk = LAST_INSERT_ID();
+    INSERT INTO questions (certification_id, code, status, created, modified) VALUES {values};
+    INSERT INTO question_versions
+      (question_id, version_no, knowledge_item_id, question_type, body, explanation, difficulty,
+       required_selection_count, shuffle_enabled, status, content_hash, created, modified)
+    SELECT id, 1, @knowledge, 'SINGLE', '件数検証用の架空問題', '架空の解説', 'BASIC', 1, 0,
+           'PUBLISHED', UNHEX(SHA2(code,256)), UTC_TIMESTAMP(), UTC_TIMESTAMP()
+    FROM questions WHERE certification_id=@cert AND code LIKE 'dev008-bulk-%';
+    INSERT INTO question_choices (question_version_id, code, body, is_correct, explanation, sort_order, created, modified)
+    SELECT qv.id, n.code, n.body, n.correct, '検証用選択肢', n.sort_order, UTC_TIMESTAMP(), UTC_TIMESTAMP()
+    FROM question_versions qv JOIN questions q ON q.id=qv.question_id
+    CROSS JOIN (SELECT 'a' code, '選択肢A' body, 1 correct, 1 sort_order UNION ALL
+                SELECT 'b','選択肢B',0,2) n
+    WHERE q.certification_id=@cert AND q.code LIKE 'dev008-bulk-%';
+    INSERT INTO exam_questions (exam_version_id, question_id, question_version_id, status, sort_order, created, modified)
+    SELECT @bulk, q.id, qv.id, 'ACTIVE', CAST(RIGHT(q.code,3) AS UNSIGNED), UTC_TIMESTAMP(), UTC_TIMESTAMP()
+    FROM question_versions qv JOIN questions q ON q.id=qv.question_id
+    WHERE q.certification_id=@cert AND q.code LIKE 'dev008-bulk-%';
+    {fictional_metadata("v.question_id IN (SELECT id FROM questions WHERE code LIKE 'dev008-bulk-%')")}
+    COMMIT;""")
 
 
 def run(origin, screenshots, executable, container):
@@ -508,33 +541,7 @@ def run(origin, screenshots, executable, container):
         ctx.close()
         ctx = browser.new_context()
         page = ctx.new_page()
-        values = ",".join(f"(@cert, 'dev008-bulk-{i:03}', 'PUBLISHED', UTC_TIMESTAMP(), UTC_TIMESTAMP())"
-                          for i in range(1, 102))
-        sql(container, f"""START TRANSACTION;
-        SET @cert = (SELECT id FROM certifications WHERE code='sample-ai');
-        SET @knowledge = (SELECT id FROM knowledge_items LIMIT 1);
-        INSERT INTO exam_versions (certification_id, code, name, status, created, modified)
-        VALUES (@cert, 'bulk', '件数検証版', 'PUBLISHED', UTC_TIMESTAMP(), UTC_TIMESTAMP());
-        SET @bulk = LAST_INSERT_ID();
-        INSERT INTO questions (certification_id, code, status, created, modified) VALUES {values};
-        INSERT INTO question_versions
-          (question_id, version_no, knowledge_item_id, question_type, body, explanation, difficulty,
-           required_selection_count, shuffle_enabled, status, content_hash, created, modified)
-        SELECT id, 1, @knowledge, 'SINGLE', '件数検証用の架空問題', '架空の解説', 'BASIC', 1, 0,
-               'PUBLISHED', UNHEX(SHA2(code,256)), UTC_TIMESTAMP(), UTC_TIMESTAMP()
-        FROM questions WHERE certification_id=@cert AND code LIKE 'dev008-bulk-%';
-        INSERT INTO question_choices (question_version_id, code, body, is_correct, explanation, sort_order, created, modified)
-        SELECT qv.id, n.code, n.body, n.correct, '検証用選択肢', n.sort_order, UTC_TIMESTAMP(), UTC_TIMESTAMP()
-        FROM question_versions qv JOIN questions q ON q.id=qv.question_id
-        CROSS JOIN (SELECT 'a' code, '選択肢A' body, 1 correct, 1 sort_order UNION ALL
-                    SELECT 'b','選択肢B',0,2) n
-        WHERE q.certification_id=@cert AND q.code LIKE 'dev008-bulk-%';
-        INSERT INTO exam_questions (exam_version_id, question_id, question_version_id, status, sort_order, created, modified)
-        SELECT @bulk, q.id, qv.id, 'ACTIVE', CAST(RIGHT(q.code,3) AS UNSIGNED), UTC_TIMESTAMP(), UTC_TIMESTAMP()
-        FROM question_versions qv JOIN questions q ON q.id=qv.question_id
-        WHERE q.certification_id=@cert AND q.code LIKE 'dev008-bulk-%';
-        {fictional_metadata("v.question_id IN (SELECT id FROM questions WHERE code LIKE 'dev008-bulk-%')")}
-        COMMIT;""")
+        bulk_catalog(container)
         settings_url = origin + "/practice/setup?certification_code=sample-ai&exam_version_code=bulk"
         page.goto(settings_url)
         actor = page.locator('input[name="actor"]').input_value()

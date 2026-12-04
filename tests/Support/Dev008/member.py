@@ -332,8 +332,9 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         assert total(f"SELECT revision FROM learning_sessions WHERE id='{exercise}'") == revision
         assert original_grade() == grade
         assert submit(path, data)["excluded"]
+        # Content hiding restricts display and the exercise projection without permanently invalidating the answer.
         assert total(f"""SELECT COUNT(*) FROM answers WHERE learning_session_id='{exercise}'
-            AND invalidated_at IS NOT NULL""") == 1
+            AND invalidated_at IS NULL""") == 1
         assert original_grade() == grade
         assert total(f"SELECT revision FROM learning_sessions WHERE id='{exercise}'") == revision + 1
         assert submit(path, data)["excluded"]

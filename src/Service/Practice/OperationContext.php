@@ -50,8 +50,8 @@ final class OperationContext
             ],
             'preferences' => [Practice::code($input['certification_code'] ?? null), Practice::code($id)],
             'register', 'remove' => [Practice::code($id)],
-            'pause', 'resume', 'terminate' => [Practice::uuid($id)],
-            'answer', 'navigate' => [Practice::uuid($id), Practice::number($input['position'] ?? null)],
+            'pause', 'resume', 'terminate', 'submit' => [Practice::uuid($id)],
+            'answer', 'navigate', 'draft' => [Practice::uuid($id), Practice::number($input['position'] ?? null)],
             default => throw new BadRequestException('操作種別が無効です。'),
         };
     }
