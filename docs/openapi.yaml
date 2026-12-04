@@ -52,6 +52,8 @@ paths:
                       mode:
                         enum:
                         - PRACTICE
+                        - REVIEW_INCORRECT
+                        - REVIEW_UNANSWERED
                         - REVIEW_BOOKMARK
                         - MOCK_TEST
                     required:

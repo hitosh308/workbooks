@@ -78,7 +78,7 @@ final class PracticeController extends AppController
         $modes = [
             'PRACTICE' => '通常・クイック演習',
             'SINGLE_QUESTION' => '個別問題',
-            Practice::BOOKMARK_REVIEW => 'ブックマーク復習',
+            ...Practice::REVIEW_MODES,
             Practice::MOCK_TEST => '実力テスト',
         ];
         $states = [
@@ -128,7 +128,7 @@ final class PracticeController extends AppController
         $exam = $this->practice->catalog->exam(Practice::code($cert), Practice::code($version));
         $mode = $this->request->getParam('mockScreen')
             ? Practice::MOCK_TEST : $this->request->getQuery('mode', 'PRACTICE');
-        if (!in_array($mode, ['PRACTICE', Practice::BOOKMARK_REVIEW, Practice::MOCK_TEST], true)) {
+        if (!in_array($mode, ['PRACTICE', Practice::MOCK_TEST, ...array_keys(Practice::REVIEW_MODES)], true)) {
             throw new BadRequestException('演習モードが無効です。');
         }
         if ($mode === Practice::MOCK_TEST) {
@@ -141,12 +141,12 @@ final class PracticeController extends AppController
 
             return $this->render('mock_setup');
         }
-        $review = $mode === Practice::BOOKMARK_REVIEW;
+        $review = isset(Practice::REVIEW_MODES[$mode]);
         $this->set(['mode' => $mode, 'review' => $review]);
         try {
             $settings = $review ? Practice::settings([]) : $this->practice->preferences((int)$exam['id']);
             if ($review) {
-                $this->set('available', $this->practice->bookmarkReview((int)$exam['id'])['available']);
+                $this->set('available', $this->practice->reviewCount((int)$exam['id'], $mode));
             }
         } catch (GoneException $exception) {
             $settings = Practice::settings([]);
@@ -180,12 +180,18 @@ final class PracticeController extends AppController
         ) : null;
         $page = $listing ? Practice::number($this->request->getQuery('page', 1)) : null;
         try {
-            $bookmarks = $this->practice->bookmarkReview($exam === null ? null : (int)$exam['id'], $page);
+            if ($listing) {
+                $bookmarks = $this->practice->bookmarkReview($exam === null ? null : (int)$exam['id'], $page);
+            } elseif ($exam !== null) {
+                $summary = $this->practice->reviewSummary((int)$exam['id']);
+            }
         } catch (GoneException $exception) {
             $this->set('warning', $exception->getMessage());
             $bookmarks = ['available' => 0, 'total' => 0, 'page' => 1, 'pages' => 1, 'items' => []];
         }
-        $this->set(compact('listing', 'selection', 'exam', 'bookmarks'));
+        $this->set(compact('listing', 'selection', 'exam') + [
+            'bookmarks' => $bookmarks ?? null, 'summary' => $summary ?? null,
+        ]);
         $this->set('exams', $this->practice->catalog->reviewExams());
 
         return $this->render('review');
@@ -541,7 +547,11 @@ final class PracticeController extends AppController
             }
             $mode = $input['mode'] ?? null;
             if (
-                !in_array($mode, ['PRACTICE', Practice::BOOKMARK_REVIEW, Practice::MOCK_TEST, 'SINGLE_QUESTION'], true)
+                !in_array(
+                    $mode,
+                    ['PRACTICE', Practice::MOCK_TEST, 'SINGLE_QUESTION', ...array_keys(Practice::REVIEW_MODES)],
+                    true,
+                )
                 || ($mode === 'SINGLE_QUESTION') !== array_key_exists('question_code', $input)
             ) {
                 throw new BadRequestException('演習モードと操作対象を確認してください。');
@@ -605,7 +615,7 @@ final class PracticeController extends AppController
             'start' => 'post', 'state' => 'get', 'item' => 'get', 'answer' => 'post', 'pause' => 'post',
             'resume' => 'post', 'terminate' => 'post', 'draft' => 'put', 'submit' => 'post',
             'result' => 'get', 'register' => 'put',
-            'remove' => 'delete', 'preferences' => 'put',
+            'remove' => 'delete', 'preferences' => 'put', 'reviewSummary' => 'get',
         ];
         if (!isset($methods[$action])) {
             throw new NotFoundException();
@@ -613,6 +623,14 @@ final class PracticeController extends AppController
         $this->request->allowMethod([$methods[$action]]);
         try {
             $this->actorCheck(true);
+            if ($action === 'reviewSummary') {
+                $exam = $this->practice->catalog->exam(
+                    Practice::code($this->request->getQuery('certification_code')),
+                    Practice::code($this->request->getQuery('exam_version_code')),
+                );
+
+                return $this->json(['data' => $this->practice->reviewSummary((int)$exam['id'])]);
+            }
             $input = $this->apiInput($action);
             if ($action === 'draft') {
                 $input['position'] = Practice::number($position);

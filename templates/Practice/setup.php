@@ -1,5 +1,5 @@
 <?php
-$title = $review ? 'ブックマーク復習の設定' : '演習設定';
+$title = $review ? \App\Service\Practice\Practice::REVIEW_MODES[$mode] . 'の設定' : '演習設定';
 $this->assign('title', $title);
 ?>
 <h1><?= h($title) ?></h1>
@@ -9,7 +9,7 @@ $this->assign('title', $title);
     <?= $this->element('ui/message', ['message' => $warning]) ?>
 <?php endif; ?>
 <?php if ($review && $available === 0) : ?>
-    <p>この試験版に出題可能なブックマークはありません。</p>
+    <p>この試験版に出題可能な問題はありません。</p>
     <?php return; ?>
 <?php endif; ?>
 <?php if ($review) : ?>

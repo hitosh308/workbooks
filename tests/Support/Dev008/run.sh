@@ -96,7 +96,7 @@ port=${DEV008_HTTP_PORT:-8769}
 origin="http://127.0.0.1:$port"
 if [[ "${REV02_MEMBER:-0}" == 1 || "${DEV009_AUTH:-0}" == 1 || "${DEV012_REVIEW:-0}" == 1 ||
     "${DEV013_MYPAGE:-0}" == 1 || "${DEV014_SETTINGS:-0}" == 1 || "${GAP007_OPERATIONS:-0}" == 1 ||
-    "${GAP002_MOCK:-0}" == 1 ]]; then
+    "${GAP002_MOCK:-0}" == 1 || "${GAP003_REVIEW:-0}" == 1 ]]; then
     export MEMBER_GOOGLE_CLIENT_ID=rev02-fixture.apps.googleusercontent.com
     export MEMBER_GOOGLE_CLIENT_SECRET=fixture-only
     export MEMBER_GOOGLE_CALLBACK_URL="$origin/account/login/callback"
@@ -118,8 +118,8 @@ if [[ "${REV02_MEMBER:-0}" == 1 || "${DEV009_AUTH:-0}" == 1 || "${DEV012_REVIEW:
         php tests/Support/Dev008/member-fixtures.php >"$sandbox/members.json"
     fi
 fi
-if [[ "${GAP002_MOCK:-0}" == 1 ]]; then
-    export GAP002_MOCK
+if [[ "${GAP002_MOCK:-0}" == 1 || "${GAP003_REVIEW:-0}" == 1 ]]; then
+    export GAP002_MOCK GAP003_REVIEW
     server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/history-fault.php")
 fi
 PHP_CLI_SERVER_WORKERS=4 setsid php "${server_options[@]}" -S "127.0.0.1:$port" -t webroot >"$sandbox/server.log" 2>&1 &
@@ -132,6 +132,11 @@ for ((attempt = 0; attempt < 60; attempt++)); do
     sleep 1
 done
 [[ "$attempt" -lt 60 ]]
+if [[ "${GAP003_REVIEW:-0}" == 1 ]]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/effective_review.py "$origin" "$container" \
+        "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox/members.json"
+    exit
+fi
 if [[ "${GAP002_MOCK:-0}" == 1 ]]; then
     PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/mock_test.py "$origin" "$container" \
         "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox/members.json"

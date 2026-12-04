@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service;
 
 use App\Service\Question\ExplanationService;
+use Cake\Database\Driver\Mysql;
 use Cake\ORM\Locator\LocatorInterface;
 use Cake\ORM\Query\SelectQuery;
 use InvalidArgumentException;
@@ -125,13 +126,17 @@ final class PublicQuestions
      * Apply the same version quality gate to catalog counts and practice candidates.
      *
      * @param \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface> $query Selects the version alias.
+     * @param bool $lock Hold shared publication locks.
      * @return list<array<string,mixed>>
      */
-    public function readyRows(SelectQuery $query): array
+    public function readyRows(SelectQuery $query, bool $lock = false): array
     {
+        if ($lock && $query->getConnection()->getDriver() instanceof Mysql) {
+            $query->epilog('FOR SHARE');
+        }
         $rows = $query->where(['qv.score_invalidated_at IS' => null])->disableHydration()->all()->toList();
         $ready = (new ExplanationService($query->getConnection()))
-            ->ready(array_map('intval', array_column($rows, 'version')));
+            ->ready(array_map('intval', array_column($rows, 'version')), $lock);
 
         return array_values(array_filter($rows, static fn(array $row): bool => isset($ready[(int)$row['version']])));
     }

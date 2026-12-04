@@ -34,7 +34,7 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
     {
         $pattern = '~^/(?:account|practice|mock-test|review|mypage|questions|learning(?:-bookmarks|-preferences)?'
             . '|api/v1/(?:learning-sessions|bookmarks|learning-preferences|analytics-consent'
-            . '|operation-contexts|history-migrations))'
+            . '|operation-contexts|history-migrations|review))'
             . '(?:/|$)~';
         if (!$request instanceof ServerRequest) {
             return $handler->handle($request);

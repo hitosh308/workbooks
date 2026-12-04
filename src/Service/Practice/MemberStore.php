@@ -161,6 +161,30 @@ final class MemberStore implements PracticeStore
         }
     }
 
+    /**
+     * Read accepted answers only. Drafts and submitted blank slots have no TB29 row.
+     *
+     * @param int $exam Selected exam version.
+     * @param list<int> $questions Currently exercisable question IDs.
+     * @return list<array<string,mixed>>
+     */
+    public function acceptedAnswers(int $exam, array $questions): array
+    {
+        $answers = [];
+        foreach (array_chunk($questions, 500) as $batch) {
+            $marks = implode(',', array_fill(0, count($batch), '?'));
+            $rows = $this->db->execute(
+                "SELECT id, question_id, question_version_id AS version_id, is_correct AS correct,
+                        answered_at, accepted_sequence AS sequence, invalidated_at IS NULL AS valid
+                 FROM answers WHERE member_id = ? AND exam_version_id = ? AND question_id IN ($marks)",
+                [$this->member, $exam, ...$batch],
+            )->fetchAll('assoc');
+            array_push($answers, ...$rows);
+        }
+
+        return $answers;
+    }
+
     /** @inheritDoc */
     public function save(array $data, bool $touch = true): void
     {

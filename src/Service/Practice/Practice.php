@@ -17,6 +17,18 @@ final class Practice
 {
     public const MOCK_TEST = 'MOCK_TEST';
     public const BOOKMARK_REVIEW = 'REVIEW_BOOKMARK';
+    public const INCORRECT_REVIEW = 'REVIEW_INCORRECT';
+    public const UNANSWERED_REVIEW = 'REVIEW_UNANSWERED';
+    public const REVIEW_MODES = [
+        self::INCORRECT_REVIEW => '不正解問題の復習',
+        self::UNANSWERED_REVIEW => '未回答問題の演習',
+        self::BOOKMARK_REVIEW => 'ブックマーク復習',
+    ];
+    private const REVIEW_KEYS = [
+        self::INCORRECT_REVIEW => 'incorrect',
+        self::UNANSWERED_REVIEW => 'unanswered',
+        self::BOOKMARK_REVIEW => 'bookmarked',
+    ];
 
     /**
      * Connect learner persistence and the publication catalog.
@@ -122,13 +134,14 @@ final class Practice
         $exam = self::code($input['exam_version_code'] ?? null);
         $settings = self::settings($input);
         $mode = $input['mode'] ?? null;
-        $bookmarkReview = $mode === self::BOOKMARK_REVIEW;
+        $review = is_string($mode) && isset(self::REVIEW_MODES[$mode]);
         $mock = $mode === self::MOCK_TEST;
         if (
-            !in_array($mode, ['PRACTICE', 'SINGLE_QUESTION', self::BOOKMARK_REVIEW, self::MOCK_TEST], true)
+            (!$review && !in_array($mode, ['PRACTICE', 'SINGLE_QUESTION', self::MOCK_TEST], true))
             || ($settings['question_count'] === 1) !== ($mode === 'SINGLE_QUESTION')
             || ($mode === 'SINGLE_QUESTION' && $settings['domain_codes'])
-            || (($bookmarkReview || $mock) && ($settings['order'] !== 'RANDOM' || $settings['domain_codes']))
+            || (($review || $mock) && ($settings['order'] !== 'RANDOM' || $settings['domain_codes']))
+            || ($review && isset($input['question_code']))
             || ($mock && (!in_array($settings['question_count'], [10, 20, 50], true)
                 || !$settings['shuffle_choices'] || isset($input['question_code'])))
         ) {
@@ -153,7 +166,7 @@ final class Practice
         }
         try {
             $examRow = $this->catalog->exam($cert, $exam);
-            $previous = $this->receipt($data, $idempotency, $fingerprint, strict: $mock);
+            $previous = $this->receipt($data, $idempotency, $fingerprint, strict: $mock || $review);
             if ($previous !== null) {
                 return $this->withPublicationLock(function () use ($data, $previous): array {
                     $stored = $this->owned($data, $previous);
@@ -169,60 +182,13 @@ final class Practice
                     return ['session' => $session];
                 });
             }
-            if ($mock && !(bool)$examRow['test_enabled']) {
-                throw new ConflictException('この試験版では実力テストを開始できません。');
-            }
-            $eligible = $this->catalog->candidates((int)$examRow['id'], $settings['domain_codes'], $question);
-            if ($bookmarkReview) {
-                $eligible = self::bookmarkedCandidates($eligible, $data['bookmarks']);
-            }
-            if ($repeat !== null || $exclude !== null) {
-                $finished = $this->owned($data, $repeat ?? $exclude);
-                if (!Progress::terminal($finished['status']) || $finished['exam_id'] !== (int)$examRow['id']) {
-                    throw new BadRequestException('再演習の対象が無効です。');
-                }
-                $previousQuestions = array_column($finished['slots'], 'question');
-                $eligible = array_column($eligible, null, 'question');
-                if ($repeat !== null) {
-                    $stableOrder = [];
-                    foreach ($previousQuestions as $questionId) {
-                        if (isset($eligible[$questionId])) {
-                            $stableOrder[] = $eligible[$questionId];
-                        }
-                    }
-                    $eligible = $stableOrder;
-                } else {
-                    $eligible = array_diff_key($eligible, array_flip($previousQuestions));
-                }
-                $eligible = array_values($eligible);
-            }
-            if (!$eligible && ($bookmarkReview || $mock)) {
-                return ['available' => 0];
-            }
-            if (!$eligible) {
-                throw new ConflictException('出題可能な問題がありません。');
-            }
-            $available = count($eligible);
-            $confirmed = isset($input['confirmed_count']) ? self::number($input['confirmed_count']) : null;
-            $requested = $settings['question_count'];
-            if ($available < $requested) {
-                $offer = $data['shortage_offers'][$idempotency] ?? null;
-                $accepted = $offer === [$fingerprint, $available]
-                    && ($confirmed === $available || ($input['accept_adjusted_count'] ?? false) === true);
-                if (!$accepted) {
-                    $data['shortage_offers'][$idempotency] = [$fingerprint, $available];
-                    $this->store->save($data, false);
-
-                    return ['available' => $available];
-                }
-            }
-            if ($settings['order'] === 'RANDOM' && ($repeat === null || $bookmarkReview)) {
-                shuffle($eligible);
-            }
 
             return $this->withPublicationLock(function () use (
-                $requested,
-                $eligible,
+                $review,
+                $mock,
+                $repeat,
+                $exclude,
+                $input,
                 $examRow,
                 $settings,
                 $mode,
@@ -234,16 +200,69 @@ final class Practice
                 $question,
                 $quick,
             ): array {
+                if ($mock && !(bool)$examRow['test_enabled']) {
+                    throw new ConflictException('この試験版では実力テストを開始できません。');
+                }
+                $examId = (int)$examRow['id'];
+                $eligible = $review
+                    ? $this->reviewCandidates($examId, $data, true)[self::REVIEW_KEYS[$mode]]
+                    : $this->catalog->candidates($examId, $settings['domain_codes'], $question);
+                if ($repeat !== null || $exclude !== null) {
+                    $finished = $this->owned($data, $repeat ?? $exclude);
+                    if (!Progress::terminal($finished['status']) || $finished['exam_id'] !== (int)$examRow['id']) {
+                        throw new BadRequestException('再演習の対象が無効です。');
+                    }
+                    $previousQuestions = array_column($finished['slots'], 'question');
+                    $eligible = array_column($eligible, null, 'question');
+                    if ($repeat !== null) {
+                        $stableOrder = [];
+                        foreach ($previousQuestions as $questionId) {
+                            if (isset($eligible[$questionId])) {
+                                $stableOrder[] = $eligible[$questionId];
+                            }
+                        }
+                        $eligible = $stableOrder;
+                    } else {
+                        $eligible = array_diff_key($eligible, array_flip($previousQuestions));
+                    }
+                    $eligible = array_values($eligible);
+                }
+                if (!$eligible && ($review || $mock)) {
+                    return ['available' => 0];
+                }
+                if (!$eligible) {
+                    throw new ConflictException('出題可能な問題がありません。');
+                }
+                $available = count($eligible);
+                $confirmed = isset($input['confirmed_count']) ? self::number($input['confirmed_count']) : null;
+                $requested = $settings['question_count'];
+                if ($available < $requested) {
+                    $offer = $data['shortage_offers'][$idempotency] ?? null;
+                    $accepted = $offer === [$fingerprint, $available]
+                        && ($confirmed === $available || ($input['accept_adjusted_count'] ?? false) === true);
+                    if (!$accepted) {
+                        $data['shortage_offers'][$idempotency] = [$fingerprint, $available];
+                        $this->store->save($data, false);
+
+                        return ['available' => $available];
+                    }
+                }
+                if ($settings['order'] === 'RANDOM' && ($repeat === null || $review)) {
+                    shuffle($eligible);
+                }
+
                 if ($mode === self::MOCK_TEST) {
                     $this->catalog->requireMockEnabled((int)$examRow['id']);
                 }
                 $slots = [];
                 foreach (array_slice($eligible, 0, $requested) as $candidate) {
-                    if (!$this->eligible((int)$examRow['id'], $candidate, true, starting: true)) {
-                        throw new ConflictException('出題可能な問題が変更されました。もう一度確認してください。');
+                    if (!$review) {
+                        if (!$this->eligible($examId, $candidate, true, starting: true)) {
+                            throw new ConflictException('出題可能な問題が変更されました。もう一度確認してください。');
+                        }
+                        $this->catalog->explanations->requireReady($candidate['version']);
                     }
-                    $this->catalog->explanations->requireReady($candidate['version']);
-                    $item = $this->catalog->slot((int)$examRow['id'], $candidate);
+                    $item = $this->catalog->slot($examId, $candidate, $review);
                     if ($item === null) {
                         throw new ConflictException('出題可能な問題が変更されました。');
                     }
@@ -262,6 +281,9 @@ final class Practice
                     'answers' => [], 'revision' => 1, 'position' => 1, 'screen' => 'question',
                     'status' => 'IN_PROGRESS', 'reason' => null, 'started_at' => time(), 'ended_at' => null,
                 ];
+                if ($review) {
+                    $session['slot_uuids'] = array_map(static fn(array $slot): string => $slot['id'], $slots);
+                }
                 $data['sessions'][$id] = $session;
                 if ($mode === 'PRACTICE' && !$quick) {
                     $data['preferences'][$session['exam_id']] = $settings;
@@ -860,6 +882,57 @@ final class Practice
         } finally {
             $this->store->abort();
         }
+    }
+
+    /**
+     * Count the same candidate sets used by start without opening a new guest session.
+     *
+     * @param int $exam Selected exam version.
+     * @return array<string,int>
+     */
+    public function reviewSummary(int $exam): array
+    {
+        $data = $this->store->open(expire: false);
+        try {
+            return $this->withPublicationLock(fn(): array => array_map(
+                'count',
+                $this->reviewCandidates($exam, $data ?? [], false),
+            ));
+        } finally {
+            $this->store->abort();
+        }
+    }
+
+    /**
+     * @param int $exam Selected exam version.
+     * @param array<string,mixed> $data Owned practice snapshot.
+     * @param bool $lock Hold publication state stable through start.
+     * @return array<string,list<array{inclusion:int,question:int,version:int}>>
+     */
+    private function reviewCandidates(int $exam, array $data, bool $lock): array
+    {
+        $projection = (new EffectiveAnswers($this->catalog))->project($exam, $data, $this->store, $lock);
+        $candidates = ['incorrect' => [], 'unanswered' => [],
+            'bookmarked' => self::bookmarkedCandidates($projection['questions'], $data['bookmarks'] ?? [])];
+        foreach ($projection['questions'] as $slot) {
+            $answers = $projection['answers'][$slot['question']] ?? [];
+            if (!$answers) {
+                $candidates['unanswered'][] = $slot;
+            } elseif (!$answers[array_key_last($answers)]['correct']) {
+                $candidates['incorrect'][] = $slot;
+            }
+        }
+
+        return $candidates;
+    }
+
+    /**
+     * @param int $exam Selected exam version.
+     * @param string $mode Valid review mode.
+     */
+    public function reviewCount(int $exam, string $mode): int
+    {
+        return $this->reviewSummary($exam)[self::REVIEW_KEYS[$mode]];
     }
 
     /**

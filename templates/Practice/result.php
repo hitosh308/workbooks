@@ -19,11 +19,18 @@ $certUrl = '/certifications/' . rawurlencode($session['certification_code']);
 <?php if ($session['reason'] !== 'PUBLICATION_STOPPED') : ?>
     <?php $restart = ['actor' => $actor,
         'certification_code' => $session['certification_code'], 'exam_version_code' => $session['exam_code']]; ?>
-    <?= $this->element('ui/practice_post', [
-        'url' => '/learning', 'operationKind' => 'start', 'label' => 'もう一度演習',
-        'fields' => $restart + ['mode' => $session['mode'],
-            'repeat_from' => $session['id'], 'question_code' => $session['question_code']] + $session['settings'],
-    ]) ?>
+    <?php if (isset(\App\Service\Practice\Practice::REVIEW_MODES[$session['mode']])) : ?>
+        <?= $this->Html->link('もう一度復習', '/practice/setup?' . http_build_query([
+            'certification_code' => $session['certification_code'], 'exam_version_code' => $session['exam_code'],
+            'mode' => $session['mode'],
+        ]), ['class' => 'btn btn-primary']) ?>
+    <?php else : ?>
+        <?= $this->element('ui/practice_post', [
+            'url' => '/learning', 'operationKind' => 'start', 'label' => 'もう一度演習',
+            'fields' => $restart + ['mode' => $session['mode'],
+                'repeat_from' => $session['id'], 'question_code' => $session['question_code']] + $session['settings'],
+        ]) ?>
+    <?php endif; ?>
     <?= $this->element('ui/practice_post', [
         'url' => '/learning', 'operationKind' => 'start', 'label' => '別問題で演習', 'variant' => 'secondary',
         'fields' => $restart + ['mode' => 'PRACTICE',
