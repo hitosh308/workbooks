@@ -86,7 +86,7 @@ final class EffectiveAnswers
         foreach ($questions as $question) {
             $id = $question['question'];
             $current = $question['version'];
-            while (isset($versions[$current]) && !isset($compatible[$id][$current])) {
+            while (isset($versions[$current])) {
                 $version = $versions[$current];
                 $compatible[$id][$current] = true;
                 $previous = (int)$version['predecessor_version_id'];
@@ -95,8 +95,14 @@ final class EffectiveAnswers
                     !isset($approved[$current]) || !$version['inherits_history']
                     || $version['change_type'] !== self::MINOR_CHANGE || $version['status'] === 'DRAFT'
                     || $parent === null || $parent['status'] === 'DRAFT' || (int)$parent['question_id'] !== $id
-                    || (int)$parent['version_no'] < 1 || (int)$parent['version_no'] >= (int)$version['version_no']
                 ) {
+                    break;
+                }
+                if (isset($compatible[$id][$previous])) {
+                    $compatible[$id] = [$question['version'] => true];
+                    break;
+                }
+                if ((int)$parent['version_no'] < 1 || (int)$parent['version_no'] >= (int)$version['version_no']) {
                     break;
                 }
                 $current = $previous;

@@ -23,7 +23,12 @@ final class EffectiveAnswersTest extends TestCase
         yield 'mixed lineage' => [$versions, [2 => true, 3 => true, 4 => true], ['a3', 'a4']];
         yield 'unapproved edge' => [$versions, [2 => true, 3 => true], ['a4']];
         yield 'missing predecessor' => [array_diff_key($versions, [3 => true]), [4 => true], ['a4']];
-        yield 'cycle' => [[4 => self::version(4, 4)] + $versions, [4 => true], ['a4']];
+        yield 'self-reference' => [[4 => self::version(4, 4)] + $versions, [4 => true], ['a4']];
+        yield 'cycle through predecessor' => [
+            [3 => self::version(3, 4)] + $versions,
+            [3 => true, 4 => true],
+            ['a4'],
+        ];
         yield 'invalid version number' => [[3 => self::version(4, 2)] + $versions, [4 => true], ['a4']];
         yield 'different question' => [
             [3 => self::version(3, 2, ['question_id' => 20])] + $versions,
