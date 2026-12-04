@@ -175,8 +175,23 @@ final class GoogleOidc
                 && ($key['alg'] ?? 'RS256') === 'RS256'
                 && ($key['use'] ?? 'sig') === 'sig',
         ));
-        $claims = JWT::decode($tokens['id_token'], JWK::parseKeySet($jwks, 'RS256'));
+        $keys = JWK::parseKeySet($jwks, 'RS256');
         $now = $withdrawalClock === null ? time() : $withdrawalClock();
+        $previousTimestamp = JWT::$timestamp;
+        $previousLeeway = JWT::$leeway;
+        try {
+            if ($withdrawalClock !== null) {
+                JWT::$timestamp = $now;
+                JWT::$leeway = 0;
+            }
+            $claims = JWT::decode($tokens['id_token'], $keys);
+        } finally {
+            JWT::$timestamp = $previousTimestamp;
+            JWT::$leeway = $previousLeeway;
+        }
+        if ($withdrawalClock === null) {
+            $now = time();
+        }
         if (
             !in_array($claims->iss ?? null, [self::ISSUER, 'accounts.google.com'], true)
             || !in_array($claims->aud ?? null, [$this->clientId, [$this->clientId]], true)
