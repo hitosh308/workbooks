@@ -13,6 +13,7 @@ use Cake\Utility\Text;
 use Closure;
 use InvalidArgumentException;
 
+/** @phpstan-import-type Projection from \App\Service\Practice\EffectiveAnswers */
 final class Practice
 {
     public const MOCK_TEST = 'MOCK_TEST';
@@ -359,75 +360,170 @@ final class Practice
     }
 
     /**
-     * Return recent qualifications and resumable exercises for the current learner.
+     * Read recent sessions and, on My Page or a catalog detail, current learning progress.
      *
-     * @param bool $bounded Limit the overview to recent sessions and include bookmark counts.
-     * @param int|null $exam Restrict the overview to resumable exercises of one exam.
+     * @param bool $bounded Use the recent session limit and add current progress.
+     * @param int|null $exam Restrict the overview to one exam and its resumable exercises.
      * @return array{sessions:list<array<string,mixed>>,recent:array<string,string>,
-     *     history:list<array<string,mixed>>,expires_at:int|null,bookmarks:array<int,int>}
+     *     history:list<array<string,mixed>>,expires_at:int|null,statistics:array<int,array<string,mixed>>,
+     *     retained_answers:int,domains:array<int,array{name:string,count:int}>}
      */
     public function overview(bool $bounded = false, ?int $exam = null): array
     {
-        $scope = ['overview' => true, 'recentOnly' => $bounded];
+        $scope = ['overview' => true, 'recentOnly' => $bounded, 'snapshot' => $bounded];
         if ($exam !== null) {
             $scope['overviewExam'] = $exam;
         }
         try {
-            $data = $this->store->open(expire: false, scope: $scope + ['clearExpiredCookie' => !$bounded]);
-            $stored = $data['sessions'] ?? [];
-            if ($exam !== null && $this->store instanceof GuestStore) {
-                $stored = array_filter(
-                    $stored,
-                    static fn(array $session): bool => $session['exam_id'] === $exam
-                        && in_array($session['status'], ['IN_PROGRESS', 'PAUSED'], true),
-                );
-            }
-            $visible = $bounded ? $this->visibleForSessions($stored) : null;
-            $recent = [];
-            $sessions = [];
-            $history = [];
-            foreach (array_reverse($stored, true) as $session) {
-                $this->refresh($session, visible: $visible === null ? null : ($visible[$session['exam_id']] ?? []));
-                if (
-                    !isset($session['test_result']) && ($session['reason'] === 'PUBLICATION_STOPPED'
-                    || ($bounded && !array_filter(
-                        $session['slots'],
-                        static fn(array $slot): bool => !$slot['excluded'],
-                    )))
-                ) {
-                    continue;
+            try {
+                $data = $this->store->open(expire: false, scope: $scope + ['clearExpiredCookie' => !$bounded]);
+            } catch (GoneException $exception) {
+                if ($exam === null) {
+                    throw $exception;
                 }
-                $recent[$session['certification_code']] ??= $session['certification'];
-                $history[] = Progress::result($session) + [
-                    'started_at' => $session['started_at'], 'certification' => $session['certification'],
-                    'exam' => $session['exam'], 'mode' => $session['mode'],
-                    'exam_id' => $session['exam_id'], 'exam_code' => $session['exam_code'],
-                    'certification_code' => $session['certification_code'],
-                    'ended_at' => $session['ended_at'],
-                ];
-                if (in_array($session['status'], ['IN_PROGRESS', 'PAUSED'], true)) {
-                    $sessions[] = $session;
-                }
+                $data = null;
             }
+            $read = fn(): array => $this->overviewData($data ?? [], $bounded, $exam);
 
-            $expires = !$this->store instanceof GuestStore || $data === null ? null : min(
-                (int)$data['created_at'] + 604800,
-                (int)$data['activity_at'] + 86400,
+            return $bounded ? $this->withReadSnapshot($read) : $read();
+        } finally {
+            $this->store->abort();
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $data Owned data from the current snapshot.
+     * @param bool $bounded Include current progress.
+     * @param int|null $exam Selected catalog exam.
+     * @return array{sessions:list<array<string,mixed>>,recent:array<string,string>,
+     *     history:list<array<string,mixed>>,expires_at:int|null,statistics:array<int,array<string,mixed>>,
+     *     retained_answers:int,domains:array<int,array{name:string,count:int}>}
+     */
+    private function overviewData(array $data, bool $bounded, ?int $exam): array
+    {
+        $stored = $data['sessions'] ?? [];
+        if ($exam !== null && $this->store instanceof GuestStore) {
+            $stored = array_filter(
+                $stored,
+                static fn(array $session): bool => $session['exam_id'] === $exam
+                    && in_array($session['status'], ['IN_PROGRESS', 'PAUSED'], true),
             );
+        }
+        $visible = $bounded ? $this->visibleForSessions($stored) : null;
+        $recent = $sessions = $history = [];
+        foreach (array_reverse($stored, true) as $session) {
+            $this->refresh($session, visible: $visible === null ? null : ($visible[$session['exam_id']] ?? []));
+            if (
+                !isset($session['test_result']) && ($session['reason'] === 'PUBLICATION_STOPPED'
+                || ($bounded && !array_filter(
+                    $session['slots'],
+                    static fn(array $slot): bool => !$slot['excluded'],
+                )))
+            ) {
+                continue;
+            }
+            $recent[$session['certification_code']] ??= $session['certification'];
+            $history[] = Progress::result($session) + [
+                'started_at' => $session['started_at'], 'certification' => $session['certification'],
+                'exam' => $session['exam'], 'mode' => $session['mode'],
+                'exam_id' => $session['exam_id'], 'exam_code' => $session['exam_code'],
+                'certification_code' => $session['certification_code'],
+                'ended_at' => $session['ended_at'],
+            ];
+            if (in_array($session['status'], ['IN_PROGRESS', 'PAUSED'], true)) {
+                $sessions[] = $session;
+            }
+        }
 
-            $bookmarks = $bounded ? $this->catalog->availableBookmarkCounts(
-                $exam === null ? array_values(array_unique(array_map('intval', array_column($history, 'exam_id'))))
-                    : [$exam],
-                array_map('intval', array_keys($data['bookmarks'] ?? [])),
-            ) : [];
+        $expires = isset($data['created_at'], $data['activity_at']) && $this->store instanceof GuestStore
+            ? min((int)$data['created_at'] + 604800, (int)$data['activity_at'] + 86400) : null;
+        $retainedAnswers = $expires === null ? 0 : array_sum(array_map(
+            static fn(array $session): int => $session['mode'] === self::MOCK_TEST && !isset($session['test_result'])
+                ? 0 : count($session['answers']),
+            $data['sessions'],
+        ));
+
+        $statistics = $domains = [];
+        if ($bounded) {
+            $exams = $exam !== null ? [['exam_id' => $exam]] : $this->learningExams($stored);
+            $effective = new EffectiveAnswers($this->catalog);
+            $projections = $exam === null ? $effective->projectExams(
+                array_map('intval', array_column($exams, 'exam_id')),
+                $data,
+                $this->store,
+            ) : [$exam => $effective->project($exam, $data, $this->store)];
+            foreach ($exams as $item) {
+                $id = (int)$item['exam_id'];
+                $projection = $projections[$id];
+                $statistics[$id] = $item + LearningStatistics::summary($projection) + [
+                    'review' => array_map('count', self::reviewSets($projection, $data['bookmarks'] ?? [])),
+                ];
+                if ($exam !== null) {
+                    foreach ($this->domainStatistics($exam, $projection) as $domainId => $domain) {
+                        $domains[$domainId] = ['name' => $domain['name'], 'count' => $domain['progress']['total']];
+                    }
+                }
+            }
+        }
+
+        return [
+            'sessions' => $sessions, 'recent' => $recent, 'history' => $history,
+            'expires_at' => $expires, 'statistics' => $statistics, 'retained_answers' => $retainedAnswers,
+            'domains' => $domains,
+        ];
+    }
+
+    /**
+     * @param array<array<string,mixed>> $sessions Guest sessions in the current snapshot.
+     * @return list<array<string,mixed>>
+     */
+    private function learningExams(array $sessions): array
+    {
+        return $this->store instanceof MemberStore ? $this->store->learningExams()
+            : $this->catalog->learningExams(array_values(array_unique(array_column($sessions, 'exam_id'))));
+    }
+
+    /**
+     * Read detailed member statistics and review counts in one snapshot.
+     *
+     * @param string $certification Public certification code.
+     * @param string $version Public exam version code.
+     * @return array<string,mixed>
+     */
+    public function statistics(string $certification, string $version): array
+    {
+        if (!$this->store instanceof MemberStore) {
+            throw new ForbiddenException('詳細学習状況の閲覧には会員ログインが必要です。');
+        }
+        $data = $this->store->open(expire: false, scope: ['snapshot' => true]);
+        try {
+            $exam = $this->catalog->exam($certification, $version);
+            $id = (int)$exam['id'];
+            $projection = (new EffectiveAnswers($this->catalog))->project($id, $data, $this->store);
 
             return [
-                'sessions' => $sessions, 'recent' => $recent, 'history' => $history,
-                'expires_at' => $expires, 'bookmarks' => $bookmarks,
+                'exam' => $exam,
+                'metrics' => LearningStatistics::counts($projection),
+                'domains' => $this->domainStatistics($id, $projection),
+                'review' => array_map('count', self::reviewSets($projection, $data['bookmarks'])),
             ];
         } finally {
             $this->store->abort();
         }
+    }
+
+    /**
+     * @param int $exam Selected exam version.
+     * @param Projection $projection Its current question and answer sets.
+     * @return array<int, array{name:string,progress:array{completed:int,total:int},latest_correct:int}>
+     */
+    private function domainStatistics(int $exam, array $projection): array
+    {
+        return LearningStatistics::domains(
+            $projection,
+            $this->catalog->domains($exam),
+            $projection['questions'] ? $this->catalog->domainMemberships($exam) : [],
+        );
     }
 
     /**
@@ -440,7 +536,7 @@ final class Practice
         if (!$store instanceof MemberStore) {
             throw new ForbiddenException('学習履歴の閲覧には会員ログインが必要です。');
         }
-        $data = $store->open(expire: false, scope: ['history' => $filters]);
+        $data = $store->open(expire: false, scope: ['history' => $filters, 'snapshot' => true]);
         try {
             $sessions = $data['sessions'] ?? [];
             $visible = $this->visibleForSessions($sessions);
@@ -472,7 +568,7 @@ final class Practice
         if (!$store instanceof MemberStore) {
             throw new ForbiddenException('学習履歴の閲覧には会員ログインが必要です。');
         }
-        $data = $store->open(expire: false, scope: ['ids' => [$id]]);
+        $data = $store->open(expire: false, scope: ['ids' => [$id], 'snapshot' => true]);
         try {
             $session = $this->owned($data, $id);
             $visible = $this->visibleForSessions([$session]);
@@ -482,13 +578,21 @@ final class Practice
                 $visible[$session['exam_id']] ?? [],
             );
 
+            $projection = (new EffectiveAnswers($this->catalog))->project(
+                $session['exam_id'],
+                $data,
+                $store,
+                questionIds: array_values(array_unique(array_column($session['answers'], 'question_id'))),
+            );
+            $effectiveIds = [];
+            foreach ($projection['answers'] as $answers) {
+                foreach ($answers as $answer) {
+                    $effectiveIds[$answer['id']] = true;
+                }
+            }
+
             return [
-                'session' => $session, 'questions' => $questions,
-                'visible' => array_filter(
-                    $session['slots'],
-                    static fn(array $slot): bool => !$slot['excluded']
-                        && ($visible[$session['exam_id']][$slot['inclusion']] ?? null) === $slot['version'],
-                ),
+                'session' => $session, 'questions' => $questions, 'effectiveIds' => $effectiveIds,
                 'summary' => $this->historySummary($session, $visible),
             ];
         } finally {
@@ -503,17 +607,14 @@ final class Practice
      */
     private function historySummary(array $session, array $visible): array
     {
-        $storedStatus = $session['status'];
-        $this->refresh($session, visible: $visible[$session['exam_id']] ?? []);
-        foreach ($session['answers'] as $position => $answer) {
-            if (!$answer['valid']) {
-                $session['slots'][$position]['excluded'] = true;
-            }
+        $resumption = $session;
+        $this->refresh($resumption, visible: $visible[$session['exam_id']] ?? []);
+        foreach (array_keys($session['answers']) as $position) {
+            $session['slots'][$position]['excluded'] = false;
         }
 
         return [
-            'status' => $storedStatus,
-            'resumable' => in_array($session['status'], ['IN_PROGRESS', 'PAUSED'], true),
+            'resumable' => in_array($resumption['status'], ['IN_PROGRESS', 'PAUSED'], true),
         ] + Progress::result($session);
     }
 
@@ -892,9 +993,9 @@ final class Practice
      */
     public function reviewSummary(int $exam): array
     {
-        $data = $this->store->open(expire: false);
+        $data = $this->store->open(expire: false, scope: ['snapshot' => true]);
         try {
-            return $this->withPublicationLock(fn(): array => array_map(
+            return $this->withReadSnapshot(fn(): array => array_map(
                 'count',
                 $this->reviewCandidates($exam, $data ?? [], false),
             ));
@@ -912,13 +1013,26 @@ final class Practice
     private function reviewCandidates(int $exam, array $data, bool $lock): array
     {
         $projection = (new EffectiveAnswers($this->catalog))->project($exam, $data, $this->store, $lock);
+
+        return self::reviewSets($projection, $data['bookmarks'] ?? []);
+    }
+
+    /**
+     * @param Projection $projection Current slots and ordered effective answers.
+     * @param array<int,int|float> $bookmarks Owned bookmarks.
+     * @return array{incorrect:list<array{inclusion:int,question:int,version:int}>,
+     *     unanswered:list<array{inclusion:int,question:int,version:int}>,
+     *     bookmarked:list<array{inclusion:int,question:int,version:int}>}
+     */
+    private static function reviewSets(array $projection, array $bookmarks): array
+    {
         $candidates = ['incorrect' => [], 'unanswered' => [],
-            'bookmarked' => self::bookmarkedCandidates($projection['questions'], $data['bookmarks'] ?? [])];
+            'bookmarked' => self::bookmarkedCandidates($projection['questions'], $bookmarks)];
         foreach ($projection['questions'] as $slot) {
             $answers = $projection['answers'][$slot['question']] ?? [];
             if (!$answers) {
                 $candidates['unanswered'][] = $slot;
-            } elseif (!$answers[array_key_last($answers)]['correct']) {
+            } elseif (!EffectiveAnswers::latestCorrect($answers)) {
                 $candidates['incorrect'][] = $slot;
             }
         }
@@ -982,6 +1096,26 @@ final class Practice
         } finally {
             $this->store->abort();
         }
+    }
+
+    /**
+     * Member snapshots already span the store and catalog. Guests have a separate Session snapshot.
+     *
+     * @template T
+     * @param \Closure():T $read Read-only projection.
+     * @return T
+     */
+    private function withReadSnapshot(Closure $read): mixed
+    {
+        if ($this->store instanceof MemberStore) {
+            return $read();
+        }
+        $db = $this->catalog->connection();
+        if (!$db->inTransaction() && $db->getDriver() instanceof Mysql) {
+            $db->execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+        }
+
+        return $db->transactional($read);
     }
 
     /**

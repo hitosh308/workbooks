@@ -3,7 +3,7 @@ $description = $title . 'の対応試験版・公開問題数・学習情報を�
 require __DIR__ . '/seo.php';
 $stopped = $certification['status'] === 'SUSPENDED' || ($version['status'] ?? null) === 'SUSPENDED';
 $selected = $version ?? $standard;
-$count = $versionCounts[$selected['id'] ?? 0] ?? 0;
+$count = $statistics['progress']['total'] ?? 0;
 $official = $certification['official_url'];
 ?>
 <?= $this->element('ui/heading', ['title' => $title, 'level' => 1]) ?>
@@ -36,11 +36,15 @@ $official = $certification['official_url'];
 <?php if ($selected) : ?>
     <p><?= h($selected['name']) ?>　公開 <?= h($count) ?>問</p>
     <?php if (!$stopped) : ?>
-        <p>ブックマークから出題可能 <?= h($examLearning['bookmarks'][$selected['id']] ?? 0) ?> 問</p>
+        <div class="mb-3">
+            <?= $this->element('practice/learning_progress', $statistics['progress']) ?>
+        </div>
+        <p>ブックマークから出題可能 <?= h($statistics['review']['bookmarked'] ?? 0) ?> 問</p>
         <?php if (!empty($examLearning['sessions'])) : ?>
             <p><?= $this->Html->link(
                 'この試験版の演習の続きへ',
-                '/practice/' . rawurlencode($examLearning['sessions'][0]['id']),
+                ($examLearning['sessions'][0]['mode'] === 'MOCK_TEST' ? '/mock-test/' : '/practice/')
+                    . rawurlencode($examLearning['sessions'][0]['id']),
                 ['class' => 'btn btn-outline-primary'],
             ) ?></p>
         <?php endif; ?>
@@ -75,7 +79,7 @@ $official = $certification['official_url'];
 <?php else : ?>
     <p>標準公開版は未設定です。公開中の試験版がある場合は、下の一覧から選べます。</p>
 <?php endif; ?>
-<?php if ($version && $domains) : ?>
+<?php if (!$stopped && !empty($domains)) : ?>
     <h2 class="h4 mt-4">出題分野</h2>
     <p>親分野は子孫分野を含みます。複数の分野に属する問題があるため、分野別件数の合計と全体件数は異なる場合があります。</p>
     <ul>
@@ -107,11 +111,6 @@ $official = $certification['official_url'];
         <li><?= $this->Html->link($item['name'], '/certifications/' . rawurlencode($item['code'])) ?></li>
     <?php endforeach; ?>
     </ul>
-<?php endif; ?>
-<?php if ($version && isset($learningProgress) && !$stopped) : ?>
-    <section aria-label="学習進捗" class="mt-4">
-        <?= $this->element('ui/progress', $learningProgress) ?>
-    </section>
 <?php endif; ?>
 <?php if (!empty($materials) && !$stopped) : ?>
     <section aria-label="対応教材" class="mt-4">

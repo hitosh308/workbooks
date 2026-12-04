@@ -7,6 +7,7 @@ use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
 use Cake\Database\Connection;
+use Cake\Database\Driver\Mysql;
 use Cake\Database\Exception\MissingConnectionException;
 use Cake\Http\Exception\ConflictException;
 use Cake\Http\Exception\ServiceUnavailableException;
@@ -58,10 +59,18 @@ final class MemberStore implements PracticeStore
             if ($this->db->inTransaction()) {
                 throw new RuntimeException('Member practice requires its own transaction.');
             }
+            $snapshot = $scope['snapshot'] ?? false;
+            if ($snapshot && $this->db->getDriver() instanceof Mysql) {
+                $this->db->execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+            }
             $this->db->begin();
             $this->transaction = true;
             $this->writing = $scope['write'] ?? false;
-            $auth = (new MemberSessions($this->db))->authenticate($this->token, lock: true, knownMember: $this->member);
+            $auth = (new MemberSessions($this->db))->authenticate(
+                $this->token,
+                lock: !$snapshot,
+                knownMember: $this->member,
+            );
             if ($auth->requireMember() !== $this->member) {
                 throw new UnauthorizedException('ログインし直してください。');
             }
@@ -137,6 +146,9 @@ final class MemberStore implements PracticeStore
                 $data['bookmarks'][(int)$bookmark['question_id']] = (float)$bookmark['marked'];
             }
             $data['preferences'] = [];
+            if ($snapshot) {
+                return $this->original = $data;
+            }
             foreach (
                 $this->db->execute(
                     'SELECT exam_version_id, settings FROM learning_preferences WHERE member_id = ?',
@@ -162,6 +174,27 @@ final class MemberStore implements PracticeStore
     }
 
     /**
+     * Fetch only the exam identities needed for the member's dashboard summaries.
+     *
+     * @return list<array<string,mixed>>
+     */
+    public function learningExams(): array
+    {
+        $rows = $this->db->execute(
+            "SELECT DISTINCT e.id AS exam_id, e.code AS exam_code, e.name AS exam,
+                    c.code AS certification_code, c.name AS certification
+             FROM learning_sessions s
+             JOIN exam_versions e ON e.id = s.exam_version_id
+             JOIN certifications c ON c.id = e.certification_id
+             WHERE s.member_id = ? AND e.status = 'PUBLISHED' AND c.status = 'PUBLISHED'
+             ORDER BY c.name, e.name, e.id",
+            [$this->member],
+        )->fetchAll('assoc');
+
+        return array_values($rows);
+    }
+
+    /**
      * Read accepted answers only. Drafts and submitted blank slots have no TB29 row.
      *
      * @param int $exam Selected exam version.
@@ -180,6 +213,37 @@ final class MemberStore implements PracticeStore
                 [$this->member, $exam, ...$batch],
             )->fetchAll('assoc');
             array_push($answers, ...$rows);
+        }
+
+        return $answers;
+    }
+
+    /**
+     * Read the owned answers matching the selected exam/question pairs in batches.
+     *
+     * @param array<int,list<int>> $questionsByExam Effective question IDs by exam.
+     * @return array<int,list<array<string,mixed>>>
+     */
+    public function acceptedAnswersForExams(array $questionsByExam): array
+    {
+        $pairs = [];
+        foreach ($questionsByExam as $exam => $questions) {
+            foreach ($questions as $question) {
+                $pairs[] = [$exam, $question];
+            }
+        }
+        $answers = [];
+        foreach (array_chunk($pairs, 500) as $batch) {
+            $marks = implode(',', array_fill(0, count($batch), '(?,?)'));
+            $rows = $this->db->execute(
+                "SELECT id, exam_version_id, question_id, question_version_id AS version_id, is_correct AS correct,
+                        answered_at, accepted_sequence AS sequence, invalidated_at IS NULL AS valid
+                 FROM answers WHERE member_id = ? AND (exam_version_id, question_id) IN ($marks)",
+                [$this->member, ...array_merge([], ...$batch)],
+            )->fetchAll('assoc');
+            foreach ($rows as $row) {
+                $answers[(int)$row['exam_version_id']][] = $row;
+            }
         }
 
         return $answers;
@@ -430,7 +494,7 @@ final class MemberStore implements PracticeStore
         $marks = implode(',', array_fill(0, count($args), '?'));
         $rows = $this->db->execute(
             "SELECT i.*, v.question_id, v.version_no, a.id AS answer_id, a.selected_choices, a.is_correct, a.confidence,
-                    a.answered_at, a.accepted_sequence, a.invalidated_at
+                    a.answered_at, a.accepted_sequence, a.invalidated_at, v.score_invalidated_at
              FROM learning_session_items i
              JOIN question_versions v ON v.id = i.question_version_id
              JOIN learning_sessions s ON s.id = i.learning_session_id
@@ -462,6 +526,7 @@ final class MemberStore implements PracticeStore
                     'correct' => (bool)$row['is_correct'], 'confidence' => $row['confidence'],
                     'answered_at' => $row['answered_at'], 'sequence' => $row['accepted_sequence'],
                     'valid' => $row['invalidated_at'] === null,
+                    'score_invalidated' => $row['score_invalidated_at'] !== null,
                 ];
                 if ($session['mode'] !== Practice::MOCK_TEST && $position === $session['position'] && !$excluded) {
                     $session['screen'] = 'explanation';

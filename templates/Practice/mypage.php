@@ -2,6 +2,7 @@
 $this->assign('title', 'マイページ');
 $guest = $memberLogoutContext === null;
 $history = $learning['history'] ?? [];
+$statistics = $learning['statistics'] ?? [];
 $versions = [];
 $results = [];
 foreach ($history as $result) {
@@ -19,14 +20,18 @@ usort($results, static fn(array $a, array $b): int =>
     <?= $this->element('ui/message', ['message' => $learningNotice]) ?>
 <?php endif; ?>
 <?php if ($guest) : ?>
-    <p>保持中の演習の回答 <?= h(array_sum(array_column($history, 'answered_count'))) ?> 件</p>
+    <p>保持中の演習の回答 <?= h($learning['retained_answers'] ?? 0) ?> 件</p>
     <?php if (isset($learning['expires_at'])) : ?>
         <p>ゲスト履歴の保存期限 <?= h((new \DateTimeImmutable('@' . $learning['expires_at']))
             ->setTimezone(new \DateTimeZone('Asia/Tokyo'))->format('Y/m/d H:i')) ?>（日本時間）</p>
     <?php endif; ?>
+    <p>ゲストの保存上限は回答500件、ブックマーク100件です。</p>
     <p><?= $this->Html->link('無料会員登録・ログイン', '/account/login') ?></p>
 <?php else : ?>
-    <p><?= $this->Html->link('学習履歴', '/mypage/history') ?></p>
+    <p class="d-flex flex-wrap gap-3">
+        <?= $this->Html->link('学習履歴', '/mypage/history') ?>
+        <?= $this->Html->link('アカウント設定', '/account/settings') ?>
+    </p>
     <?php if (!empty($hasGuestHistory)) : ?>
         <p><?= $this->Html->link('ゲストの学習履歴を引き継ぐ', '/account/history-migration') ?></p>
     <?php endif; ?>
@@ -65,14 +70,46 @@ usort($results, static fn(array $a, array $b): int =>
                         '/certifications/' . rawurlencode($exam['certification_code']) . '/'
                             . rawurlencode($exam['exam_code']),
                     ) ?></div>
-                    <div>ブックマークから出題可能 <?= h($learning['bookmarks'][$exam['exam_id']] ?? 0) ?> 問</div>
-                    <?= $this->Html->link('復習メニュー', '/review?' . http_build_query([
-                        'certification_code' => $exam['certification_code'], 'exam_version_code' => $exam['exam_code'],
-                    ]), ['class' => 'btn btn-outline-primary my-1']) ?>
                 </li>
             <?php endforeach; ?>
         <?php endforeach; ?>
         </ul>
+    </section>
+<?php endif; ?>
+<?php if ($statistics) : ?>
+    <section class="my-4">
+        <h2 class="h4">試験版別の学習状況</h2>
+        <div class="row g-3">
+            <?php foreach ($statistics as $exam) :
+                $examPath = rawurlencode($exam['certification_code']) . '/' . rawurlencode($exam['exam_code']);
+                $reviewQuery = http_build_query([
+                    'certification_code' => $exam['certification_code'], 'exam_version_code' => $exam['exam_code'],
+                ]);
+                ?>
+                <div class="col-12 col-md-6">
+                    <section class="border rounded p-3 h-100">
+                        <h3 class="h5 text-break"><?= h($exam['certification'] . ' ／ ' . $exam['exam']) ?></h3>
+                        <p>累計回答数 <?= h($exam['answers']) ?> 件</p>
+                        <?= $this->element('practice/learning_progress', $exam['progress']) ?>
+                        <ul class="my-2">
+                            <li>不正解復習 <?= h($exam['review']['incorrect']) ?> 問</li>
+                            <li>未回答復習 <?= h($exam['review']['unanswered']) ?> 問</li>
+                            <li>ブックマークから出題可能 <?= h($exam['review']['bookmarked']) ?> 問</li>
+                        </ul>
+                        <div class="d-flex flex-wrap gap-2">
+                            <?php if (!$guest) : ?>
+                                <?= $this->Html->link('詳細学習状況', '/mypage/statistics/' . $examPath, [
+                                    'class' => 'btn btn-outline-primary',
+                                ]) ?>
+                            <?php endif; ?>
+                            <?= $this->Html->link('復習メニュー', '/review?' . $reviewQuery, [
+                                'class' => 'btn btn-outline-primary',
+                            ]) ?>
+                        </div>
+                    </section>
+                </div>
+            <?php endforeach; ?>
+        </div>
     </section>
 <?php endif; ?>
 <?php if ($results) : ?>

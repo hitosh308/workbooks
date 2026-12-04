@@ -109,11 +109,23 @@ final class PracticeCatalog
      * @param list<string> $codes Codes.
      * @param string|null $question Question.
      * @param bool $lock Hold shared publication locks.
+     * @param list<int>|null $questionIds Optional question subset.
      * @return list<array{inclusion:int,question:int,version:int}>
      */
-    public function candidates(int $exam, array $codes, ?string $question, bool $lock = false): array
-    {
+    public function candidates(
+        int $exam,
+        array $codes,
+        ?string $question,
+        bool $lock = false,
+        ?array $questionIds = null,
+    ): array {
+        if ($questionIds === []) {
+            return [];
+        }
         $query = $this->public->forVersions([$exam]);
+        if ($questionIds !== null) {
+            $query->where(['ExamQuestions.question_id IN' => $questionIds]);
+        }
         if ($question !== null) {
             $query->where(['q.code' => $question], ['q.code' => 'string']);
         }
@@ -132,19 +144,79 @@ final class PracticeCatalog
             $query->where(['ExamQuestions.id IN' => $mappings]);
         }
 
+        return $this->collectCandidateSets($query, $lock)[$exam] ?? [];
+    }
+
+    /**
+     * @param list<int> $exams Published exam IDs.
+     * @return array<int,list<array{inclusion:int,question:int,version:int}>>
+     */
+    public function candidateSets(array $exams): array
+    {
+        return $exams ? $this->collectCandidateSets($this->public->forVersions($exams), false) : [];
+    }
+
+    /**
+     * @param \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface> $query Eligible question query.
+     * @param bool $lock Hold publication state for a write.
+     * @return array<int,list<array{inclusion:int,question:int,version:int}>>
+     */
+    private function collectCandidateSets(SelectQuery $query, bool $lock): array
+    {
         $rows = $query->select([
-            'inclusion' => 'ExamQuestions.id', 'question' => 'ExamQuestions.question_id',
-            'version' => 'ExamQuestions.question_version_id',
+            'exam' => 'ExamQuestions.exam_version_id', 'inclusion' => 'ExamQuestions.id',
+            'question' => 'ExamQuestions.question_id', 'version' => 'ExamQuestions.question_version_id',
         ])->orderBy(['ExamQuestions.sort_order' => 'ASC', 'ExamQuestions.id' => 'ASC']);
         $candidates = [];
         foreach ($this->public->readyRows($rows, $lock) as $row) {
             $questionId = (int)$row['question'];
-            $candidates[$questionId] = [
+            $candidates[(int)$row['exam']][$questionId] = [
                 'question' => $questionId, 'inclusion' => (int)$row['inclusion'], 'version' => (int)$row['version'],
             ];
         }
 
-        return array_values($candidates);
+        return array_map('array_values', $candidates);
+    }
+
+    /**
+     * Read domain memberships within the selected exam in one query.
+     *
+     * @param int $exam Selected exam version.
+     * @return list<array{inclusion:int,domain:int}>
+     */
+    public function domainMemberships(int $exam): array
+    {
+        $rows = $this->connection()->execute(
+            'SELECT m.exam_question_id, m.exam_domain_id FROM exam_questions eq
+             JOIN exam_question_domains m ON m.exam_question_id = eq.id
+             WHERE eq.exam_version_id = ? AND eq.status = ?',
+            [$exam, 'ACTIVE'],
+        )->fetchAll('assoc');
+
+        return array_map(static fn(array $row): array => [
+            'inclusion' => (int)$row['exam_question_id'], 'domain' => (int)$row['exam_domain_id'],
+        ], array_values($rows));
+    }
+
+    /**
+     * @param list<int> $ids Exam versions represented in the guest snapshot.
+     * @return list<array<string,mixed>>
+     */
+    public function learningExams(array $ids): array
+    {
+        if (!$ids) {
+            return [];
+        }
+
+        $rows = $this->tables->get('ExamVersions', ['allowFallbackClass' => true])->find()
+            ->innerJoin(['c' => 'certifications'], 'c.id = ExamVersions.certification_id')
+            ->select(['exam_id' => 'ExamVersions.id', 'exam_code' => 'ExamVersions.code',
+                'exam' => 'ExamVersions.name', 'certification_code' => 'c.code', 'certification' => 'c.name'])
+            ->where(['ExamVersions.id IN' => $ids, 'ExamVersions.status' => 'PUBLISHED', 'c.status' => 'PUBLISHED'])
+            ->orderBy(['c.name' => 'ASC', 'ExamVersions.name' => 'ASC', 'ExamVersions.id' => 'ASC'])
+            ->disableHydration()->all()->toList();
+
+        return array_values($rows);
     }
 
     /**

@@ -254,7 +254,15 @@ def run(origin, container, executable, fixture):
                 assert monotonic() < deadline, name
                 sleep(0.02)
 
+        def dashboard(attendee):
+            page, _ = attendee
+            response = page.goto(origin + "/mypage/statistics/sample-ai/2026", timeout=6000)
+            assert response.ok, response.status
+            return [page.get_by_role("heading", name=heading).locator("..").inner_text()
+                    for heading in ("学習指標", "復習・追加演習", "分野別学習状況")]
+
         def race(write, attendee, expected_count, mode=INCORRECT):
+            before = dashboard(attendee)
             reader = prepared(attendee, "/learning-sessions", start_payload(mode), "observe-worker")
             for name in ("commit-ready", "commit-release", "observe-worker"):
                 marker(name).unlink(missing_ok=True)
@@ -262,6 +270,7 @@ def run(origin, container, executable, fixture):
                 first = workers.submit(send, write)
                 try:
                     await_marker("commit-ready")
+                    assert dashboard(attendee) == before
                     second = workers.submit(send, reader)
                     await_marker("observe-worker")
                     assert not second.done()
@@ -270,6 +279,8 @@ def run(origin, container, executable, fixture):
                 assert first.result()[0] == 200, first.result()
                 status, response = second.result()
                 assert status == 409 and response["error"]["details"]["available_count"] == expected_count, response
+            after = dashboard(attendee)
+            assert after != before, "A committed answer, test, bookmark update or migration must update the dashboard"
 
         failed_answer = prepared(owner, route(concurrent) + "/answers", answer_payload(concurrent, wrong),
                                  "fail-commit")
