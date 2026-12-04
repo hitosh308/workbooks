@@ -32,6 +32,10 @@ final class HistoryCommitMysql extends Mysql
             throw new RuntimeException('The history commit fixture was not released.');
         }
         $committed = parent::commitTransaction();
+        if ($fault === 'exit-after-commit' && $committed && getenv('GAP001_EXIT_WORKER_FIXTURE') === '1') {
+            posix_kill(posix_getpid(), SIGKILL);
+            throw new RuntimeException('Failed to stop the isolated migration worker.');
+        }
         if ($fault === 'lost-commit' && $committed) {
             $this->disconnect();
             throw new RuntimeException('The history commit acknowledgement was lost.');

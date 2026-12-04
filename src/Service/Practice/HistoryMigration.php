@@ -71,7 +71,7 @@ final class HistoryMigration
             $preferences = count($items['preferences']);
             $used = $this->sourceRecord($source) !== false;
             $eligible = !$used && $tests === 0 && ($preferences > 0 || array_sum($counts) > 0);
-            $snapshots = ($meta['revision'] ?? null) === $revision ? ($meta['snapshots'] ?? []) : [];
+            $snapshots = $meta['snapshots'] ?? [];
             $existing = [];
             foreach ($snapshots as $candidate) {
                 if ($candidate['digest'] === $digest) {
@@ -90,7 +90,7 @@ final class HistoryMigration
                 ];
                 $snapshots[$existing['id']] = $existing;
                 $this->guest->saveMigration([
-                    'source_id' => $source, 'revision' => $revision, 'snapshots' => $snapshots,
+                    'source_id' => $source, 'snapshots' => $snapshots,
                 ]);
             }
 

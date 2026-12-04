@@ -2,11 +2,13 @@
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
-from http.client import HTTPConnection
+from http.client import HTTPConnection, RemoteDisconnected
 import json
 import os
 from pathlib import Path
 import re
+import signal
+import socket
 import subprocess
 import sys
 from time import monotonic, sleep, time
@@ -371,9 +373,9 @@ def run(origin, container, executable, output):
                 assert monotonic() < limit, marker
                 sleep(0.02)
 
-        def send(prepared, fault):
+        def send(prepared, fault, destination=None):
             body, request_headers = prepared
-            connection = HTTPConnection(urlparse(origin).netloc, timeout=12)
+            connection = HTTPConnection(destination or urlparse(origin).netloc, timeout=12)
             try:
                 connection.request("POST", "/api/v1/history-migrations", body,
                                    request_headers | {"X-History-Test-Fault": fault})
@@ -471,6 +473,9 @@ def run(origin, container, executable, output):
         expiring, expiring_page = learner()
         expiring_page.goto(public_question)
         expiring_page.get_by_role("button", name="この問題を解く").click()
+        expiring_actor = expiring_page.locator("#question-answer input[name=actor]").input_value()
+        bookmark_path = "/bookmarks/practice-example-1"
+        assert api_request(expiring, origin, bookmark_path, "PUT", {"operation_id": uuid4()}, expiring_actor).ok
         [expiring_file] = set(directory.glob("sess_*")) - before_files
         newcomer.add_cookies([next(value for value in expiring.cookies() if value["name"] == "cw_guest")])
         expiry_operation = prepare(newcomer, newcomer_page)
@@ -487,6 +492,63 @@ def run(origin, container, executable, output):
         assert expiring_file.read_bytes() == at_boundary
         assert query("SELECT COUNT(*) FROM history_migrations") == "3"
         print("GAP-001 PASS: guest absolute limit blocks new migration without deleting its Session")
+        expiring_file.write_bytes(original_session)
+        # Run one disposable HTTP process so a real process death cannot stop the browser test server.
+        with socket.socket() as reserving:
+            reserving.bind(("127.0.0.1", 0))
+            worker_port = reserving.getsockname()[1]
+        worker_origin = f"127.0.0.1:{worker_port}"
+        worker_env = dict(os.environ, GAP001_EXIT_WORKER_FIXTURE="1")
+        worker_env.pop("PHP_CLI_SERVER_WORKERS", None)
+        with subprocess.Popen(
+            ["php", "-d", "auto_prepend_file=" + str(Path(__file__).with_name("history-worker.php").resolve()),
+             "-S", worker_origin, "-t", "webroot"],
+            env=worker_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ) as worker:
+            try:
+                limit = monotonic() + 5
+                while True:
+                    try:
+                        with socket.create_connection(("127.0.0.1", worker_port), timeout=0.2):
+                            break
+                    except OSError:
+                        assert worker.poll() is None and monotonic() < limit
+                        sleep(0.02)
+                try:
+                    send(expiry_operation, "exit-after-commit", worker_origin)
+                except (RemoteDisconnected, ConnectionResetError):
+                    pass
+                else:
+                    raise AssertionError("Migration response was expected to be lost.")
+                assert worker.wait(timeout=5) == -signal.SIGKILL
+            finally:
+                if worker.poll() is None:
+                    worker.terminate()
+        assert expiring_file.read_bytes() == original_session
+        assert query("SELECT COUNT(*) FROM history_migrations") == "4"
+        assert api_request(expiring, origin, bookmark_path, "DELETE", {"operation_id": uuid4()}, expiring_actor).ok
+        assert api_request(expiring, origin, bookmark_path, "PUT", {"operation_id": uuid4()}, expiring_actor).ok
+        expiring_page.locator("#question-answer .ui-choices input").first.check()
+        expiring_page.get_by_role("button", name="回答する").click()
+        status, recovered = send(expiry_operation, "")
+        assert status == 200 and recovered["data"]["guest_cleanup_pending"] is False, recovered
+        read_context = newcomer_page.locator("[data-actor-context]").get_attribute("data-actor-context")
+        after_cleanup = newcomer.request.get(api + "/preview", headers={"X-Actor-Context": read_context}).json()["data"]
+        assert after_cleanup["counts"] == {"sessions": 1, "answers": 1, "bookmarks": 1, "tests": 0}, after_cleanup
+        assert after_cleanup["eligible"] is False
+        print("GAP-001 PASS: worker exit after commit, replay recovery and recreated bookmark protection")
+
+        expired_id = uuid4()
+        query("INSERT INTO history_migrations (migration_uuid,source_snapshot_uuid,member_id,snapshot_hash,"
+              "source_guest_hash,migrated_counts,completed_at,expires_at,created) VALUES "
+              f"('{expired_id}','{uuid4()}',NULL,UNHEX(REPEAT('fc',32)),UNHEX(REPEAT('fb',32)),JSON_OBJECT(),"
+              "UTC_TIMESTAMP(6)-INTERVAL 8 DAY,UTC_TIMESTAMP(6)-INTERVAL 1 HOUR,UTC_TIMESTAMP(6)-INTERVAL 8 DAY)")
+        purge = ["php", "bin/cake.php", "purge_history_migrations"]
+        assert subprocess.check_output(purge, text=True).strip() == "Eligible history migrations: 1"
+        assert query("SELECT COUNT(*) FROM history_migrations") == "5"
+        assert subprocess.check_output(purge + ["--apply"], text=True).strip() == "Removed history migrations: 1"
+        assert query("SELECT COUNT(*) FROM history_migrations") == "4"
+        print("GAP-001 PASS: physical purge preserves live result and retired-source retention")
         browser.close()
 
 
