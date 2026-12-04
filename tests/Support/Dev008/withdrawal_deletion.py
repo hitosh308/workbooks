@@ -1,13 +1,18 @@
 """Exercise one authorized physical deletion on the real isolated MySQL schema."""
 from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
+from http.client import RemoteDisconnected
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+from urllib.request import Request, urlopen
 from urllib.parse import parse_qs, urlencode, urlparse
 from uuid import uuid4
 
@@ -188,12 +193,13 @@ def run(origin, container, executable, fixtures):
             )
             return json.loads(output.stdout)
 
-        def start_oauth(signin, fields):
+        def start_oauth(signin, fields, barrier=None):
             start = signin.request.post(origin + "/account/login/start", form=fields, max_redirects=0)
             assert start.status == 303
             oauth = {key: values[0] for key, values in parse_qs(urlparse(start.headers["location"]).query).items()}
             code = b64encode(json.dumps({
-                "mode": "success", "sub": subject, "email": "changed@example.invalid",
+                "mode": "success" if barrier is None else "admission-exchange-pause",
+                "barrier": barrier, "sub": subject, "email": "changed@example.invalid",
                 "nonce": oauth["nonce"], "challenge": oauth["code_challenge"],
             }).encode()).decode()
             return oauth["redirect_uri"] + "?" + urlencode({"code": code, "state": oauth["state"]})
@@ -243,6 +249,31 @@ def run(origin, container, executable, fixtures):
         unaffected_digest = sha256(unaffected_file.read_bytes()).hexdigest()
 
 
+        def exchange_request(callback, cookies):
+            try:
+                with urlopen(Request(callback, headers={"Cookie": cookies}), timeout=28) as response:
+                    return response.status
+            except RemoteDisconnected:
+                return "disconnected"
+
+        def waiting_exchange(pool):
+            client = page()
+            assert client.goto(origin + "/account/login").ok
+            fields = client.locator('form[action="/account/login/start"]').evaluate(
+                "form => Object.fromEntries(new FormData(form))"
+            )
+            key = uuid4().hex
+            barrier = Path(env["MEMBER_LOGIN_SESSION_BASE"], f"exchange-{key}")
+            callback = start_oauth(client, fields, key)
+            cookies = "; ".join(f"{item['name']}={item['value']}" for item in client.context.cookies())
+            future = pool.submit(exchange_request, callback, cookies)
+            ready = barrier.with_suffix(".ready")
+            deadline = monotonic() + 5
+            while not ready.exists() or not ready.read_text().isdigit():
+                assert not future.done() and monotonic() < deadline
+                sleep(0.01)
+            return client, barrier, int(ready.read_text()), future
+
         baseline = query(checksums)
         shared_before = query(shared)
         controls = control_data()
@@ -251,30 +282,52 @@ def run(origin, container, executable, fixtures):
         assert remove() == "denied"
         assert ledger("pending", root=ledger("inspect")["root"]) is True
         assert remove() == "denied"
-        pending = ledger("inspect")
-        assert ledger("authorize", root=pending["root"], version=pending["pending"]) is True
-        assert remove(str(uuid4())) == "denied"
-        witness = Path(env["WITHDRAWAL_ADMISSION_WITNESS"], "latest")
-        parked = witness.with_name("test-parked")
-        witness.rename(parked)
-        try:
-            assert remove() == "unavailable"
-        finally:
-            parked.rename(witness)
-        assert query(checksums) == baseline
-        assert owner.request.get(origin + "/account/settings").status == 403
-        assert device.request.get(origin + "/mypage").status == 403
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            resumed, resume_barrier, _, resume = waiting_exchange(pool)
+            terminated, kill_barrier, pid, killed = waiting_exchange(pool)
+            try:
+                pending = ledger("inspect")
+                assert ledger("authorize", root=pending["root"], version=pending["pending"]) is True
+                assert remove(str(uuid4())) == "denied"
+                witness = Path(env["WITHDRAWAL_ADMISSION_WITNESS"], "latest")
+                parked = witness.with_name("test-parked")
+                witness.rename(parked)
+                try:
+                    assert remove() == "unavailable"
+                finally:
+                    parked.rename(witness)
+                assert query(checksums) == baseline
+                assert owner.request.get(origin + "/account/settings").status == 403
+                assert device.request.get(origin + "/mypage").status == 403
 
-        query(f"UPDATE history_migrations SET migrated_counts=JSON_OBJECT() WHERE migration_uuid='{migration}'")
-        assert remove()["database"] == "incomplete"
-        assert query(f"SELECT COUNT(*) FROM answers WHERE member_id={member}") == "1"
-        query(f"UPDATE history_migrations SET migrated_counts='{metadata}' WHERE migration_uuid='{migration}'")
-        assert query(checksums) == baseline
-        assert remove(fault="disconnect")["database"] in ("incomplete", "unknown")
-        assert query(checksums) == baseline
-        assert ledger("inspect")["access"] == "authorized"
+                query(f"UPDATE history_migrations SET migrated_counts=JSON_OBJECT() WHERE migration_uuid='{migration}'")
+                assert remove()["database"] == "incomplete"
+                assert query(f"SELECT COUNT(*) FROM answers WHERE member_id={member}") == "1"
+                query(f"UPDATE history_migrations SET migrated_counts='{metadata}' WHERE migration_uuid='{migration}'")
+                assert query(checksums) == baseline
+                assert remove(fault="disconnect")["database"] in ("incomplete", "unknown")
+                assert query(checksums) == baseline
+                assert ledger("inspect")["access"] == "authorized"
 
-        completed = remove(fault="lost-commit")
+                completed = remove(fault="lost-commit")
+                assert completed == {"database": "verified", "withdrawalProofs": "verified",
+                                     "oauth": "pending", "complete": False}, completed
+                assert bound_file.exists() and consent_file.exists()
+                assert not resume.done() and not killed.done()
+                os.kill(pid, signal.SIGKILL)
+                assert killed.result(timeout=8) == "disconnected"
+                resume_barrier.with_suffix(".release").touch()
+                assert resume.result(timeout=8) == 200
+            finally:
+                resume_barrier.with_suffix(".release").touch()
+                kill_barrier.with_suffix(".release").touch()
+
+        for client in (resumed, terminated):
+            assert client.goto(origin + "/account/login").ok
+            assert client.locator('form[action="/account/login/consent"]').count() == 0
+            assert not any(cookie["name"] == "cw_member" for cookie in client.context.cookies())
+
+        completed = remove()
         assert completed == {"database": "verified", "withdrawalProofs": "verified",
                              "oauth": "erased", "complete": False}, completed
         assert not bound_file.exists() and not consent_file.exists()

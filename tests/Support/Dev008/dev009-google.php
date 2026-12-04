@@ -83,6 +83,30 @@ Client::addMockResponse(
             }
         }
 
+        if ($mode === 'admission-exchange-pause' && getenv('WITHDRAWAL_ADMISSION') === 'isolated') {
+            $id = $fixture['barrier'] ?? null;
+            $base = getenv('MEMBER_LOGIN_SESSION_BASE');
+            if (!is_string($id) || preg_match('/\A[0-9a-f]{32}\z/', $id) !== 1 || !is_string($base)) {
+                throw new RuntimeException('Invalid isolated exchange barrier.');
+            }
+            $barrier = $base . '/exchange-' . $id;
+            $ready = fopen($barrier . '.ready', 'wb');
+            if ($ready === false) {
+                throw new RuntimeException('Isolated exchange barrier unavailable.');
+            }
+            fwrite($ready, (string)getmypid());
+            fclose($ready);
+            $deadline = hrtime(true) + 25_000_000_000;
+            do {
+                clearstatcache(true, $barrier . '.release');
+                if (is_file($barrier . '.release')) {
+                    return true;
+                }
+                usleep(10000);
+            } while (hrtime(true) < $deadline);
+            throw new RuntimeException('Isolated exchange barrier timed out.');
+        }
+
         return true;
     }],
 );
