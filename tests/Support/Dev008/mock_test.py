@@ -1,7 +1,7 @@
 """Run the official mock test routes with Chromium, isolated MySQL and separate member devices."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from http.client import RemoteDisconnected
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -10,7 +10,7 @@ import subprocess
 import sys
 from time import monotonic, sleep
 from urllib.error import HTTPError
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 from urllib.request import Request, urlopen
 
 from playwright.sync_api import expect, sync_playwright
@@ -345,12 +345,21 @@ def run(origin, container, executable, fixture):
         dropped = start(owner, 10)
         dropped_path = "/learning-sessions/" + dropped["session_id"] + "/submit"
         dropped_payload = {"revision": dropped["revision"], "confirmed_unanswered": True}
+        for marker in ("history-commit-ready", "history-commit-release"):
+            (sandbox / marker).unlink(missing_ok=True)
+        request = prepared(owner, dropped_path, "POST", dropped_payload, "hold-commit")
+        target = urlsplit(request.full_url)
+        disconnected = HTTPConnection(target.netloc, timeout=10)
         try:
-            send(prepared(owner, dropped_path, "POST", dropped_payload, "exit-after-commit"))
-            raise AssertionError("The isolated PHP worker should close the connection after committing")
-        except RemoteDisconnected:
-            pass
-        assert query(f"SELECT COUNT(*) FROM test_results WHERE learning_session_id='{dropped['session_id']}'") == "1"
+            disconnected.request("POST", target.path, body=request.data, headers=dict(request.header_items()))
+            wait_for("history-commit-ready")
+        finally:
+            disconnected.close()
+            (sandbox / "history-commit-release").touch()
+        deadline = monotonic() + 10
+        while query(f"SELECT COUNT(*) FROM test_results WHERE learning_session_id='{dropped['session_id']}'") != "1":
+            assert monotonic() < deadline, "Submission did not commit after the client disconnected"
+            sleep(0.02)
         status, retry = send(prepared(device, dropped_path, "POST", dropped_payload, None))
         assert status == 200 and retry["data"]["accuracy"] == 0
 

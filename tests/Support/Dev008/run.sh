@@ -119,7 +119,7 @@ if [[ "${REV02_MEMBER:-0}" == 1 || "${DEV009_AUTH:-0}" == 1 || "${DEV012_REVIEW:
     fi
 fi
 if [[ "${GAP002_MOCK:-0}" == 1 ]]; then
-    export GAP002_MOCK GAP001_EXIT_WORKER_FIXTURE=1
+    export GAP002_MOCK
     server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/history-fault.php")
 fi
 PHP_CLI_SERVER_WORKERS=4 setsid php "${server_options[@]}" -S "127.0.0.1:$port" -t webroot >"$sandbox/server.log" 2>&1 &

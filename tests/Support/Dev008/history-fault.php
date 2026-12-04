@@ -24,7 +24,7 @@ if (
         && ($_SERVER['REQUEST_URI'] ?? '') === '/api/v1/history-migrations'))
 ) {
     $fault = $_SERVER['HTTP_X_HISTORY_TEST_FAULT'] ?? '';
-    if (in_array($fault, ['fail-commit', 'lost-commit', 'hold-commit', 'exit-after-commit'], true)) {
+    if (in_array($fault, ['fail-commit', 'lost-commit', 'hold-commit'], true)) {
         require_once dirname(__DIR__, 3) . '/vendor/autoload.php';
 
         EventManager::instance()->on('Server.buildMiddleware', static function () use ($fault): void {
