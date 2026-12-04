@@ -142,9 +142,18 @@ def run(origin, container, executable, fixture):
         assert reviewed["is_correct"] is None and "REV02_EXPLANATION_V1" in reviewed["explanation"]
         assert reviewed["sources"] and reviewed["verified_at"] == "2026-11-30T15:00:00.123456Z"
         assert query(f"SELECT COUNT(*) FROM learning_sessions WHERE id='{guest_id}'") == "0"
+        assert page.goto(origin + "/mypage").ok
+        expect(page.get_by_text("実力テスト", exact=False).first).to_be_visible()
+
         print("GAP-002 guest SSR and API passed")
 
-        state = start(owner, 50)
+        original_start = {
+            "certification_code": "sample-ai", "exam_version_code": "2026",
+            "mode": "MOCK_TEST", "question_count": 50,
+        }
+        api(owner, "/learning-sessions", "POST", original_start, status=409)
+        original_start["accept_adjusted_count"] = True
+        state = api(owner, "/learning-sessions", "POST", original_start)
         sid = state["session_id"]
         path = "/learning-sessions/" + sid
         api(other, path, status=404)
@@ -202,6 +211,8 @@ def run(origin, container, executable, fixture):
         query(f"UPDATE questions SET status='SUSPENDED' WHERE code='{first['question_code']}'")
         try:
             assert api(owner, path + "/result") == score
+            replayed_start = api(owner, "/learning-sessions", "POST", original_start)
+            assert replayed_start["revision"] == int(query(f"SELECT revision FROM learning_sessions WHERE id='{sid}'"))
             api(owner, path + "/items/1", status=410)
         finally:
             query(f"UPDATE questions SET status='PUBLISHED' WHERE code='{first['question_code']}'")
@@ -496,6 +507,12 @@ def run(origin, container, executable, fixture):
         assert item["selected_choice_ids"] == sorted(choices, key=int) and item["confidence"] == "NORMAL"
         assert query(f"SELECT COUNT(*) FROM answers WHERE learning_session_id='{pending_id}'") == "0"
         assert query(f"SELECT COUNT(*) FROM test_results WHERE learning_session_id='{guest_id}'") == "1"
+        owner_page = owner[0]
+        assert owner_page.goto(origin + f"/mypage/history?session={completed_id}&mode=MOCK_TEST").ok
+        expect(owner_page.get_by_role("heading", name="学習履歴詳細")).to_be_visible()
+        expect(owner_page.get_by_text("実力テスト", exact=False).first).to_be_visible()
+        assert owner_page.goto(origin + "/mypage/history?mode=MOCK_TEST").ok
+        expect(owner_page.get_by_role("link", name="実力テスト結果").first).to_be_visible()
         # Verify that the requested counts work without shortage using a larger isolated catalog.
         bulk_catalog(container, count=55, test_enabled=True)
         for count in (10, 20, 50):

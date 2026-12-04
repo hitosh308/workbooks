@@ -156,8 +156,12 @@ final class Practice
             $previous = $this->receipt($data, $idempotency, $fingerprint, strict: $mock);
             if ($previous !== null) {
                 return $this->withPublicationLock(function () use ($data, $previous): array {
-                    [$session, $changed] = $this->current($this->owned($data, $previous));
-                    if ($changed && !isset($session['test_result'])) {
+                    $stored = $this->owned($data, $previous);
+                    if (isset($stored['test_result'])) {
+                        return ['session' => $stored];
+                    }
+                    [$session, $changed] = $this->current($stored);
+                    if ($changed) {
                         $data['sessions'][$previous] = $session;
                         $this->store->save($data, false);
                     }
