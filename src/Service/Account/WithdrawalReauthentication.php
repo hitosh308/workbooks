@@ -254,7 +254,7 @@ final class WithdrawalReauthentication
      * @param string $browser Current browser binding.
      * @param mixed $operation Submitted withdrawal UUID.
      * @param mixed $context Submitted signature.
-     * @param (\Closure(string, string): void)|null $afterConsumption Internal continuation under the member lock.
+     * @param (\Closure(array{operation:string,generation:string,authenticated:int,expires:int,purpose:string,member:int}): void)|null $afterConsumption Verified withdrawal handoff under the member lock.
      */
     public function confirm(
         mixed $token,
@@ -296,7 +296,14 @@ final class WithdrawalReauthentication
             if (!$this->store->compareAndSwap($snapshot['version'], $records, $checkDeadline)) {
                 throw new ServiceUnavailableException();
             }
-            $afterConsumption($operation, $binding['generation']);
+            $afterConsumption([
+                'operation' => $operation,
+                'generation' => $binding['generation'],
+                'authenticated' => $record['authenticated'],
+                'expires' => $record['expires'],
+                'purpose' => self::PURPOSE,
+                'member' => $binding['member'],
+            ]);
         });
     }
 

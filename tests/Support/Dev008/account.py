@@ -21,6 +21,7 @@ from playwright.sync_api import expect, sync_playwright
 import yaml
 
 from browser import api_request, sql, uuid4
+from withdrawal_crashes import exercise_crashes, exercise_update_races
 
 
 LOGIN = "/account/login"
@@ -522,10 +523,21 @@ def run(origin, container, executable, output):
             assert proof_other["status"] == "verified"
             marker = state_file.with_suffix(".continued")
             args = ["php", str(Path(__file__).with_name("withdrawal-consume.php"))]
-            payload = json.dumps({
+            fixture = {
                 "cookie": cookie(another, "cw_member"), "browser": proof_other["binding"]["browser"],
                 "operation": proof_other["operation"], "context": proof_other["context"], "marker": str(marker),
-            }) + "\n"
+                "handoff": {
+                    "operation": proof_other["operation"], "generation": proof_other["binding"]["generation"],
+                    "authenticated": proof_other["authenticated"], "expires": proof_other["expires"],
+                    "purpose": "withdrawal-reauth", "member": other_id,
+                },
+            }
+            payload = json.dumps(fixture) + "\n"
+            checksum = "CHECKSUM TABLE members, member_sessions, member_consents, learning_sessions, answers EXTENDED"
+            before_crashes = query(checksum)
+            exercise_crashes(args, fixture, state_file)
+            exercise_update_races(args, fixture, state_file)
+            assert query(checksum) == before_crashes
 
             if os.geteuid() != 0:
                 for failing_part in ("witness", "records"):
