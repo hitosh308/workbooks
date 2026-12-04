@@ -65,7 +65,7 @@ jobs:
 
       - name: Upload DEV-008 screenshots
         if: ${{ !cancelled() && steps.guest_practice.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dev008-screenshots
           path: ${{ runner.temp }}/dev008-screenshots/*.png
@@ -83,7 +83,7 @@ jobs:
 
       - name: Upload DEV-012 screenshots
         if: ${{ !cancelled() && steps.bookmark_review.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dev012-screenshots
           path: ${{ runner.temp }}/dev012-screenshots/*.png
@@ -101,7 +101,7 @@ jobs:
 
       - name: Upload DEV-013 screenshots
         if: ${{ !cancelled() && steps.mypage.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dev013-screenshots
           path: ${{ runner.temp }}/dev013-screenshots/*.png
@@ -119,7 +119,7 @@ jobs:
 
       - name: Upload DEV-014 screenshots
         if: ${{ !cancelled() && steps.account_settings.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dev014-screenshots
           path: ${{ runner.temp }}/dev014-screenshots/*.png
@@ -173,7 +173,7 @@ jobs:
 
       - name: Upload GAP-004 screenshots
         if: ${{ !cancelled() && steps.learning_statistics.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gap004-screenshots
           path: ${{ runner.temp }}/gap004-screenshots/*.png
