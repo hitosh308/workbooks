@@ -2,6 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 umask 077
+if [[ "${GAP011_DELETE:-0}" == 1 ]]; then
+    export GAP011_ADMISSION=1
+fi
 
 php -r 'exit(extension_loaded("pdo_mysql") ? 0 : 1);'
 python3 -c 'import playwright'
@@ -169,6 +172,11 @@ for ((attempt = 0; attempt < 60; attempt++)); do
     sleep 1
 done
 [[ "$attempt" -lt 60 ]]
+if [[ "${GAP011_DELETE:-0}" == 1 ]]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/withdrawal_deletion.py "$origin" "$container" \
+        "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox/members.json"
+    exit
+fi
 if [[ "${GAP011_ADMISSION:-0}" == 1 ]]; then
     PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/withdrawal_admission.py "$origin" "$container" \
         "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox/members.json"

@@ -58,6 +58,32 @@ final class WithdrawalRecordStore
         });
     }
 
+    /** Clear only the withdrawn generation and confirm that no matching record remains. */
+    public function eraseGeneration(string $generation): bool
+    {
+        $snapshot = $this->read();
+        $matches = static fn(string $key, array $record): bool => $key === 'rate:' . $generation
+            || ($record['binding']['generation'] ?? null) === $generation;
+        $records = array_filter(
+            $snapshot['records'],
+            static fn(array $record, string $key): bool => !$matches($key, $record),
+            ARRAY_FILTER_USE_BOTH,
+        );
+        if ($records === $snapshot['records']) {
+            return true;
+        }
+        if (!$this->compareAndSwap($snapshot['version'], $records)) {
+            return false;
+        }
+        foreach ($this->read()['records'] as $key => $record) {
+            if ($matches($key, $record)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     /**
      * @template T
      * @param bool $exclusive Whether to take the exclusive write lock.

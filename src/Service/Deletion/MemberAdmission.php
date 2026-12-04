@@ -26,6 +26,7 @@ final class MemberAdmission
     private function __construct(
         private readonly string $directory,
         private readonly WithdrawalTransitions $transitions,
+        private readonly DeletionLedger $ledger,
     ) {
     }
 
@@ -78,7 +79,7 @@ final class MemberAdmission
             }
             $storage = new IsolatedLedgerStorage($objects, $witness, $db);
             $ledger = new DeletionLedger($storage, 'fixture', 'withdrawals', 1, [1 => (string)hex2bin($key)]);
-            $scope = new self($directory, new WithdrawalTransitions($ledger, $db));
+            $scope = new self($directory, new WithdrawalTransitions($ledger, $db), $ledger);
             $scope->lock('gate', exclusive: false, existing: true);
         } catch (Throwable) {
             throw self::unavailable();
@@ -134,6 +135,19 @@ final class MemberAdmission
     {
         DeletionRecord::validateUuid($generation);
         $this->lock('generation-' . $generation);
+    }
+
+    /** Admit only the authorized deletion operation under the protected generation. */
+    public function requireAuthorizedDeletion(string $generation, string $operation): void
+    {
+        DeletionRecord::validateUuid($operation);
+        if (!isset($this->held['generation-' . $generation])) {
+            throw self::unavailable();
+        }
+        $record = $this->ledger->lookup($generation);
+        if ($record === null || $record->state !== 'AUTHORIZED' || $record->operation !== $operation) {
+            throw new WithdrawalTransitionRejected('Deletion operation is not authorized');
+        }
     }
 
     /** Once a row transaction starts, require its generation to already be protected. */

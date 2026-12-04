@@ -1,0 +1,291 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Service\Deletion;
+
+use App\Service\Account\MemberSessions;
+use App\Service\Account\WithdrawalRecordStore;
+use Cake\Database\Connection;
+use Cake\Database\Driver\Mysql;
+use DateTimeImmutable;
+use DateTimeZone;
+use RuntimeException;
+use Throwable;
+
+final class MemberDeletion
+{
+    private const DIRECT = ['learning_sessions', 'bookmarks', 'learning_preferences',
+        'operation_receipts', 'member_consents'];
+
+    /** Use the isolated writer and its matching short-lived withdrawal record store. */
+    public function __construct(private readonly Connection $db, private readonly WithdrawalRecordStore $proofs)
+    {
+    }
+
+    /**
+     * Delete only one authenticated ledger target. No member session authorizes this operation.
+     *
+     * @return array{database:string,withdrawalProofs:string,oauth:string,complete:bool}
+     */
+    public function execute(string $generation, string $operation): array
+    {
+        if (!MemberAdmission::isolatedDatabase($this->db) || $this->db->inTransaction()) {
+            throw new WithdrawalTransitionRejected('Deletion requires an isolated writer');
+        }
+
+        return MemberAdmission::run($this->db, function () use ($generation, $operation): array {
+            $scope = MemberAdmission::current() ?? throw new WithdrawalTransitionRejected('Deletion permit required');
+            $scope->hold($generation);
+            $scope->requireAuthorizedDeletion($generation, $operation);
+            $this->verifySchema($this->db);
+            $database = $this->deleteDatabase($generation);
+            $proofs = 'unverified';
+            if ($database === 'verified') {
+                $scope->requireAuthorizedDeletion($generation, $operation);
+                try {
+                    $proofs = $this->proofs->eraseGeneration($generation) ? 'verified' : 'unknown';
+                } catch (Throwable) {
+                    $proofs = 'unknown';
+                }
+            }
+
+            return [
+                'database' => $database, 'withdrawalProofs' => $proofs,
+                'oauth' => 'unverified', 'complete' => false,
+            ];
+        });
+    }
+
+    /** Delete in one transaction and reconcile ambiguous commit on a distinct connection. */
+    private function deleteDatabase(string $generation): string
+    {
+        $expectedMigrations = [];
+        $db = $this->db;
+        for ($attempt = 0; $attempt < 2; $attempt++) {
+            $commitAttempted = false;
+            try {
+                $db->begin();
+                $member = $db->execute(
+                    'SELECT id, incarnation_uuid FROM members WHERE incarnation_uuid = ? FOR UPDATE',
+                    [$generation],
+                )->fetch('assoc');
+                if ($member) {
+                    if ($member['incarnation_uuid'] !== $generation || (int)$member['id'] < 1) {
+                        throw new RuntimeException('Deletion target changed');
+                    }
+                    $id = (int)$member['id'];
+                    $db->execute('SELECT id FROM member_sessions WHERE member_id = ? ORDER BY id FOR UPDATE', [$id])
+                        ->fetchAll('num');
+                    $expectedMigrations = $this->removeRows($db, $id, $generation);
+                }
+                $this->verifyRemoval($db, $generation, $expectedMigrations);
+                $commitAttempted = true;
+                if ($db->commit()) {
+                    return 'verified';
+                }
+            } catch (Throwable) {
+                if (!$commitAttempted) {
+                    try {
+                        if ($db->inTransaction()) {
+                            $db->rollback(true);
+                        }
+                    } catch (Throwable) {
+                        $db->getWriteDriver()->disconnect();
+
+                        return 'unknown';
+                    }
+
+                    return $attempt === 0 ? 'incomplete' : 'unknown';
+                }
+            }
+            $db->getWriteDriver()->disconnect();
+            // A current lock read on this fresh connection waits for the failed connection to resolve.
+            $config = $this->db->config();
+            $config['driver'] = Mysql::class;
+            $config['persistent'] = false;
+            $db = new Connection($config);
+            try {
+                $this->verifySchema($db);
+            } catch (Throwable) {
+                return 'unknown';
+            }
+        }
+
+        return 'unknown';
+    }
+
+    /** @return array<int,?string> Exact minimized TB26 expiry values or confirmed expiry deletion. */
+    private function removeRows(Connection $db, int $id, string $generation): array
+    {
+        $db->execute('DELETE FROM answers WHERE member_id = ? ORDER BY id', [$id]);
+        $db->execute(
+            'DELETE FROM test_draft_answers WHERE learning_session_item_id IN '
+            . '(SELECT i.id FROM learning_session_items i JOIN learning_sessions s ON s.id = i.learning_session_id '
+            . 'WHERE s.member_id = ?) ORDER BY id',
+            [$id],
+        );
+        $db->execute(
+            'DELETE FROM test_domain_results WHERE test_result_id IN '
+            . '(SELECT r.id FROM test_results r JOIN learning_sessions s ON s.id = r.learning_session_id '
+            . 'WHERE s.member_id = ?) ORDER BY id',
+            [$id],
+        );
+        foreach (['learning_session_items', 'test_results'] as $table) {
+            $db->execute(
+                "DELETE FROM $table WHERE learning_session_id IN "
+                . '(SELECT id FROM learning_sessions WHERE member_id = ?) ORDER BY id',
+                [$id],
+            );
+        }
+        foreach (self::DIRECT as $table) {
+            $db->execute("DELETE FROM $table WHERE member_id = ? ORDER BY id", [$id]);
+        }
+        $expected = $this->minimizeMigrations($db, $id, $generation);
+        $db->execute('DELETE FROM member_sessions WHERE member_id = ? ORDER BY id', [$id]);
+        $removed = $db->execute(
+            'DELETE FROM members WHERE id = ? AND incarnation_uuid = ?',
+            [$id, $generation],
+        )->rowCount();
+        if ($removed !== 1) {
+            throw new RuntimeException('Deletion target changed');
+        }
+
+        return $expected;
+    }
+
+    /** @return array<int,?string> Planned TB26 expiry values or confirmed expiry deletion. */
+    private function minimizeMigrations(Connection $db, int $id, string $generation): array
+    {
+        $expected = [];
+        $now = $db->execute('SELECT UTC_TIMESTAMP(6)')->fetchColumn(0);
+        if (!MemberSessions::validDate($now)) {
+            throw new RuntimeException('Deletion clock unavailable');
+        }
+        $rows = $db->execute(
+            'SELECT id, migrated_counts, completed_at, expires_at FROM history_migrations '
+            . 'WHERE member_id = ? ORDER BY id FOR UPDATE',
+            [$id],
+        )->fetchAll('assoc');
+        foreach ($rows as $row) {
+            $metadata = json_decode((string)$row['migrated_counts'], true, 16, JSON_THROW_ON_ERROR);
+            $raw = $metadata['guest_absolute_expires_at'] ?? null;
+            $expiry = is_string($raw) ? DateTimeImmutable::createFromFormat(
+                '!Y-m-d\TH:i:s\Z',
+                $raw,
+                new DateTimeZone('UTC'),
+            ) : false;
+            if (
+                $expiry === false || $expiry->format('Y-m-d\TH:i:s\Z') !== $raw
+                || ($metadata['member_incarnation_uuid'] ?? null) !== $generation
+                || !MemberSessions::validDate($row['completed_at']) || !MemberSessions::validDate($row['expires_at'])
+            ) {
+                throw new RuntimeException('Unverifiable original Guest expiry');
+            }
+            $date = $expiry->format('Y-m-d H:i:s.u');
+            if ($date <= $row['completed_at'] || $date > $row['expires_at']) {
+                throw new RuntimeException('Unverifiable original Guest expiry');
+            }
+            $migration = (int)$row['id'];
+            if ($date <= $now) {
+                $db->execute('DELETE FROM history_migrations WHERE id = ? AND member_id = ?', [$migration, $id]);
+                $expected[$migration] = null;
+                continue;
+            }
+            $db->execute(
+                "UPDATE history_migrations SET member_id = NULL, migrated_counts = JSON_OBJECT(),
+                     snapshot_hash = UNHEX(REPEAT('00', 32)), expires_at = ?
+                 WHERE id = ? AND member_id = ?",
+                [$date, $migration, $id],
+            );
+            $expected[$migration] = $date;
+        }
+
+        return $expected;
+    }
+
+    /** @param array<int,?string> $migrations Verified original expiry or confirmed expiry deletion. */
+    private function verifyRemoval(Connection $db, string $generation, array $migrations): void
+    {
+        $member = $db->execute('SELECT id FROM members WHERE incarnation_uuid = ? FOR UPDATE', [$generation]);
+        if ($member->fetchColumn(0) !== false) {
+            throw new RuntimeException('Deletion remains incomplete');
+        }
+        foreach ($migrations as $id => $expiry) {
+            $row = $db->execute(
+                'SELECT member_id, migrated_counts, expires_at, HEX(snapshot_hash) AS digest '
+                . 'FROM history_migrations WHERE id = ? FOR UPDATE',
+                [$id],
+            )->fetch('assoc');
+            if ($expiry === null && $row === false) {
+                continue;
+            }
+            if (
+                !$row || $row['member_id'] !== null || $row['migrated_counts'] !== '{}'
+                || $row['expires_at'] !== $expiry
+                || $row['digest'] !== str_repeat('0', 64)
+            ) {
+                throw new RuntimeException('History minimization unconfirmed');
+            }
+        }
+        $detached = $db->execute(
+            "SELECT id FROM history_migrations WHERE member_id IS NULL AND
+             (JSON_TYPE(migrated_counts) <> 'OBJECT' OR JSON_LENGTH(migrated_counts) <> 0) LIMIT 1",
+        )->fetchColumn(0);
+        if ($detached !== false) {
+            throw new RuntimeException('Detached migration state unconfirmed');
+        }
+        $children = [
+            'test_draft_answers' => ['learning_session_items', 'learning_session_item_id'],
+            'test_domain_results' => ['test_results', 'test_result_id'],
+            'learning_session_items' => ['learning_sessions', 'learning_session_id'],
+            'test_results' => ['learning_sessions', 'learning_session_id'],
+        ];
+        foreach ([...self::DIRECT, 'answers', 'history_migrations', 'member_sessions'] as $table) {
+            $children[$table] = ['members', 'member_id'];
+        }
+        foreach ($children as $table => [$parent, $column]) {
+            if (
+                $db->execute(
+                    "SELECT 1 FROM $table c LEFT JOIN $parent p ON p.id = c.$column
+                 WHERE c.$column IS NOT NULL AND p.id IS NULL LIMIT 1",
+                )->fetchColumn(0) !== false
+            ) {
+                throw new RuntimeException('Dependent rows are unconfirmed');
+            }
+        }
+    }
+
+    /** Require the deployed member FK boundary and the live FK checks before changing rows. */
+    private function verifySchema(Connection $db): void
+    {
+        if (
+            !MemberAdmission::isolatedDatabase($db)
+            || (int)$db->execute('SELECT @@foreign_key_checks')->fetchColumn(0) !== 1
+        ) {
+            throw new RuntimeException('Deletion FK checks unavailable');
+        }
+        $edges = $db->execute(
+            "SELECT DISTINCT TABLE_NAME, REFERENCED_TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS
+             WHERE CONSTRAINT_SCHEMA = DATABASE() AND UNIQUE_CONSTRAINT_SCHEMA = DATABASE()
+             AND REFERENCED_TABLE_NAME IN ('members','learning_sessions','learning_session_items','test_results')
+             ORDER BY TABLE_NAME, REFERENCED_TABLE_NAME",
+        )->fetchAll('num');
+        $expected = [
+            ['answers', 'learning_session_items'], ['answers', 'learning_sessions'], ['answers', 'members'],
+            ['bookmarks', 'members'], ['history_migrations', 'members'], ['learning_preferences', 'members'],
+            ['learning_session_items', 'learning_sessions'], ['learning_sessions', 'members'],
+            ['member_consents', 'members'], ['member_sessions', 'members'], ['operation_receipts', 'members'],
+            ['test_domain_results', 'test_results'], ['test_draft_answers', 'learning_session_items'],
+            ['test_results', 'learning_sessions'],
+        ];
+        $unsafe = $db->execute(
+            "SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS
+             WHERE CONSTRAINT_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME
+             IN ('members','learning_sessions','learning_session_items','test_results')
+             AND DELETE_RULE NOT IN ('RESTRICT','NO ACTION') LIMIT 1",
+        )->fetchColumn(0);
+        if ($edges !== $expected || $unsafe !== false) {
+            throw new RuntimeException('Unexpected deletion FK boundary');
+        }
+    }
+}

@@ -1,0 +1,44 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Test\Support\Deletion;
+
+use Cake\Database\Driver\Mysql;
+use Cake\Database\StatementInterface;
+use RuntimeException;
+
+final class DeletionMysqlFault extends Mysql
+{
+    /** Stop the actual isolated MySQL connection after an early child delete. */
+    public function execute(string $sql, array $params = [], array $types = []): StatementInterface
+    {
+        $statement = parent::execute($sql, $params, $types);
+        if (getenv('GAP011_DELETE_FAULT') === 'disconnect' && str_starts_with($sql, 'DELETE FROM answers')) {
+            $config = $this->config();
+            if (
+                getenv('APP_ENV') !== 'dev004-isolated' || $config['database'] !== 'dev004_sandbox'
+                || $config['unix_socket'] !== getenv('DEV004_MYSQL_SOCKET')
+            ) {
+                throw new RuntimeException('Deletion fault requires the isolated socket');
+            }
+            $id = (int)parent::execute('SELECT CONNECTION_ID()')->fetchColumn(0);
+            $other = new Mysql($config);
+            $other->exec('KILL CONNECTION ' . $id);
+            $other->disconnect();
+        }
+
+        return $statement;
+    }
+
+    /** Lose the response after MySQL has acknowledged the isolated commit. */
+    public function commitTransaction(): bool
+    {
+        $committed = parent::commitTransaction();
+        if ($committed && getenv('GAP011_DELETE_FAULT') === 'lost-commit') {
+            $this->disconnect();
+            throw new RuntimeException('Injected lost deletion commit response');
+        }
+
+        return $committed;
+    }
+}

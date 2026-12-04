@@ -1,0 +1,252 @@
+"""Exercise one authorized physical deletion on the real isolated MySQL schema."""
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from playwright.sync_api import sync_playwright
+
+from browser import api_request, sql
+
+
+def run(origin, container, executable, fixtures):
+    def query(statement):
+        return sql(container, statement).strip()
+
+    member, generation = query(
+        "SELECT id, incarnation_uuid FROM members WHERE email='changed@example.invalid'"
+    ).split("\t")
+    control = query("SELECT id FROM members WHERE email='other@example.invalid'")
+    now = int(query("SELECT UNIX_TIMESTAMP()"))
+    operation = str(uuid4())
+    tokens = json.loads(Path(fixtures).read_text())
+    env = os.environ
+    scripts = Path(__file__).resolve().parents[1] / "Deletion"
+    tables = "members,member_sessions,learning_sessions,learning_session_items,answers,test_draft_answers," \
+             "test_results,test_domain_results,bookmarks,learning_preferences,history_migrations," \
+             "operation_receipts,member_consents"
+    checksums = f"CHECKSUM TABLE {tables} EXTENDED"
+    shared = ("CHECKSUM TABLE categories,knowledge_items,sources,certifications,certification_categories,"
+              "certification_aliases,exam_versions,exam_domains,questions,question_versions,question_choices,"
+              "exam_questions,exam_question_domains,question_version_sources,quality_reviews,quality_review_items,"
+              "media_assets,question_version_media,policy_versions EXTENDED")
+
+    def control_data():
+        return [
+            query(f"SELECT * FROM members WHERE id={control}"),
+            query(f"SELECT * FROM member_consents WHERE member_id={control} ORDER BY id"),
+            query(f"SELECT id, member_id, HEX(token_hash), authenticated_at, last_accessed_at, expires_at, "
+                  f"revoked_at, created, modified FROM member_sessions WHERE member_id={control} ORDER BY id"),
+        ]
+
+    def ledger(action, **fields):
+        payload = {"action": action, "operation": operation, "generation": generation,
+                   "authenticated": now - 1, "expires": now + 298, "now": now} | fields
+        result = subprocess.run(
+            ["php", str(scripts / "transition.php"), env["WITHDRAWAL_ADMISSION_OBJECTS"],
+             env["WITHDRAWAL_ADMISSION_WITNESS"]], input=json.dumps(payload) + "\n",
+            check=True, text=True, capture_output=True, timeout=15,
+        )
+        return json.loads(result.stdout)
+
+    with sync_playwright() as playwright, TemporaryDirectory() as proof, \
+         TemporaryDirectory(dir="/dev/shm") as proof_witness:
+        browser = playwright.chromium.launch(executable_path=executable, args=["--no-sandbox"])
+
+        def page(token=None):
+            context = browser.new_context()
+            if token:
+                context.add_cookies([{"name": "cw_member", "value": token, "url": origin}])
+            return context.new_page()
+
+        owner, device, other, guest = (page(tokens["owner"]), page(tokens["device"]), page(tokens["other"]), page())
+        guest_dir = Path("tmp/sessions/guest-practice")
+        old_guest_files = set(guest_dir.glob("sess_*"))
+        assert guest.goto(origin + "/questions/practice-example-1").ok
+        guest.get_by_role("button", name="ブックマーク登録").click()
+        [source_file] = set(guest_dir.glob("sess_*")) - old_guest_files
+        source = json.loads(subprocess.check_output(
+            ["php", str(Path(__file__).with_name("guest-state.php")), str(source_file)], text=True,
+        ))
+        absolute = datetime.fromtimestamp(source["created_at"] + 604800, timezone.utc)
+        expiry = absolute.strftime("%Y-%m-%d %H:%M:%S.000000")
+        source_hash = sha256(source["source_id"].encode()).hexdigest()
+        guest_files = {item.name: sha256(item.read_bytes()).hexdigest() for item in guest_dir.glob("sess_*")}
+        independent_guest = guest.context.cookies()
+        assert owner.goto(origin + "/practice/setup?certification_code=sample-ai&exam_version_code=2026").ok
+        actor = owner.locator("input[name=actor]").input_value()
+        intent = {"certification_code": "sample-ai", "exam_version_code": "2026", "mode": "SINGLE_QUESTION",
+                  "question_code": "practice-example-1", "question_count": 1, "operation_id": str(uuid4())}
+        result = api_request(owner.context, origin, "/learning-sessions", "POST", intent, actor)
+        assert result.ok, result.status
+        sid = result.json()["data"]["session_id"]
+        item = api_request(owner.context, origin, f"/learning-sessions/{sid}/items/1", actor=actor).json()["data"]["item"]
+        answer = {"position": 1, "revision": result.json()["data"]["revision"], "answer_id": str(uuid4()),
+                  "confidence": "HIGH",
+                  "selected_choice_ids": [item["choices"][0]["id"]]}
+        response = api_request(owner.context, origin, f"/learning-sessions/{sid}/answers", "POST", answer, actor)
+        assert response.ok, (response.status, response.text())
+        migration = str(uuid4())
+        snapshot = str(uuid4())
+        expired_migration = str(uuid4())
+        expired_source = str(uuid4())
+        expired_meta = json.dumps({
+            "guest_absolute_expires_at": datetime.fromtimestamp(now - 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "member_incarnation_uuid": generation, "counts": {"sessions": 1},
+        })
+        result_id = str(uuid4())
+        second_session = str(uuid4())
+        review_session = str(uuid4())
+        draft_session = str(uuid4())
+        metadata = json.dumps({"guest_absolute_expires_at": absolute.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                               "member_incarnation_uuid": generation, "counts": {"sessions": 1}})
+        query(f"""
+            INSERT INTO bookmarks (member_id,question_id,created,modified)
+            SELECT {member},question_id,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6) FROM answers WHERE learning_session_id='{sid}';
+            INSERT INTO learning_preferences (member_id,exam_version_id,settings,created,modified)
+            SELECT {member},exam_version_id,JSON_OBJECT(),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)
+            FROM learning_sessions WHERE id='{sid}';
+            INSERT INTO learning_sessions (id,member_id,exam_version_id,mode,settings,status,started_at,created,modified)
+            SELECT '{second_session}',member_id,exam_version_id,'MOCK_TEST',settings,'COMPLETED',started_at,created,modified
+            FROM learning_sessions WHERE id='{sid}';
+            INSERT INTO learning_sessions (id,member_id,exam_version_id,mode,settings,status,started_at,created,modified)
+            SELECT '{review_session}',member_id,exam_version_id,'INCORRECT_REVIEW',settings,'PAUSED',started_at,created,modified
+            FROM learning_sessions WHERE id='{sid}';
+            INSERT INTO learning_session_items
+            (learning_session_id,exam_question_id,question_version_id,position,choice_order,status,created,modified)
+            SELECT '{second_session}',exam_question_id,question_version_id,position,choice_order,status,created,modified
+            FROM learning_session_items WHERE learning_session_id='{sid}';
+            INSERT INTO learning_sessions (id,member_id,exam_version_id,mode,settings,status,started_at,created,modified)
+            SELECT '{draft_session}',member_id,exam_version_id,'MOCK_TEST',settings,'IN_PROGRESS',started_at,created,modified
+            FROM learning_sessions WHERE id='{sid}';
+            INSERT INTO learning_session_items
+            (learning_session_id,exam_question_id,question_version_id,position,choice_order,status,created,modified)
+            SELECT '{draft_session}',exam_question_id,question_version_id,position,choice_order,status,created,modified
+            FROM learning_session_items WHERE learning_session_id='{sid}';
+            INSERT INTO test_draft_answers (learning_session_item_id,selected_choices,created,modified)
+            SELECT id,JSON_ARRAY(),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)
+            FROM learning_session_items WHERE learning_session_id='{draft_session}';
+            INSERT INTO test_results VALUES ('{result_id}','{second_session}',1,0,0,1,0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+            INSERT INTO test_domain_results
+            (test_result_id,exam_domain_id,question_count,answered_count,correct_count,unanswered_count,excluded_count,created)
+            SELECT '{result_id}',d.id,1,0,0,1,0,UTC_TIMESTAMP(6) FROM exam_domains d
+            JOIN learning_sessions s ON s.exam_version_id=d.exam_version_id WHERE s.id='{sid}' LIMIT 1;
+            INSERT INTO history_migrations
+            (migration_uuid,source_snapshot_uuid,member_id,snapshot_hash,source_guest_hash,migrated_counts,completed_at,expires_at,created)
+            VALUES ('{migration}','{snapshot}',{member},UNHEX(REPEAT('ab',32)),UNHEX('{source_hash}'),
+            '{metadata}',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)+INTERVAL 7 DAY,UTC_TIMESTAMP(6));
+            INSERT INTO history_migrations
+            (migration_uuid,source_snapshot_uuid,member_id,snapshot_hash,source_guest_hash,migrated_counts,completed_at,expires_at,created)
+            VALUES ('{expired_migration}','{expired_source}',{member},UNHEX(REPEAT('ef',32)),UNHEX(REPEAT('12',32)),
+            '{expired_meta}',FROM_UNIXTIME({now - 120}),UTC_TIMESTAMP(6)+INTERVAL 7 DAY,FROM_UNIXTIME({now - 120}));
+        """)
+        assert query(f"SELECT COUNT(*) FROM test_domain_results WHERE test_result_id='{result_id}'") == "1"
+        assert query(f"SELECT COUNT(*) FROM member_sessions WHERE member_id={member}") == "2"
+        original = json.dumps({"version": 0, "records": {
+            f"consumed:{operation}": {"binding": {"generation": generation}, "status": "consumed"},
+            f"rate:{generation}": {"attempts": [now]},
+            "unrelated": {"binding": {"generation": str(uuid4())}},
+        }}).encode()
+        Path(proof, "records").write_bytes(original)
+        Path(proof_witness, "latest").write_text(sha256(original).hexdigest())
+        Path(proof_witness, "lock").touch()
+
+        def remove(op=operation, fault=None):
+            scoped_env = dict(env)
+            if fault:
+                scoped_env["GAP011_DELETE_FAULT"] = fault
+            output = subprocess.run(
+                ["php", str(scripts / "delete.php"), generation, op, proof, proof_witness],
+                text=True, capture_output=True, timeout=20, check=True, env=scoped_env,
+            )
+            return json.loads(output.stdout)
+
+        baseline = query(checksums)
+        shared_before = query(shared)
+        controls = control_data()
+        root = ledger("inspect")["root"]
+        assert ledger("prepare", root=root) is True
+        assert remove() == "denied"
+        assert ledger("pending", root=ledger("inspect")["root"]) is True
+        assert remove() == "denied"
+        pending = ledger("inspect")
+        assert ledger("authorize", root=pending["root"], version=pending["pending"]) is True
+        assert remove(str(uuid4())) == "denied"
+        witness = Path(env["WITHDRAWAL_ADMISSION_WITNESS"], "latest")
+        parked = witness.with_name("test-parked")
+        witness.rename(parked)
+        try:
+            assert remove() == "unavailable"
+        finally:
+            parked.rename(witness)
+        assert query(checksums) == baseline
+        assert owner.request.get(origin + "/account/settings").status == 403
+        assert device.request.get(origin + "/mypage").status == 403
+
+        query(f"UPDATE history_migrations SET migrated_counts=JSON_OBJECT() WHERE migration_uuid='{migration}'")
+        assert remove()["database"] == "incomplete"
+        assert query(f"SELECT COUNT(*) FROM answers WHERE member_id={member}") == "1"
+        query(f"UPDATE history_migrations SET migrated_counts='{metadata}' WHERE migration_uuid='{migration}'")
+        assert query(checksums) == baseline
+        assert remove(fault="disconnect")["database"] in ("incomplete", "unknown")
+        assert query(checksums) == baseline
+        assert ledger("inspect")["access"] == "authorized"
+
+        completed = remove(fault="lost-commit")
+        assert completed == {"database": "verified", "withdrawalProofs": "verified",
+                             "oauth": "unverified", "complete": False}, completed
+        assert remove() == completed
+        assert ledger("inspect")["access"] == "authorized"
+        assert query(f"SELECT COUNT(*) FROM members WHERE id={member}") == "0"
+        for table in ("answers", "bookmarks", "learning_preferences", "learning_sessions",
+                      "operation_receipts", "member_consents", "member_sessions"):
+            assert query(f"SELECT COUNT(*) FROM {table} WHERE member_id={member}") == "0", table
+        for table in ("test_draft_answers", "test_domain_results", "test_results", "learning_session_items"):
+            assert query(f"SELECT COUNT(*) FROM {table}") == "0", table
+        minimized = query(f"SELECT member_id,migrated_counts,expires_at,HEX(source_guest_hash),HEX(snapshot_hash) "
+                          f"FROM history_migrations WHERE migration_uuid='{migration}'").split("\t")
+        assert minimized == ["NULL", "{}", expiry, source_hash.upper(), "00" * 32], minimized
+        assert query(f"SELECT COUNT(*) FROM history_migrations WHERE migration_uuid='{expired_migration}'") == "0"
+        remaining = json.loads(Path(proof, "records").read_text())["records"]
+        assert list(remaining) == ["unrelated"]
+        assert owner.request.get(origin + "/account/settings").status == 401
+        assert device.request.get(origin + "/mypage").status == 401
+        old_cookie = {"name": "cw_member", "value": tokens["owner"], "url": origin}
+        owner.context.add_cookies([old_cookie])
+        assert api_request(owner.context, origin, f"/history-migrations/{migration}", actor=actor).status == 401
+        owner.context.add_cookies([old_cookie])
+        assert api_request(owner.context, origin, "/learning-sessions", "POST", intent, actor).status == 401
+        assert other.request.get(origin + "/account/settings").status == 200
+        assert query(shared) == shared_before
+        assert control_data() == controls
+        assert guest.context.cookies() == independent_guest
+        other.context.add_cookies([cookie for cookie in independent_guest if cookie["name"] == "cw_guest"])
+        assert other.goto(origin + "/practice/setup?certification_code=sample-ai&exam_version_code=2026").ok
+        other_actor = other.locator("input[name=actor]").input_value()
+        preview = api_request(other.context, origin, "/history-migrations/preview", actor=other_actor)
+        assert preview.ok and preview.json()["data"]["eligible"] is False
+        assert api_request(other.context, origin, f"/history-migrations/{migration}", actor=other_actor).status == 404
+        assert all((guest_dir / name).exists() and sha256((guest_dir / name).read_bytes()).hexdigest() == digest
+                   for name, digest in guest_files.items())
+
+        replacement = str(uuid4())
+        query(f"INSERT INTO members (id,incarnation_uuid,google_sub,email,status,created,modified) "
+              f"VALUES ({member},'{replacement}','synthetic-new-generation','new@example.invalid','ACTIVE',"
+              f"UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))")
+        assert remove() == completed
+        assert query(f"SELECT incarnation_uuid FROM members WHERE id={member}") == replacement
+        proof_latest = Path(proof_witness, "latest")
+        proof_latest.unlink()
+        assert remove() == completed | {"withdrawalProofs": "unknown"}
+        assert not proof_latest.exists()
+        browser.close()
+    print("STEP4-A PASS: authorized deletion, TB26, FK, disconnect rollback, lost commit, old sessions, reused ID")
+
+
+if __name__ == "__main__":
+    run(*sys.argv[1:])
