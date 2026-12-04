@@ -108,9 +108,10 @@ final class PracticeCatalog
      * @param int $exam Exam version identifier.
      * @param list<string> $codes Codes.
      * @param string|null $question Question.
+     * @param bool $lock Hold shared publication locks.
      * @return list<array{inclusion:int,question:int,version:int}>
      */
-    public function candidates(int $exam, array $codes, ?string $question): array
+    public function candidates(int $exam, array $codes, ?string $question, bool $lock = false): array
     {
         $query = $this->public->forVersions([$exam]);
         if ($question !== null) {
@@ -136,7 +137,7 @@ final class PracticeCatalog
             'version' => 'ExamQuestions.question_version_id',
         ])->orderBy(['ExamQuestions.sort_order' => 'ASC', 'ExamQuestions.id' => 'ASC']);
         $candidates = [];
-        foreach ($this->public->readyRows($rows) as $row) {
+        foreach ($this->public->readyRows($rows, $lock) as $row) {
             $questionId = (int)$row['question'];
             $candidates[$questionId] = [
                 'question' => $questionId, 'inclusion' => (int)$row['inclusion'], 'version' => (int)$row['version'],
@@ -294,11 +295,12 @@ final class PracticeCatalog
      *
      * @param int $exam Exam version identifier.
      * @param array{inclusion:int,version:int} $slot Saved question slot.
+     * @param bool $lock Use a current read under the publication transaction.
      * @return \App\Service\Question\Question|null
      */
-    public function slot(int $exam, array $slot): ?Question
+    public function slot(int $exam, array $slot, bool $lock = false): ?Question
     {
-        return $this->reader->forStartedSlot($exam, (int)$slot['inclusion'], (int)$slot['version']);
+        return $this->reader->forStartedSlot($exam, (int)$slot['inclusion'], (int)$slot['version'], $lock);
     }
 
     /**

@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Question;
 
 use App\Service\PublicQuestions;
+use Cake\Database\Driver\Mysql;
 use Cake\ORM\Locator\LocatorInterface;
 use Cake\ORM\Query\SelectQuery;
 
@@ -38,19 +39,25 @@ final class QuestionReader
      * @param int $examId Fixed exam version.
      * @param int $inclusionId Fixed inclusion.
      * @param int $versionId Fixed question version.
+     * @param bool $lock Use a current read under the publication transaction.
      * @return \App\Service\Question\Question|null
      */
-    public function forStartedSlot(int $examId, int $inclusionId, int $versionId): ?Question
+    public function forStartedSlot(int $examId, int $inclusionId, int $versionId, bool $lock = false): ?Question
     {
-        return $this->read($this->publicQuestions->forStartedSlot($examId, $inclusionId, $versionId));
+        return $this->read($this->publicQuestions->forStartedSlot($examId, $inclusionId, $versionId), $lock);
     }
 
     /**
      * @param \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface> $query Scoped catalog lookup.
+     * @param bool $lock Use a current read under the publication transaction.
      * @return \App\Service\Question\Question|null
      */
-    private function read(SelectQuery $query): ?Question
+    private function read(SelectQuery $query, bool $lock = false): ?Question
     {
+        $lock = $lock && $query->getConnection()->getDriver() instanceof Mysql;
+        if ($lock) {
+            $query->epilog('FOR SHARE');
+        }
         $row = $query->select([
             'inclusion_id' => 'ExamQuestions.id', 'question_id' => 'q.id', 'code' => 'q.code',
             'exam_id' => 'ev.id', 'exam' => 'ev.name',
@@ -65,8 +72,10 @@ final class QuestionReader
         $choiceRows = $this->tables->get('QuestionChoices', ['allowFallbackClass' => true])->find()
             ->select(['id', 'body', 'is_correct', 'explanation'])
             ->where(['question_version_id' => $row->get('version_id')])
-            ->orderByAsc('sort_order')
-            ->all();
+            ->orderByAsc('sort_order');
+        if ($lock) {
+            $choiceRows->epilog('FOR SHARE');
+        }
         $choices = [];
         foreach ($choiceRows as $choice) {
             $choices[] = [

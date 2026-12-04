@@ -28,10 +28,30 @@ $query = $selection ? '?' . http_build_query($selection) : '';
 <p><?= $this->Html->link($listing ? '復習メニュー' : 'ブックマーク一覧',
     ($listing ? '/review' : '/review/bookmarks') . $query) ?></p>
 <?php if (!$listing) : ?>
-    <h2 class="h4">不正解問題の復習</h2>
-    <p>最新の有効な回答が不正解だった問題を復習します。現在は利用できません。</p>
-    <h2 class="h4">未回答問題の演習</h2>
-    <p>有効な回答がない問題を演習します。現在は利用できません。</p>
+    <?php
+    $reviews = [
+        'incorrect' => ['REVIEW_INCORRECT', '最新の有効な回答が不正解だった問題を復習します。'],
+        'unanswered' => ['REVIEW_UNANSWERED', '有効な確定回答がない問題を演習します。'],
+        'bookmarked' => ['REVIEW_BOOKMARK', '登録したブックマークから出題可能な問題を復習します。'],
+    ];
+    ?>
+    <?php if (!$exam) : ?>
+        <p>復習する資格・試験版を選んでください。</p>
+    <?php endif; ?>
+    <?php foreach ($reviews as $key => [$mode, $description]) : ?>
+        <?php $label = \App\Service\Practice\Practice::REVIEW_MODES[$mode]; ?>
+        <h2 class="h4"><?= h($label) ?></h2>
+        <p><?= h($description) ?></p>
+        <?php if ($summary !== null) : ?>
+            <p>出題可能 <?= h($summary[$key]) ?>問</p>
+            <?php if ($summary[$key] > 0) : ?>
+                <p><?= $this->Html->link($label . 'の設定へ', '/practice/setup?' . http_build_query(
+                    $selection + ['mode' => $mode],
+                ), ['class' => 'btn btn-primary']) ?></p>
+            <?php endif; ?>
+        <?php endif; ?>
+    <?php endforeach; ?>
+    <?php return; ?>
 <?php endif; ?>
 <h2 class="h4">ブックマーク復習</h2>
 <?php if ($exam) : ?>

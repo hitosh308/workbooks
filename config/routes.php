@@ -151,6 +151,9 @@ return function (RouteBuilder $routes): void {
             $api->post('/history-migrations', 'HistoryMigrations::execute');
             $api->get('/history-migrations/{id}', 'HistoryMigrations::result')->setPass(['id']);
             $api->post('/operation-contexts', 'Practice::issueOperation');
+            $api->get('/review/summary', [
+                'controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'reviewSummary',
+            ]);
             $api->post('/learning-sessions', ['controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'start']);
             $api->get('/learning-sessions/{id}', ['controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'state'])
                 ->setPass(['id']);
