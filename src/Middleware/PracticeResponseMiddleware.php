@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Middleware;
 
 use App\Error\UiExceptionRenderer;
+use App\Service\Account\LoginSessionFiles;
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
@@ -48,10 +49,13 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
         if (!$catalog && !preg_match($pattern, $request->getPath())) {
             return $handler->handle($request);
         }
+        $login = $request->getParam('controller') === 'MemberAccess'
+            && in_array($request->getParam('action'), ['index', 'start', 'callback', 'consent', 'logout'], true);
         try {
             $response = MemberAdmission::required()
-                ? $this->admitted($request, $handler, $catalog, $token)
-                : $handler->handle($catalog ? $this->memberNavigation($request, $token) : $request);
+                ? $this->admitted($request, $handler, $catalog, $token, $login)
+                : ($login ? LoginSessionFiles::request($request->getSession(), fn() => $handler->handle($request))
+                    : $handler->handle($catalog ? $this->memberNavigation($request, $token) : $request));
         } catch (Throwable $exception) {
             $status = $exception instanceof HttpException ? $exception->getCode() : 500;
             if ($exception instanceof MemberAuthException) {
@@ -113,6 +117,7 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
         RequestHandlerInterface $handler,
         bool $catalog,
         mixed $token,
+        bool $login,
     ): ResponseInterface {
         $db = ConnectionManager::get('default');
         if (!$db instanceof Connection) {
@@ -141,7 +146,10 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
             return $handler->handle($prepared);
         };
 
-        return MemberAdmission::run($db, $dispatch);
+        return MemberAdmission::run(
+            $db,
+            $login ? fn() => LoginSessionFiles::request($request->getSession(), $dispatch) : $dispatch,
+        );
     }
 
     /**

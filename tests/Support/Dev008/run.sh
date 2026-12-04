@@ -29,6 +29,8 @@ cleanup() {
 }
 trap cleanup EXIT
 mkdir -m 777 "$sandbox/socket"
+export MEMBER_LOGIN_SESSION_BASE="$sandbox"
+mkdir -m 700 "$MEMBER_LOGIN_SESSION_BASE/member-login"
 
 export APP_ENV=dev004-isolated DEBUG=false
 export DEV004_MYSQL_SOCKET="$sandbox/socket/mysql.sock"

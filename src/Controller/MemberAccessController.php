@@ -5,6 +5,7 @@ namespace App\Controller;
 
 use App\Poc\GoogleOidc;
 use App\Service\Account\AnalyticsConsent;
+use App\Service\Account\LoginSessionFiles;
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
@@ -33,7 +34,7 @@ final class MemberAccessController extends AppController
     private const LOGIN = '/account/login';
     private const WITHDRAWAL = '/account/withdrawal';
     private const PURPOSE = 'member-login';
-    private const LOGIN_COOKIE = 'cw_member_login';
+    private const LOGIN_COOKIE = LoginSessionFiles::COOKIE;
 
     private MemberSessions $members;
     private Connection $connection;
@@ -59,15 +60,9 @@ final class MemberAccessController extends AppController
         }
         $this->connection = $connection;
         $this->members = new MemberSessions($connection);
-        $this->loginSession = Session::create([
-            'cookie' => self::LOGIN_COOKIE, 'cookiePath' => '/account', 'timeout' => 10, 'defaults' => 'cake',
-            'ini' => [
-                'session.use_strict_mode' => 1, 'session.use_only_cookies' => 1,
-                'session.cookie_httponly' => 1, 'session.cookie_secure' => (int)$this->secure,
-                'session.cookie_samesite' => 'Lax', 'session.cookie_lifetime' => 0,
-                'session.cache_limiter' => '',
-            ],
-        ]);
+        if (in_array($this->request->getParam('action'), ['index', 'start', 'callback', 'consent', 'logout'], true)) {
+            $this->initializeLoginSession();
+        }
         $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store')
             ->withHeader('Referrer-Policy', 'no-referrer')->withHeader('X-Robots-Tag', 'noindex'));
         $this->set('navigation', [
@@ -75,6 +70,30 @@ final class MemberAccessController extends AppController
             ['label' => '資格検索', 'url' => '/certifications'],
             ['label' => '復習', 'url' => '/review'],
             ['label' => 'マイページ', 'url' => '/mypage'],
+        ]);
+    }
+
+    /** Configure only the native short-lived login namespace. */
+    private function initializeLoginSession(): void
+    {
+        $this->loginSession = PHP_SAPI === 'cli' ? Session::create() : $this->request->getSession();
+        $this->loginSession->setSessionLifetime(LoginSessionFiles::TIMEOUT_MINUTES * 60);
+        $this->loginSession->options([
+            'session.name' => self::LOGIN_COOKIE,
+            'session.cookie_path' => '/account',
+            'session.save_handler' => 'files',
+            'session.save_path' => LoginSessionFiles::directory(),
+            'session.serialize_handler' => 'php_serialize',
+            'session.gc_probability' => 0,
+            'session.use_trans_sid' => 0,
+            'session.use_cookies' => 1,
+            'session.use_strict_mode' => 1,
+            'session.use_only_cookies' => 1,
+            'session.cookie_httponly' => 1,
+            'session.cookie_secure' => (int)$this->secure,
+            'session.cookie_samesite' => 'Lax',
+            'session.cookie_lifetime' => 0,
+            'session.cache_limiter' => '',
         ]);
     }
 

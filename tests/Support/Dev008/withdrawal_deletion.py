@@ -225,6 +225,24 @@ def run(origin, container, executable, fixtures):
         ) + "&consent=1"
         query("DELETE FROM policy_versions WHERE version_no='fixture-2'")
 
+        login_dir = Path(env["MEMBER_LOGIN_SESSION_BASE"], "member-login")
+
+        def login_file(page):
+            value = next(cookie["value"] for cookie in page.context.cookies() if cookie["name"] == "cw_member_login")
+            return login_dir / f"sess_{value}"
+
+        bound_file, consent_file, anonymous_file = map(login_file, (bound, signin, anonymous))
+        assert all(file.is_file() for file in (bound_file, consent_file, anonymous_file))
+        unaffected = page(tokens["other"])
+        assert unaffected.goto(origin + "/account/settings").ok
+        unaffected_fields = unaffected.locator('form[action="/account/logout"]').evaluate(
+            "form => Object.fromEntries(new FormData(form))"
+        )
+        start_oauth(unaffected, unaffected_fields)
+        unaffected_file = login_file(unaffected)
+        unaffected_digest = sha256(unaffected_file.read_bytes()).hexdigest()
+
+
         baseline = query(checksums)
         shared_before = query(shared)
         controls = control_data()
@@ -258,14 +276,17 @@ def run(origin, container, executable, fixtures):
 
         completed = remove(fault="lost-commit")
         assert completed == {"database": "verified", "withdrawalProofs": "verified",
-                             "oauth": "unverified", "complete": False}, completed
-        assert remove() == completed
+                             "oauth": "erased", "complete": False}, completed
+        assert not bound_file.exists() and not consent_file.exists()
+        assert anonymous_file.exists() and sha256(unaffected_file.read_bytes()).hexdigest() == unaffected_digest
+        assert remove() == completed | {"oauth": "absent"}
         assert ledger("inspect")["access"] == "authorized"
         # The browser-bound, pre-deletion OAuth request must not reach consent after deletion.
         rejected = bound.request.get(bound_callback, max_redirects=0)
         assert rejected.status == 303 and rejected.headers["location"] == "/account/login"
         assert bound.goto(origin + "/account/login").ok
         assert bound.locator('form[action="/account/login/consent"]').count() == 0
+        assert not bound_file.exists()
         # With no cookie the old subject is indistinguishable from a new applicant after physical deletion.
         rejected = anonymous.request.get(anonymous_callback, max_redirects=0)
         assert rejected.status == 303 and rejected.headers["location"] == "/account/login"
@@ -320,12 +341,64 @@ def run(origin, container, executable, fixtures):
         query(f"INSERT INTO members (id,incarnation_uuid,google_sub,email,status,created,modified) "
               f"VALUES ({member},'{replacement}','synthetic-new-generation','new@example.invalid','ACTIVE',"
               f"UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))")
-        assert remove() == completed
+        assert remove() == completed | {"oauth": "absent"}
         assert query(f"SELECT incarnation_uuid FROM members WHERE id={member}") == replacement
         proof_latest = Path(proof_witness, "latest")
         proof_latest.unlink()
-        assert remove() == completed | {"withdrawalProofs": "unknown"}
+        assert remove() == completed | {"withdrawalProofs": "unknown", "oauth": "absent"}
         assert not proof_latest.exists()
+        # Exercise native serialization and an exact OAuth expiry without waiting five minutes.
+        session_fixture = login_dir / "sess_expiry-fixture"
+        php = 'require "vendor/autoload.php"; require "config/bootstrap.php";'
+        subprocess.run(["php", "-r", php + """
+            file_put_contents($argv[1], serialize([
+                'Config' => ['time' => 1000],
+                'transaction' => ['startedAt' => 1000, 'browserGeneration' => null],
+            ]));
+        """, str(session_fixture)], check=True)
+        def purge_at(now):
+            return subprocess.check_output(["php", "-r", php + """
+                echo App\\Service\\Account\\LoginSessionFiles::purge((int)$argv[1]);
+            """, str(now)], text=True)
+        # Run in its own directory so the synthetic clock cannot affect live browser fixtures.
+        with TemporaryDirectory() as expiry_dir:
+            Path(expiry_dir, "member-login").mkdir(mode=0o700)
+            expiry_file = Path(expiry_dir, "member-login", session_fixture.name)
+            session_fixture.rename(expiry_file)
+            previous = os.environ["MEMBER_LOGIN_SESSION_BASE"]
+            os.environ["MEMBER_LOGIN_SESSION_BASE"] = expiry_dir
+            try:
+                assert purge_at(1299) == "absent" and expiry_file.is_file()
+                worker = subprocess.Popen(["php", "-r", """
+                    $h = fopen($argv[1], 'rb'); flock($h, LOCK_SH); echo "ready\n"; fgets(STDIN);
+                """, str(expiry_file.parent)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                try:
+                    assert worker.stdout.readline().strip() == "ready"
+                    assert purge_at(1300) == "pending" and expiry_file.is_file()
+                finally:
+                    worker.kill()
+                    worker.communicate(timeout=5)
+                failed = subprocess.run(["php", "-r", """
+                    namespace App\\Service\\Account {
+                        function unlink(string $path): bool { return false; }
+                    }
+                    namespace {
+                        require 'vendor/autoload.php';
+                        require 'config/bootstrap.php';
+                        echo App\\Service\\Account\\LoginSessionFiles::purge(1300);
+                    }
+                """], check=True, text=True, capture_output=True)
+                assert failed.stdout == "failed" and failed.stderr == "" and expiry_file.is_file()
+                assert purge_at(1300) == "erased" and not expiry_file.exists()
+                assert purge_at(1300) == "absent"
+                expiry_file.write_bytes(b"private-fixture-invalid")
+                assert purge_at(1300) == "unknown" and expiry_file.is_file()
+            finally:
+                os.environ["MEMBER_LOGIN_SESSION_BASE"] = previous
+
+        cleanup = subprocess.run(["php", "bin/cake.php", "purge_login_sessions"],
+                                 text=True, capture_output=True, check=True, env=env)
+        assert "Login session purge:" in cleanup.stdout
         # The isolated COMPLETED fixture only opens the registration fence for this test.
         complete_fixture(env, ledger("inspect"), generation)
         assert ledger("inspect")["access"] == "completed"

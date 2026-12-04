@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Deletion;
 
+use App\Service\Account\LoginSessionFiles;
 use App\Service\Account\MemberSessions;
 use App\Service\Account\WithdrawalRecordStore;
 use Cake\Database\Connection;
@@ -33,7 +34,7 @@ final class MemberDeletion
             throw new WithdrawalTransitionRejected('Deletion requires an isolated writer');
         }
 
-        return MemberAdmission::run($this->db, function () use ($generation, $operation): array {
+        $result = MemberAdmission::run($this->db, function () use ($generation, $operation): array {
             $scope = MemberAdmission::current() ?? throw new WithdrawalTransitionRejected('Deletion permit required');
             $scope->hold($generation);
             $scope->requireAuthorizedDeletion($generation, $operation);
@@ -54,6 +55,19 @@ final class MemberDeletion
                 'oauth' => 'unverified', 'complete' => false,
             ];
         });
+        if ($result['database'] === 'verified') {
+            try {
+                $result['oauth'] = MemberAdmission::run($this->db, fn(): string => LoginSessionFiles::purge(
+                    time(),
+                    $generation,
+                    MemberAdmission::oauthFlowGeneration(),
+                ));
+            } catch (Throwable) {
+                $result['oauth'] = 'unknown';
+            }
+        }
+
+        return $result;
     }
 
     /** Delete in one transaction and reconcile ambiguous commit on a distinct connection. */
