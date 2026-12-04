@@ -92,6 +92,13 @@ try {
                 'pending' => $snapshot['pending'], 'access' => $transitions->access($request['generation']),
             ];
             break;
+        case 'flow':
+            try {
+                $outcome = $ledger->authenticationFlow();
+            } catch (Throwable) {
+                $outcome = 'unavailable';
+            }
+            break;
         case 'access':
             $outcome = $transitions->access($request['generation']);
             break;

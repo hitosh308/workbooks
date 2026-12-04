@@ -208,6 +208,29 @@ final class DeletionLedger
         ];
     }
 
+    /**
+     * Count unique irreversible authorizations in the verified witness lineage.
+     *
+     * @return array{generation:int,deletionInProgress:bool}
+     */
+    public function authenticationFlow(): array
+    {
+        $authorized = [];
+        $deletionInProgress = false;
+        $latest = $this->storage->latest();
+        foreach ($this->history($latest) as [$commit, $records]) {
+            foreach ($records as $record) {
+                if ($record->state !== 'PREPARED') {
+                    $authorized[$record->operation] = true;
+                    $deletionInProgress = $deletionInProgress
+                        || ($commit === $latest && $record->state === 'AUTHORIZED');
+                }
+            }
+        }
+
+        return ['generation' => count($authorized), 'deletionInProgress' => $deletionInProgress];
+    }
+
     /** Apply a guarded transition to the original witness and pending version. */
     public function advance(
         LedgerCommit $expected,

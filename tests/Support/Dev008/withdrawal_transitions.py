@@ -49,6 +49,8 @@ def exercise_transitions(state_file, consume_args, fixture):
             child.communicate(timeout=15)
             assert child.returncode == -signal.SIGKILL
 
+        initial_flow = {"generation": 0, "deletionInProgress": False}
+
         # Explicit resets affect only this disposable fixture witness.
         root = run("init")
         assert run("access") == "absent"
@@ -61,6 +63,7 @@ def exercise_transitions(state_file, consume_args, fixture):
         assert run("inspect") == prepared
         assert run("prepare", root=prepared["root"], generation=other_generation) == "rejected"
 
+        assert run("flow") == initial_flow
         kill(pause("pending", root=prepared["root"], pause="before"))
         assert run("inspect") == prepared
         kill(pause("pending", root=prepared["root"], pause="after"))
@@ -69,6 +72,7 @@ def exercise_transitions(state_file, consume_args, fixture):
         assert pending["pending"] == pending["root"][2]
         assert run("authorize", root=pending["root"], version=pending["pending"], late=1300) == "rejected"
         assert run("inspect") == pending
+        assert run("flow") == initial_flow
         assert run("retire", root=pending["root"], version=pending["pending"]) == "rejected"
 
         delayed = pause("authorize", root=pending["root"], version=pending["pending"], pause="before")
@@ -105,6 +109,7 @@ def exercise_transitions(state_file, consume_args, fixture):
         assert run("authorize", root=pending["root"], version=pending["pending"]) is False
         assert run("authorize", root=advanced["root"], version=pending["pending"]) == "rejected"
         assert run("clear", root=advanced["root"], version=pending["pending"]) is True
+        assert run("flow") == initial_flow
 
         root = run("init")
         assert run("prepare", root=root) is True
@@ -115,6 +120,7 @@ def exercise_transitions(state_file, consume_args, fixture):
         assert finish(delayed) is False
         authorized = run("inspect")
         assert authorized["access"] == "authorized" and authorized["record"][3] == 1001
+        assert run("flow") == {"generation": 1, "deletionInProgress": True}
         assert run("authorize", root=authorized["root"], now=1300) is True
         assert run("inspect") == authorized
         assert run("clear", root=authorized["root"], version=pending["pending"]) == "rejected"
@@ -122,8 +128,10 @@ def exercise_transitions(state_file, consume_args, fixture):
 
         (Path(objects) / authorized["root"][3]).write_bytes(b"corrupt")
         assert run("access") == "unavailable"
+        assert run("flow") == "unavailable"
         (Path(witness) / "latest").unlink()
         assert run("access") == "unavailable"
+        assert run("flow") == "unavailable"
 
     # A distinct ledger and proof copy exercise STEP2's actual consumption callback.
     with TemporaryDirectory(dir=state_file.parent.parent) as objects, TemporaryDirectory(dir="/dev/shm") as witness,          TemporaryDirectory(dir=state_file.parent.parent) as proof, TemporaryDirectory(dir="/dev/shm") as proof_witness:

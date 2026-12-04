@@ -8,6 +8,7 @@ use App\Service\Account\AnalyticsConsent;
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
+use App\Service\Account\OAuthRestartRequired;
 use App\Service\Account\WithdrawalReauthentication;
 use App\Service\Deletion\MemberAdmission;
 use App\Service\Practice\GuestStore;
@@ -239,6 +240,7 @@ final class MemberAccessController extends AppController
         $this->loginSession->write('transaction', $transaction + [
             'purpose' => self::PURPOSE,
             'browserGeneration' => $this->oauthBrowserGeneration(),
+            'flow' => MemberAdmission::oauthFlowGeneration(),
             'browser' => $this->browserContext(),
             'returnTo' => self::returnPath($this->request->getData('return_to')),
         ]);
@@ -305,7 +307,8 @@ final class MemberAccessController extends AppController
         }
         $this->loginSession->delete('transaction');
         if (
-            !array_key_exists('browserGeneration', $transaction)
+            !is_int($transaction['flow'] ?? null) || $transaction['flow'] < 0
+            || !array_key_exists('browserGeneration', $transaction)
             || $transaction['browserGeneration'] !== $this->oauthBrowserGeneration()
         ) {
             return $this->failed('ログイン画面を開き直して認証をやり直してください。');
@@ -332,25 +335,39 @@ final class MemberAccessController extends AppController
         }
         $profile = ['subject' => $result['subject'], 'email' => $result['email']];
         $guestHistory = $this->guestBeforeSignIn();
-        $oauth = [
-            'generation' => $this->members->oauthGeneration($profile['subject']),
-            'browserGeneration' => $transaction['browserGeneration'],
-        ];
-        $token = $this->members->signIn(
-            $profile,
-            previousToken: $this->request->getCookie(MemberSessions::COOKIE),
-            oauth: $oauth,
-        );
-        if ($token !== null) {
-            return $this->signedIn($token, $returnTo, $guestHistory);
-        }
-        $this->loginSession->renew();
-        $this->loginSession->write('profile', $profile + $oauth + [
-            'expires' => time() + GoogleOidc::LIFETIME, 'returnTo' => $returnTo,
-            'browser' => $this->browserContext(), 'confirmation' => bin2hex(random_bytes(32)),
-        ]);
+        try {
+            return MemberAdmission::oauthFinalization(function () use (
+                $profile,
+                $transaction,
+                $returnTo,
+                $guestHistory,
+            ): Response {
+                $oauth = [
+                    'generation' => $this->members->oauthGeneration($profile['subject']),
+                    'browserGeneration' => $transaction['browserGeneration'],
+                    'flow' => $transaction['flow'],
+                ];
+                $token = $this->members->signIn(
+                    $profile,
+                    previousToken: $this->request->getCookie(MemberSessions::COOKIE),
+                    oauth: $oauth,
+                );
+                if ($token !== null) {
+                    return $this->signedIn($token, $returnTo, $guestHistory);
+                }
+                $this->loginSession->renew();
+                $this->loginSession->write('profile', $profile + $oauth + [
+                    'expires' => time() + GoogleOidc::LIFETIME, 'returnTo' => $returnTo,
+                    'browser' => $this->browserContext(), 'confirmation' => bin2hex(random_bytes(32)),
+                ]);
 
-        return $this->response->withStatus(303)->withLocation(self::LOGIN);
+                return $this->response->withStatus(303)->withLocation(self::LOGIN);
+            });
+        } catch (OAuthRestartRequired $error) {
+            $this->clearPending();
+
+            return $this->failed($error->getMessage(), $returnTo);
+        }
     }
 
     /** Accept exactly the policy versions shown to the verified Google account. */
@@ -391,13 +408,18 @@ final class MemberAccessController extends AppController
         }
         $guestHistory = $this->guestBeforeSignIn();
         try {
-            $token = $this->members->signIn(
+            $token = MemberAdmission::oauthFinalization(fn(): ?string => $this->members->signIn(
                 ['subject' => $profile['subject'], 'email' => $profile['email']],
                 $ids,
                 $this->request->getCookie(MemberSessions::COOKIE),
                 $displayed,
-                ['generation' => $profile['generation'], 'browserGeneration' => $profile['browserGeneration']],
-            );
+                ['generation' => $profile['generation'], 'browserGeneration' => $profile['browserGeneration'],
+                    'flow' => $profile['flow']],
+            ));
+        } catch (OAuthRestartRequired $error) {
+            $this->clearPending();
+
+            return $this->failed($error->getMessage(), $profile['returnTo']);
         } catch (ConflictException) {
             return $this->failed(
                 '規約が更新されました。新しい版を確認してから同意してください。',
@@ -467,7 +489,7 @@ final class MemberAccessController extends AppController
 
     /**
      * @return array{subject:string,email:string,confirmation:string,returnTo:string,generation:?string,
-     *     browserGeneration:?string}|null Verified pending profile.
+     *     browserGeneration:?string,flow:int}|null Verified pending profile.
      */
     private function pending(): ?array
     {
@@ -480,7 +502,9 @@ final class MemberAccessController extends AppController
             || !is_int($data['expires'] ?? null) || $data['expires'] <= time()
             || !is_string($data['confirmation'] ?? null) || !is_string($data['browser'] ?? null)
             || !hash_equals($data['browser'], $this->browserContext())
+            || !is_int($data['flow'] ?? null) || $data['flow'] < 0
             || !array_key_exists('generation', $data)
+            || ($data['generation'] === null && $data['flow'] !== MemberAdmission::oauthFlowGeneration())
             || $data['generation'] !== $this->members->oauthGeneration($data['subject'])
             || !array_key_exists('browserGeneration', $data)
             || $data['browserGeneration'] !== $this->oauthBrowserGeneration()
@@ -494,6 +518,7 @@ final class MemberAccessController extends AppController
             'subject' => $data['subject'], 'email' => $data['email'], 'confirmation' => $data['confirmation'],
             'returnTo' => self::returnPath($data['returnTo'] ?? null),
             'generation' => $data['generation'], 'browserGeneration' => $data['browserGeneration'],
+            'flow' => $data['flow'],
         ];
     }
 

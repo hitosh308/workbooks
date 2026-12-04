@@ -14,6 +14,7 @@ from uuid import uuid4
 from playwright.sync_api import sync_playwright
 
 from browser import api_request, sql
+from withdrawal_admission import complete_fixture
 
 
 def run(origin, container, executable, fixtures):
@@ -204,6 +205,12 @@ def run(origin, container, executable, fixtures):
             "form => Object.fromEntries(new FormData(form))"
         )
         bound_callback = start_oauth(bound, bound_fields)
+        anonymous = page()
+        assert anonymous.goto(origin + "/account/login").ok
+        anonymous_fields = anonymous.locator('form[action="/account/login/start"]').evaluate(
+            "form => Object.fromEntries(new FormData(form))"
+        )
+        anonymous_callback = start_oauth(anonymous, anonymous_fields)
         signin = page()
         subprocess.run(["php", str(Path(__file__).with_name("member-fixtures.php")), "important-policy"], check=True)
         assert signin.goto(origin + "/account/login").ok
@@ -259,6 +266,19 @@ def run(origin, container, executable, fixtures):
         assert rejected.status == 303 and rejected.headers["location"] == "/account/login"
         assert bound.goto(origin + "/account/login").ok
         assert bound.locator('form[action="/account/login/consent"]').count() == 0
+        # With no cookie the old subject is indistinguishable from a new applicant after physical deletion.
+        rejected = anonymous.request.get(anonymous_callback, max_redirects=0)
+        assert rejected.status == 303 and rejected.headers["location"] == "/account/login"
+        assert anonymous.goto(origin + "/account/login").ok
+        assert anonymous.get_by_text("Googleログインを最初からやり直してください。").is_visible()
+        assert anonymous.locator('form[action="/account/login/consent"]').count() == 0
+        assert not any(cookie["name"] == "cw_member" for cookie in anonymous.context.cookies())
+
+        fresh_fields = anonymous.locator('form[action="/account/login/start"]').evaluate(
+            "form => Object.fromEntries(new FormData(form))"
+        )
+        fresh_callback = start_oauth(anonymous, fresh_fields)
+        assert anonymous.request.get(fresh_callback, max_redirects=0).status == 503
         stale_consent = signin.request.post(origin + "/account/login/consent", data=consent,
                                             headers={"Content-Type": "application/x-www-form-urlencoded"},
                                             max_redirects=0)
@@ -307,8 +327,23 @@ def run(origin, container, executable, fixtures):
         proof_latest.unlink()
         assert remove() == completed | {"withdrawalProofs": "unknown"}
         assert not proof_latest.exists()
+        # The isolated COMPLETED fixture only opens the registration fence for this test.
+        complete_fixture(env, ledger("inspect"), generation)
+        assert ledger("inspect")["access"] == "completed"
+        new_callback = start_oauth(anonymous, fresh_fields)
+        assert anonymous.request.get(new_callback, max_redirects=0).status == 303
+        assert anonymous.goto(origin + "/account/login").ok
+        anonymous.get_by_role("button", name="同意して続ける").click()
+        assert anonymous.goto(origin + "/account/settings").ok
+        new_member, new_generation = query(
+            "SELECT id, incarnation_uuid FROM members WHERE email='changed@example.invalid'"
+        ).split("\t")
+        assert new_member != member and new_generation != generation
+        assert query(f"SELECT COUNT(*) FROM learning_sessions WHERE member_id={new_member}") == "0"
+        assert query(f"SELECT COUNT(*) FROM member_consents WHERE member_id={new_member}") == "2"
+
         browser.close()
-    print("STEP4-A PASS: authorized deletion, TB26, FK, disconnect rollback, lost commit, old sessions, reused ID")
+    print("STEP4-B PASS: authorized deletion, TB26, FK, lost commit, old sessions, OAuth flow restart, reused ID")
 
 
 if __name__ == "__main__":

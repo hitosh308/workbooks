@@ -20,6 +20,28 @@ from playwright.sync_api import sync_playwright
 from browser import api_request, mysql, signed_update, sql
 
 
+def complete_fixture(env, authorized, incarnation):
+    """Construct a test-only signed COMPLETED witness without invoking a production transition."""
+    def signed_object(kind, data):
+        body = json.dumps([1, "fixture", "withdrawals", kind, 1, data], separators=(",", ":"))
+        mac = hmac_new(bytes.fromhex(env["WITHDRAWAL_ADMISSION_KEY"]), body.encode(), sha256).hexdigest()
+        envelope = json.dumps([body, mac], separators=(",", ":")).encode()
+        digest = sha256(envelope).hexdigest()
+        Path(env["WITHDRAWAL_ADMISSION_OBJECTS"], digest).write_bytes(envelope)
+        return digest
+
+    completed_record = authorized["record"][:]
+    completed_record[2] = "COMPLETED"
+    parent = authorized["root"]
+    next_version = parent[2] + 1
+    digest = signed_object("record", completed_record)
+    completed_root = signed_object("root", [next_version, parent, {incarnation: digest}, []])
+    Path(env["WITHDRAWAL_ADMISSION_WITNESS"], "latest").write_text(
+        json.dumps(["fixture", "withdrawals", next_version, completed_root, 1])
+    )
+    return completed_root
+
+
 def run(origin, container, executable, fixtures):
     tokens = json.loads(Path(fixtures).read_text())
     incarnation = sql(container, "SELECT incarnation_uuid FROM members WHERE email='changed@example.invalid'").strip()
@@ -79,6 +101,12 @@ def run(origin, container, executable, fixtures):
         assert fresh.goto(origin + "/account/login").status == 200
         fresh.get_by_role("button", name="同意して続ける").click()
         assert fresh.goto(origin + "/account/settings").status == 200
+
+        pending_signup = page()
+        assert google_callback(pending_signup, "admission-pending-fixture", "pending@example.invalid").status == 303
+        assert pending_signup.goto(origin + "/account/login").ok
+        stale_form = pending_signup.locator('form[action="/account/login/consent"]')
+        assert stale_form.count() == 1
 
         snapshot = ledger("inspect")
         assert snapshot["access"] == "absent"
@@ -146,8 +174,17 @@ def run(origin, container, executable, fixtures):
             mysql_lock.stdout.close()
         pending = ledger("inspect")
         assert pending["access"] == "pending"
+        assert pending_signup.reload().ok and stale_form.count() == 1
+        stale_consent = stale_form.evaluate("form => new URLSearchParams(new FormData(form)).toString()") + "&consent=1"
 
-        before = sql(container, checksum)
+        registrar = page()
+        assert google_callback(registrar, "admission-race-fixture", "race@example.invalid").status == 303
+        assert registrar.goto(origin + "/account/login").ok
+        registration = registrar.locator('form[action="/account/login/consent"]').evaluate(
+            "form => new URLSearchParams(new FormData(form)).toString()"
+        ) + "&consent=1"
+        registration_cookies = "; ".join(f"{cookie['name']}={cookie['value']}" for cookie in registrar.context.cookies())
+
         signin = page()
         assert google_callback(signin, subject, "changed@example.invalid").status == 403
         assert not any(cookie["name"] == "cw_member" for cookie in signin.context.cookies())
@@ -200,39 +237,72 @@ def run(origin, container, executable, fixtures):
             except HTTPError as error:
                 return error.code
 
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            with generation_lock.open("rb") as locked:
+        def register():
+            request = Request(origin + "/account/login/consent", data=registration.encode(), headers={
+                "Cookie": registration_cookies, "Content-Type": "application/x-www-form-urlencoded",
+            })
+            with urlopen(request, timeout=8) as response:
+                return response.status
+
+        policy_lock = subprocess.Popen(mysql(container), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            policy_lock.stdin.write("START TRANSACTION; SELECT MIN(id) FROM policy_versions FOR UPDATE;\n")
+            policy_lock.stdin.flush()
+            assert policy_lock.stdout.readline().strip().isdigit()
+            # Wait for the live HTTP registration to hold the witness while its DB transaction waits on the policy row.
+            with ThreadPoolExecutor(max_workers=3) as pool, generation_lock.open("rb") as locked:
                 fcntl.flock(locked, fcntl.LOCK_EX)
-                waiting = pool.submit(request_settings)
-                sleep(0.2)
-                assert not waiting.done()
-                assert ledger("authorize", root=pending["root"], version=pending["pending"]) is True
-            assert waiting.result(timeout=8) == 403
+                registering = pool.submit(register)
+                try:
+                    with witness.with_name("lock").open("rb") as witness_lock:
+                        limit = monotonic() + 1.5
+                        while True:
+                            try:
+                                fcntl.flock(witness_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            except BlockingIOError:
+                                break
+                            fcntl.flock(witness_lock, fcntl.LOCK_UN)
+                            assert not registering.done() and monotonic() < limit
+                            sleep(0.01)
+                    waiting = pool.submit(request_settings)
+                    authorizing = pool.submit(ledger, "authorize", root=pending["root"], version=pending["pending"])
+                    sleep(0.15)
+                    assert not registering.done() and not authorizing.done() and not waiting.done()
+                finally:
+                    policy_lock.stdin.write("COMMIT;\n")
+                    policy_lock.stdin.flush()
+                assert registering.result(timeout=8) == 200
+                assert authorizing.result(timeout=8) is True
+                fcntl.flock(locked, fcntl.LOCK_UN)
+                assert waiting.result(timeout=8) == 403
+        finally:
+            policy_lock.stdin.close()
+            policy_lock.wait(timeout=10)
+            policy_lock.stdout.close()
 
         assert ledger("inspect")["access"] == "authorized"
         verify_blocked(403)
+        assert sql(container, "SELECT COUNT(*) FROM members WHERE google_sub='admission-race-fixture'").strip() == "1"
+        before = sql(container, checksum)
+        response = pending_signup.request.post(
+            origin + "/account/login/consent", data=stale_consent,
+            headers={"Content-Type": "application/x-www-form-urlencoded"}, max_redirects=0,
+        )
+        assert response.status == 409
+        assert pending_signup.reload().ok and stale_form.count() == 0
+        assert not any(cookie["name"] == "cw_member" for cookie in pending_signup.context.cookies())
         assert sql(container, checksum) == before
 
-        # Construct a signed COMPLETED fixture explicitly without invoking the production transition service.
-        def signed_object(kind, data):
-            body = json.dumps([1, "fixture", "withdrawals", kind, 1, data], separators=(",", ":"))
-            mac = hmac_new(bytes.fromhex(env["WITHDRAWAL_ADMISSION_KEY"]), body.encode(), sha256).hexdigest()
-            envelope = json.dumps([body, mac], separators=(",", ":")).encode()
-            digest = sha256(envelope).hexdigest()
-            Path(env["WITHDRAWAL_ADMISSION_OBJECTS"], digest).write_bytes(envelope)
-            return digest
-
-        authorized = ledger("inspect")
-        completed_record = authorized["record"][:]
-        completed_record[2] = "COMPLETED"
-        parent = authorized["root"]
-        next_version = parent[2] + 1
-        digest = signed_object("record", completed_record)
-        completed_root = signed_object("root", [next_version, parent, {incarnation: digest}, []])
-        witness.write_text(json.dumps(["fixture", "withdrawals", next_version, completed_root, 1]))
+        completed_root = complete_fixture(env, ledger("inspect"), incarnation)
         assert ledger("inspect")["access"] == "completed"
         verify_blocked(403)
         assert control.request.get(origin + "/account/settings").status == 200
+
+        # The old anonymous signup needed a restart. Fresh registration is allowed after completion.
+        assert google_callback(pending_signup, "admission-pending-fixture", "pending@example.invalid").status == 303
+        assert pending_signup.goto(origin + "/account/login").ok
+        pending_signup.get_by_role("button", name="同意して続ける").click()
+        assert pending_signup.goto(origin + "/account/settings").status == 200
 
         saved = witness.read_bytes()
         try:

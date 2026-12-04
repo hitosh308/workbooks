@@ -5,6 +5,7 @@ namespace App\Service\Deletion;
 
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
+use App\Service\Account\OAuthRestartRequired;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Utility\Security;
@@ -16,6 +17,7 @@ use Throwable;
 final class MemberAdmission
 {
     private static ?self $active = null;
+    private bool $oauthPermit = false;
 
     /**
      * @var array<string,resource>
@@ -27,6 +29,7 @@ final class MemberAdmission
         private readonly string $directory,
         private readonly WithdrawalTransitions $transitions,
         private readonly DeletionLedger $ledger,
+        private readonly IsolatedLedgerStorage $storage,
     ) {
     }
 
@@ -79,7 +82,7 @@ final class MemberAdmission
             }
             $storage = new IsolatedLedgerStorage($objects, $witness, $db);
             $ledger = new DeletionLedger($storage, 'fixture', 'withdrawals', 1, [1 => (string)hex2bin($key)]);
-            $scope = new self($directory, new WithdrawalTransitions($ledger, $db), $ledger);
+            $scope = new self($directory, new WithdrawalTransitions($ledger, $db), $ledger, $storage);
             $scope->lock('gate', exclusive: false, existing: true);
         } catch (Throwable) {
             throw self::unavailable();
@@ -105,6 +108,70 @@ final class MemberAdmission
         }
 
         return self::$active;
+    }
+
+    /** Read the public, non-identifying OAuth start generation from independently committed evidence. */
+    public static function oauthFlowGeneration(): int
+    {
+        return self::current()?->authenticationFlow()['generation'] ?? 0;
+    }
+
+    /**
+     * Hold the shared witness permit before subject, generation and DB row locks.
+     *
+     * @template T
+     * @param \Closure():T $work OAuth finalization, performed after external provider communication.
+     * @return T
+     */
+    public static function oauthFinalization(Closure $work): mixed
+    {
+        $scope = self::current();
+        if ($scope === null) {
+            return $work();
+        }
+
+        if ($scope->oauthPermit || array_keys($scope->held) !== ['gate']) {
+            throw self::unavailable();
+        }
+
+        return $scope->storage->registration(static function () use ($scope, $work) {
+            $scope->oauthPermit = true;
+            try {
+                return $work();
+            } finally {
+                $scope->oauthPermit = false;
+            }
+        });
+    }
+
+    /** Verify registration eligibility within the witness permit. */
+    public static function requireRegistration(int $started): void
+    {
+        $scope = self::current();
+        if ($scope !== null && !$scope->oauthPermit) {
+            throw self::unavailable();
+        }
+        $flow = $scope?->authenticationFlow() ?? ['generation' => 0, 'deletionInProgress' => false];
+        if ($flow['generation'] !== $started) {
+            throw new OAuthRestartRequired();
+        }
+        if ($flow['deletionInProgress']) {
+            throw self::unavailable();
+        }
+    }
+
+    /**
+     * Read the latest verified registration state without logging ledger details.
+     *
+     * @return array{generation:int,deletionInProgress:bool}
+     */
+    private function authenticationFlow(): array
+    {
+        try {
+            return $this->ledger->authenticationFlow();
+        } catch (Throwable) {
+            throw self::unavailable();
+        }
     }
 
     /** Serialize a verified Google identity without writing the subject into the lock namespace. */

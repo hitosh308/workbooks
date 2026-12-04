@@ -310,7 +310,7 @@ final class MemberSessions
      * @param list<int>|null $accepted Explicitly accepted current policy IDs.
      * @param mixed $previousToken Current browser cookie, if present.
      * @param string|null $displayed Fingerprint recorded when the consent form was rendered.
-     * @param array{generation:?string,browserGeneration:?string}|null $oauth Trusted OAuth bindings.
+     * @param array{generation:?string,browserGeneration:?string,flow:int}|null $oauth Trusted OAuth bindings.
      */
     public function signIn(
         array $profile,
@@ -355,6 +355,9 @@ final class MemberSessions
                     || ($locked[$oldOwner]['incarnation_uuid'] ?? null) !== $browserGeneration)))
                 ) {
                     throw new MemberAuthException(MemberAuthStatus::InvalidSession);
+                }
+                if ($memberId === null && $oauth !== null) {
+                    MemberAdmission::requireRegistration($oauth['flow']);
                 }
                 if ($memberId === null && $accepted !== null) {
                     $this->db->execute(
