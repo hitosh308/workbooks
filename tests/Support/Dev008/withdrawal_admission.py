@@ -2,7 +2,9 @@
 from base64 import b64encode
 from hashlib import sha256
 from hmac import new as hmac_new
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.request import Request, urlopen
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
@@ -10,19 +12,20 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from time import sleep
+from time import monotonic, sleep
 from uuid import uuid4
 
 from playwright.sync_api import sync_playwright
 
-from browser import sql
+from browser import api_request, mysql, signed_update, sql
 
 
 def run(origin, container, executable, fixtures):
     tokens = json.loads(Path(fixtures).read_text())
     incarnation = sql(container, "SELECT incarnation_uuid FROM members WHERE email='changed@example.invalid'").strip()
     subject = sql(container, "SELECT google_sub FROM members WHERE email='changed@example.invalid'").strip()
-    checksum = "CHECKSUM TABLE members, member_sessions, member_consents, learning_sessions, answers EXTENDED"
+    checksum = ("CHECKSUM TABLE members, member_sessions, member_consents, learning_sessions, "
+                "answers, operation_receipts, history_migrations EXTENDED")
     operation = str(uuid4())
     now = int(sql(container, "SELECT UNIX_TIMESTAMP()").strip())
     env = os.environ
@@ -62,10 +65,113 @@ def run(origin, container, executable, fixtures):
         assert prepared["access"] == "prepared"
         assert owner.request.get(origin + "/account/settings").status == 200
 
-        # Use a distinct network connection while the isolated writer owns the same generation lock.
-        from urllib.error import HTTPError
-        from urllib.request import Request, urlopen
+        assert owner.goto(origin + "/practice/setup?certification_code=sample-ai&exam_version_code=2026").status == 200
+        actor = owner.locator("input[name=actor]").input_value()
+        intent = {"certification_code": "sample-ai", "exam_version_code": "2026", "mode": "SINGLE_QUESTION",
+                  "question_code": "practice-example-1", "question_count": 1, "operation_id": str(uuid4())}
+        started = api_request(owner.context, origin, "/learning-sessions", "POST", intent, actor)
+        assert started.status == 200, started.status
+        sid = started.json()["data"]["session_id"]
+        headers, failure = signed_update(owner.context, origin, "/learning-sessions", "POST", intent, actor)
+        assert failure is None
+        assert owner.request.post(origin + "/api/v1/learning-sessions", data=intent, headers=headers).status == 200
 
+        # Hold the real member row so a request takes the generation lock and then waits on MySQL.
+        mysql_lock = subprocess.Popen(mysql(container), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            mysql_lock.stdin.write(
+                f"START TRANSACTION; SELECT id FROM members WHERE incarnation_uuid='{incarnation}' FOR UPDATE;\n"
+            )
+            mysql_lock.stdin.flush()
+            assert mysql_lock.stdout.readline().strip().isdigit()
+
+            def replay_intent():
+                replay_headers = headers | {"Cookie": f"cw_member={tokens['owner']}",
+                                             "Content-Type": "application/json"}
+                request = Request(origin + "/api/v1/learning-sessions", json.dumps(intent).encode(), replay_headers)
+                with urlopen(request, timeout=10) as response:
+                    return response.status
+
+            def queue_pending():
+                with generation_lock.open("rb") as locked:
+                    fcntl.flock(locked, fcntl.LOCK_EX)
+                    return ledger("pending", root=prepared["root"])
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                replay = pool.submit(replay_intent)
+                limit = monotonic() + 4
+                with generation_lock.open("rb") as probe:
+                    while True:
+                        try:
+                            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            break
+                        fcntl.flock(probe, fcntl.LOCK_UN)
+                        assert monotonic() < limit and not replay.done()
+                        sleep(0.01)
+                writer = pool.submit(queue_pending)
+                assert not writer.done() and not replay.done()
+                mysql_lock.stdin.write("COMMIT;\n")
+                mysql_lock.stdin.flush()
+                assert replay.result(timeout=10) == 200
+                assert writer.result(timeout=10) is True
+        finally:
+            mysql_lock.stdin.close()
+            mysql_lock.wait(timeout=10)
+            mysql_lock.stdout.close()
+        pending = ledger("inspect")
+        assert pending["access"] == "pending"
+
+        before = sql(container, checksum)
+        signin = page()
+        signin.goto(origin + "/account/login")
+        login_fields = signin.locator('form[action="/account/login/start"]').evaluate(
+            "form => Object.fromEntries(new FormData(form))"
+        )
+        start = signin.request.post(origin + "/account/login/start", form=login_fields, max_redirects=0)
+        assert start.status == 303
+        query = {key: values[0] for key, values in parse_qs(urlparse(start.headers["location"]).query).items()}
+        code = b64encode(json.dumps({
+            "mode": "success", "sub": subject, "email": "changed@example.invalid",
+            "nonce": query["nonce"], "challenge": query["code_challenge"],
+        }).encode()).decode()
+        callback = query["redirect_uri"] + "?" + urlencode({"code": code, "state": query["state"]})
+        assert signin.request.get(callback, max_redirects=0).status == 403
+        assert not any(cookie["name"] == "cw_member" for cookie in signin.context.cookies())
+        assert pending["access"] == "pending"
+        reads = [
+            "/account/settings", "/account/withdrawal", "/mypage", "/mypage/history", "/review",
+            "/review/bookmarks", "/mock-test/setup", "/practice/setup", "/questions/practice-example-1",
+            f"/practice/{sid}", f"/practice/{sid}/explanation/1", f"/practice/{sid}/media/1/test",
+            f"/mock-test/{sid}/result", f"/mock-test/{sid}", f"/mock-test/{sid}/explanation/1",
+            f"/practice/{sid}/result", "/api/v1/review/summary", f"/api/v1/learning-sessions/{sid}",
+            f"/api/v1/history-migrations/{sid}", "/api/v1/history-migrations/preview",
+            "/account/history-migration", f"/account/history-migration/{sid}",
+            f"/api/v1/learning-sessions/{sid}/items/1", f"/api/v1/learning-sessions/{sid}/result",
+            "/mypage/statistics/sample-ai/2026",
+        ]
+        for path in reads:
+            response = owner.request.get(origin + path, max_redirects=0)
+            assert response.status == 403, (path, response.status)
+        for verb, path in [
+            ("POST", "/account/logout"), ("POST", "/account/withdrawal/reauth"),
+            ("POST", "/account/withdrawal/confirm"), ("POST", "/api/v1/operation-contexts"),
+            ("POST", f"/api/v1/learning-sessions/{sid}/answers"), ("PUT", f"/api/v1/learning-sessions/{sid}/drafts/1"),
+            ("POST", f"/api/v1/learning-sessions/{sid}/submit"), ("PUT", "/api/v1/bookmarks/practice-example-1"),
+            ("PUT", "/api/v1/learning-preferences/practice"), ("PUT", "/api/v1/analytics-consent"),
+            ("POST", "/learning"), ("POST", f"/learning/{sid}/answer"), ("POST", f"/learning/{sid}/pause"),
+            ("POST", f"/learning/{sid}/resume"), ("POST", f"/learning/{sid}/terminate"),
+            ("POST", f"/learning/{sid}/navigate"), ("POST", f"/learning/{sid}/draft"),
+            ("POST", f"/learning/{sid}/submit"), ("DELETE", "/api/v1/bookmarks/practice-example-1"),
+        ]:
+            response = device.request.fetch(origin + path, method=verb, data={}, max_redirects=0)
+            assert response.status == 403, (path, response.status)
+        assert owner.request.post(origin + "/api/v1/learning-sessions", data=intent, headers=headers).status == 403
+        migration = {"consent": True, "operation_id": str(uuid4()), "snapshot_id": str(uuid4())}
+        assert owner.request.post(origin + "/api/v1/history-migrations", data=migration, headers=headers).status == 403
+        assert control.request.get(origin + "/account/settings").status == 200
+        assert guest.request.get(origin + "/questions/practice-example-1").status == 200
+        # Use a distinct network connection while the isolated writer owns the same generation lock.
         def request_settings():
             request = Request(origin + "/account/settings", headers={"Cookie": f"cw_member={tokens['device']}"})
             try:
@@ -84,46 +190,6 @@ def run(origin, container, executable, fixtures):
             assert waiting.result(timeout=8) == 403
 
         pending = ledger("inspect")
-        before = sql(container, checksum)
-        signin = page()
-        signin.goto(origin + "/account/login")
-        login_fields = signin.locator('form[action="/account/login/start"]').evaluate(
-            "form => Object.fromEntries(new FormData(form))"
-        )
-        start = signin.request.post(origin + "/account/login/start", form=login_fields, max_redirects=0)
-        assert start.status == 303
-        query = {key: values[0] for key, values in parse_qs(urlparse(start.headers["location"]).query).items()}
-        code = b64encode(json.dumps({
-            "mode": "success", "sub": subject, "email": "changed@example.invalid",
-            "nonce": query["nonce"], "challenge": query["code_challenge"],
-        }).encode()).decode()
-        callback = query["redirect_uri"] + "?" + urlencode({"code": code, "state": query["state"]})
-        assert signin.request.get(callback, max_redirects=0).status == 403
-        assert not any(cookie["name"] == "cw_member" for cookie in signin.context.cookies())
-        assert pending["access"] == "pending"
-        sid = "a0000000-0000-4000-8000-000000000011"
-        reads = [
-            "/account/settings", "/account/withdrawal", "/mypage", "/mypage/history", "/review",
-            "/review/bookmarks", "/mock-test/setup", "/practice/setup", "/questions/practice-example-1",
-            f"/practice/{sid}", f"/practice/{sid}/explanation/1", f"/practice/{sid}/media/1/test",
-            f"/mock-test/{sid}/result", "/api/v1/review/summary", f"/api/v1/learning-sessions/{sid}",
-            f"/api/v1/history-migrations/{sid}", "/api/v1/history-migrations/preview",
-        ]
-        for path in reads:
-            response = owner.request.get(origin + path, max_redirects=0)
-            assert response.status == 403, (path, response.status)
-        for verb, path in [
-            ("POST", "/account/logout"), ("POST", "/account/withdrawal/reauth"),
-            ("POST", "/account/withdrawal/confirm"), ("POST", "/api/v1/operation-contexts"),
-            ("POST", f"/api/v1/learning-sessions/{sid}/answers"), ("PUT", f"/api/v1/learning-sessions/{sid}/drafts/1"),
-            ("POST", f"/api/v1/learning-sessions/{sid}/submit"), ("PUT", "/api/v1/bookmarks/practice-example-1"),
-            ("PUT", "/api/v1/learning-preferences/practice"), ("PUT", "/api/v1/analytics-consent"),
-        ]:
-            response = device.request.fetch(origin + path, method=verb, data={}, max_redirects=0)
-            assert response.status == 403, (path, response.status)
-        assert control.request.get(origin + "/account/settings").status == 200
-        assert guest.request.get(origin + "/questions/practice-example-1").status == 200
-        assert ledger("authorize", root=pending["root"], version=pending["pending"]) is True
         assert owner.request.get(origin + "/account/settings").status == 403
         assert sql(container, checksum) == before
 
