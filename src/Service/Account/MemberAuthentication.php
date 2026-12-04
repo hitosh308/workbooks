@@ -10,6 +10,7 @@ final class MemberAuthentication
         public readonly MemberAuthStatus $status,
         public readonly ?int $memberId = null,
         public readonly ?string $incarnationUuid = null,
+        public readonly ?int $sessionId = null,
     ) {
     }
 

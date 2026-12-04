@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Poc;
 
+use App\Service\Account\WithdrawalFreshness;
 use Cake\Http\Client;
 use Cake\Http\Client\Response;
 use Firebase\JWT\JWK;
@@ -108,15 +109,16 @@ final class GoogleOidc
     /**
      * @param array{state: string, nonce: string, verifier: string, subject: ?string} $transaction Pending server-side transaction.
      * @param bool $email Request the verified email for member registration.
+     * @param bool $withdrawal Request the signed authentication time for withdrawal.
      * @return string Google authorization URL.
      */
-    public function authorizationUrl(array $transaction, bool $email = false): string
+    public function authorizationUrl(array $transaction, bool $email = false, bool $withdrawal = false): string
     {
         $query = [
             'client_id' => $this->clientId,
             'redirect_uri' => $this->callbackUrl,
             'response_type' => 'code',
-            'scope' => $email ? 'openid email' : 'openid',
+            'scope' => $email && !$withdrawal ? 'openid email' : 'openid',
             'state' => $transaction['state'],
             'nonce' => $transaction['nonce'],
             'code_challenge_method' => 'S256',
@@ -126,9 +128,11 @@ final class GoogleOidc
                 '-_',
             ), '='),
         ];
-        if ($transaction['subject'] !== null) {
-            // Probe max_age support. The signed auth_time is the evidence.
+        if (!$withdrawal && $transaction['subject'] !== null) {
+            // Probe max_age support on the PoC route.
             $query['max_age'] = 0;
+        }
+        if ($withdrawal || $transaction['subject'] !== null) {
             $query['claims'] = '{"id_token":{"auth_time":{"essential":true}}}';
         }
 
@@ -139,10 +143,19 @@ final class GoogleOidc
      * @param string $code Authorization code returned by Google.
      * @param array{nonce: string, verifier: string, subject: ?string, startedAt: int} $transaction Consumed server-side transaction.
      * @param bool $email Verify the email claim for member registration.
-     * @return array{subject: string,email?:string}|array{error: string}
+     * @param (callable(): int)|null $withdrawalClock Trusted DB UTC clock for withdrawal verification.
+     * @return array{subject: string,email?:string,authenticatedAt?:int,issuedAt?:int,verifiedAt?:int}|array{error: string}
      */
-    public function verify(string $code, array $transaction, bool $email = false): array
-    {
+    public function verify(
+        #[SensitiveParameter] string $code,
+        #[SensitiveParameter] array $transaction,
+        bool $email = false,
+        ?callable $withdrawalClock = null,
+    ): array {
+        if ($withdrawalClock !== null && ($transaction['subject'] === null || $email)) {
+            throw new RuntimeException('Invalid withdrawal transaction');
+        }
+
         $tokens = $this->json($this->http->post(self::TOKEN_URL, [
             'grant_type' => 'authorization_code',
             'code' => $code,
@@ -162,8 +175,23 @@ final class GoogleOidc
                 && ($key['alg'] ?? 'RS256') === 'RS256'
                 && ($key['use'] ?? 'sig') === 'sig',
         ));
-        $claims = JWT::decode($tokens['id_token'], JWK::parseKeySet($jwks, 'RS256'));
-        $now = time();
+        $keys = JWK::parseKeySet($jwks, 'RS256');
+        $now = $withdrawalClock === null ? time() : $withdrawalClock();
+        $previousTimestamp = JWT::$timestamp;
+        $previousLeeway = JWT::$leeway;
+        try {
+            if ($withdrawalClock !== null) {
+                JWT::$timestamp = $now;
+                JWT::$leeway = 0;
+            }
+            $claims = JWT::decode($tokens['id_token'], $keys);
+        } finally {
+            JWT::$timestamp = $previousTimestamp;
+            JWT::$leeway = $previousLeeway;
+        }
+        if ($withdrawalClock === null) {
+            $now = time();
+        }
         if (
             !in_array($claims->iss ?? null, [self::ISSUER, 'accounts.google.com'], true)
             || !in_array($claims->aud ?? null, [$this->clientId, [$this->clientId]], true)
@@ -179,6 +207,20 @@ final class GoogleOidc
         if ($transaction['subject'] !== null) {
             if (!hash_equals($transaction['subject'], $claims->sub)) {
                 return ['error' => 'different-account'];
+            }
+            if ($withdrawalClock !== null) {
+                $authenticated = $claims->auth_time ?? null;
+                if (
+                    !is_int($authenticated)
+                    || !WithdrawalFreshness::callback($transaction['startedAt'], $authenticated, $claims->iat, $now)
+                ) {
+                    return ['error' => 'freshness-unavailable'];
+                }
+
+                return [
+                    'subject' => $claims->sub, 'authenticatedAt' => $authenticated,
+                    'issuedAt' => $claims->iat, 'verifiedAt' => $now,
+                ];
             }
             if (!is_int($claims->auth_time ?? null)) {
                 return ['error' => 'freshness-unavailable'];

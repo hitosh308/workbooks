@@ -31,7 +31,11 @@ $reviewRequest = getenv('GAP003_REVIEW') === '1' && (
 if (
     PHP_SAPI === 'cli-server' && getenv('APP_ENV') === 'dev004-isolated'
     && ($reviewRequest || $testRequest || (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
-        && ($_SERVER['REQUEST_URI'] ?? '') === '/api/v1/history-migrations'))
+        && ($_SERVER['REQUEST_URI'] ?? '') === '/api/v1/history-migrations')
+        || (getenv('WITHDRAWAL_TEST_STATE') !== false && parse_url(
+            (string)($_SERVER['REQUEST_URI'] ?? ''),
+            PHP_URL_PATH,
+        ) === '/account/login/callback' && ($_SERVER['HTTP_X_HISTORY_TEST_FAULT'] ?? '') === 'operation-deadline'))
 ) {
     $fault = $_SERVER['HTTP_X_HISTORY_TEST_FAULT'] ?? '';
     if (in_array($fault, ['fail-commit', 'lost-commit', 'hold-commit'], true)) {

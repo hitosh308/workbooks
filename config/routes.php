@@ -120,7 +120,7 @@ return function (RouteBuilder $routes): void {
         $builder->get('/account/history-migration/{id}', 'HistoryMigrations::completed')->setPass(['id']);
         $builder->get('/account/settings', 'MemberAccess::settings');
         $builder->get('/account/withdrawal', 'MemberAccess::withdrawal');
-        $builder->post('/account/withdrawal/reauth', 'MemberAccess::withdrawalUnavailable');
+        $builder->post('/account/withdrawal/reauth', 'MemberAccess::withdrawalReauth');
         $builder->post('/account/withdrawal/confirm', 'MemberAccess::withdrawalUnavailable');
 
         $builder->get('/mypage', 'Practice::mypage');

@@ -172,6 +172,102 @@ def run(origin, container, executable, output):
         assert page_a.url == origin + CATALOG
         assert guest_state(first_guest_file) == first_guest_state
         expect(page_a.get_by_role("button", name="ログアウト")).to_be_visible()
+        if os.getenv("WITHDRAWAL_TEST_STATE"):
+            withdrawal = origin + "/account/withdrawal"
+            page_a.goto(origin + "/account/settings")
+            page_a.get_by_role("link", name="退会手続きの案内").click()
+            assert page_a.url == withdrawal
+            context_field = page_a.locator('form[action="/account/withdrawal/reauth"] input[name="account_context"]')
+            fields = {"account_context": context_field.input_value(),
+                      "_csrfToken": unquote(cookie(device_a, "csrfToken"))}
+            snapshot = lambda: Path(os.environ["WITHDRAWAL_TEST_STATE"], "records").read_bytes()
+            counts = query("SELECT (SELECT COUNT(*) FROM members), (SELECT COUNT(*) FROM member_sessions), "
+                           "(SELECT COUNT(*) FROM member_consents), (SELECT COUNT(*) FROM learning_sessions)")
+
+            def begin():
+                result = device_a.request.post(withdrawal + "/reauth", form=fields, max_redirects=0)
+                assert result.status == 303, result.status
+                values = {name: items[0] for name, items in parse_qs(urlparse(result.headers["location"]).query).items()}
+                assert values["scope"] == "openid" and values["code_challenge_method"] == "S256"
+                assert "auth_time" in values["claims"] and "max_age" not in values
+                return values
+
+            def callback_url(values, mode, subject="dev009-primary", **overrides):
+                data = {"mode": mode, "sub": subject, "email": "test@example.invalid",
+                        "nonce": values["nonce"], "challenge": values["code_challenge"]}
+                params = {"state": values["state"], "code": b64encode(json.dumps(data | overrides).encode()).decode()}
+                return values["redirect_uri"] + "?" + urlencode(params)
+
+            def proof_status():
+                records = json.loads(snapshot())["records"]
+                return [entry["status"] for entry in records.values() if "status" in entry]
+
+            first = begin()
+            initial = snapshot()
+            wrong_state = first | {"state": "0" * 64}
+            assert device_a.request.get(callback_url(wrong_state, "withdrawal-race"), max_redirects=0).status == 303
+            assert snapshot() == initial
+            old_callback = callback_url(first, "withdrawal-old")
+            second = begin()
+            assert device_a.request.get(old_callback, max_redirects=0).status == 303
+            assert proof_status() == ["started"]
+            assert device_a.request.post(withdrawal + "/reauth", form=fields | {"intent": "cancel"},
+                                         max_redirects=0).status == 303
+            assert device_a.request.get(callback_url(second, "withdrawal-old"), max_redirects=0).status == 303
+            assert proof_status() == []
+            third = begin()
+            assert device_a.request.get(callback_url(third, "withdrawal-old"), max_redirects=0).status == 303
+            assert proof_status() == ["exchanging"]
+            fourth = begin()
+            sleep(1.1)
+            assert device_a.request.get(callback_url(fourth, "withdrawal-fresh", "other-subject"),
+                                        max_redirects=0).status == 303
+            assert proof_status() == ["exchanging"]
+            final = begin()
+            callback = callback_url(final, "withdrawal-race")
+            outsider, outsider_page = learner()
+            try:
+                outsider_page.goto(origin + LOGIN)
+                outsider.add_cookies([{"name": "cw_member", "value": cookie(device_a, "cw_member"), "url": origin}])
+                assert outsider.request.get(callback, max_redirects=0).status == 303
+                assert proof_status() == ["started"]
+            finally:
+                outsider.close()
+
+            sleep(1.1)
+            # Each request uses its own HTTP connection and races on the same challenge.
+            headers = {"Cookie": "; ".join(f"{item['name']}={item['value']}" for item in device_a.cookies())}
+
+            def race():
+                endpoint = urlparse(callback)
+                connection = HTTPConnection(endpoint.hostname, endpoint.port, timeout=8)
+                try:
+                    connection.request("GET", endpoint.path + "?" + endpoint.query, headers=headers)
+                    response = connection.getresponse()
+                    response.read()
+                    return response.status
+                finally:
+                    connection.close()
+
+            before_race = json.loads(snapshot())["version"]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                assert list(pool.map(lambda _: race(), range(2))) == [303, 303]
+            assert proof_status() == ["verified"]
+            assert json.loads(snapshot())["version"] == before_race + 2
+            verified = snapshot()
+            page_a.goto(withdrawal)
+            expect(page_a.get_by_text("Google で本人確認ができました。", exact=False)).to_be_visible()
+            assert snapshot() == verified
+            assert device_a.request.get(callback, max_redirects=0).status == 303
+            assert snapshot() == verified
+            assert device_a.request.post(withdrawal + "/reauth", form=fields, max_redirects=0).status == 429
+            assert device_a.request.post(withdrawal + "/confirm", form=fields, max_redirects=0).status == 503
+            assert snapshot() == verified
+            assert query("SELECT (SELECT COUNT(*) FROM members), (SELECT COUNT(*) FROM member_sessions), "
+                         "(SELECT COUNT(*) FROM member_consents), (SELECT COUNT(*) FROM learning_sessions)") == counts
+            print("STEP2-A PASS: shared callback, signed proof, restart/cancel, stale/wrong subject, browser binding, "
+                  "parallel exchange, replay, rate limit, read-only S030 and closed confirmation")
+            page_a.goto(origin + CATALOG)
         member_a = query("SELECT CONCAT(id, ':', incarnation_uuid) FROM members")
         print("A PASS: signed callback, replay protection, initial consent, member creation and preserved guest history")
 
@@ -184,6 +280,13 @@ def run(origin, container, executable, output):
         assert query("SELECT COUNT(*) FROM member_consents") == "2"
         token_b = cookie(device_b, "cw_member")
         assert token_b != cookie(device_a, "cw_member")
+        if os.getenv("WITHDRAWAL_TEST_STATE"):
+            page_b.goto(withdrawal)
+            expect(page_b.get_by_text("Google で本人確認ができました。", exact=False)).to_have_count(0)
+            fields_b = {"account_context": page_b.locator(
+                'form[action="/account/withdrawal/reauth"] input[name="account_context"]').input_value(),
+                "_csrfToken": unquote(cookie(device_b, "csrfToken"))}
+            assert device_b.request.post(withdrawal + "/reauth", form=fields_b, max_redirects=0).status == 429
         print("B PASS: same sub, updated email, no redundant consent, and unsafe return URL rejected")
 
         public_question = origin + "/questions/practice-example-1"
@@ -204,8 +307,16 @@ def run(origin, container, executable, output):
             origin + "/account/logout", form=logout_fields,
             headers={"X-CSRF-Token": unquote(cookie(device_a, "csrfToken"))}, max_redirects=0,
         ).status == 403
+        old_member = next(item for item in device_a.cookies() if item["name"] == "cw_member")
         page_a.get_by_role("button", name="ログアウト").click()
         assert cookie(device_a, "cw_member") is None
+        if os.getenv("WITHDRAWAL_TEST_STATE"):
+            device_a.add_cookies([old_member])
+            refused = device_a.request.get(withdrawal, max_redirects=0)
+            assert refused.status in (401, 403)
+            assert "Google で本人確認ができました。" not in refused.text()
+            # Remove the replayed member cookie while leaving the guest browser unchanged.
+            device_a.clear_cookies(name="cw_member")
         assert cookie(device_a, "cw_guest") == guest_cookie and cookie(device_a, admin_name) == "reserved"
         assert cookie(device_b, "cw_member") == token_b
         assert page_a.goto(public_question).ok
@@ -260,6 +371,57 @@ def run(origin, container, executable, output):
         assert query("SELECT COUNT(*) FROM member_consents WHERE policy_version_id=(SELECT id FROM policy_versions"
                      " WHERE version_no='fixture-2')") == "2"
         print("Policy PASS: different subject stays separate, stale consent rejected, material change requires consent")
+        if os.getenv("WITHDRAWAL_TEST_STATE"):
+            page.goto(withdrawal)
+            fields_other = {"account_context": page.locator(
+                'form[action="/account/withdrawal/reauth"] input[name="account_context"]').input_value(),
+                "_csrfToken": unquote(cookie(another, "csrfToken"))}
+
+            def begin_other():
+                response = another.request.post(withdrawal + "/reauth", form=fields_other, max_redirects=0)
+                assert response.status == 303
+                return {key: value[0] for key, value in parse_qs(urlparse(response.headers["location"]).query).items()}
+
+            def read_other():
+                records = json.loads(snapshot())["records"]
+                return next(entry for entry in records.values() if entry.get("binding", {}).get("member") == other_id)
+
+            other_id = int(query("SELECT id FROM members WHERE google_sub='dev009-other'"))
+            deadline_challenge = begin_other()
+            started = read_other()["started"]
+            deadline_callback = callback_url(deadline_challenge, "withdrawal-fresh", "dev009-other")
+            assert another.request.get(deadline_callback, headers={
+                "X-History-Test-Fault": "operation-deadline", "X-History-Test-Time": str(started + 300),
+            }, max_redirects=0).status == 303
+            assert read_other()["status"] == "started"
+            assert another.request.get(deadline_callback, headers={"X-History-Test-Fault": "restore-epoch"},
+                                       max_redirects=0).status == 303
+            assert read_other()["status"] == "started"
+
+            nonce = begin_other()
+            assert another.request.get(callback_url(nonce, "withdrawal-nonce", "dev009-other"),
+                                       max_redirects=0).status == 303
+            assert read_other()["status"] == "exchanging"
+            pkce = begin_other()
+            assert another.request.get(callback_url(pkce, "withdrawal-fresh", "dev009-other", challenge="wrong"),
+                                       max_redirects=0).status == 303
+            assert read_other()["status"] == "exchanging"
+
+            lost = begin_other()
+            sleep(1.1)
+            state_file = Path(os.environ["WITHDRAWAL_TEST_STATE"], "records")
+            fault_file = state_file.with_suffix(".fault")
+            try:
+                assert another.request.get(callback_url(lost, "withdrawal-store-lost", "dev009-other"),
+                                           max_redirects=0).status == 303
+                assert not state_file.exists() and fault_file.exists()
+                assert another.request.get(withdrawal, max_redirects=0).status == 503
+            finally:
+                if fault_file.exists():
+                    fault_file.replace(state_file)
+            assert read_other()["status"] == "exchanging"
+            print("STEP2-A PASS: DB request deadline, old epoch, nonce and PKCE rejection, missing state at proof save")
+
         oauth(page_a, email="changed@example.invalid")
         if page_a.get_by_role("button", name="同意して続ける").count():
             page_a.get_by_role("button", name="同意して続ける").click()
