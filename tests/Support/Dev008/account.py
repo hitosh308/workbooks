@@ -22,6 +22,7 @@ import yaml
 
 from browser import api_request, sql, uuid4
 from withdrawal_crashes import exercise_crashes, exercise_update_races, exercise_wait_deadline
+from withdrawal_transitions import exercise_transitions
 
 
 LOGIN = "/account/login"
@@ -543,6 +544,7 @@ def run(origin, container, executable, output):
             checksum = "CHECKSUM TABLE members, member_sessions, member_consents, learning_sessions, answers EXTENDED"
             before_crashes = query(checksum)
             exercise_crashes(args, fixture, state_file)
+            exercise_transitions(state_file, args, fixture)
             session_id = proof_other["binding"]["session"]
             modified = query(f"SELECT modified FROM member_sessions WHERE id={session_id}")
 

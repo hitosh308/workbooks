@@ -65,9 +65,12 @@ final class IsolatedLedgerStorage implements LedgerStorage
     }
 
     /** @inheritDoc */
-    public function compareAndSwap(LedgerCommit $expected, LedgerCommit $replacement): bool
-    {
-        return $this->locked(true, function () use ($expected, $replacement): bool {
+    public function compareAndSwap(
+        LedgerCommit $expected,
+        LedgerCommit $replacement,
+        ?Closure $beforeCommit = null,
+    ): bool {
+        return $this->locked(true, function () use ($expected, $replacement, $beforeCommit): bool {
             if ($this->readWitness()->fields() !== $expected->fields()) {
                 return false;
             }
@@ -78,6 +81,9 @@ final class IsolatedLedgerStorage implements LedgerStorage
                 || !hash_equals($replacement->root, hash('sha256', $this->object($replacement->root)))
             ) {
                 throw self::unavailable();
+            }
+            if ($beforeCommit !== null) {
+                $beforeCommit();
             }
             AtomicFile::replace($this->witness . '/latest', json_encode($replacement->fields(), JSON_THROW_ON_ERROR));
             if ($this->readWitness()->fields() !== $replacement->fields()) {

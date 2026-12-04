@@ -3,10 +3,15 @@ declare(strict_types=1);
 
 namespace App\Service\Deletion;
 
+use App\Service\Account\WithdrawalFreshness;
+use App\Service\Practice\OperationContext;
+use Cake\Database\Connection;
+use Closure;
 use Generator;
 use InvalidArgumentException;
 use RuntimeException;
 use SensitiveParameter;
+use Throwable;
 
 final class DeletionLedger
 {
@@ -115,45 +120,227 @@ final class DeletionLedger
         } while ($commit !== null);
     }
 
-    /**
-     * Publish one record against its original witness. Business transitions belong to the withdrawal service.
-     * False means the caller must reread, and must not silently rebase the original request.
-     */
+    /** Insert an initial record without a consumed intent, for isolated storage fixtures. */
     public function publish(LedgerCommit $expected, DeletionRecord $record): bool
     {
-        $current = $this->storage->latest();
-        $index = null;
-        foreach ($this->history($current) as [, $records, $historicalIndex]) {
-            $index ??= $historicalIndex;
-            foreach ($records as $existing) {
-                if ($existing->operation === $record->operation && $existing->incarnation !== $record->incarnation) {
-                    throw self::invalid();
-                }
-            }
+        if (PHP_SAPI !== 'cli' || getenv('APP_ENV') !== 'gap011-isolated' || $record->state !== 'PREPARED') {
+            throw self::rejected();
         }
+
+        return $this->insert($expected, $record, null);
+    }
+
+    /** Write PREPARED for an intent delivered by the same durable-consumption callback. */
+    public function prepare(
+        LedgerCommit $expected,
+        string $incarnation,
+        string $operation,
+        int $authenticated,
+        int $expires,
+        Connection $db,
+    ): bool {
+        $now = OperationContext::now($db);
+        if (!WithdrawalFreshness::confirmation($authenticated, $expires, $now) || $expires - $authenticated > 300) {
+            throw self::rejected();
+        }
+        $record = new DeletionRecord($operation, $incarnation, 'PREPARED', null, $now);
+
+        return $this->insert($expected, $record, [$operation, $authenticated, $expires, null, null], $this->freshness(
+            $db,
+            $authenticated,
+            $expires,
+            $now,
+        ));
+    }
+
+    /**
+     * @param array{string,int,int,?int,?int}|null $intent Consumed intent and pending version.
+     * @param (\Closure():void)|null $guard Pre-publication freshness check.
+     */
+    private function insert(
+        LedgerCommit $expected,
+        DeletionRecord $record,
+        ?array $intent,
+        ?Closure $guard = null,
+    ): bool {
+        $current = $this->storage->latest();
+        [, $records, $index, $intents] = $this->readRoot($current);
+        $this->scanFrom($current, $current);
         if ($current->fields() !== $expected->fields()) {
             return false;
         }
-        if ($index === null || $current->generation === PHP_INT_MAX || $this->activeKey < $current->keyGeneration) {
-            throw self::invalid();
+        $existing = $records[$record->incarnation] ?? null;
+        if ($existing !== null) {
+            if ($existing->operation !== $record->operation) {
+                throw self::rejected();
+            }
+
+            return true;
+        }
+        if ($this->resolve($record->operation) !== null) {
+            throw self::rejected();
         }
         $index[$record->incarnation] = $this->save('record', $record->fields());
-        ksort($index, SORT_STRING);
-        $next = $this->saveRoot($current->generation + 1, $current, $index);
-        $this->readRoot($next);
+        if ($intent !== null) {
+            $intents[$record->incarnation] = $intent;
+        }
 
-        return $this->storage->compareAndSwap($current, $next);
+        return $this->commitUpdate($current, $index, $intents, $guard);
     }
 
-    /** @param array<string,string> $index Verified record references. */
-    private function saveRoot(int $generation, ?LedgerCommit $parent, array $index): LedgerCommit
+    /**
+     * Read the record and pending version from one authenticated latest snapshot.
+     *
+     * @return array{commit:\App\Service\Deletion\LedgerCommit,record:?\App\Service\Deletion\DeletionRecord,pending:?int}
+     */
+    public function inspect(string $incarnation): array
     {
-        $root = $this->save('root', [$generation, $parent?->fields(), $index]);
+        DeletionRecord::validateUuid($incarnation);
+        $current = $this->storage->latest();
+        [, , , $intents] = $this->readRoot($current);
+        $records = $this->scanFrom($current, $current);
+
+        $version = $intents[$incarnation][3] ?? 0;
+
+        return [
+            'commit' => $current, 'record' => $records[$incarnation] ?? null,
+            'pending' => $version > 0 ? $version : null,
+        ];
+    }
+
+    /** Apply a guarded transition to the original witness and pending version. */
+    public function advance(
+        LedgerCommit $expected,
+        string $incarnation,
+        string $operation,
+        string $action,
+        ?int $version,
+        Connection $db,
+    ): bool {
+        $current = $this->storage->latest();
+        [, , $index, $intents] = $this->readRoot($current);
+        $record = $this->scanFrom($current, $current)[$incarnation] ?? null;
+        if ($current->fields() !== $expected->fields()) {
+            return false;
+        }
+        $intent = $intents[$incarnation] ?? null;
+        if ($record === null || $record->operation !== $operation) {
+            throw self::rejected();
+        }
+        if ($record->state === 'AUTHORIZED' && $action === 'authorize') {
+            return true;
+        }
+        if (
+            $record->state !== 'PREPARED' || $intent === null
+            || ($intent[3] !== null && $intent[3] > 0 ? $intent[3] : null) !== $version
+        ) {
+            throw self::rejected();
+        }
+
+        [, $authenticated, $expires] = $intent;
+        $now = OperationContext::now($db);
+        if ($now < ($intent[4] ?? $record->updatedAt)) {
+            throw self::rejected();
+        }
+        $guard = null;
+        switch ($action) {
+            case 'pending':
+                if ($intent[3] !== null || $current->generation === PHP_INT_MAX) {
+                    throw self::rejected();
+                }
+                $intents[$incarnation][3] = $current->generation + 1;
+                $intents[$incarnation][4] = $now;
+                $guard = $this->freshness($db, $authenticated, $expires, $now);
+                break;
+            case 'authorize':
+                if (
+                    $version !== $current->generation || !WithdrawalFreshness::confirmation(
+                        $authenticated,
+                        $expires,
+                        $now,
+                    )
+                ) {
+                    throw self::rejected();
+                }
+                $authorized = new DeletionRecord($operation, $incarnation, 'AUTHORIZED', $now, $now);
+                $index[$incarnation] = $this->save('record', $authorized->fields());
+                unset($intents[$incarnation]);
+                $guard = $this->freshness($db, $authenticated, $expires, $now);
+                break;
+            case 'clear':
+                if ($version === null) {
+                    throw self::rejected();
+                }
+                $intents[$incarnation][3] = -$version;
+                break;
+            case 'retire':
+                // Consumed evidence cannot be reused. Expiry also invalidates its signed context.
+                // This CAS fences every delayed write against the old root, including pending.
+                if ($now < $expires) {
+                    throw self::rejected();
+                }
+                unset($intents[$incarnation], $index[$incarnation]);
+                break;
+            default:
+                throw self::rejected();
+        }
+
+        return $this->commitUpdate($current, $index, $intents, $guard);
+    }
+
+    /** Create the freshness guard that runs after the candidate is durable and local lock waits finish. */
+    private function freshness(Connection $db, int $authenticated, int $expires, int $checked): Closure
+    {
+        return static function () use ($db, $authenticated, $expires, $checked): void {
+            $now = OperationContext::now($db);
+            if ($now < $checked || !WithdrawalFreshness::confirmation($authenticated, $expires, $now)) {
+                throw self::rejected();
+            }
+        };
+    }
+
+    /**
+     * @param array<string,string> $index Record references.
+     * @param array<string,array{string,int,int,?int,?int}> $intents Pending and intent metadata.
+     * @param (\Closure():void)|null $guard Pre-publication check.
+     */
+    private function commitUpdate(LedgerCommit $current, array $index, array $intents, ?Closure $guard): bool
+    {
+        if ($current->generation === PHP_INT_MAX || $this->activeKey < $current->keyGeneration) {
+            throw self::invalid();
+        }
+        ksort($index, SORT_STRING);
+        ksort($intents, SORT_STRING);
+        $next = $this->saveRoot($current->generation + 1, $current, $index, $intents);
+        $this->readRoot($next);
+        $check = $guard === null ? null : static function () use ($guard): void {
+            try {
+                $guard();
+            } catch (Throwable) {
+                throw self::rejected();
+            }
+        };
+        try {
+            return $this->storage->compareAndSwap($current, $next, $check);
+        } catch (WithdrawalTransitionRejected $error) {
+            throw $error;
+        } catch (Throwable) {
+            throw new LedgerWriteUnknown('Deletion ledger write outcome requires reconciliation');
+        }
+    }
+
+    /**
+     * @param array<string,string> $index Verified record references.
+     * @param array<string,array{string,int,int,?int,?int}> $intents Signed intent metadata.
+     */
+    private function saveRoot(int $generation, ?LedgerCommit $parent, array $index, array $intents = []): LedgerCommit
+    {
+        $root = $this->save('root', [$generation, $parent?->fields(), $index, $intents]);
 
         return new LedgerCommit($this->environment, $this->ledger, $generation, $root, $this->activeKey);
     }
 
-    /** @return array{?\App\Service\Deletion\LedgerCommit,array<string,\App\Service\Deletion\DeletionRecord>,array<string,string>} Verified root. */
+    /** @return array{?\App\Service\Deletion\LedgerCommit,array<string,\App\Service\Deletion\DeletionRecord>,array<string,string>,array<string,array{string,int,int,?int,?int}>} */
     private function readRoot(LedgerCommit $commit): array
     {
         if ($commit->environment !== $this->environment || $commit->ledger !== $this->ledger) {
@@ -161,8 +348,9 @@ final class DeletionLedger
         }
         [$key, $root] = $this->read('root', $commit->root);
         if (
-            $key !== $commit->keyGeneration || count($root) !== 3
+            $key !== $commit->keyGeneration || !in_array(count($root), [3, 4], true)
             || $root[0] !== $commit->generation || !is_array($root[2])
+            || (count($root) === 4 && !is_array($root[3]))
         ) {
             throw self::invalid();
         }
@@ -194,8 +382,32 @@ final class DeletionLedger
             $operations[$data[0]] = true;
             $index[$incarnation] = $digest;
         }
+        $intents = [];
+        foreach ($root[3] ?? [] as $incarnation => $intent) {
+            $record = $records[$incarnation] ?? null;
+            if (
+                $record === null || $record->state !== 'PREPARED' || !is_array($intent) || !array_is_list($intent)
+                || count($intent) !== 5 || $intent[0] !== $record->operation
+                || !is_int($intent[1]) || !is_int($intent[2])
+                || !WithdrawalFreshness::confirmation($intent[1], $intent[2], $record->updatedAt)
+                || ($intent[3] !== null && (
+                    !is_int($intent[3]) || $intent[3] === 0 || abs($intent[3]) > $commit->generation
+                ))
+                || ($intent[3] === null ? $intent[4] !== null :
+                    (!is_int($intent[4]) || $intent[4] < $record->updatedAt || $intent[4] >= $intent[2]))
+            ) {
+                throw self::invalid();
+            }
+            $intents[$incarnation] = $intent;
+        }
 
-        return [$parent, $records, $index];
+        return [$parent, $records, $index, $intents];
+    }
+
+    /** Signal a proven precondition failure. */
+    private static function rejected(): WithdrawalTransitionRejected
+    {
+        return new WithdrawalTransitionRejected('Deletion ledger transition rejected');
     }
 
     /** Parse a typed witness. */

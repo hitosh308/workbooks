@@ -32,10 +32,10 @@ $storage = new class ($argv[1], $argv[2], $argv[3]) implements LedgerStorage {
         $this->inner->put($digest, $bytes);
     }
 
-    public function compareAndSwap(LedgerCommit $expected, LedgerCommit $replacement): bool
+    public function compareAndSwap(LedgerCommit $expected, LedgerCommit $replacement, ?Closure $beforeCommit = null): bool
     {
         if ($this->mode === 'after') {
-            if (!$this->inner->compareAndSwap($expected, $replacement)) {
+            if (!$this->inner->compareAndSwap($expected, $replacement, $beforeCommit)) {
                 throw new RuntimeException('Expected isolated CAS to succeed');
             }
             self::pause($replacement);
@@ -44,7 +44,7 @@ $storage = new class ($argv[1], $argv[2], $argv[3]) implements LedgerStorage {
         }
         self::pause($replacement);
 
-        return $this->inner->compareAndSwap($expected, $replacement);
+        return $this->inner->compareAndSwap($expected, $replacement, $beforeCommit);
     }
 
     private static function pause(LedgerCommit $candidate): void

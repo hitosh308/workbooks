@@ -72,17 +72,17 @@ final class DeletionLedgerTest extends TestCase
         $this->reject(fn() => $this->ledger(active: 2, keys: [2 => str_repeat('b', 32)])->lookup(self::GENERATION));
     }
 
-    public function testPriorOperationRemainsResolvableAndAncestorsMustExist(): void
+    public function testPublishingCannotBypassBusinessTransitions(): void
     {
         self::assertTrue($this->ledger->publish($this->genesis, self::record()));
         $first = $this->ledger->latest();
-        $replacement = new DeletionRecord(self::OTHER_OPERATION, self::GENERATION, 'AUTHORIZED', 1000, 1001);
-        self::assertTrue($this->ledger->publish($first, $replacement));
-        self::assertSame($replacement->fields(), $this->ledger->lookup(self::GENERATION)?->fields());
-        self::assertSame(self::record()->fields(), $this->ledger->resolve(self::OPERATION)?->fields());
-        $reused = new DeletionRecord(self::OPERATION, self::OTHER_GENERATION, 'PREPARED', null, 1002);
-        $this->reject(fn() => $this->ledger->publish($this->ledger->latest(), $reused));
-
+        $same = new DeletionRecord(self::OPERATION, self::GENERATION, 'AUTHORIZED', 1000, 1001);
+        $other = new DeletionRecord(self::OTHER_OPERATION, self::GENERATION, 'PREPARED', null, 1001);
+        $this->reject(fn() => $this->ledger->publish($first, $same));
+        $this->reject(fn() => $this->ledger->publish($first, $other));
+        self::assertTrue($this->ledger->publish($first, self::record()));
+        self::assertSame($first->fields(), $this->ledger->latest()->fields());
+        self::assertTrue($this->ledger->publish($first, self::record(other: true)));
         unlink($this->objects . '/' . $first->root);
         $this->reject(fn() => $this->ledger->lookup(self::OTHER_GENERATION));
     }

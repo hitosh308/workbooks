@@ -4,6 +4,9 @@ declare(strict_types=1);
 use App\Poc\GoogleOidc;
 use App\Service\Account\MemberSessions;
 use App\Service\Account\WithdrawalReauthentication;
+use App\Service\Deletion\DeletionLedger;
+use App\Service\Deletion\IsolatedLedgerStorage;
+use App\Service\Deletion\WithdrawalTransitions;
 use App\Service\Practice\OperationContext;
 use App\Test\Support\Dev008\WithdrawalLogoutMysql;
 use Cake\Database\Connection;
@@ -72,7 +75,19 @@ try {
         $fixture['browser'],
         $fixture['operation'],
         $fixture['context'],
-        static function (array $handoff) use ($fixture, $crash): void {
+        static function (array $handoff) use ($fixture, $crash, $db): void {
+            if (isset($fixture['ledger']) && $db instanceof Connection) {
+                putenv('APP_ENV=gap011-isolated');
+                try {
+                    $storage = new IsolatedLedgerStorage($fixture['ledger'][0], $fixture['ledger'][1]);
+                    $ledger = new DeletionLedger($storage, 'fixture', 'withdrawals', 1, [1 => str_repeat('a', 32)]);
+                    if (!(new WithdrawalTransitions($ledger, $db))->confirmConsumed($handoff)) {
+                        throw new RuntimeException('Withdrawal handoff did not authorize');
+                    }
+                } finally {
+                    putenv('APP_ENV=dev004-isolated');
+                }
+            }
             if (isset($fixture['handoff']) && $handoff !== $fixture['handoff']) {
                 throw new RuntimeException('Invalid continuation handoff.');
             }
