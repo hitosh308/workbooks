@@ -115,6 +115,9 @@ return function (RouteBuilder $routes): void {
         $builder->get('/account/login/policy/{id}/{hash}', 'MemberAccess::policy')
             ->setPatterns(['id' => '[1-9][0-9]*', 'hash' => '[0-9a-f]{64}'])->setPass(['id', 'hash']);
         $builder->post('/account/logout', 'MemberAccess::logout');
+        $builder->get('/account/history-migration', 'HistoryMigrations::index');
+        $builder->post('/account/history-migration', 'HistoryMigrations::confirm');
+        $builder->get('/account/history-migration/{id}', 'HistoryMigrations::completed')->setPass(['id']);
         $builder->get('/account/settings', 'MemberAccess::settings');
         $builder->get('/account/withdrawal', 'MemberAccess::withdrawal');
         $builder->post('/account/withdrawal/reauth', 'MemberAccess::withdrawalUnavailable');
@@ -140,6 +143,9 @@ return function (RouteBuilder $routes): void {
         $builder->post('/learning-preferences/{exam}', 'Practice::saveSettings')->setPass(['exam']);
         $builder->scope('/api/v1', function (RouteBuilder $api): void {
             $api->put('/analytics-consent', 'AnalyticsConsent::update');
+            $api->get('/history-migrations/preview', 'HistoryMigrations::preview');
+            $api->post('/history-migrations', 'HistoryMigrations::execute');
+            $api->get('/history-migrations/{id}', 'HistoryMigrations::result')->setPass(['id']);
             $api->post('/operation-contexts', 'Practice::issueOperation');
             $api->post('/learning-sessions', ['controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'start']);
             $api->get('/learning-sessions/{id}', ['controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'state'])

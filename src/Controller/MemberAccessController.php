@@ -376,7 +376,8 @@ final class MemberAccessController extends AppController
     private function signedIn(string $token, string $returnTo): Response
     {
         $this->loginSession->destroy();
-        $destination = $this->hasGuestHistory() ? self::loginUrl($returnTo) : $returnTo;
+        $destination = $this->hasGuestHistory()
+            ? '/account/history-migration?' . http_build_query(['return_to' => $returnTo]) : $returnTo;
 
         return $this->response->withCookie(MemberSessions::cookie($token, $this->secure))
             ->withExpiredCookie($this->loginCookie())->withStatus(303)->withLocation($destination);

@@ -11,6 +11,8 @@ use Cake\Database\Exception\MissingConnectionException;
 use Cake\Http\Exception\ConflictException;
 use Cake\Http\Exception\ServiceUnavailableException;
 use Cake\Http\Exception\UnauthorizedException;
+use DateTimeImmutable;
+use DateTimeZone;
 use PDOException;
 use RuntimeException;
 use Throwable;
@@ -184,6 +186,74 @@ final class MemberStore implements PracticeStore
         }
         $this->transaction = false;
         $this->writing = false;
+    }
+
+    /**
+     * Import server-owned practice state under the caller's member and guest locks.
+     *
+     * @param array<string,mixed> $data Guest learning data.
+     * @return array{sessions:int,answers:int,bookmarks:int,tests:int}
+     */
+    public function importGuest(array $data): array
+    {
+        if (!$this->db->inTransaction()) {
+            throw new RuntimeException('History migration requires a transaction.');
+        }
+        $now = gmdate('Y-m-d H:i:s');
+        $answers = [];
+        foreach ($data['sessions'] as $session) {
+            $this->saveSession($session, null, $now, insertAnswers: false);
+            foreach ($session['answers'] as $position => $answer) {
+                $answer['migration_answered_at'] = (new DateTimeImmutable($answer['answered_at']))
+                    ->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s.u');
+                $answers[] = [$session['id'], $position, $answer, [
+                    $answer['migration_answered_at'], $answer['guest_order'] ?? 0, $answer['sequence'],
+                ]];
+            }
+        }
+        usort($answers, static fn(array $left, array $right): int => $left[3] <=> $right[3]);
+        foreach ($answers as [$id, $position, $answer]) {
+            $session = $data['sessions'][$id];
+            $slot = $session['slots'][$position];
+            $slot['id'] = $this->db->execute(
+                'SELECT id FROM learning_session_items WHERE learning_session_id = ? AND position = ?',
+                [$session['id'], $position],
+            )->fetchColumn(0);
+            $this->insertAnswer($session, $slot, $answer, $now);
+        }
+        $bookmarks = 0;
+        foreach ($data['bookmarks'] as $id => $marked) {
+            if (
+                $this->db->execute(
+                    'SELECT 1 FROM bookmarks WHERE member_id = ? AND question_id = ?',
+                    [$this->member, $id],
+                )->fetchColumn(0) === false
+            ) {
+                $date = gmdate('Y-m-d H:i:s', (int)$marked);
+                $this->db->insert('bookmarks', [
+                    'member_id' => $this->member, 'question_id' => $id, 'created' => $date, 'modified' => $date,
+                ]);
+                $bookmarks++;
+            }
+        }
+        foreach ($data['preferences'] as $exam => $settings) {
+            if (
+                $this->db->execute(
+                    'SELECT 1 FROM learning_preferences WHERE member_id = ? AND exam_version_id = ?',
+                    [$this->member, $exam],
+                )->fetchColumn(0) === false
+            ) {
+                $this->db->insert('learning_preferences', [
+                    'member_id' => $this->member, 'exam_version_id' => $exam, 'revision' => 1,
+                    'settings' => json_encode($settings, JSON_THROW_ON_ERROR), 'created' => $now, 'modified' => $now,
+                ]);
+            }
+        }
+
+        return [
+            'sessions' => count($data['sessions']), 'answers' => count($answers),
+            'bookmarks' => $bookmarks, 'tests' => 0,
+        ];
     }
 
     /**
@@ -377,7 +447,7 @@ final class MemberStore implements PracticeStore
      * @param string $now Current UTC date-time.
      * @return void
      */
-    private function saveSession(array $session, ?array $previous, string $now): void
+    private function saveSession(array $session, ?array $previous, string $now, bool $insertAnswers = true): void
     {
         $id = $session['id'];
         $fields = [
@@ -419,7 +489,7 @@ final class MemberStore implements PracticeStore
                 ]);
             }
 
-            if ($answer && !$before) {
+            if ($insertAnswers && $answer && !$before) {
                 $this->insertAnswer($session, $slot, $answer, $now);
             } elseif ($before && $before['valid'] && !$answer['valid']) {
                 $this->db->update('answers', ['invalidated_at' => $now], [
@@ -445,7 +515,8 @@ final class MemberStore implements PracticeStore
             'question_id' => $slot['question'], 'question_version_id' => $slot['version'],
             'selected_choices' => json_encode($answer['selected'], JSON_THROW_ON_ERROR),
             'is_correct' => (int)$answer['correct'], 'confidence' => $answer['confidence'],
-            'answered_at' => $now, 'created' => $now,
+            'answered_at' => $answer['migration_answered_at'] ?? $now, 'created' => $now,
+            'invalidated_at' => $answer['valid'] ? null : $now,
         ]);
     }
 

@@ -1,10 +1,14 @@
 """DEV-009 browser regression against isolated MySQL and signed Google HTTP fixtures."""
 from base64 import b64encode
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from http.client import HTTPConnection
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+from time import monotonic, sleep
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 from playwright.sync_api import expect, sync_playwright
@@ -124,12 +128,12 @@ def run(origin, container, executable, output):
         assert device_a.request.get(callback, max_redirects=0).status == 303
         fresh()
         page_a.get_by_role("button", name="同意して続ける").click()
-        expect(page_a.get_by_text("履歴の引き継ぎ機能は準備中です", exact=False)).to_be_visible()
+        expect(page_a.get_by_role("heading", name="ゲストの学習履歴を引き継ぐ")).to_be_visible()
         assert cookie(device_a, "cw_guest") == guest_cookie
         assert cookie(device_a, "cw_member").startswith("v1.")
         assert query("SELECT COUNT(*) FROM member_consents WHERE consented_at IS NOT NULL") == "2"
         assert query("SELECT COUNT(*) FROM learning_sessions") == "0"
-        page_a.get_by_role("link", name="学習を続ける").click()
+        page_a.get_by_role("link", name="今は引き継がない").click()
         assert page_a.url == origin + CATALOG
         expect(page_a.get_by_role("button", name="ログアウト")).to_be_visible()
         member_a = query("SELECT CONCAT(id, ':', incarnation_uuid) FROM members")
@@ -220,6 +224,146 @@ def run(origin, container, executable, output):
         assert query("SELECT COUNT(*) FROM member_consents WHERE policy_version_id=(SELECT id FROM policy_versions"
                      " WHERE version_no='fixture-2')") == "2"
         print("Policy PASS: different subject stays separate, stale consent rejected, material change requires consent")
+        oauth(page_a, email="changed@example.invalid")
+        if page_a.get_by_role("button", name="同意して続ける").count():
+            page_a.get_by_role("button", name="同意して続ける").click()
+        expect(page_a.get_by_role("heading", name="ゲストの学習履歴を引き継ぐ")).to_be_visible()
+        page_a.screenshot(path=output / "gap001-migration.png", full_page=True)
+        assert page_a.evaluate("document.documentElement.scrollWidth === window.innerWidth")
+        form = page_a.locator('form[action="/account/history-migration"]')
+        fields = form.evaluate("form => Object.fromEntries(new FormData(form))")
+        actor = page_a.locator("[data-actor-context]").get_attribute("data-actor-context")
+        api = origin + "/api/v1/history-migrations"
+        headers = {"X-Actor-Context": actor}
+        preview = device_a.request.get(api + "/preview", headers=headers)
+        assert preview.ok, preview.text()
+        preview_data = preview.json()["data"]
+        assert preview_data["snapshot_id"] == fields["snapshot_id"]
+        assert preview_data["counts"] == {"sessions": 1, "answers": 1, "bookmarks": 0, "tests": 0}
+        assert query("SELECT COUNT(*) FROM history_migrations") == "0"
+        payload = {key: fields[key] for key in ("operation_id", "snapshot_id")}
+        signed = {"X-Actor-Context": fields["operation_context"],
+                  "X-CSRF-Token": unquote(cookie(device_a, "csrfToken"))}
+        assert device_a.request.post(api, data={**payload, "consent": True}).status == 403
+        assert device_a.request.post(api, data={**payload, "consent": False}, headers=signed).status == 400
+        assert device_a.request.post(api, data={**payload, "consent": True}, headers=headers | {
+            "X-CSRF-Token": signed["X-CSRF-Token"],
+        }).status == 403
+
+        # Fail after the learning insert to prove rollback across all permanent tables.
+        query("CREATE TRIGGER gap001_fail BEFORE INSERT ON history_migrations FOR EACH ROW "
+              "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'fixture migration failure'")
+        try:
+            rejected = device_a.request.post(api, data={**payload, "consent": True}, headers=signed)
+            assert rejected.status == 503, rejected.text()
+            assert query("SELECT COUNT(*) FROM answers") == "0"
+            assert query("SELECT COUNT(*) FROM operation_receipts WHERE operation_type='HISTORY_MIGRATION'") == "0"
+            assert device_a.request.get(api + "/preview", headers=headers).json()["data"] == preview_data
+        finally:
+            query("DROP TRIGGER gap001_fail")
+        failed_commit = device_a.request.post(api, data={**payload, "consent": True}, headers=signed | {
+            "X-History-Test-Fault": "fail-commit",
+        })
+        assert failed_commit.status == 503, failed_commit.text()
+        assert query("SELECT COUNT(*) FROM history_migrations") == "0"
+        assert query("SELECT COUNT(*) FROM answers") == "0"
+        assert device_a.request.get(api + "/preview", headers=headers).json()["data"] == preview_data
+
+        # Independently fail the Session publication after the MySQL transaction commits.
+        directory = Path("tmp/sessions/guest-practice")
+        old_mode = directory.stat().st_mode & 0o777
+        directory.chmod(0o500)
+        try:
+            accepted = device_a.request.post(api, data={**payload, "consent": True}, headers=signed | {
+                "X-History-Test-Fault": "lost-commit",
+            })
+            assert accepted.ok, accepted.text()
+            success = accepted.json()["data"]
+            assert success["guest_cleanup_pending"] is True, success
+            assert query("SELECT COUNT(*) FROM answers") == "1"
+            lookup = api + "/" + success["migration_id"]
+            assert device_a.request.get(lookup, headers=headers).json()["data"] == success
+        finally:
+            directory.chmod(old_mode)
+
+        replay = device_a.request.post(api, data={**payload, "consent": True}, headers=signed)
+        assert replay.ok, replay.text()
+        completed = replay.json()["data"]
+        assert completed == {**success, "guest_cleanup_pending": False}, completed
+        # Lose the response and resubmit the same operation after the guest data have been removed.
+        assert device_a.request.post(api, data={**payload, "consent": True}, headers=signed).json()["data"] == completed
+        assert device_a.request.get(lookup, headers=headers).json()["data"] == completed
+        assert query("SELECT COUNT(*) FROM history_migrations") == "1"
+        assert query("SELECT COUNT(*) FROM answers") == "1"
+        assert query("SELECT COUNT(*) FROM operation_receipts WHERE operation_type='HISTORY_MIGRATION'") == "1"
+        page_a.goto(origin + "/mypage/history")
+        expect(page_a.get_by_role("heading", name="学習履歴")).to_be_visible()
+        assert device_a.request.get(guest_explanation).ok
+        print("GAP-001 PASS: mobile S020, skip and later migration, API15–17, consent, CSRF, "
+              "transaction rollback, cleanup failure, replay, and member history")
+        # Build a new source, then preview it independently as two different members.
+        parallel_guest, parallel_page = learner()
+        parallel_page.goto(origin + "/questions/practice-example-1")
+        parallel_page.get_by_role("button", name="この問題を解く").click()
+        parallel_page.locator("#question-answer .ui-choices input").first.check()
+        parallel_page.get_by_role("button", name="回答する").click()
+        parallel_cookie = next(value for value in parallel_guest.cookies() if value["name"] == "cw_guest")
+        device_a.add_cookies([parallel_cookie])
+        another.add_cookies([parallel_cookie])
+
+        def prepare(context, page):
+            assert page.goto(origin + "/account/history-migration").ok
+            values = page.locator('form[action="/account/history-migration"]').evaluate(
+                "form => Object.fromEntries(new FormData(form))"
+            )
+            body = json.dumps({key: values[key] for key in ("operation_id", "snapshot_id")} | {"consent": True})
+            request_headers = {
+                "Cookie": "; ".join(f"{value['name']}={value['value']}" for value in context.cookies()),
+                "Content-Type": "application/json",
+                "X-CSRF-Token": unquote(cookie(context, "csrfToken")),
+                "X-Actor-Context": values["operation_context"],
+            }
+            return body, request_headers
+
+        first = prepare(device_a, page_a)
+        second = prepare(another, page)
+        assert json.loads(first[0])["snapshot_id"] != json.loads(second[0])["snapshot_id"]
+        sandbox = Path(os.environ["DEV004_MYSQL_SOCKET"]).parents[1]
+
+        def wait_for(marker):
+            limit = monotonic() + 5
+            while not (sandbox / marker).exists():
+                assert monotonic() < limit, marker
+                sleep(0.02)
+
+        def send(prepared, fault):
+            body, request_headers = prepared
+            connection = HTTPConnection(urlparse(origin).netloc, timeout=12)
+            try:
+                connection.request("POST", "/api/v1/history-migrations", body,
+                                   request_headers | {"X-History-Test-Fault": fault})
+                response = connection.getresponse()
+                return response.status, json.loads(response.read())
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            winner = workers.submit(send, first, "hold-commit")
+            try:
+                wait_for("history-commit-ready")
+                contender = workers.submit(send, second, "observe-worker")
+                wait_for("history-worker-ready")
+                assert not contender.done()
+                assert query("SELECT COUNT(*) FROM history_migrations") == "1"
+            finally:
+                (sandbox / "history-commit-release").touch()
+            status, result = winner.result()
+            assert status == 200, result
+            status, result = contender.result()
+            assert status == 409, result
+        assert query("SELECT COUNT(*) FROM history_migrations") == "2"
+        assert query("SELECT COUNT(*) FROM answers") == "2"
+        print("GAP-001 PASS: independent PHP workers, different member generations and snapshots, one commit")
         browser.close()
 
 

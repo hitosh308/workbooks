@@ -27,6 +27,7 @@ final class GuestSessionFiles implements SessionHandlerInterface
         private string $directory,
         private string $key,
         private ?Closure $beforePublish = null,
+        private bool $retainLock = false,
     ) {
     }
 
@@ -49,12 +50,19 @@ final class GuestSessionFiles implements SessionHandlerInterface
      */
     public function close(): bool
     {
-        if ($this->lock !== null) {
+        if (!$this->retainLock && $this->lock !== null) {
             fclose($this->lock);
             $this->lock = null;
         }
 
         return true;
+    }
+
+    /** Release a lock retained across the native Session commit. */
+    public function release(): void
+    {
+        $this->retainLock = false;
+        $this->close();
     }
 
     /**

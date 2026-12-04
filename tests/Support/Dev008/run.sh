@@ -34,7 +34,7 @@ docker run --rm -d --name "$container" --network none --tmpfs /var/lib/mysql:rw,
     --env MYSQL_RANDOM_ROOT_PASSWORD=yes --env MYSQL_DATABASE=dev004_sandbox \
     --env MYSQL_USER=dev004_sandbox --env MYSQL_PASSWORD="$DEV004_MYSQL_PASSWORD" \
     --mount "type=bind,src=$sandbox/socket,dst=/dev008" \
-    mysql:8.4.13 --skip-networking --mysqlx=OFF --socket=/dev008/mysql.sock >/dev/null
+    mysql:8.4.13 --skip-networking --skip-log-bin --mysqlx=OFF --socket=/dev008/mysql.sock >/dev/null
 for ((attempt = 0; attempt < 60; attempt++)); do
     if docker exec "$container" bash -ec '[[ $(cat /proc/1/comm) = mysqld ]] &&
         mysqladmin --no-defaults --socket=/dev008/mysql.sock ping' >/dev/null 2>&1; then

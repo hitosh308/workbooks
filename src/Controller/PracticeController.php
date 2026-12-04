@@ -57,6 +57,13 @@ final class PracticeController extends AppController
         } catch (GoneException $exception) {
             $this->set('learningNotice', $exception->getMessage());
         }
+        if ($this->actor->logoutContext() !== null) {
+            try {
+                $this->set('hasGuestHistory', (new GuestStore($this->request))->hasHistory());
+            } catch (ServiceUnavailableException) {
+                // Guest storage availability does not affect the member overview.
+            }
+        }
         $this->set('title', 'マイページ');
 
         return $this->render('mypage');
