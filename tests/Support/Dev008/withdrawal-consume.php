@@ -5,6 +5,7 @@ use App\Poc\GoogleOidc;
 use App\Service\Account\MemberSessions;
 use App\Service\Account\WithdrawalReauthentication;
 use App\Service\Practice\OperationContext;
+use App\Test\Support\Dev008\WithdrawalLogoutMysql;
 use Cake\Database\Connection;
 use Cake\Datasource\ConnectionManager;
 use Cake\Http\Exception\HttpException;
@@ -20,8 +21,15 @@ if ($crash !== false) {
     require __DIR__ . '/withdrawal-crash-hooks.php';
 }
 
+if ($crash === 'R') {
+    $config = ConnectionManager::getConfigOrFail('default');
+    ConnectionManager::drop('default');
+    $config['driver'] = WithdrawalLogoutMysql::class;
+    ConnectionManager::setConfig('default', $config);
+}
 $db = ConnectionManager::get('default');
-$service = $db instanceof Connection ? WithdrawalReauthentication::isolated($db, new MemberSessions($db)) : null;
+$members = $db instanceof Connection ? new MemberSessions($db) : null;
+$service = $db instanceof Connection && $members !== null ? WithdrawalReauthentication::isolated($db, $members) : null;
 if ($service === null) {
     exit(1);
 }
@@ -35,6 +43,11 @@ if ($crash === 'L' && $db instanceof Connection && is_int($fixture['handoff']['e
 echo "ready\n";
 fgets(STDIN);
 try {
+    if (($fixture['mode'] ?? null) === 'logout' && $members !== null) {
+        $members->revoke($fixture['cookie']);
+        echo "revoked\n";
+        exit;
+    }
     if (($fixture['mode'] ?? null) === 'cancel') {
         $service->start($fixture['cookie'], $fixture['browser'], GoogleOidc::forMembers(), true);
         echo "cancelled\n";

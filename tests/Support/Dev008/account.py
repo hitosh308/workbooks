@@ -268,7 +268,14 @@ def run(origin, container, executable, output):
 
             before_race = json.loads(snapshot())["version"]
             with ThreadPoolExecutor(max_workers=2) as pool:
-                assert list(pool.map(lambda _: race(), range(2))) == [303, 303]
+                callbacks = [pool.submit(race) for _ in range(2)]
+                end = monotonic() + 5
+                while proof_status() == ["started"] and monotonic() < end:
+                    sleep(0.01)
+                assert proof_status() == ["exchanging"]
+                assert device_a.request.post(withdrawal + "/confirm", form=older_confirmation | {"confirmed": "1"},
+                                             max_redirects=0).status == 403
+                assert [callback.result(timeout=8) for callback in callbacks] == [303, 303]
             assert proof_status() == ["verified"]
             assert json.loads(snapshot())["version"] == before_race + 2
             verified = snapshot()
@@ -536,7 +543,14 @@ def run(origin, container, executable, output):
             checksum = "CHECKSUM TABLE members, member_sessions, member_consents, learning_sessions, answers EXTENDED"
             before_crashes = query(checksum)
             exercise_crashes(args, fixture, state_file)
-            exercise_update_races(args, fixture, state_file)
+            session_id = proof_other["binding"]["session"]
+            modified = query(f"SELECT modified FROM member_sessions WHERE id={session_id}")
+
+            def reset_logout_fixture():
+                # Reset only this synthetic row between the two isolated orderings.
+                query(f"UPDATE member_sessions SET revoked_at=NULL, modified='{modified}' WHERE id={session_id}")
+
+            exercise_update_races(args, fixture, state_file, reset_logout_fixture)
             exercise_wait_deadline(args, fixture, state_file)
             assert query(checksum) == before_crashes
 

@@ -73,9 +73,9 @@ def exercise_crashes(args, fixture, state_file):
     print("STEP2-C PASS: SIGKILL at A–E, restart reads, retry and continuation counts")
 
 
-def exercise_update_races(args, fixture, state_file):
+def exercise_update_races(args, fixture, state_file, reset_logout_fixture):
     original = state_file.read_bytes()
-    for update in ("restart", "cancel"):
+    for update in ("restart", "cancel", "logout"):
         for first_mode, second_mode in ((update, "confirm"), ("confirm", update)):
             with TemporaryDirectory(dir=state_file.parent.parent) as state, \
                  TemporaryDirectory(dir="/dev/shm") as witness:
@@ -88,7 +88,7 @@ def exercise_update_races(args, fixture, state_file):
                 def launch(mode, pause=False):
                     worker = subprocess.Popen(
                         args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-                        env=env | ({"WITHDRAWAL_CRASH_POINT": "B"} if pause else {}),
+                        env=env | ({"WITHDRAWAL_CRASH_POINT": "R" if mode == "logout" else "B"} if pause else {}),
                     )
                     data = fixture | {"marker": str(marker), "mode": mode}
                     worker.stdin.write(json.dumps(data) + "\n")
@@ -103,15 +103,16 @@ def exercise_update_races(args, fixture, state_file):
                 workers = [first]
                 try:
                     assert select.select([first.stdout], [], [], 15)[0]
-                    assert first.stdout.readline().strip() == "at:B"
+                    assert first.stdout.readline().strip() == ("at:R" if first_mode == "logout" else "at:B")
                     second = launch(second_mode)
                     workers.append(second)
                     assert not select.select([second.stdout], [], [], 0.25)[0]
-                    changed = "started" if update == "restart" else "cancelled"
+                    changed = {"restart": "started", "cancel": "cancelled", "logout": "revoked"}[update]
                     first_result = first.communicate(input="continue\n", timeout=15)[0].strip()
                     second_result = second.communicate(timeout=15)[0].strip()
                     assert (first.returncode, second.returncode) == (0, 0)
-                    expected = (changed, "403") if first_mode == update else ("consumed", changed)
+                    rejected = "401" if update == "logout" else "403"
+                    expected = (changed, rejected) if first_mode == update else ("consumed", changed)
                     assert (first_result, second_result) == expected, (first_mode, first_result, second_result)
                     assert marker.exists() == (first_mode == "confirm")
                 finally:
@@ -119,7 +120,9 @@ def exercise_update_races(args, fixture, state_file):
                         if worker.poll() is None:
                             worker.kill()
                         worker.wait(timeout=10)
-    print("STEP2-C PASS: proof consumption vs. restart/cancel in both process orders")
+                    if update == "logout":
+                        reset_logout_fixture()
+    print("STEP2-C PASS: proof consumption vs. restart/cancel/logout in both process orders")
 
 
 def exercise_wait_deadline(args, fixture, state_file):
