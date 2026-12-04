@@ -12,7 +12,7 @@ use DateTimeZone;
  *
  * @phpstan-type Slot array{inclusion:int,question:int,version:int}
  * @phpstan-type Answer array<string,mixed>
- * @phpstan-type Projection array{questions:list<Slot>,answers:array<int,list<Answer>>}
+ * @phpstan-type Projection array{questions:list<Slot>,answers:array<int,non-empty-list<Answer>>}
  */
 final class EffectiveAnswers
 {
@@ -31,27 +31,71 @@ final class EffectiveAnswers
      * @param array<string,mixed> $data Snapshot owned by the authenticated actor.
      * @param \App\Service\Practice\PracticeStore $store Actor's storage adapter.
      * @param bool $lock Hold publication state stable through start.
+     * @param list<int>|null $questionIds Optional question subset for a history detail.
      * @return Projection
      */
-    public function project(int $exam, array $data, PracticeStore $store, bool $lock = false): array
-    {
-        $questions = $this->catalog->candidates($exam, [], null, $lock);
+    public function project(
+        int $exam,
+        array $data,
+        PracticeStore $store,
+        bool $lock = false,
+        ?array $questionIds = null,
+    ): array {
+        $questions = $this->catalog->candidates($exam, [], null, $lock, $questionIds);
         if (!$questions) {
             return ['questions' => [], 'answers' => []];
         }
 
         $ids = array_column($questions, 'question');
         $answers = $store instanceof MemberStore
-            ? $store->acceptedAnswers($exam, $ids) : $this->guestAnswers($exam, $data);
-        if (!$answers) {
-            return ['questions' => $questions, 'answers' => []];
+            ? $store->acceptedAnswers($exam, $ids) : ($this->guestAnswers([$exam => $ids], $data)[$exam] ?? []);
+
+        return $this->projections([$exam => $questions], [$exam => $answers], $lock)[$exam];
+    }
+
+    /**
+     * Read My Page's exam scopes together without combining their histories.
+     *
+     * @param list<int> $exams Selected exam versions.
+     * @param array<string,mixed> $data Snapshot owned by the authenticated actor.
+     * @param \App\Service\Practice\PracticeStore $store Actor's storage adapter.
+     * @return array<int,Projection>
+     */
+    public function projectExams(array $exams, array $data, PracticeStore $store): array
+    {
+        $questions = $this->catalog->candidateSets($exams) + array_fill_keys($exams, []);
+        $ids = array_map(static fn(array $slots): array => array_column($slots, 'question'), $questions);
+        $answers = $store instanceof MemberStore
+            ? $store->acceptedAnswersForExams($ids) : $this->guestAnswers($ids, $data);
+
+        return $this->projections($questions, $answers, false);
+    }
+
+    /**
+     * @param array<int,list<Slot>> $questions Current question slots by exam.
+     * @param array<int,list<Answer>> $answers Accepted answers by exam.
+     * @param bool $lock Hold publication state for a write.
+     * @return array<int,Projection>
+     */
+    private function projections(array $questions, array $answers, bool $lock): array
+    {
+        $answeredQuestions = [];
+        foreach ($answers as $exam => $accepted) {
+            $ids = array_fill_keys(array_column($accepted, 'question_id'), true);
+            foreach ($questions[$exam] as $slot) {
+                if (isset($ids[$slot['question']])) {
+                    $answeredQuestions[$slot['question']] = true;
+                }
+            }
+        }
+        if (!$answeredQuestions) {
+            return array_map(static fn(array $slots): array => ['questions' => $slots, 'answers' => []], $questions);
         }
 
         $db = $this->catalog->connection();
         $lockClause = $lock && $db->getDriver() instanceof Mysql ? ' FOR SHARE' : '';
         $versions = [];
-        $answeredQuestions = array_values(array_intersect($ids, array_column($answers, 'question_id')));
-        foreach (array_chunk($answeredQuestions, 500) as $batch) {
+        foreach (array_chunk(array_keys($answeredQuestions), 500) as $batch) {
             $marks = implode(',', array_fill(0, count($batch), '?'));
             $rows = $db->execute(
                 "SELECT id, question_id, version_no, predecessor_version_id, change_type, inherits_history,
@@ -70,7 +114,22 @@ final class EffectiveAnswers
         );
         $approved = $this->catalog->explanations->ready(array_keys($edgeVersions), $lock);
 
-        return ['questions' => $questions, 'answers' => self::resolve($questions, $answers, $versions, $approved)];
+        $projected = [];
+        foreach ($questions as $exam => $slots) {
+            $projected[$exam] = [
+                'questions' => $slots, 'answers' => self::resolve($slots, $answers[$exam] ?? [], $versions, $approved),
+            ];
+        }
+
+        return $projected;
+    }
+
+    /**
+     * @param non-empty-list<Answer> $answers Ordered answers for one question.
+     */
+    public static function latestCorrect(array $answers): bool
+    {
+        return (bool)$answers[array_key_last($answers)]['correct'];
     }
 
     /**
@@ -78,7 +137,7 @@ final class EffectiveAnswers
      * @param list<Answer> $answers Accepted answers scoped to the actor and exam.
      * @param array<int,Answer> $versions Version metadata keyed by ID.
      * @param array<int,mixed> $approved Valid adopted reviews, keyed by version ID.
-     * @return array<int,list<Answer>>
+     * @return array<int,non-empty-list<Answer>>
      */
     public static function resolve(array $questions, array $answers, array $versions, array $approved): array
     {
@@ -167,16 +226,17 @@ final class EffectiveAnswers
     /**
      * Guest iteration preserves the same legacy tie order as history migration.
      *
-     * @param int $exam Selected exam version.
+     * @param array<int,list<int>> $questions Requested question IDs by exam.
      * @param array<string,mixed> $data Owned guest state.
-     * @return list<Answer>
+     * @return array<int,list<Answer>>
      */
-    private function guestAnswers(int $exam, array $data): array
+    private function guestAnswers(array $questions, array $data): array
     {
         $answers = [];
         foreach ($data['sessions'] ?? [] as $session) {
+            $exam = $session['exam_id'];
             if (
-                $session['exam_id'] !== $exam || ($session['mode'] === Practice::MOCK_TEST
+                !is_int($exam) || empty($questions[$exam]) || ($session['mode'] === Practice::MOCK_TEST
                 && !isset($session['test_result']))
             ) {
                 continue;
@@ -191,7 +251,7 @@ final class EffectiveAnswers
                 }
                 $answer['answered_at'] = (new DateTimeImmutable($answer['answered_at']))
                     ->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s.u');
-                $answers[] = $answer;
+                $answers[$exam][] = $answer;
             }
         }
 

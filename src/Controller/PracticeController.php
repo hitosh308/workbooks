@@ -70,6 +70,22 @@ final class PracticeController extends AppController
         return $this->render('mypage');
     }
 
+    /**
+     * Render the member's current learning statistics for a published exam.
+     *
+     * @param string $certification Public certification code.
+     * @param string $version Public exam version code.
+     */
+    public function statistics(string $certification, string $version): Response
+    {
+        $this->request->allowMethod(['get', 'head']);
+        $this->actor->requireMember();
+        $this->set($this->practice->statistics(Practice::code($certification), Practice::code($version)));
+        $this->set(compact('certification', 'version'));
+
+        return $this->render('statistics');
+    }
+
     /** Render the member's own learning history or one stored exercise. */
     public function history(): Response
     {

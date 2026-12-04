@@ -223,7 +223,6 @@ final class CatalogController extends AppController
             if ($version === null) {
                 throw new NotFoundException();
             }
-            $this->set('domains', $catalog->domains((int)$version['id']));
         }
 
         $breadcrumbs = [['label' => 'ホーム', 'url' => '/'], ['label' => '資格一覧', 'url' => '/certifications']];
@@ -241,7 +240,6 @@ final class CatalogController extends AppController
         }
 
         $aliases = $catalog->aliases([$id])[$id] ?? [];
-        $versionCounts = (new PublicQuestions($this->getTableLocator()))->counts(array_keys($versions));
         $this->set(compact(
             'certification',
             'version',
@@ -250,31 +248,25 @@ final class CatalogController extends AppController
             'categories',
             'related',
             'aliases',
-            'versionCounts',
             'path',
         ));
         $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store'));
-        $practiceActor = !$versionCounts ? null
-            : new PracticeActor($this->request, new PracticeCatalog($this->getTableLocator()));
         $selected = $version ?? $standard;
-        if (
-            $practiceActor !== null && $certification['status'] === 'PUBLISHED'
-            && ($selected['status'] ?? null) === 'PUBLISHED'
-            && ($this->request->getCookie(GuestStore::COOKIE) || $this->request->getCookie(MemberSessions::COOKIE))
-        ) {
-            try {
-                $learning = $practiceActor->practice()->overview(bounded: true, exam: (int)$selected['id']);
-                $this->set('examLearning', $learning);
-                if ($learning['sessions'] || $learning['bookmarks']) {
-                    $this->setResponse($this->response->withHeader('X-Robots-Tag', 'noindex'));
-                }
-            } catch (GoneException) {
-                // Expired guest history has no resumable exercises or available bookmarks.
+        if ($certification['status'] === 'PUBLISHED' && ($selected['status'] ?? null) === 'PUBLISHED') {
+            $practiceActor = new PracticeActor($this->request, new PracticeCatalog($this->getTableLocator()));
+            $examId = (int)$selected['id'];
+            $learning = $practiceActor->practice()->overview(bounded: true, exam: $examId);
+            $statistics = $learning['statistics'][$examId];
+            $this->set([
+                'examLearning' => $learning,
+                'statistics' => $statistics,
+                'domains' => $learning['domains'],
+                'actor' => $statistics['progress']['total'] > 0 ? $practiceActor->forForm() : null,
+                'operationFields' => $practiceActor->formFields(...),
+            ]);
+            if ($learning['sessions'] || $statistics['answers'] || $statistics['review']['bookmarked']) {
+                $this->setResponse($this->response->withHeader('X-Robots-Tag', 'noindex'));
             }
-        }
-        $this->set('actor', $practiceActor?->forForm());
-        if ($practiceActor !== null) {
-            $this->set('operationFields', $practiceActor->formFields(...));
         }
         $title = $certification['name'] . ($version ? ' ' . $version['name'] : '');
 

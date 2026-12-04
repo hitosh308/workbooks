@@ -41,7 +41,8 @@ $back = array_intersect_key($this->getRequest()->getQueryParams(), array_flip([
                 <dt>回答の有効性</dt>
                 <dd><?= match (true) {
                     !$answer['valid'] => '無効',
-                    $slot['excluded'] || !isset($visible[$position]) => '現在の集計対象外',
+                    !empty($answer['score_invalidated']) => '無効（問題版の採点無効化）',
+                    !isset($effectiveIds[$answer['id']]) => '現在の集計対象外',
                     default => '有効',
                 } ?></dd>
                 <dt>選択した回答</dt>

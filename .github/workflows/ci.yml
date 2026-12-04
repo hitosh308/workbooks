@@ -151,6 +151,24 @@ jobs:
           source "$RUNNER_TEMP/dev008-python/bin/activate"
           bash tests/Support/Dev008/run.sh
 
+      - name: GAP-004 learning dashboard (isolated MySQL and Chromium)
+        id: learning_statistics
+        if: ${{ !cancelled() && steps.guest_practice.outcome != 'skipped' }}
+        env:
+          GAP004_STATISTICS: '1'
+          DEV008_CHROMIUM: /usr/bin/google-chrome
+          DEV008_SCREENSHOTS: ${{ runner.temp }}/gap004-screenshots
+        run: |
+          source "$RUNNER_TEMP/dev008-python/bin/activate"
+          bash tests/Support/Dev008/run.sh
+
+      - name: Upload GAP-004 screenshots
+        if: ${{ !cancelled() && steps.learning_statistics.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gap004-screenshots
+          path: ${{ runner.temp }}/gap004-screenshots/*.png
+
       - name: POC-03 (isolated MySQL)
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: bash tests/Support/Poc03/run-mysql.sh

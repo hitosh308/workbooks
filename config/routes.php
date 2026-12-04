@@ -125,6 +125,8 @@ return function (RouteBuilder $routes): void {
 
         $builder->get('/mypage', 'Practice::mypage');
         $builder->get('/mypage/history', 'Practice::history');
+        $builder->get('/mypage/statistics/{certification}/{version}', 'Practice::statistics')
+            ->setPass(['certification', 'version']);
         $builder->get('/review', 'Practice::review');
         $builder->get('/review/bookmarks', [
             'controller' => 'Practice', 'action' => 'review', 'bookmarkList' => true,
