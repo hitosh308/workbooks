@@ -84,6 +84,8 @@ if [[ "${GAP007_OPERATIONS:-0}" == 1 ]]; then
 fi
 if [[ -n "${REV02_OPENAPI:-}" ]]; then
     server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/rev02-fault.php")
+fi
+if [[ -n "${REV02_OPENAPI:-}" || "${GAP002_MOCK:-0}" == 1 ]]; then
     export QUESTION_MEDIA_ROOT="$sandbox/media" QUESTION_YOUTUBE_ENABLED=1
     mkdir -p "$QUESTION_MEDIA_ROOT/images"
     cp webroot/img/questions/dev007-diagram.png "$QUESTION_MEDIA_ROOT/images/prompt.png"
@@ -115,6 +117,10 @@ if [[ "${REV02_MEMBER:-0}" == 1 || "${DEV009_AUTH:-0}" == 1 || "${DEV012_REVIEW:
         fi
         php tests/Support/Dev008/member-fixtures.php >"$sandbox/members.json"
     fi
+fi
+if [[ "${GAP002_MOCK:-0}" == 1 ]]; then
+    export GAP002_MOCK GAP001_EXIT_WORKER_FIXTURE=1
+    server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/history-fault.php")
 fi
 PHP_CLI_SERVER_WORKERS=4 setsid php "${server_options[@]}" -S "127.0.0.1:$port" -t webroot >"$sandbox/server.log" 2>&1 &
 server=$!

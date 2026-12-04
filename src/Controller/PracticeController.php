@@ -5,6 +5,7 @@ namespace App\Controller;
 
 use App\Service\Account\MemberAuthException;
 use App\Service\Practice\ContentSuspended;
+use App\Service\Practice\DuplicateConflict;
 use App\Service\Practice\GuestStore;
 use App\Service\Practice\Practice;
 use App\Service\Practice\PracticeActor;
@@ -717,7 +718,8 @@ final class PracticeController extends AppController
     private function learningError(HttpException $exception): Response
     {
         $code = match ($exception->getCode()) {
-            401 => 'AUTH_REQUIRED', 403 => 'ACCESS_DENIED', 404 => 'NOT_FOUND', 409 => 'REVISION_CONFLICT',
+            401 => 'AUTH_REQUIRED', 403 => 'ACCESS_DENIED', 404 => 'NOT_FOUND',
+            409 => $exception instanceof DuplicateConflict ? 'DUPLICATE_CONFLICT' : 'REVISION_CONFLICT',
             410 => $exception instanceof ContentSuspended ? 'CONTENT_SUSPENDED' : 'SESSION_EXPIRED',
             429 => 'RATE_LIMIT_EXCEEDED', 503 => 'SERVICE_UNAVAILABLE', default => 'INVALID_REQUEST',
         };

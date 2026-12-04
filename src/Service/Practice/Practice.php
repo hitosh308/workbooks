@@ -153,7 +153,7 @@ final class Practice
         }
         try {
             $examRow = $this->catalog->exam($cert, $exam);
-            $previous = $this->receipt($data, $idempotency, $fingerprint);
+            $previous = $this->receipt($data, $idempotency, $fingerprint, strict: $mock);
             if ($previous !== null) {
                 return $this->withPublicationLock(function () use ($data, $previous): array {
                     [$session, $changed] = $this->current($this->owned($data, $previous));
@@ -572,7 +572,7 @@ final class Practice
                 if (($mock && $action === 'answer') || (!$mock && ($draft || $submit))) {
                     throw new BadRequestException('演習モードに対応しない操作です。');
                 }
-                if ($mock && $this->receipt($data, $op, $hash) !== null) {
+                if ($mock && $this->receipt($data, $op, $hash, strict: true) !== null) {
                     if ($draft && isset($data['operations'][$op][2])) {
                         $session['accepted_state'] = $data['operations'][$op][2];
                     }
@@ -1048,27 +1048,21 @@ final class Practice
      * @param array<string, mixed> $data Guest data within the current storage lock.
      * @param string $id Exercise UUID.
      * @param string $hash Hash.
+     * @param bool $strict Use the explicit duplicate conflict for mock-test updates.
      * @return string|null
      */
-    private function receipt(array $data, string $id, string $hash): ?string
+    private function receipt(array $data, string $id, string $hash, bool $strict = false): ?string
     {
         if (($data['expired_operation'] ?? null) === $id) {
             throw new ConflictException('この操作IDの有効期限が切れました。最新の状態を確認してください。');
         }
-        if (
-            isset($data['shortage_offers'][$id])
-            && $data['shortage_offers'][$id][0] !== $hash
-        ) {
-            throw new ConflictException('同じ操作IDに異なる内容が指定されました。');
-        }
         $record = $data['operations'][$id] ?? null;
-        if ($record === null) {
-            return null;
-        }
-        if ($record[0] !== $hash) {
-            throw new ConflictException('同じ操作IDに異なる内容が指定されました。');
+        $offer = $data['shortage_offers'][$id] ?? null;
+        if (($record !== null && $record[0] !== $hash) || ($offer !== null && $offer[0] !== $hash)) {
+            $message = '同じ操作IDに異なる内容が指定されました。';
+            throw $strict ? new DuplicateConflict($message) : new ConflictException($message);
         }
 
-        return $record[1];
+        return $record[1] ?? null;
     }
 }

@@ -31,5 +31,16 @@ if (($argv[2] ?? '') === 'preferences') {
     $data['snapshot_id'] = Text::uuid();
     file_put_contents($path, session_encode());
 }
+if (($argv[2] ?? '') === 'fill-history') {
+    if (!$data['sessions'] || isset($data['sessions'][$argv[3]])) {
+        exit(2);
+    }
+    $data['sessions'][$argv[3]] = [
+        'id' => $argv[3], 'mode' => 'PRACTICE', 'status' => 'COMPLETED',
+        'ended_at' => 1, 'answers' => array_fill(1, 500, ['fixture' => true]),
+    ];
+    $data['snapshot_id'] = Text::uuid();
+    file_put_contents($path, session_encode());
+}
 echo json_encode($data, JSON_THROW_ON_ERROR);
 session_destroy();

@@ -51,9 +51,15 @@
         </li>
     <?php endforeach; ?>
     </ol>
+<?php elseif ($session['reason'] === 'PUBLICATION_STOPPED') : ?>
+    <p>正答率 未測定</p>
 <?php else : ?>
     <p>提出されなかったため成績はありません。</p>
 <?php endif; ?>
 <?= $this->Html->link('実力テスト設定', '/mock-test/setup?' . http_build_query([
+    'certification_code' => $session['certification_code'], 'exam_version_code' => $session['exam_code'],
+])) ?>
+
+<?= $this->Html->link('復習メニュー', '/review?' . http_build_query([
     'certification_code' => $session['certification_code'], 'exam_version_code' => $session['exam_code'],
 ])) ?>
