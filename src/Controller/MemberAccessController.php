@@ -149,9 +149,9 @@ final class MemberAccessController extends AppController
     public function withdrawalReauth(): Response
     {
         $this->request->allowMethod(['post']);
-        $this->requireBrowserContext();
         $token = $this->request->getCookie(MemberSessions::COOKIE);
         $this->members->authenticate($token)->requireMember();
+        $this->requireBrowserContext();
         $reauth = $this->withdrawalReauthentication();
         $google = GoogleOidc::forMembers();
         if ($reauth === null || !$google->configured() || !$this->callbackConfigured()) {
