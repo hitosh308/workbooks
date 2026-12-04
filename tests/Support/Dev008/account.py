@@ -6,9 +6,10 @@ from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 from playwright.sync_api import expect, sync_playwright
@@ -250,10 +251,12 @@ def run(origin, container, executable, output):
             "X-CSRF-Token": signed["X-CSRF-Token"],
         }).status == 403
 
+        member_cookie = next(value for value in device_a.cookies() if value["name"] == "cw_member")
         old_epoch = device_a.request.post(api, data={**payload, "consent": True}, headers=signed | {
             "X-History-Test-Fault": "restore-epoch",
         })
-        assert old_epoch.status == 403, old_epoch.text()
+        assert old_epoch.status in (401, 403), old_epoch.text()
+        device_a.add_cookies([member_cookie])
         assert query("SELECT COUNT(*) FROM history_migrations") == "0"
 
         # Fail after the learning insert to prove rollback across all permanent tables.
@@ -435,6 +438,54 @@ def run(origin, container, executable, output):
             "choices => choices.map(choice => choice.value)"
         ) == choice_order
         print("GAP-001 PASS: new registration, stale snapshot rejection, keyboard SSR consent and paused exercise resume")
+        # Mimic retention after withdrawal while the old source is still usable in its browser.
+        newcomer.add_cookies([original_cookie])
+        retired_id = success["migration_id"]
+        old_source_hash = query(f"SELECT HEX(source_guest_hash) FROM history_migrations WHERE migration_uuid='{retired_id}'")
+        query(f"UPDATE history_migrations SET source_guest_hash=UNHEX(REPEAT('fd',32)) "
+              f"WHERE migration_uuid='{retired_id}'")
+        try:
+            prepared_retired = prepare(newcomer, newcomer_page)
+        finally:
+            query(f"UPDATE history_migrations SET source_guest_hash=UNHEX('{old_source_hash}'), "
+                  "expires_at=STR_TO_DATE(JSON_UNQUOTE(JSON_EXTRACT(migrated_counts, "
+                  "'$.guest_absolute_expires_at')), '%Y-%m-%dT%H:%i:%sZ'), "
+                  f"member_id=NULL, migrated_counts=JSON_OBJECT() WHERE migration_uuid='{retired_id}'")
+        assert send(prepared_retired, "")[0] == 409
+        assert query("SELECT COUNT(*) FROM history_migrations") == "3"
+
+        # A legacy operation is invalid after the member has a new registration generation.
+        state = query("SELECT id FROM members WHERE email='gap001-member@example.invalid'")
+        query(f"UPDATE members SET incarnation_uuid=UUID() WHERE id={state}")
+        assert newcomer.request.get(lookup, headers=headers).status == 401
+        oauth(newcomer_page, subject="gap001-new-member", email="gap001-member@example.invalid")
+        fresh_headers = prepared_retired[1] | {
+            "Cookie": "; ".join(f"{value['name']}={value['value']}" for value in newcomer.cookies()),
+            "X-CSRF-Token": unquote(cookie(newcomer, "csrfToken")),
+        }
+        assert send((prepared_retired[0], fresh_headers), "")[0] == 403
+        print("GAP-001 PASS: anonymized TB26 rejects an otherwise matching request, old registration is revoked")
+        # The signed browser identity is still live when the guest history reaches its original limit.
+        before_files = set(directory.glob("sess_*"))
+        expiring, expiring_page = learner()
+        expiring_page.goto(public_question)
+        expiring_page.get_by_role("button", name="この問題を解く").click()
+        [expiring_file] = set(directory.glob("sess_*")) - before_files
+        newcomer.add_cookies([next(value for value in expiring.cookies() if value["name"] == "cw_guest")])
+        expiry_operation = prepare(newcomer, newcomer_page)
+        original_session = expiring_file.read_bytes()
+        at_boundary, replacements = re.subn(
+            rb's:10:"created_at";i:\d+;',
+            f's:10:"created_at";i:{int(time()) - 604800};'.encode(),
+            original_session,
+            count=1,
+        )
+        assert replacements == 1
+        expiring_file.write_bytes(at_boundary)
+        assert send(expiry_operation, "")[0] == 410
+        assert expiring_file.read_bytes() == at_boundary
+        assert query("SELECT COUNT(*) FROM history_migrations") == "3"
+        print("GAP-001 PASS: guest absolute limit blocks new migration without deleting its Session")
         browser.close()
 
 

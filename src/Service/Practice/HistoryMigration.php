@@ -58,19 +58,27 @@ final class HistoryMigration
             ]));
             $answers = 0;
             $paused = 0;
+            $tests = 0;
             foreach ($data['sessions'] as $session) {
                 $answers += count($session['answers']);
                 $paused += (int)($session['status'] === 'PAUSED');
+                $tests += (int)($session['mode'] === 'MOCK_TEST');
             }
             $counts = [
                 'sessions' => count($items['sessions']), 'answers' => $answers,
-                'bookmarks' => count($items['bookmarks']), 'tests' => 0,
+                'bookmarks' => count($items['bookmarks']), 'tests' => $tests,
             ];
             $preferences = count($items['preferences']);
             $used = $this->sourceRecord($source) !== false;
-            $eligible = !$used && ($preferences > 0 || array_sum($counts) > 0);
+            $eligible = !$used && $tests === 0 && ($preferences > 0 || array_sum($counts) > 0);
             $snapshots = ($meta['revision'] ?? null) === $revision ? ($meta['snapshots'] ?? []) : [];
-            $existing = $snapshots[$digest] ?? [];
+            $existing = [];
+            foreach ($snapshots as $candidate) {
+                if ($candidate['digest'] === $digest) {
+                    $existing = $candidate;
+                    break;
+                }
+            }
             if ($eligible && !$existing) {
                 if (count($snapshots) >= 32) {
                     throw new TooManyRequestsException('このゲスト履歴の確認回数が上限に達しました。');
@@ -80,7 +88,7 @@ final class HistoryMigration
                     'generation' => $this->generation, 'revision' => $revision,
                     'items' => $items, 'digest' => $digest, 'expires' => $expires, 'counts' => $counts,
                 ];
-                $snapshots[$digest] = $existing;
+                $snapshots[$existing['id']] = $existing;
                 $this->guest->saveMigration([
                     'source_id' => $source, 'revision' => $revision, 'snapshots' => $snapshots,
                 ]);
@@ -255,7 +263,7 @@ final class HistoryMigration
      */
     private function transfer(array $data, array $meta, string $snapshot, string $op, string $hash): array
     {
-        $fixed = self::snapshot($meta, $snapshot);
+        $fixed = $meta['snapshots'][$snapshot] ?? [];
         $source = $data['source_id'] ?? $meta['source_id'] ?? null;
         if (
             $source === null || ($fixed['id'] ?? null) !== $snapshot || $fixed['source'] !== $source
@@ -314,7 +322,7 @@ final class HistoryMigration
         try {
             $finished = time() >= strtotime($row['metadata']['guest_absolute_expires_at']);
             $source = $data['source_id'] ?? $meta['source_id'] ?? null;
-            $fixed = $meta['snapshots'][strtolower($row['digest'])] ?? [];
+            $fixed = $meta['snapshots'][$row['source_snapshot_uuid']] ?? [];
             if (
                 $data !== null && $source !== null
                 && hash_equals(strtolower($row['source_hash']), hash('sha256', $source))
@@ -347,21 +355,6 @@ final class HistoryMigration
         }
 
         return $this->response($row);
-    }
-
-    /**
-     * @param array<string,mixed> $meta Guest migration metadata.
-     * @return array<string,mixed>
-     */
-    private static function snapshot(array $meta, string $id): array
-    {
-        foreach ($meta['snapshots'] ?? [] as $snapshot) {
-            if ($snapshot['id'] === $id) {
-                return $snapshot;
-            }
-        }
-
-        return [];
     }
 
     /**

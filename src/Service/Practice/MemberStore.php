@@ -202,6 +202,9 @@ final class MemberStore implements PracticeStore
         $now = gmdate('Y-m-d H:i:s');
         $answers = [];
         foreach ($data['sessions'] as $session) {
+            if ($session['mode'] === 'MOCK_TEST') {
+                throw new ConflictException('実力テスト履歴の引き継ぎに対応していません。');
+            }
             $this->saveSession($session, null, $now, insertAnswers: false);
             foreach ($session['answers'] as $position => $answer) {
                 $answer['migration_answered_at'] = (new DateTimeImmutable($answer['answered_at']))
