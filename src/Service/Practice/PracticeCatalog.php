@@ -11,6 +11,7 @@ use App\Service\Question\QuestionReader;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Http\Exception\BadRequestException;
+use Cake\Http\Exception\ConflictException;
 use Cake\Http\Exception\NotFoundException;
 use Cake\ORM\Locator\LocatorInterface;
 use Cake\ORM\Query\SelectQuery;
@@ -44,7 +45,8 @@ final class PracticeCatalog
     {
         $row = $this->tables->get('ExamVersions', ['allowFallbackClass' => true])->find()
             ->innerJoin(['c' => 'certifications'], 'c.id = ExamVersions.certification_id')
-            ->select(['id', 'name', 'code', 'certification_id', 'certification' => 'c.name'])
+            ->select(['id', 'name', 'code', 'certification_id', 'certification' => 'c.name',
+                'test_enabled', 'default_test_count'])
             ->where(['c.code' => $certification, 'ExamVersions.code' => $exam,
                 'c.status' => 'PUBLISHED', 'ExamVersions.status' => 'PUBLISHED'], ['c.code' => 'string'])
             ->disableHydration()->first();
@@ -56,17 +58,40 @@ final class PracticeCatalog
     }
 
     /**
+     * Recheck the test setting under the same publication lock as start.
+     *
+     * @param int $exam Exam version ID.
+     */
+    public function requireMockEnabled(int $exam): void
+    {
+        $db = $this->connection();
+        $lock = $db->getDriver() instanceof Mysql ? ' FOR SHARE' : '';
+        $enabled = $db->execute(
+            "SELECT test_enabled FROM exam_versions WHERE id = ?$lock",
+            [$exam],
+        )->fetchColumn(0);
+        if (!(bool)$enabled) {
+            throw new ConflictException('この試験版では実力テストを開始できません。');
+        }
+    }
+
+    /**
      * Read the published domain tree for the exam version.
      *
      * @param int $exam Exam version identifier.
+     * @param bool $lock Whether to lock the domain rows.
      * @return array<int, array{id:int,code:string,name:string,parent_id:int|null}>
      */
-    public function domains(int $exam): array
+    public function domains(int $exam, bool $lock = false): array
     {
-        $rows = $this->tables->get('ExamDomains', ['allowFallbackClass' => true])->find()
+        $query = $this->tables->get('ExamDomains', ['allowFallbackClass' => true])->find()
             ->select(['id', 'code', 'name', 'parent_id'])
             ->where(['exam_version_id' => $exam, 'status' => 'PUBLISHED'])
-            ->orderBy(['sort_order' => 'ASC', 'id' => 'ASC'])->disableHydration()->all();
+            ->orderBy(['sort_order' => 'ASC', 'id' => 'ASC'])->disableHydration();
+        if ($lock && $query->getConnection()->getDriver() instanceof Mysql) {
+            $query->epilog('FOR SHARE');
+        }
+        $rows = $query->all();
         $domains = [];
         foreach ($rows as $row) {
             $id = (int)$row['id'];
@@ -372,6 +397,48 @@ final class PracticeCatalog
         }
 
         return $questions;
+    }
+
+    /**
+     * Resolve each fixed inclusion's current domains at submission, folding descendants into parents.
+     *
+     * @param array<string,mixed> $session Exercise being submitted.
+     * @return array<int,array{code:string,counts:array<string,int>}>
+     */
+    public function testDomainResults(array $session): array
+    {
+        $db = $this->connection();
+        $lock = $db->getDriver() instanceof Mysql ? ' FOR SHARE' : '';
+        $domains = $this->domains($session['exam_id'], lock: true);
+        $positions = array_column($session['slots'], 'inclusion');
+        $positionByInclusion = [];
+        foreach ($session['slots'] as $position => $slot) {
+            $positionByInclusion[$slot['inclusion']] = $position;
+        }
+        $marks = implode(',', array_fill(0, count($positions), '?'));
+        $rows = $db->execute(
+            "SELECT exam_question_id, exam_domain_id FROM exam_question_domains
+             WHERE exam_question_id IN ($marks) ORDER BY exam_question_id, exam_domain_id$lock",
+            $positions,
+        )->fetchAll('assoc');
+        $assigned = [];
+        foreach ($rows as $row) {
+            $position = $positionByInclusion[$row['exam_question_id']];
+            $domain = (int)$row['exam_domain_id'];
+            while (isset($domains[$domain]) && !isset($assigned[$domain][$position])) {
+                $assigned[$domain][$position] = $session['slots'][$position];
+                $domain = $domains[$domain]['parent_id'];
+            }
+        }
+        $results = [];
+        foreach ($domains as $id => $domain) {
+            $results[$id] = [
+                'code' => $domain['code'],
+                'counts' => MockTestResult::counts($assigned[$id] ?? [], $session['answers']),
+            ];
+        }
+
+        return $results;
     }
 
     /**

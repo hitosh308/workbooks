@@ -53,6 +53,7 @@ paths:
                         enum:
                         - PRACTICE
                         - REVIEW_BOOKMARK
+                        - MOCK_TEST
                     required:
                     - certification_code
                     - exam_version_code
@@ -145,6 +146,7 @@ paths:
                     - pause
                     - resume
                     - terminate
+                    - submit
                   target:
                     type: object
                     properties:
@@ -164,6 +166,7 @@ paths:
                     enum:
                     - answer
                     - navigate
+                    - draft
                   target:
                     type: object
                     properties:
@@ -1153,6 +1156,12 @@ paths:
         required: true
         schema:
           type: string
+      - name: X-Operation-Context
+        in: header
+        required: true
+        schema:
+          type: string
+          maxLength: 2048
       responses:
         '200':
           description: 成功
@@ -1253,7 +1262,7 @@ paths:
     post:
       operationId: API09
       summary: テスト提出
-      description: 未回答があれば確認必須、停止除外、原子的確定、再提出は確定結果。
+      description: 未回答があれば確認必須。停止除外を反映して原子的に確定する。同一操作・同一内容の再送は確定結果を返す。
       tags:
       - 学習・会員
       security:
@@ -1276,6 +1285,12 @@ paths:
         required: true
         schema:
           type: string
+      - name: X-Operation-Context
+        in: header
+        required: true
+        schema:
+          type: string
+          maxLength: 2048
       responses:
         '200':
           description: 成功

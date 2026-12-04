@@ -118,28 +118,10 @@ final class Question
      */
     public function grade(mixed $selected, mixed $confidence = null, ?callable $beforeGrading = null): array
     {
-        if (!is_array($selected) || !array_is_list($selected) || !$selected) {
-            throw new InvalidArgumentException('回答を選択してください。');
-        }
-        $required = $this->data['type'] === 'MULTIPLE' ? $this->data['required'] : 1;
-        if ($required !== null && count($selected) !== $required) {
-            throw new InvalidArgumentException(sprintf('選択肢を%d件選んでください。', $required));
-        }
-        $available = array_fill_keys(array_column($this->choices, 'id'), true);
-        $seen = [];
-        foreach ($selected as $id) {
-            if (!is_int($id) || !isset($available[$id]) || isset($seen[$id])) {
-                throw new InvalidArgumentException('選択肢が無効です。');
-            }
-            $seen[$id] = true;
-        }
-        if ($confidence !== null && !in_array($confidence, ['LOW', 'NORMAL', 'HIGH'], true)) {
-            throw new InvalidArgumentException('自信度が無効です。');
-        }
+        $selected = $this->validateSelection($selected, $confidence);
         if ($beforeGrading !== null) {
             $beforeGrading();
         }
-        sort($selected);
         $correct = $this->correctIds;
         sort($correct);
 
@@ -154,6 +136,39 @@ final class Question
     }
 
     /**
+     * Normalize a selection without computing correctness.
+     *
+     * @param mixed $selected Selected choice IDs.
+     * @param mixed $confidence Optional confidence.
+     * @param bool $allowClear Whether an empty selection clears a draft.
+     * @return list<int>
+     */
+    public function validateSelection(mixed $selected, mixed $confidence, bool $allowClear = false): array
+    {
+        if (!is_array($selected) || !array_is_list($selected) || (!$selected && !$allowClear)) {
+            throw new InvalidArgumentException('回答を選択してください。');
+        }
+        $required = $this->data['type'] === 'MULTIPLE' ? $this->data['required'] : 1;
+        if ($selected && $required !== null && count($selected) !== $required) {
+            throw new InvalidArgumentException(sprintf('選択肢を%d件選んでください。', $required));
+        }
+        $available = array_fill_keys(array_column($this->choices, 'id'), true);
+        $seen = [];
+        foreach ($selected as $id) {
+            if (!is_int($id) || !isset($available[$id]) || isset($seen[$id])) {
+                throw new InvalidArgumentException('選択肢が無効です。');
+            }
+            $seen[$id] = true;
+        }
+        if ($confidence !== null && !in_array($confidence, ['LOW', 'NORMAL', 'HIGH'], true)) {
+            throw new InvalidArgumentException('自信度が無効です。');
+        }
+        sort($selected);
+
+        return $selected;
+    }
+
+    /**
      * The lookup must read the committed answer for the authorized learner and slot.
      * It must return null when access is denied, persistence failed, or a test is unsubmitted.
      * Obtain this question again through the current publication gate before calling.
@@ -162,7 +177,7 @@ final class Question
      * @param list<int> $order Server-held choice order.
      * @param list<Source> $sources Published sources for this version.
      * @param string|null $verifiedDate Actual verified date in display format.
-     * @return array{correct:bool, confidence:?string, choices:list<ResultChoice>,
+     * @return array{correct:?bool, confidence:?string, choices:list<ResultChoice>,
      *     explanation:string, sources:list<Source>, verified_date:?string, version_no:int}|null
      */
     public function afterAnswer(
@@ -184,18 +199,32 @@ final class Question
             return null;
         }
 
+        return $this->review($order, $answer['selected'], $answer['correct'], $answer['confidence']) + [
+            'sources' => $sources, 'verified_date' => $verifiedDate,
+        ];
+    }
+
+    /**
+     * Project a committed test slot after the caller checks ownership and present publication.
+     *
+     * @param list<int> $order Fixed choice order.
+     * @param list<int> $selected Committed choices, or an empty list for an unanswered slot.
+     * @param bool|null $correct Committed grade, if the slot was answered.
+     * @param string|null $confidence Committed confidence.
+     * @return array{correct:?bool,confidence:?string,choices:list<ResultChoice>,explanation:string,version_no:int}
+     */
+    public function review(array $order, array $selected = [], ?bool $correct = null, ?string $confidence = null): array
+    {
         return [
-            'correct' => $answer['correct'],
-            'confidence' => $answer['confidence'],
+            'correct' => $correct,
+            'confidence' => $confidence,
             'choices' => array_map(
                 fn(array $choice): array => $choice + [
-                    'selected' => in_array($choice['id'], $answer['selected'], true),
+                    'selected' => in_array($choice['id'], $selected, true),
                 ],
                 $this->ordered($order),
             ),
             'explanation' => $this->data['explanation'],
-            'sources' => $sources,
-            'verified_date' => $verifiedDate,
             'version_no' => $this->data['version_no'],
         ];
     }

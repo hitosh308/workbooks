@@ -93,7 +93,8 @@ fi
 port=${DEV008_HTTP_PORT:-8769}
 origin="http://127.0.0.1:$port"
 if [[ "${REV02_MEMBER:-0}" == 1 || "${DEV009_AUTH:-0}" == 1 || "${DEV012_REVIEW:-0}" == 1 ||
-    "${DEV013_MYPAGE:-0}" == 1 || "${DEV014_SETTINGS:-0}" == 1 || "${GAP007_OPERATIONS:-0}" == 1 ]]; then
+    "${DEV013_MYPAGE:-0}" == 1 || "${DEV014_SETTINGS:-0}" == 1 || "${GAP007_OPERATIONS:-0}" == 1 ||
+    "${GAP002_MOCK:-0}" == 1 ]]; then
     export MEMBER_GOOGLE_CLIENT_ID=rev02-fixture.apps.googleusercontent.com
     export MEMBER_GOOGLE_CLIENT_SECRET=fixture-only
     export MEMBER_GOOGLE_CALLBACK_URL="$origin/account/login/callback"
@@ -125,6 +126,11 @@ for ((attempt = 0; attempt < 60; attempt++)); do
     sleep 1
 done
 [[ "$attempt" -lt 60 ]]
+if [[ "${GAP002_MOCK:-0}" == 1 ]]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/mock_test.py "$origin" "$container" \
+        "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox/members.json"
+    exit
+fi
 if [[ "${GAP007_OPERATIONS:-0}" == 1 ]]; then
     PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/operation_context.py "$origin" "$container" \
         "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox/members.json"

@@ -43,10 +43,24 @@ final class Progress
      */
     public static function result(array $session): array
     {
+        if ($session['mode'] === Practice::MOCK_TEST && isset($session['test_result'])) {
+            $result = $session['test_result'];
+            $score = MockTestResult::score($result['counts']);
+
+            return $score + [
+                'session_id' => $session['id'], 'status' => $session['status'],
+                'denominator' => $score['question_count'] - $score['excluded_count'],
+                'domains' => array_values(array_map(
+                    static fn(array $domain): array => ['domain_code' => $domain['code']]
+                        + MockTestResult::score($domain['counts']),
+                    $result['domains'],
+                )),
+            ];
+        }
         $valid = array_filter($session['slots'], static fn(array $slot): bool => !$slot['excluded']);
         $answers = array_intersect_key($session['answers'], $valid);
         $correct = count(array_filter(array_column($answers, 'correct')));
-        $denominator = $session['mode'] === 'MOCK_TEST' ? count($valid) : count($answers);
+        $denominator = count($answers);
 
         return [
             'session_id' => $session['id'], 'status' => $session['status'],
@@ -60,10 +74,37 @@ final class Progress
     }
 
     /**
+     * Project common learning API state.
+     *
+     * @param array<string,mixed> $session Owned exercise.
+     * @return array<string,mixed>
+     */
+    public static function state(array $session): array
+    {
+        $result = self::result($session);
+        $answered = $result['answered_count'];
+        if ($session['mode'] === Practice::MOCK_TEST && !isset($session['test_result'])) {
+            $answered = count(array_filter(
+                $session['drafts'] ?? [],
+                static fn(array $draft, int $position): bool => $draft['selected'] !== []
+                    && !$session['slots'][$position]['excluded'],
+                ARRAY_FILTER_USE_BOTH,
+            ));
+        }
+
+        return [
+            'session_id' => $session['id'], 'mode' => $session['mode'], 'status' => $session['status'],
+            'revision' => $session['revision'], 'question_count' => $result['question_count'],
+            'current_position' => $session['position'], 'answered_count' => $answered,
+            'excluded_count' => $result['excluded_count'], 'end_reason' => $session['reason'],
+        ];
+    }
+
+    /**
      * Reserve capacity for all answers in one save.
      *
      * @param array<string, mixed> $data Guest data within the current storage lock.
-     * @param int<0, 50> $incoming Number of new confirmed answers.
+     * @param non-negative-int $incoming Number of new confirmed answers.
      * @return void
      */
     public static function makeAnswerSpace(array &$data, int $incoming = 1): void

@@ -47,6 +47,9 @@ def signed_update(ctx, origin, path, method, payload, actor):
             target = {"session_id": parts[2]}
             if key == "answer_id":
                 target["position"] = payload["position"]
+            if operation == "drafts":
+                operation = "draft"
+                target["position"] = int(parts[4])
         response = ctx.request.post(origin + "/api/v1/operation-contexts", headers=headers, data={
             "operation": operation, "target": target,
         })

@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Test\TestCase\Service\Practice;
 
+use App\Service\Practice\MockTestResult;
 use App\Service\Practice\Practice;
 use App\Service\Practice\Progress;
 use Cake\Http\Exception\BadRequestException;
@@ -11,7 +12,7 @@ use PHPUnit\Framework\TestCase;
 
 final class ProgressTest extends TestCase
 {
-    /** Check the practice and future test denominators against the same snapshot. */
+    /** Check the practice projection and submitted test counts. */
     public function testResultsExcludeStoppedQuestionsWithoutChangingSavedGrades(): void
     {
         $session = [
@@ -29,8 +30,16 @@ final class ProgressTest extends TestCase
         self::assertSame(3, Progress::next($session));
         self::assertFalse($session['answers'][2]['correct']);
 
-        $session['mode'] = 'MOCK_TEST';
-        self::assertEquals(50, Progress::result($session)['accuracy']);
+        $session['mode'] = Practice::MOCK_TEST;
+        $counts = MockTestResult::counts($session['slots'], $session['answers']);
+        $session['test_result'] = ['counts' => $counts, 'domains' => ['alpha' => ['code' => 'alpha', 'counts' => $counts]]];
+        $test = Progress::result($session);
+        self::assertEquals(50, $test['accuracy']);
+        self::assertEquals(50, $test['domains'][0]['accuracy']);
+
+        // A later publication stop can hide the slot without changing any submitted counts.
+        $session['slots'][1]['excluded'] = true;
+        self::assertSame($test, Progress::result($session));
         $session['mode'] = 'PRACTICE';
         unset($session['answers'][1]);
         self::assertNull(Progress::result($session)['accuracy']);
@@ -105,6 +114,9 @@ final class ProgressTest extends TestCase
             'slots' => [1 => ['excluded' => false], ['excluded' => true]],
             'answers' => [],
         ];
+        $session['test_result'] = [
+            'counts' => MockTestResult::counts($session['slots'], []), 'domains' => [],
+        ];
         $result = Progress::result($session);
         self::assertEquals(0, $result['accuracy']);
         self::assertSame(1, $result['unanswered_count']);
@@ -112,6 +124,7 @@ final class ProgressTest extends TestCase
         self::assertSame(1, $result['excluded_count']);
 
         $session['slots'][1]['excluded'] = true;
+        $session['test_result']['counts'] = MockTestResult::counts($session['slots'], []);
         $result = Progress::result($session);
         self::assertNull($result['accuracy']);
         self::assertSame(0, $result['denominator']);

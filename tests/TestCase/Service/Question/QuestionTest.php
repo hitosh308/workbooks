@@ -44,6 +44,16 @@ final class QuestionTest extends TestCase
         ];
     }
 
+    public function testDraftSelectionValidatesWithoutReturningAGrade(): void
+    {
+        $question = $this->question('MULTIPLE', 2);
+        self::assertSame([], $question->validateSelection([], 'HIGH', allowClear: true));
+        self::assertSame([11, 13], $question->validateSelection([13, 11], 'LOW', allowClear: true));
+        $unanswered = $question->review($question->newOrder(false));
+        self::assertNull($unanswered['correct']);
+        self::assertNotContains(true, array_column($unanswered['choices'], 'selected'));
+    }
+
     #[DataProvider('invalidAnswers')]
     public function testInvalidAnswers(string $type, ?int $required, mixed $selected, mixed $confidence): void
     {

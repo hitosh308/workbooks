@@ -59,7 +59,7 @@ $this->end();
     <?= $this->Form->end() ?>
 <?php else : ?>
     <?= $this->element('ui/explanation', [
-        'confirmed' => true, 'status' => $explanation['correct'] ? 'correct' : 'incorrect',
+        'confirmed' => true, 'status' => match ($explanation['correct']) { true => 'correct', false => 'incorrect', null => 'unanswered' },
         'explanation' => $explanation['explanation'], 'sources' => $explanation['sources'], 'markdown' => $markdown,
         'versionContext' => $question['exam'] . ' / 問題版 ' . $explanation['version_no']
             . ' / 問題検証日 '

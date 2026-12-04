@@ -15,6 +15,7 @@ use InvalidArgumentException;
 
 final class Practice
 {
+    public const MOCK_TEST = 'MOCK_TEST';
     public const BOOKMARK_REVIEW = 'REVIEW_BOOKMARK';
 
     /**
@@ -122,11 +123,14 @@ final class Practice
         $settings = self::settings($input);
         $mode = $input['mode'] ?? null;
         $bookmarkReview = $mode === self::BOOKMARK_REVIEW;
+        $mock = $mode === self::MOCK_TEST;
         if (
-            !in_array($mode, ['PRACTICE', 'SINGLE_QUESTION', self::BOOKMARK_REVIEW], true)
+            !in_array($mode, ['PRACTICE', 'SINGLE_QUESTION', self::BOOKMARK_REVIEW, self::MOCK_TEST], true)
             || ($settings['question_count'] === 1) !== ($mode === 'SINGLE_QUESTION')
             || ($mode === 'SINGLE_QUESTION' && $settings['domain_codes'])
-            || ($bookmarkReview && ($settings['order'] !== 'RANDOM' || $settings['domain_codes']))
+            || (($bookmarkReview || $mock) && ($settings['order'] !== 'RANDOM' || $settings['domain_codes']))
+            || ($mock && (!in_array($settings['question_count'], [10, 20, 50], true)
+                || !$settings['shuffle_choices'] || isset($input['question_code'])))
         ) {
             throw new BadRequestException('演習モードが無効です。');
         }
@@ -134,7 +138,7 @@ final class Practice
         $question = $mode === 'SINGLE_QUESTION' ? self::code($input['question_code'] ?? null) : null;
         $repeat = isset($input['repeat_from']) ? self::uuid($input['repeat_from']) : null;
         $exclude = isset($input['exclude_from']) ? self::uuid($input['exclude_from']) : null;
-        if ($repeat !== null && $exclude !== null) {
+        if (($repeat !== null && $exclude !== null) || ($mock && ($repeat !== null || $exclude !== null || $quick))) {
             throw new BadRequestException('再演習の方法が無効です。');
         }
         $fingerprint = $this->fingerprint([
@@ -153,13 +157,16 @@ final class Practice
             if ($previous !== null) {
                 return $this->withPublicationLock(function () use ($data, $previous): array {
                     [$session, $changed] = $this->current($this->owned($data, $previous));
-                    if ($changed) {
+                    if ($changed && !isset($session['test_result'])) {
                         $data['sessions'][$previous] = $session;
                         $this->store->save($data, false);
                     }
 
                     return ['session' => $session];
                 });
+            }
+            if ($mock && !(bool)$examRow['test_enabled']) {
+                throw new ConflictException('この試験版では実力テストを開始できません。');
             }
             $eligible = $this->catalog->candidates((int)$examRow['id'], $settings['domain_codes'], $question);
             if ($bookmarkReview) {
@@ -185,7 +192,7 @@ final class Practice
                 }
                 $eligible = array_values($eligible);
             }
-            if (!$eligible && $bookmarkReview) {
+            if (!$eligible && ($bookmarkReview || $mock)) {
                 return ['available' => 0];
             }
             if (!$eligible) {
@@ -223,6 +230,9 @@ final class Practice
                 $question,
                 $quick,
             ): array {
+                if ($mode === self::MOCK_TEST) {
+                    $this->catalog->requireMockEnabled((int)$examRow['id']);
+                }
                 $slots = [];
                 foreach (array_slice($eligible, 0, $requested) as $candidate) {
                     if (!$this->eligible((int)$examRow['id'], $candidate, true, starting: true)) {
@@ -353,11 +363,11 @@ final class Practice
             foreach (array_reverse($stored, true) as $session) {
                 $this->refresh($session, visible: $visible === null ? null : ($visible[$session['exam_id']] ?? []));
                 if (
-                    $session['reason'] === 'PUBLICATION_STOPPED'
+                    !isset($session['test_result']) && ($session['reason'] === 'PUBLICATION_STOPPED'
                     || ($bounded && !array_filter(
                         $session['slots'],
                         static fn(array $slot): bool => !$slot['excluded'],
-                    ))
+                    )))
                 ) {
                     continue;
                 }
@@ -514,19 +524,30 @@ final class Practice
     {
         $id = self::uuid($id);
         $answer = $action === 'answer';
+        $draft = $action === 'draft';
+        $submit = $action === 'submit';
         $op = self::uuid($input[$answer ? 'answer_id' : 'operation_id'] ?? null);
         $revision = self::number($input['revision'] ?? null);
-        $position = $answer || $action === 'navigate' ? self::number($input['position'] ?? null) : null;
-        $confidence = $answer ? ($input['confidence'] ?? null) : null;
+        $position = $answer || $draft || $action === 'navigate' ? self::number($input['position'] ?? null) : null;
+        $confidence = $answer || $draft ? ($input['confidence'] ?? null) : null;
         $selected = $input['selected_choice_ids'] ?? [];
-        if ($answer) {
+        $confirmed = $input['confirmed_unanswered'] ?? false;
+        if ($submit && !in_array($confirmed, [true, false, '1', '0'], true)) {
+            throw new BadRequestException('未回答の確認が無効です。');
+        }
+        if ($answer || $draft) {
             if (!is_array($selected) || !array_is_list($selected) || count($selected) > 20) {
                 throw new BadRequestException('選択肢が無効です。');
             }
             $selected = array_map(self::number(...), $selected);
             sort($selected);
         }
-        $hash = $this->fingerprint([$id, $action, $position, $selected, $confidence]);
+        $fields = [$id, $action, $position, $selected, $confidence];
+        if ($draft || $submit) {
+            $fields[] = $revision;
+            $fields[] = $confirmed === true || $confirmed === '1';
+        }
+        $hash = $this->fingerprint($fields);
         $data = $this->store->open(scope: ['ids' => [$id], 'operation' => $op, 'write' => true]);
         if ($data === null) {
             throw new NotFoundException('演習が見つかりません。');
@@ -542,12 +563,32 @@ final class Practice
                 $position,
                 $selected,
                 $confidence,
+                $draft,
+                $submit,
+                $confirmed,
             ): array {
                 $session = $this->owned($data, $id);
+                $mock = $session['mode'] === self::MOCK_TEST;
+                if (($mock && $action === 'answer') || (!$mock && ($draft || $submit))) {
+                    throw new BadRequestException('演習モードに対応しない操作です。');
+                }
+                if ($mock && $this->receipt($data, $op, $hash) !== null) {
+                    if ($draft && isset($data['operations'][$op][2])) {
+                        $session['accepted_state'] = $data['operations'][$op][2];
+                    }
+
+                    return $session;
+                }
+                if ($mock && ($draft || $submit) && $session['status'] !== 'IN_PROGRESS') {
+                    throw new ConflictException('現在の状態では実力テストを変更できません。');
+                }
+                if ($mock && $session['revision'] !== $revision) {
+                    throw new ConflictException('別の操作が先に保存されました。最新の状態を確認してください。');
+                }
                 $before = $session;
                 $this->refresh($session, true);
                 $replayed = $this->receipt($data, $op, $hash) !== null;
-                if ($session !== $before) {
+                if ($session !== $before && !($mock && $submit)) {
                     $session['revision']++;
                     $data['sessions'][$id] = $session;
                     $this->store->save($data, false);
@@ -564,7 +605,23 @@ final class Practice
                     throw new ConflictException('別の操作が先に保存されました。最新の状態を確認してください。');
                 }
                 $active = $session['status'] === 'IN_PROGRESS';
-                if (
+                if ($draft) {
+                    $slot = $session['slots'][$position] ?? throw new NotFoundException();
+                    $question = $slot['excluded'] ? null : $this->catalog->slot($session['exam_id'], $slot);
+                    if ($question === null) {
+                        throw new ContentSuspended('この問題は公開を停止しました。');
+                    }
+                    try {
+                        $selected = $question->validateSelection($selected, $confidence, allowClear: true);
+                    } catch (InvalidArgumentException $exception) {
+                        throw new BadRequestException($exception->getMessage());
+                    }
+                    $session['drafts'][$position] = [
+                        'selected' => $selected, 'confidence' => $selected ? $confidence : null,
+                    ];
+                } elseif ($submit) {
+                    $this->submitMock($data, $session, $confirmed === true || $confirmed === '1');
+                } elseif (
                     $action === 'answer' && $active && $session['screen'] === 'question'
                     && $position === $session['position'] && !isset($session['answers'][$position])
                 ) {
@@ -597,8 +654,9 @@ final class Practice
                         $this->end($session, 'COMPLETED', 'ALL_ANSWERED');
                     }
                 } elseif (
-                    $action === 'navigate' && $active && $session['screen'] === 'explanation'
-                    && $position === Progress::next($session)
+                    $action === 'navigate' && $active
+                    && ($mock ? isset($session['slots'][$position]) && !$session['slots'][$position]['excluded']
+                        : $session['screen'] === 'explanation' && $position === Progress::next($session))
                 ) {
                     $session['position'] = $position;
                     $session['screen'] = 'question';
@@ -608,14 +666,17 @@ final class Practice
                     $session['status'] = 'IN_PROGRESS';
                 } elseif ($action === 'terminate' && ($active || $session['status'] === 'PAUSED')) {
                     $this->end($session, 'TERMINATED', 'USER_TERMINATED');
+                    if ($mock) {
+                        $session['drafts'] = [];
+                    }
                 } else {
-                    if ($session['reason'] !== 'PUBLICATION_STOPPED') {
+                    if ($mock || $session['reason'] !== 'PUBLICATION_STOPPED') {
                         throw new ConflictException('現在の演習状態ではこの操作を行えません。');
                     }
                 }
                 $session['revision']++;
                 $data['sessions'][$id] = $session;
-                $data['operations'][$op] = [$hash, $id];
+                $data['operations'][$op] = $draft ? [$hash, $id, Progress::state($session)] : [$hash, $id];
                 $this->store->save($data);
 
                 return $session;
@@ -631,6 +692,65 @@ final class Practice
         } finally {
             $this->store->abort();
         }
+    }
+
+    /**
+     * Grade pinned slots and freeze the result inside the existing write boundary.
+     *
+     * @param array<string,mixed> $data Locked learner data.
+     * @param array<string,mixed> $session Owned exercise.
+     * @param bool $confirmed Whether the learner confirmed leaving slots unanswered.
+     */
+    private function submitMock(array &$data, array &$session, bool $confirmed): void
+    {
+        $eligible = array_filter($session['slots'], static fn(array $slot): bool => !$slot['excluded']);
+        $drafts = array_intersect_key(
+            array_filter($session['drafts'] ?? [], static fn(array $draft): bool => $draft['selected'] !== []),
+            $eligible,
+        );
+        if (count($drafts) < count($eligible) && !$confirmed) {
+            throw new ConflictException('未回答の問題が残っています。件数を確認してから提出してください。');
+        }
+        if ($this->store instanceof GuestStore) {
+            Progress::makeAnswerSpace($data, count($drafts));
+        }
+        $now = OperationContext::now($this->catalog->connection());
+        foreach ($eligible as $position => $slot) {
+            $this->catalog->explanations->requireReady($slot['version']);
+            $question = $this->catalog->slot($session['exam_id'], $slot);
+            if ($question === null) {
+                throw new ContentSuspended('出題内容が変更されました。');
+            }
+            if (!isset($drafts[$position])) {
+                continue;
+            }
+            $draft = $drafts[$position];
+            try {
+                $grade = $question->grade($draft['selected'], $draft['confidence']);
+            } catch (InvalidArgumentException $exception) {
+                throw new BadRequestException($exception->getMessage());
+            }
+            if ($this->store instanceof GuestStore) {
+                $data['answer_order'] = ($data['answer_order'] ?? 0) + 1;
+                $grade['guest_order'] = $data['answer_order'];
+            }
+            $session['answers'][$position] = $grade + [
+                'id' => Text::uuid(), 'session_id' => $session['id'], 'slot_id' => $slot['id'],
+                'question_id' => $slot['question'], 'certification_id' => $session['certification_id'],
+                'answered_at' => gmdate('c', $now), 'sequence' => $position, 'valid' => true,
+            ];
+        }
+        if ($eligible) {
+            $this->end($session, 'COMPLETED', 'SUBMITTED');
+        }
+        $session['ended_at'] = $now;
+        $session['drafts'] = [];
+        $session['test_result'] = [
+            'id' => Text::uuid(),
+            'submitted_at' => $now,
+            'counts' => MockTestResult::counts($session['slots'], $session['answers']),
+            'domains' => $this->catalog->testDomainResults($session),
+        ];
     }
 
     /**
@@ -858,12 +978,9 @@ final class Practice
             'inclusion',
         ), $lock);
         $remaining = 0;
-        foreach ($session['slots'] as $position => &$slot) {
+        foreach ($session['slots'] as &$slot) {
             if (!$slot['excluded'] && ($visible[$slot['inclusion']] ?? null) !== $slot['version']) {
                 $slot['excluded'] = true;
-                if (isset($session['answers'][$position])) {
-                    $session['answers'][$position]['valid'] = false;
-                }
             }
             $remaining += !$slot['excluded'];
         }

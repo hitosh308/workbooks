@@ -17,7 +17,7 @@ use DomainException;
  * @phpstan-import-type ResultChoice from \App\Service\Question\Question
  * @phpstan-type Source array{title:string,url:string,reference_location:string,purpose:string}
  * @phpstan-type Metadata array{sources:list<Source>,verified_at:string}
- * @phpstan-type Explanation array{correct:bool,confidence:?string,choices:list<ResultChoice>,
+ * @phpstan-type Explanation array{correct:?bool,confidence:?string,choices:list<ResultChoice>,
  *     explanation:string,sources:list<Source>,verified_date:string,version_no:int}
  */
 final class ExplanationService
@@ -116,6 +116,26 @@ final class ExplanationService
         return array_replace($explanation, [
             'sources' => $metadata['sources'], 'verified_date' => $metadata['verified_at'],
         ]);
+    }
+
+    /**
+     * Display an unanswered slot of an authorized, submitted test.
+     *
+     * @param \App\Service\Question\Question $question Currently visible fixed question.
+     * @param list<int> $order Fixed choice order.
+     * @param int $version Fixed version ID.
+     * @return Explanation
+     */
+    public function forUnansweredTestSlot(Question $question, array $order, int $version): array
+    {
+        $metadata = $this->ready([$version])[$version] ?? null;
+        if ($metadata === null) {
+            throw new ServiceUnavailableException('現在、解説を表示できません。時間をおいて再読み込みしてください。');
+        }
+
+        return $question->review($order) + [
+            'sources' => $metadata['sources'], 'verified_date' => $metadata['verified_at'],
+        ];
     }
 
     /**
