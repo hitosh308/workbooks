@@ -166,7 +166,7 @@ final class HistoryMigration
             $driverError = $cause instanceof PDOException ? $cause : $exception;
             $number = $driverError instanceof PDOException ? ($driverError->errorInfo[1] ?? null) : null;
             if ($number === 1062) {
-                throw new ConflictException('同じ識別子の学習履歴がすでに存在します。');
+                throw new DuplicateConflict('同じ識別子の学習履歴がすでに存在します。');
             }
             throw new ServiceUnavailableException('移行結果を確認できません。同じ操作を再送してください。');
         } finally {
@@ -273,7 +273,7 @@ final class HistoryMigration
             throw new ConflictException('ゲスト履歴が変更されました。最新の内容を確認してください。');
         }
         if ($this->sourceRecord($source) !== false) {
-            throw new ConflictException('このゲスト履歴はすでに引き継がれています。');
+            throw new DuplicateConflict('このゲスト履歴はすでに引き継がれています。');
         }
         $completed = OperationContext::now($this->db);
         if ($completed >= $fixed['expires'] || $completed >= $data['activity_at'] + 86400) {

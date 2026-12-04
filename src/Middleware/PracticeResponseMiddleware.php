@@ -7,6 +7,7 @@ use App\Error\UiExceptionRenderer;
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
+use App\Service\Practice\DuplicateConflict;
 use Cake\Database\Connection;
 use Cake\Datasource\ConnectionManager;
 use Cake\Http\Exception\HttpException;
@@ -65,7 +66,7 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
                     403 => 'ACCESS_DENIED',
                     404 => 'NOT_FOUND',
                     405 => 'METHOD_NOT_ALLOWED',
-                    409 => 'REVISION_CONFLICT',
+                    409 => $exception instanceof DuplicateConflict ? 'DUPLICATE_CONFLICT' : 'REVISION_CONFLICT',
                     410 => 'SESSION_EXPIRED',
                     429 => 'RATE_LIMIT_EXCEEDED',
                     503 => 'SERVICE_UNAVAILABLE',

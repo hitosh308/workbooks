@@ -451,7 +451,8 @@ def run(origin, container, executable, output):
                   "expires_at=STR_TO_DATE(JSON_UNQUOTE(JSON_EXTRACT(migrated_counts, "
                   "'$.guest_absolute_expires_at')), '%Y-%m-%dT%H:%i:%sZ'), "
                   f"member_id=NULL, migrated_counts=JSON_OBJECT() WHERE migration_uuid='{retired_id}'")
-        assert send(prepared_retired, "")[0] == 409
+        retired_status, retired_error = send(prepared_retired, "")
+        assert retired_status == 409 and retired_error["error"]["code"] == "DUPLICATE_CONFLICT", retired_error
         assert query("SELECT COUNT(*) FROM history_migrations") == "3"
 
         # A legacy operation is invalid after the member has a new registration generation.
