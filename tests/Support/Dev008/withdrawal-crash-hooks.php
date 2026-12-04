@@ -45,6 +45,7 @@ namespace App\Service\Account;
 use function App\Test\Support\Dev008\withdrawalCrashPoint;
 use function fclose as nativeClose;
 use function file_get_contents as nativeRead;
+use function flock as nativeLock;
 
 /** Count completed state reads to detect the confirmed CAS. */
 function file_get_contents(string $path): string|false
@@ -67,4 +68,19 @@ function fclose($stream): bool
     }
 
     return $closed;
+}
+
+/** Advance the isolated DB clock after a contended CAS lock is granted. */
+function flock($stream, int $operation): bool
+{
+    $deadline = $operation === LOCK_EX && getenv('WITHDRAWAL_CRASH_POINT') === 'L';
+    if ($deadline) {
+        withdrawalCrashPoint('L');
+    }
+    $locked = nativeLock($stream, $operation);
+    if ($locked && $deadline) {
+        ($GLOBALS['withdrawalDeadlineClock'])();
+    }
+
+    return $locked;
 }

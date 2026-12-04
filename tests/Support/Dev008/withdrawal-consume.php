@@ -27,6 +27,11 @@ if ($service === null) {
 }
 
 $fixture = json_decode((string)fgets(STDIN), true, 8, JSON_THROW_ON_ERROR);
+if ($crash === 'L' && $db instanceof Connection && is_int($fixture['handoff']['expires'] ?? null)) {
+    $GLOBALS['withdrawalDeadlineClock'] = static function () use ($db, $fixture): void {
+        $db->execute('SET timestamp = ' . $fixture['handoff']['expires']);
+    };
+}
 echo "ready\n";
 fgets(STDIN);
 try {

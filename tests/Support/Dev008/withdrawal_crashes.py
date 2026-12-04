@@ -1,4 +1,5 @@
 """Kill isolated PHP workers at the withdrawal proof consumption boundaries."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -119,3 +120,37 @@ def exercise_update_races(args, fixture, state_file):
                             worker.kill()
                         worker.wait(timeout=10)
     print("STEP2-C PASS: proof consumption vs. restart/cancel in both process orders")
+
+
+def exercise_wait_deadline(args, fixture, state_file):
+    original = state_file.read_bytes()
+    witness = Path(os.environ["WITHDRAWAL_TEST_WITNESS"])
+    original_latest = (witness / "latest").read_bytes()
+    worker = subprocess.Popen(
+        args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        env=os.environ | {"WITHDRAWAL_CRASH_POINT": "L"},
+    )
+    try:
+        worker.stdin.write(json.dumps(fixture) + "\n")
+        worker.stdin.flush()
+        assert select.select([worker.stdout], [], [], 15)[0]
+        assert worker.stdout.readline().strip() == "ready"
+        worker.stdin.write("start\n")
+        worker.stdin.flush()
+        assert select.select([worker.stdout], [], [], 15)[0]
+        assert worker.stdout.readline().strip() == "at:L"
+        with (witness / "lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            worker.stdin.write("continue\n")
+            worker.stdin.flush()
+            assert not select.select([worker.stdout], [], [], 0.25)[0]
+        assert worker.communicate(timeout=15)[0].strip() == "409"
+        assert worker.returncode == 0
+        assert state_file.read_bytes() == original
+        assert (witness / "latest").read_bytes() == original_latest
+        assert not Path(fixture["marker"]).exists()
+    finally:
+        if worker.poll() is None:
+            worker.kill()
+        worker.wait(timeout=10)
+    print("STEP2-C PASS: deadline rechecked after waiting for the file lock")

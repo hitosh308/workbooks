@@ -21,7 +21,7 @@ from playwright.sync_api import expect, sync_playwright
 import yaml
 
 from browser import api_request, sql, uuid4
-from withdrawal_crashes import exercise_crashes, exercise_update_races
+from withdrawal_crashes import exercise_crashes, exercise_update_races, exercise_wait_deadline
 
 
 LOGIN = "/account/login"
@@ -537,6 +537,7 @@ def run(origin, container, executable, output):
             before_crashes = query(checksum)
             exercise_crashes(args, fixture, state_file)
             exercise_update_races(args, fixture, state_file)
+            exercise_wait_deadline(args, fixture, state_file)
             assert query(checksum) == before_crashes
 
             if os.geteuid() != 0:
