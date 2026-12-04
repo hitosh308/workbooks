@@ -238,6 +238,7 @@ final class MemberAccessController extends AppController
         $transaction = $google->transaction(null);
         $this->loginSession->write('transaction', $transaction + [
             'purpose' => self::PURPOSE,
+            'browserGeneration' => $this->oauthBrowserGeneration(),
             'browser' => $this->browserContext(),
             'returnTo' => self::returnPath($this->request->getData('return_to')),
         ]);
@@ -303,6 +304,12 @@ final class MemberAccessController extends AppController
             return $this->failed('ログインを続行できませんでした。ゲストで学習を続けられます。');
         }
         $this->loginSession->delete('transaction');
+        if (
+            !array_key_exists('browserGeneration', $transaction)
+            || $transaction['browserGeneration'] !== $this->oauthBrowserGeneration()
+        ) {
+            return $this->failed('ログイン画面を開き直して認証をやり直してください。');
+        }
         $returnTo = self::returnPath($transaction['returnTo'] ?? null);
         $error = $this->request->getQuery('error');
         if ($error === 'access_denied') {
@@ -325,12 +332,20 @@ final class MemberAccessController extends AppController
         }
         $profile = ['subject' => $result['subject'], 'email' => $result['email']];
         $guestHistory = $this->guestBeforeSignIn();
-        $token = $this->members->signIn($profile, previousToken: $this->request->getCookie(MemberSessions::COOKIE));
+        $oauth = [
+            'generation' => $this->members->oauthGeneration($profile['subject']),
+            'browserGeneration' => $transaction['browserGeneration'],
+        ];
+        $token = $this->members->signIn(
+            $profile,
+            previousToken: $this->request->getCookie(MemberSessions::COOKIE),
+            oauth: $oauth,
+        );
         if ($token !== null) {
             return $this->signedIn($token, $returnTo, $guestHistory);
         }
         $this->loginSession->renew();
-        $this->loginSession->write('profile', $profile + [
+        $this->loginSession->write('profile', $profile + $oauth + [
             'expires' => time() + GoogleOidc::LIFETIME, 'returnTo' => $returnTo,
             'browser' => $this->browserContext(), 'confirmation' => bin2hex(random_bytes(32)),
         ]);
@@ -381,6 +396,7 @@ final class MemberAccessController extends AppController
                 $ids,
                 $this->request->getCookie(MemberSessions::COOKIE),
                 $displayed,
+                ['generation' => $profile['generation'], 'browserGeneration' => $profile['browserGeneration']],
             );
         } catch (ConflictException) {
             return $this->failed(
@@ -449,23 +465,42 @@ final class MemberAccessController extends AppController
         return $this->response->withType('txt')->withCharset('UTF-8')->withStringBody($document);
     }
 
-    /** @return array{subject:string,email:string,confirmation:string,returnTo:string}|null Verified pending profile. */
+    /**
+     * @return array{subject:string,email:string,confirmation:string,returnTo:string,generation:?string,
+     *     browserGeneration:?string}|null Verified pending profile.
+     */
     private function pending(): ?array
     {
         $data = $this->loginSession->read('profile');
+        if ($data === null) {
+            return null;
+        }
         if (
             !is_array($data) || !is_string($data['subject'] ?? null) || !is_string($data['email'] ?? null)
             || !is_int($data['expires'] ?? null) || $data['expires'] <= time()
             || !is_string($data['confirmation'] ?? null) || !is_string($data['browser'] ?? null)
             || !hash_equals($data['browser'], $this->browserContext())
+            || !array_key_exists('generation', $data)
+            || $data['generation'] !== $this->members->oauthGeneration($data['subject'])
+            || !array_key_exists('browserGeneration', $data)
+            || $data['browserGeneration'] !== $this->oauthBrowserGeneration()
         ) {
+            $this->clearPending();
+
             return null;
         }
 
         return [
             'subject' => $data['subject'], 'email' => $data['email'], 'confirmation' => $data['confirmation'],
             'returnTo' => self::returnPath($data['returnTo'] ?? null),
+            'generation' => $data['generation'], 'browserGeneration' => $data['browserGeneration'],
         ];
+    }
+
+    /** Resolve the generation of the current browser cookie without touching the session. */
+    private function oauthBrowserGeneration(): ?string
+    {
+        return $this->members->oauthBrowserGeneration($this->request->getCookie(MemberSessions::COOKIE));
     }
 
     /** Forget Google identity and displayed policy versions after cancellation or a new start. */

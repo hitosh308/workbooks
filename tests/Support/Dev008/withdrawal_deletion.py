@@ -1,4 +1,5 @@
 """Exercise one authorized physical deletion on the real isolated MySQL schema."""
+from base64 import b64encode
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -7,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from urllib.parse import parse_qs, urlencode, urlparse
 from uuid import uuid4
 
 from playwright.sync_api import sync_playwright
@@ -185,6 +187,37 @@ def run(origin, container, executable, fixtures):
             )
             return json.loads(output.stdout)
 
+        def start_oauth(signin, fields):
+            start = signin.request.post(origin + "/account/login/start", form=fields, max_redirects=0)
+            assert start.status == 303
+            oauth = {key: values[0] for key, values in parse_qs(urlparse(start.headers["location"]).query).items()}
+            code = b64encode(json.dumps({
+                "mode": "success", "sub": subject, "email": "changed@example.invalid",
+                "nonce": oauth["nonce"], "challenge": oauth["code_challenge"],
+            }).encode()).decode()
+            return oauth["redirect_uri"] + "?" + urlencode({"code": code, "state": oauth["state"]})
+
+        subject = query(f"SELECT google_sub FROM members WHERE id={member}")
+        bound = page(tokens["owner"])
+        assert bound.goto(origin + "/account/settings").ok
+        bound_fields = bound.locator('form[action="/account/logout"]').evaluate(
+            "form => Object.fromEntries(new FormData(form))"
+        )
+        bound_callback = start_oauth(bound, bound_fields)
+        signin = page()
+        subprocess.run(["php", str(Path(__file__).with_name("member-fixtures.php")), "important-policy"], check=True)
+        assert signin.goto(origin + "/account/login").ok
+        start_fields = signin.locator('form[action="/account/login/start"]').evaluate(
+            "form => Object.fromEntries(new FormData(form))"
+        )
+        callback = start_oauth(signin, start_fields)
+        assert signin.request.get(callback, max_redirects=0).status == 303
+        assert signin.goto(origin + "/account/login").ok
+        consent = signin.locator('form[action="/account/login/consent"]').evaluate(
+            "form => new URLSearchParams(new FormData(form)).toString()"
+        ) + "&consent=1"
+        query("DELETE FROM policy_versions WHERE version_no='fixture-2'")
+
         baseline = query(checksums)
         shared_before = query(shared)
         controls = control_data()
@@ -221,6 +254,16 @@ def run(origin, container, executable, fixtures):
                              "oauth": "unverified", "complete": False}, completed
         assert remove() == completed
         assert ledger("inspect")["access"] == "authorized"
+        # The browser-bound, pre-deletion OAuth request must not reach consent after deletion.
+        rejected = bound.request.get(bound_callback, max_redirects=0)
+        assert rejected.status == 303 and rejected.headers["location"] == "/account/login"
+        assert bound.goto(origin + "/account/login").ok
+        assert bound.locator('form[action="/account/login/consent"]').count() == 0
+        stale_consent = signin.request.post(origin + "/account/login/consent", data=consent,
+                                            headers={"Content-Type": "application/x-www-form-urlencoded"},
+                                            max_redirects=0)
+        assert stale_consent.status == 409, stale_consent.status
+        assert not any(cookie["name"] == "cw_member" for cookie in signin.context.cookies())
         assert query(f"SELECT COUNT(*) FROM members WHERE id={member}") == "0"
         for table in ("answers", "bookmarks", "learning_preferences", "learning_sessions",
                       "operation_receipts", "member_consents", "member_sessions"):

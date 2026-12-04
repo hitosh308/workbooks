@@ -260,6 +260,49 @@ final class MemberSessions
         return hash('sha256', json_encode($policies, JSON_THROW_ON_ERROR));
     }
 
+    /** Snapshot a verified provider's existing registration without creating one. */
+    public function oauthGeneration(string $subject): ?string
+    {
+        return $this->readOauthGeneration(
+            'SELECT incarnation_uuid FROM members WHERE google_sub = ?',
+            $subject,
+        );
+    }
+
+    /** Resolve the generation associated with the browser's live OAuth-start cookie. */
+    public function oauthBrowserGeneration(mixed $token): ?string
+    {
+        $hash = self::tokenHash($token);
+        if ($hash === null) {
+            return null;
+        }
+
+        return $this->readOauthGeneration(
+            'SELECT m.incarnation_uuid FROM member_sessions s JOIN members m ON m.id = s.member_id
+             WHERE s.token_hash = UNHEX(?) AND s.revoked_at IS NULL AND s.expires_at > UTC_TIMESTAMP(6)
+             AND s.last_accessed_at > UTC_TIMESTAMP(6) - INTERVAL 7 DAY',
+            $hash,
+        );
+    }
+
+    /** Resolve a short-lived OAuth binding and distinguish database failure from absence. */
+    private function readOauthGeneration(string $sql, string $key): ?string
+    {
+        try {
+            $value = $this->db->execute($sql, [$key])->fetchColumn(0);
+        } catch (PDOException | MissingConnectionException) {
+            throw new MemberAuthException(MemberAuthStatus::StorageUnavailable);
+        }
+        if ($value === false) {
+            return null;
+        }
+        if (!is_string($value) || !preg_match('/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/', $value)) {
+            throw new MemberAuthException(MemberAuthStatus::CorruptState);
+        }
+
+        return $value;
+    }
+
     /**
      * Register, consent, issue and rotate tokens atomically.
      *
@@ -267,12 +310,14 @@ final class MemberSessions
      * @param list<int>|null $accepted Explicitly accepted current policy IDs.
      * @param mixed $previousToken Current browser cookie, if present.
      * @param string|null $displayed Fingerprint recorded when the consent form was rendered.
+     * @param array{generation:?string,browserGeneration:?string}|null $oauth Trusted OAuth bindings.
      */
     public function signIn(
         array $profile,
         ?array $accepted = null,
         mixed $previousToken = null,
         ?string $displayed = null,
+        ?array $oauth = null,
     ): ?string {
         $scope = MemberAdmission::current();
         $newGeneration = Text::uuid();
@@ -287,6 +332,7 @@ final class MemberSessions
                 $previousToken,
                 $displayed,
                 $newGeneration,
+                $oauth,
             ): ?string {
                 $oldHash = self::tokenHash($previousToken);
                 $oldOwner = $oldHash === null ? null : $this->owner($oldHash);
@@ -297,8 +343,18 @@ final class MemberSessions
                 $memberId = $value === false ? null : (int)$value;
                 $owners = array_unique(array_filter([$memberId, $oldOwner]));
                 sort($owners);
+                $locked = [];
                 foreach ($owners as $owner) {
-                    $this->memberRow($owner, lock: true);
+                    $locked[$owner] = $this->memberRow($owner, lock: true);
+                }
+                $member = $memberId === null ? null : $locked[$memberId];
+                $browserGeneration = $oauth['browserGeneration'] ?? null;
+                if (
+                    $oauth !== null && (($member['incarnation_uuid'] ?? null) !== $oauth['generation']
+                    || ($browserGeneration !== null && ($oldOwner === null
+                    || ($locked[$oldOwner]['incarnation_uuid'] ?? null) !== $browserGeneration)))
+                ) {
+                    throw new MemberAuthException(MemberAuthStatus::InvalidSession);
                 }
                 if ($memberId === null && $accepted !== null) {
                     $this->db->execute(
@@ -315,13 +371,22 @@ final class MemberSessions
                         throw new MemberAuthException(MemberAuthStatus::CorruptState);
                     }
                     $memberId = (int)$value;
+                    $member = $this->memberRow($memberId, lock: true);
+                    if ($oauth !== null && $member['incarnation_uuid'] !== $newGeneration) {
+                        throw new MemberAuthException(MemberAuthStatus::InvalidSession);
+                    }
                 }
-                $member = $memberId === null ? null : $this->memberRow($memberId, lock: true);
                 if ($member !== null && $member['status'] !== 'ACTIVE') {
                     throw new MemberAuthException(MemberAuthStatus::AccountDisabled);
                 }
                 $oldSession = $oldOwner === null || $oldHash === null
                     ? null : $this->session($oldHash, $oldOwner, lock: true);
+                if (
+                    $browserGeneration !== null
+                    && ($oldSession === null || $oldSession['revoked_at'] !== null || !$oldSession['unexpired'])
+                ) {
+                    throw new MemberAuthException(MemberAuthStatus::InvalidSession);
+                }
                 $timeline = $this->policy->timeline(lock: true);
                 $policies = $this->policy->current($timeline);
                 if (

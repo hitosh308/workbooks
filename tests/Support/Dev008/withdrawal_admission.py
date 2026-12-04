@@ -163,10 +163,7 @@ def run(origin, container, executable, fixtures):
             f"/api/v1/learning-sessions/{sid}/items/1", f"/api/v1/learning-sessions/{sid}/result",
             "/mypage/statistics/sample-ai/2026",
         ]
-        for path in reads:
-            response = owner.request.get(origin + path, max_redirects=0)
-            assert response.status == 403, (path, response.status)
-        for verb, path in [
+        writes = [
             ("POST", "/account/logout"), ("POST", "/account/withdrawal/reauth"),
             ("POST", "/account/withdrawal/confirm"), ("POST", "/api/v1/operation-contexts"),
             ("POST", f"/api/v1/learning-sessions/{sid}/answers"), ("PUT", f"/api/v1/learning-sessions/{sid}/drafts/1"),
@@ -176,12 +173,22 @@ def run(origin, container, executable, fixtures):
             ("POST", f"/learning/{sid}/resume"), ("POST", f"/learning/{sid}/terminate"),
             ("POST", f"/learning/{sid}/navigate"), ("POST", f"/learning/{sid}/draft"),
             ("POST", f"/learning/{sid}/submit"), ("DELETE", "/api/v1/bookmarks/practice-example-1"),
-        ]:
-            response = device.request.fetch(origin + path, method=verb, data={}, max_redirects=0)
-            assert response.status == 403, (path, response.status)
-        assert owner.request.post(origin + "/api/v1/learning-sessions", data=intent, headers=headers).status == 403
+        ]
         migration = {"consent": True, "operation_id": str(uuid4()), "snapshot_id": str(uuid4())}
-        assert owner.request.post(origin + "/api/v1/history-migrations", data=migration, headers=headers).status == 403
+
+        def verify_blocked(status):
+            for path in reads:
+                response = owner.request.get(origin + path, headers={"X-Actor-Context": actor}, max_redirects=0)
+                assert response.status == status, (path, response.status, status)
+            for verb, path in writes:
+                response = device.request.fetch(origin + path, method=verb, data={}, max_redirects=0)
+                assert response.status == status, (path, response.status, status)
+
+            for path, payload in (("/api/v1/learning-sessions", intent), ("/api/v1/history-migrations", migration)):
+                response = owner.request.post(origin + path, data=payload, headers=headers, max_redirects=0)
+                assert response.status == status, (path, response.status, status)
+
+        verify_blocked(403)
         assert control.request.get(origin + "/account/settings").status == 200
         assert guest.request.get(origin + "/questions/practice-example-1").status == 200
         # Use a distinct network connection while the isolated writer owns the same generation lock.
@@ -203,7 +210,7 @@ def run(origin, container, executable, fixtures):
             assert waiting.result(timeout=8) == 403
 
         assert ledger("inspect")["access"] == "authorized"
-        assert owner.request.get(origin + "/account/settings").status == 403
+        verify_blocked(403)
         assert sql(container, checksum) == before
 
         # Construct a signed COMPLETED fixture explicitly without invoking the production transition service.
@@ -224,14 +231,14 @@ def run(origin, container, executable, fixtures):
         completed_root = signed_object("root", [next_version, parent, {incarnation: digest}, []])
         witness.write_text(json.dumps(["fixture", "withdrawals", next_version, completed_root, 1]))
         assert ledger("inspect")["access"] == "completed"
-        assert owner.request.get(origin + "/account/settings").status == 403
+        verify_blocked(403)
         assert control.request.get(origin + "/account/settings").status == 200
 
         saved = witness.read_bytes()
         try:
             witness.unlink()
             assert control.request.get(origin + "/account/settings").status == 503
-            assert owner.request.get(origin + "/account/settings").status == 503
+            verify_blocked(503)
             assert guest.request.get(origin + "/questions/practice-example-1").status == 200
         finally:
             witness.write_bytes(saved)
