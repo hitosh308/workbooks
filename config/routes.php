@@ -129,6 +129,10 @@ return function (RouteBuilder $routes): void {
         $builder->get('/review/bookmarks', [
             'controller' => 'Practice', 'action' => 'review', 'bookmarkList' => true,
         ]);
+        $builder->get('/mock-test/setup', ['controller' => 'Practice', 'action' => 'setup', 'mockScreen' => true]);
+        $builder->get('/mock-test/{id}', 'Practice::show')->setPass(['id']);
+        $builder->get('/mock-test/{id}/explanation/{position}', 'Practice::explanation')->setPass(['id', 'position']);
+        $builder->get('/mock-test/{id}/result', 'Practice::result')->setPass(['id']);
         $builder->get('/practice/setup', 'Practice::setup');
         $builder->get('/practice/{id}', 'Practice::show')->setPass(['id']);
         $builder->get('/practice/{id}/explanation/{position}', 'Practice::explanation')->setPass(['id', 'position']);

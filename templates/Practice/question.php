@@ -91,6 +91,7 @@ $this->end();
             'fields' => $fields + ['position' => $next],
         ]) ?>
     <?php elseif ($session['status'] === 'COMPLETED') : ?>
-        <?= $this->Html->link('演習結果を見る', '/practice/' . $session['id'] . '/result', ['class' => 'btn btn-primary']) ?>
+        <?= $this->Html->link('演習結果を見る', ($session['mode'] === 'MOCK_TEST' ? '/mock-test/' : '/practice/') . $session['id'] . '/result',
+            ['class' => 'btn btn-primary']) ?>
     <?php endif; ?>
 <?php endif; ?>

@@ -26,7 +26,7 @@
         <tbody>
         <?php foreach ($result['domains'] as $domain) : ?>
             <tr>
-                <th scope="row"><?= h($domain['domain_code']) ?></th>
+                <th scope="row"><?= h($domainNames[$domain['domain_code']] ?? $domain['domain_code']) ?></th>
                 <td><?= h($domain['question_count'] - $domain['excluded_count']) ?></td>
                 <td><?= h($domain['answered_count']) ?></td><td><?= h($domain['correct_count']) ?></td>
                 <td><?= $domain['accuracy'] === null ? '未測定' : h(round($domain['accuracy'], 1)) . '%' ?></td>
@@ -45,7 +45,7 @@
                 <?php $correct = $session['answers'][$position]['correct'] ?? null; ?>
                 <?= $this->Html->link(
                     $position . '問目 ' . match ($correct) { true => '正解', false => '不正解', null => '未回答' },
-                    '/practice/' . $session['id'] . '/explanation/' . $position,
+                    '/mock-test/' . $session['id'] . '/explanation/' . $position,
                 ) ?>
             <?php endif; ?>
         </li>
@@ -54,7 +54,6 @@
 <?php else : ?>
     <p>提出されなかったため成績はありません。</p>
 <?php endif; ?>
-<?= $this->Html->link('実力テスト設定', '/practice/setup?' . http_build_query([
+<?= $this->Html->link('実力テスト設定', '/mock-test/setup?' . http_build_query([
     'certification_code' => $session['certification_code'], 'exam_version_code' => $session['exam_code'],
-    'mode' => 'MOCK_TEST',
 ])) ?>

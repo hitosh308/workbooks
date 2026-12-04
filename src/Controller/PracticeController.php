@@ -125,7 +125,8 @@ final class PracticeController extends AppController
             return $this->response->withLocation('/certifications');
         }
         $exam = $this->practice->catalog->exam(Practice::code($cert), Practice::code($version));
-        $mode = $this->request->getQuery('mode', 'PRACTICE');
+        $mode = $this->request->getParam('mockScreen')
+            ? Practice::MOCK_TEST : $this->request->getQuery('mode', 'PRACTICE');
         if (!in_array($mode, ['PRACTICE', Practice::BOOKMARK_REVIEW, Practice::MOCK_TEST], true)) {
             throw new BadRequestException('演習モードが無効です。');
         }
@@ -290,7 +291,7 @@ final class PracticeController extends AppController
             $this->set([
                 'title' => '解説を表示できません',
                 'answerError' => $exception->getMessage(),
-                'continueUrl' => '/practice/' . $id . '/explanation/' . $number,
+                'continueUrl' => $this->request->getPath(),
                 'continueLabel' => '解説を再読み込み',
             ]);
 
@@ -353,8 +354,14 @@ final class PracticeController extends AppController
         $this->request->allowMethod(['get', 'head']);
         [$session] = $this->practice->read($id);
         $this->set(['session' => $session, 'result' => $this->resultData($session)]);
+        if ($session['mode'] === Practice::MOCK_TEST) {
+            $domains = $this->practice->catalog->domains($session['exam_id']);
+            $this->set('domainNames', array_column($domains, 'name', 'code'));
 
-        return $this->memberView($this->render($session['mode'] === Practice::MOCK_TEST ? 'mock_result' : 'result'));
+            return $this->memberView($this->render('mock_result'));
+        }
+
+        return $this->memberView($this->render('result'));
     }
 
     /**
@@ -390,6 +397,18 @@ final class PracticeController extends AppController
                 throw $exception;
             }
             $this->setResponse($this->response->withStatus($exception->getCode()));
+            if (in_array($action, ['draft', 'submit'], true) && $exception->getCode() === 503) {
+                $this->set([
+                    'answerError' => $exception->getMessage(),
+                    'retryUrl' => '/learning/' . Practice::uuid($id) . '/' . $action,
+                    'retryFields' => array_intersect_key($input, array_flip([
+                        'actor', 'operation_id', 'operation_context', 'revision', 'position',
+                        'selected_choice_ids', 'confidence', 'confirmed_unanswered',
+                    ])),
+                ]);
+
+                return $this->render('mock_retry');
+            }
             $this->set(['answerError' => $exception->getMessage(), 'retry' => $input]);
             [$current] = $this->practice->read($id);
             if (
@@ -737,6 +756,18 @@ final class PracticeController extends AppController
             throw new BadRequestException('件数調整の指定が無効です。');
         }
 
+        if ($action === 'draft' && !is_array($input['selected_choice_ids'])) {
+            throw new BadRequestException('選択肢が無効です。');
+        }
+        if (
+            $action === 'start' && $input['mode'] === Practice::MOCK_TEST
+            && ((array_key_exists('domain_codes', $input) && $input['domain_codes'] !== [])
+                || (array_key_exists('order', $input) && $input['order'] !== 'RANDOM')
+                || (array_key_exists('shuffle_choices', $input) && $input['shuffle_choices'] !== true)
+                || array_key_exists('question_code', $input))
+        ) {
+            throw new BadRequestException('実力テストの出題条件が無効です。');
+        }
         if ($action === 'submit' && !is_bool($input['confirmed_unanswered'])) {
             throw new BadRequestException('未回答の確認が無効です。');
         }
@@ -784,7 +815,7 @@ final class PracticeController extends AppController
             'videos' => array_values($videos),
             'bookmarked' => isset($bookmarks[$question['id']]), 'next' => Progress::next($session),
             'exercise' => ['certification' => $session['certification'], 'version' => $session['exam'],
-                'completed' => Progress::result($session)['answered_count'], 'total' => count($session['slots'])],
+                'completed' => Progress::state($session)['answered_count'], 'total' => count($session['slots'])],
         ]);
 
         return $this->render($session['mode'] === Practice::MOCK_TEST && !$explaining ? 'mock_question' : 'question');
@@ -848,7 +879,7 @@ final class PracticeController extends AppController
      */
     private function destination(array $session): string
     {
-        $url = '/practice/' . $session['id'];
+        $url = ($session['mode'] === Practice::MOCK_TEST ? '/mock-test/' : '/practice/') . $session['id'];
         if ($session['status'] === 'TERMINATED') {
             return $url . '/result';
         }

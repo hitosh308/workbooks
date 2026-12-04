@@ -45,7 +45,7 @@ usort($results, static fn(array $a, array $b): int =>
                     <?= $session['mode'] === 'MOCK_TEST' ? ' ／ 実力テスト' : '' ?></div>
                 <?= $this->Html->link(
                     $session['status'] === 'PAUSED' ? '再開画面へ' : '続きから',
-                    '/practice/' . rawurlencode($session['id']),
+                    ($session['mode'] === 'MOCK_TEST' ? '/mock-test/' : '/practice/') . rawurlencode($session['id']),
                     ['class' => 'btn btn-outline-primary my-1'],
                 ) ?>
             </li>
@@ -85,7 +85,8 @@ usort($results, static fn(array $a, array $b): int =>
                     <?= $result['mode'] === 'MOCK_TEST' ? ' ／ 実力テスト' : '' ?></div>
                 <div><?= $result['status'] === 'TERMINATED' ? '途中終了' : '完了' ?>　
                     回答 <?= h($result['answered_count']) ?> 件、正解 <?= h($result['correct_count']) ?> 件</div>
-                <?= $this->Html->link('演習結果へ', '/practice/' . rawurlencode($result['session_id']) . '/result', [
+                <?php $resultPrefix = $result['mode'] === 'MOCK_TEST' ? '/mock-test/' : '/practice/'; ?>
+                <?= $this->Html->link('演習結果へ', $resultPrefix . rawurlencode($result['session_id']) . '/result', [
                     'class' => 'btn btn-outline-primary my-1',
                 ]) ?>
             </li>

@@ -11,7 +11,7 @@ from playwright.sync_api import expect, sync_playwright
 
 from browser import api_request, signed_update, sql, uuid4
 
-SETUP = "/practice/setup?certification_code=sample-ai&exam_version_code=2026&mode=MOCK_TEST"
+SETUP = "/mock-test/setup?certification_code=sample-ai&exam_version_code=2026"
 
 
 def run(origin, container, executable, fixture):
@@ -62,12 +62,15 @@ def run(origin, container, executable, fixture):
         item = api(guest, guest_path + "/items/1")
         assert item["explanation"] is None
         assert "correct_choice_ids" not in page.content()
-        assert page.request.get(origin + f"/practice/{guest_id}/explanation/1").status == 404
+        assert page.request.get(origin + f"/mock-test/{guest_id}/explanation/1").status == 404
+        assert page.evaluate("document.documentElement.scrollWidth === window.innerWidth")
         page.get_by_role("button", name="次の問題").focus()
-        page.keyboard.press("Enter")
+        with page.expect_navigation() as navigation:
+            page.keyboard.press("Enter")
+        assert navigation.value.ok, (navigation.value.status, page.locator("main").inner_text())
         assert api(guest, guest_path)["current_position"] == 2
         page.get_by_role("button", name="中断", exact=True).click()
-        page.goto(origin + "/practice/" + guest_id)
+        page.goto(origin + "/mock-test/" + guest_id)
         page.get_by_role("button", name="再開", exact=True).click()
         page.get_by_text("提出内容を確認", exact=True).click()
         page.get_by_label("未回答の問題があることを確認しました").check()

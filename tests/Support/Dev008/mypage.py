@@ -202,7 +202,7 @@ def run(origin, container, executable, fixtures, screenshots):
             expect(owner.get_by_role("link", name=result_link)).to_have_count(0)
             owner.goto(detail_url)
             expect(owner.get_by_text("本文・選択肢・解説は表示できません", exact=False)).to_be_visible()
-            expect(owner.get_by_text("無効・集計対象外", exact=True)).to_be_visible()
+            expect(owner.get_by_text("現在の集計対象外", exact=True)).to_be_visible()
             expect(owner.get_by_text("高い", exact=True)).to_be_visible()
             expect(owner.get_by_role("link", name="正解・解説を確認")).to_have_count(0)
             assert stored() == before, "GET changed the saved revision or answer validity"
