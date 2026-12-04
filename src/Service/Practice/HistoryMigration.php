@@ -138,7 +138,7 @@ final class HistoryMigration
                 throw new ForbiddenException();
             }
             $this->operations->checkWrite($operation, $this->generation);
-            $record = $this->receipt($operation, $hash);
+            $record = $this->receipt($operation, $snapshot, $hash);
             if ($record === false) {
                 if ($expired || $data === null) {
                     throw new GoneException('ゲスト履歴の期限が切れました。');
@@ -154,7 +154,7 @@ final class HistoryMigration
                 $this->db->getWriteDriver()->disconnect();
                 // Reconnect and consult the durable receipt before touching the guest payload.
                 $this->verifyReadActor();
-                $record = $this->receipt($operation, $hash);
+                $record = $this->receipt($operation, $snapshot, $hash);
                 if ($record === false) {
                     throw new ServiceUnavailableException('確定結果を確認できません。同じ操作を再送してください。');
                 }
@@ -206,7 +206,7 @@ final class HistoryMigration
     }
 
     /** @return array<string,mixed>|false Durable successful migration for this exact receipt. */
-    private function receipt(string $operation, string $hash): array|false
+    private function receipt(string $operation, string $snapshot, string $hash): array|false
     {
         $receipt = $this->db->execute(
             'SELECT operation_type, HEX(request_hash) AS digest, result_reference,
@@ -224,7 +224,12 @@ final class HistoryMigration
             throw new ConflictException('操作受付とリクエストが一致しません。');
         }
 
-        return $this->owned(json_decode($receipt['result_reference'], true, 8, JSON_THROW_ON_ERROR));
+        $row = $this->owned(json_decode($receipt['result_reference'], true, 8, JSON_THROW_ON_ERROR));
+        if ($row['source_snapshot_uuid'] !== $snapshot) {
+            throw new ConflictException('操作受付と移行結果が一致しません。');
+        }
+
+        return $row;
     }
 
     /** @return array<string,mixed> Valid owned success row. */
