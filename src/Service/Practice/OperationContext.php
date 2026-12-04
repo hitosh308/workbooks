@@ -84,6 +84,48 @@ final class OperationContext
     }
 
     /**
+     * Sign a withdrawal context once, while publishing the verified proof.
+     *
+     * @param list<string|int> $claims Existing operation, identity, challenge, and time bindings.
+     * @return string Internal withdrawal context.
+     */
+    public function issueWithdrawal(array $claims): string
+    {
+        [$kid, $epoch] = $this->configuration();
+        $body = self::withdrawalBody($kid, $epoch, $claims);
+
+        return $kid . '.' . hash_hmac('sha256', $body, $this->keys[$kid]);
+    }
+
+    /**
+     * Verify the internal withdrawal signature against the current bindings.
+     *
+     * @param mixed $token Submitted context.
+     * @param list<string|int> $claims Expected proof and identity bindings.
+     * @return bool Whether the token uses an accepted key and matches the claims.
+     */
+    public function matchesWithdrawal(mixed $token, array $claims): bool
+    {
+        [, $epoch] = $this->configuration();
+        if (
+            !is_string($token) || strlen($token) > 97
+            || !preg_match('/\A([A-Za-z][A-Za-z0-9_-]{0,31})\.([0-9a-f]{64})\z/', $token, $parts)
+        ) {
+            return false;
+        }
+        $key = $this->keys[$parts[1]] ?? null;
+
+        return $key !== null
+            && hash_equals(hash_hmac('sha256', self::withdrawalBody($parts[1], $epoch, $claims), $key), $parts[2]);
+    }
+
+    /** @param list<string|int> $claims Canonical withdrawal bindings. */
+    private static function withdrawalBody(string $kid, string $epoch, array $claims): string
+    {
+        return 'withdrawal:' . json_encode([self::FORMAT, $kid, $epoch, $claims], JSON_THROW_ON_ERROR);
+    }
+
+    /**
      * Verify signature and bindings before allowing the request to open a write transaction.
      *
      * @param mixed $token Supplied signed context.

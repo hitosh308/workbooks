@@ -7,6 +7,7 @@ use App\Poc\GoogleOidc;
 use App\Service\Practice\OperationContext;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
+use Cake\Http\Exception\ConflictException;
 use Cake\Http\Exception\ForbiddenException;
 use Cake\Http\Exception\ServiceUnavailableException;
 use Cake\Http\Exception\TooManyRequestsException;
@@ -214,32 +215,145 @@ final class WithdrawalReauthentication
             }
             $record['status'] = 'verified';
             $record['authenticated'] = $authenticated;
+            $record['contextIssued'] = $now;
             $record['expires'] = $authenticated + GoogleOidc::LIFETIME;
             $record['subjectProof'] = hash_hmac(
                 'sha256',
                 self::PURPOSE . ':' . $transaction['subject'],
                 Security::getSalt(),
             );
+            $record['context'] = (new OperationContext($this->db))->issueWithdrawal($this->contextClaims(
+                $binding,
+                $record['operation'],
+                $record['challenge'],
+                $authenticated,
+                $now,
+                $record['expires'],
+            ));
             $records[$key] = $record;
             $this->save($snapshot['version'], $records);
         });
     }
 
-    /** Read proof without extending it or creating a new operation. */
-    public function hasProof(mixed $token, string $browser): bool
+    /** @return array{operation: string, context: string}|null Verified confirmation fields. */
+    public function confirmation(mixed $token, string $browser): ?array
     {
-        return $this->withMember($token, $browser, function (array $binding): bool {
+        return $this->withMember($token, $browser, function (array $binding): ?array {
             $record = $this->store->read()['records']['session:' . $binding['session']] ?? [];
 
-            return ($record['binding'] ?? null) === $binding && ($record['purpose'] ?? null) === self::PURPOSE
-                && ($record['status'] ?? null) === 'verified'
-                && is_int($record['authenticated'] ?? null) && is_int($record['expires'] ?? null)
-                && WithdrawalFreshness::confirmation(
-                    $record['authenticated'],
-                    $record['expires'],
-                    OperationContext::now($this->db),
-                );
+            return $this->validProof($binding, $record)
+                ? ['operation' => $record['operation'], 'context' => $record['context']]
+                : null;
         });
+    }
+
+    /**
+     * Validate explicit confirmation under the member lock. A configured continuation alone may consume proof.
+     *
+     * @param mixed $token Member session cookie.
+     * @param string $browser Current browser binding.
+     * @param mixed $operation Submitted withdrawal UUID.
+     * @param mixed $context Submitted signature.
+     * @param (\Closure(string, string): void)|null $afterConsumption Internal continuation under the member lock.
+     */
+    public function confirm(
+        mixed $token,
+        string $browser,
+        mixed $operation,
+        mixed $context,
+        ?Closure $afterConsumption = null,
+    ): void {
+        $this->withMember($token, $browser, function (array $binding) use (
+            $operation,
+            $context,
+            $afterConsumption,
+        ): void {
+            $snapshot = $this->store->read();
+            $records = $snapshot['records'];
+            $key = 'session:' . $binding['session'];
+            $record = $records[$key] ?? [];
+            if (
+                !is_string($operation) || !is_string($context) || ($record['operation'] ?? null) !== $operation
+                || ($record['context'] ?? null) !== $context || !$this->validProof($binding, $record)
+            ) {
+                throw new ForbiddenException('本人確認をやり直してください。');
+            }
+            if ($afterConsumption === null) {
+                throw new ServiceUnavailableException('現在、退会を確定できません。');
+            }
+
+            // Retain the consumed record separately so cancellation or a new start cannot erase it.
+            unset($records[$key]);
+            $records['consumed:' . $operation] = [
+                'binding' => $binding, 'status' => 'consumed',
+                'operation' => $operation, 'expires' => $record['expires'],
+            ];
+            $checkDeadline = function () use ($record): void {
+                if (!$this->validDeadline($record['authenticated'], $record['contextIssued'], $record['expires'])) {
+                    throw new ConflictException('本人確認の期限が切れました。');
+                }
+            };
+            if (!$this->store->compareAndSwap($snapshot['version'], $records, $checkDeadline)) {
+                throw new ServiceUnavailableException();
+            }
+            $afterConsumption($operation, $binding['generation']);
+        });
+    }
+
+    /**
+     * @param array{member:int,generation:string,session:int,browser:string,epoch:string} $binding Current identity.
+     * @param array<string, mixed> $record Stored proof.
+     * @phpstan-assert-if-true array{operation:string,context:string, expires:int, authenticated:int, contextIssued:int} $record
+     */
+    private function validProof(array $binding, array $record): bool
+    {
+        return ($record['binding'] ?? null) === $binding && ($record['purpose'] ?? null) === self::PURPOSE
+            && ($record['status'] ?? null) === 'verified' && is_string($record['operation'] ?? null)
+            && is_string($record['challenge'] ?? null) && is_string($record['context'] ?? null)
+            && is_string($record['subjectProof'] ?? null)
+            && hash_equals($record['subjectProof'], hash_hmac(
+                'sha256',
+                self::PURPOSE . ':' . $this->subject($binding['member']),
+                Security::getSalt(),
+            ))
+            && is_int($record['authenticated'] ?? null) && is_int($record['contextIssued'] ?? null)
+            && is_int($record['expires'] ?? null)
+            && $this->validDeadline($record['authenticated'], $record['contextIssued'], $record['expires'])
+            && (new OperationContext($this->db))->matchesWithdrawal($record['context'], $this->contextClaims(
+                $binding,
+                $record['operation'],
+                $record['challenge'],
+                $record['authenticated'],
+                $record['contextIssued'],
+                $record['expires'],
+            ));
+    }
+
+    /** Check the issuance and expiry against the current authoritative clock. */
+    private function validDeadline(int $authenticated, int $issued, int $expires): bool
+    {
+        $now = OperationContext::now($this->db);
+
+        return $authenticated <= $issued && $issued <= $now && $expires <= $authenticated + GoogleOidc::LIFETIME
+            && WithdrawalFreshness::confirmation($authenticated, $expires, $now);
+    }
+
+    /**
+     * @param array{member:int,generation:string,session:int,browser:string,epoch:string} $binding Current identity.
+     * @return list<string|int> Canonical claims.
+     */
+    private function contextClaims(
+        array $binding,
+        string $operation,
+        string $challenge,
+        int $authenticated,
+        int $issued,
+        int $expires,
+    ): array {
+        return [
+            self::PURPOSE, $operation, $challenge, $binding['member'], $binding['generation'], $binding['session'],
+            $binding['browser'], $binding['epoch'], $authenticated, $issued, $expires,
+        ];
     }
 
     /** Read the registered Google subject under the current member lock. */
@@ -275,7 +389,7 @@ final class WithdrawalReauthentication
                     'browser' => $browser, 'epoch' => $this->epoch,
                 ]);
             });
-        } catch (ForbiddenException | TooManyRequestsException | MemberAuthException $error) {
+        } catch (ForbiddenException | ConflictException | TooManyRequestsException | MemberAuthException $error) {
             throw $error;
         } catch (Throwable) {
             throw new ServiceUnavailableException();

@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Account;
 
 use App\Poc07\AtomicFile;
+use Closure;
 use RuntimeException;
 
 // Storage failures are surfaced without paths or record contents.
@@ -29,11 +30,12 @@ final class WithdrawalRecordStore
     /**
      * @param int $expectedVersion Version of the verified snapshot.
      * @param array<string, array<string, mixed>> $records Replacement records.
+     * @param (\Closure(): void)|null $beforePublish Guard under the fixed write lock.
      * @return bool Whether the new version durably committed.
      */
-    public function compareAndSwap(int $expectedVersion, array $records): bool
+    public function compareAndSwap(int $expectedVersion, array $records, ?Closure $beforePublish = null): bool
     {
-        return $this->withLock(true, function () use ($expectedVersion, $records): bool {
+        return $this->withLock(true, function () use ($expectedVersion, $records, $beforePublish): bool {
             $snapshot = $this->snapshot();
             if ($snapshot['version'] !== $expectedVersion) {
                 return false;
@@ -42,6 +44,9 @@ final class WithdrawalRecordStore
                 throw new RuntimeException('Withdrawal state exhausted');
             }
             $state = json_encode(['version' => $expectedVersion + 1, 'records' => $records], JSON_THROW_ON_ERROR);
+            if ($beforePublish !== null) {
+                $beforePublish();
+            }
             // Publish the witness first. Interrupted writes leave a mismatch and require recovery.
             AtomicFile::replace($this->witnessDirectory . '/latest', hash('sha256', $state));
             AtomicFile::replace($this->directory . '/records', $state);

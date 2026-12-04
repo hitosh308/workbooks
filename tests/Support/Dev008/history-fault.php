@@ -14,6 +14,15 @@ if (
     putenv('LEARNING_SESSION_EPOCH=restored-gap001-fixture');
 }
 
+if (
+    PHP_SAPI === 'cli-server' && getenv('APP_ENV') === 'dev004-isolated'
+    && getenv('WITHDRAWAL_TEST_AUTH_EPOCH') !== false
+    && ($_SERVER['REQUEST_URI'] ?? '') === '/account/withdrawal/confirm'
+    && ($_SERVER['HTTP_X_HISTORY_TEST_FAULT'] ?? '') === 'withdrawal-auth-epoch'
+) {
+    putenv('WITHDRAWAL_TEST_AUTH_EPOCH=' . str_repeat('f', 32));
+}
+
 $testRequest = getenv('GAP002_MOCK') === '1' && preg_match(
     '~\A/api/v1/learning-sessions/[a-f0-9-]{36}/(?:drafts/[0-9]+|submit|pause|terminate)\z~',
     $_SERVER['REQUEST_URI'] ?? '',
@@ -32,10 +41,11 @@ if (
     PHP_SAPI === 'cli-server' && getenv('APP_ENV') === 'dev004-isolated'
     && ($reviewRequest || $testRequest || (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
         && ($_SERVER['REQUEST_URI'] ?? '') === '/api/v1/history-migrations')
-        || (getenv('WITHDRAWAL_TEST_STATE') !== false && parse_url(
+        || (getenv('WITHDRAWAL_TEST_STATE') !== false && in_array(parse_url(
             (string)($_SERVER['REQUEST_URI'] ?? ''),
             PHP_URL_PATH,
-        ) === '/account/login/callback' && ($_SERVER['HTTP_X_HISTORY_TEST_FAULT'] ?? '') === 'operation-deadline'))
+        ), ['/account/login/callback', '/account/withdrawal/confirm'], true)
+            && ($_SERVER['HTTP_X_HISTORY_TEST_FAULT'] ?? '') === 'operation-deadline'))
 ) {
     $fault = $_SERVER['HTTP_X_HISTORY_TEST_FAULT'] ?? '';
     if (in_array($fault, ['fail-commit', 'lost-commit', 'hold-commit'], true)) {

@@ -138,7 +138,7 @@ final class MemberAccessController extends AppController
         $browser = $this->withdrawalBrowser();
         $this->set([
             'withdrawalEnabled' => $reauth !== null,
-            'withdrawalProof' => $reauth !== null && $browser !== '' && $reauth->hasProof($token, $browser),
+            'withdrawalProof' => $browser !== '' ? $reauth?->confirmation($token, $browser) : null,
             'account' => $account,
             'privacy' => $this->members->policies()['PRIVACY'],
             'memberLogoutContext' => $this->browserContext(),
@@ -181,14 +181,27 @@ final class MemberAccessController extends AppController
         return is_string($csrf) && $csrf !== '' ? hash('sha256', $csrf . ':' . $this->browserContext()) : '';
     }
 
-    /** Keep final confirmation closed until the prerequisites are verified. */
-    public function withdrawalUnavailable(): never
+    /** Validate this confirmation while withdrawal finalization is unavailable. */
+    public function withdrawalConfirm(): never
     {
         $this->request->allowMethod(['post']);
-        $this->members->authenticate($this->request->getCookie(MemberSessions::COOKIE))->requireMember();
+        $token = $this->request->getCookie(MemberSessions::COOKIE);
+        $this->members->authenticate($token)->requireMember();
         $this->requireBrowserContext();
+        $reauth = $this->withdrawalReauthentication();
+        if ($reauth !== null) {
+            if ($this->request->getData('confirmed') !== '1') {
+                throw new BadRequestException('退会の意思を確認してください。');
+            }
+            $reauth->confirm(
+                $token,
+                $this->withdrawalBrowser(),
+                $this->request->getData('withdrawal_operation'),
+                $this->request->getData('withdrawal_context'),
+            );
+        }
 
-        throw new ServiceUnavailableException('現在、退会手続きを開始できません。');
+        throw new ServiceUnavailableException('現在、退会を確定できません。');
     }
 
     /** Start a bound OAuth authorization request. */
@@ -231,6 +244,9 @@ final class MemberAccessController extends AppController
     public function callback(): Response
     {
         $this->request->allowMethod(['get']);
+        if ($this->invalidCallbackParameters()) {
+            return $this->response->withStatus(400);
+        }
         $transaction = $this->loginSession->read('transaction');
         $state = $this->request->getQuery('state');
         $code = $this->request->getQuery('code');
@@ -382,6 +398,26 @@ final class MemberAccessController extends AppController
         return $this->response->withExpiredCookie(MemberSessions::cookie('', $this->secure))
             ->withExpiredCookie($this->loginCookie())
             ->withStatus(303)->withLocation('/');
+    }
+
+    /** Reject ambiguous OAuth parameters before routing or consuming either challenge. */
+    private function invalidCallbackParameters(): bool
+    {
+        $seen = [];
+        foreach (preg_split('/[&;]/', $this->request->getUri()->getQuery()) ?: [] as $parameter) {
+            $key = urldecode(explode('=', $parameter, 2)[0]);
+            if ($key !== '' && !preg_match('/\A[A-Za-z0-9_-]+\z/', $key)) {
+                return true;
+            }
+            if (in_array($key, ['state', 'code', 'error', 'iss'], true)) {
+                if (isset($seen[$key])) {
+                    return true;
+                }
+                $seen[$key] = true;
+            }
+        }
+
+        return isset($seen['code'], $seen['error']);
     }
 
     /** Require the deployed OAuth callback and the account route to agree. */
