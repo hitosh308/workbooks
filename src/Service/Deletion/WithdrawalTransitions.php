@@ -25,13 +25,18 @@ final class WithdrawalTransitions
         if (!$this->db->inTransaction() || $proof['purpose'] !== 'withdrawal-reauth' || $proof['member'] < 1) {
             throw new WithdrawalTransitionRejected('Invalid consumed withdrawal proof');
         }
-        $generation = $this->db->execute(
-            'SELECT incarnation_uuid FROM members WHERE id = ? FOR UPDATE',
+        $identity = $this->db->execute(
+            'SELECT incarnation_uuid, google_sub FROM members WHERE id = ? FOR UPDATE',
             [$proof['member']],
-        )->fetchColumn(0);
-        if ($generation !== $proof['generation']) {
+        )->fetch('assoc');
+        if (
+            ($identity['incarnation_uuid'] ?? null) !== $proof['generation']
+            || !is_string($identity['google_sub'] ?? null)
+        ) {
             throw new WithdrawalTransitionRejected('Invalid consumed withdrawal proof');
         }
+        $generation = $proof['generation'];
+        MemberAdmission::current()?->requireWithdrawal($generation, $identity['google_sub']);
         $operation = $proof['operation'];
         $snapshot = $this->ledger->inspect($generation);
         $record = $snapshot['record'];

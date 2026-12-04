@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Account;
 
+use App\Service\Deletion\MemberAdmission;
 use Cake\Database\Connection;
 use Cake\Database\Exception\MissingConnectionException;
 use Cake\Http\Cookie\Cookie;
@@ -30,6 +31,51 @@ final class MemberSessions
     public function __construct(private readonly Connection $db)
     {
         $this->policy = new MemberPolicies($db);
+    }
+
+    /** Protect a resolved generation before any DB row locks or snapshot transaction. */
+    public function protectSession(mixed $token): void
+    {
+        $scope = MemberAdmission::current();
+        $hash = self::tokenHash($token);
+        if ($scope === null || $hash === null) {
+            return;
+        }
+        $owner = $this->owner($hash);
+        if ($owner !== null) {
+            $this->protectMember($owner);
+        }
+    }
+
+    /** Resolve the provider binding before taking the generation lock for withdrawal. */
+    public function protectWithdrawal(mixed $token): void
+    {
+        $scope = MemberAdmission::current();
+        $hash = self::tokenHash($token);
+        if ($scope === null || $hash === null) {
+            return;
+        }
+        $binding = $this->db->execute(
+            'SELECT m.google_sub, m.incarnation_uuid FROM members m INNER JOIN member_sessions s ON s.member_id = m.id'
+            . ' WHERE s.token_hash = UNHEX(?)',
+            [$hash],
+        )->fetch('assoc');
+        if (!$binding) {
+            return;
+        }
+        if (!is_string($binding['google_sub'] ?? null) || !is_string($binding['incarnation_uuid'] ?? null)) {
+            throw new MemberAuthException(MemberAuthStatus::CorruptState);
+        }
+        $scope->subject($binding['google_sub']);
+        $scope->authorize($binding['incarnation_uuid'], $this->db);
+    }
+
+    /** Protect an existing member before taking DB row locks. */
+    private function protectMember(int $owner): void
+    {
+        if (MemberAdmission::current() !== null) {
+            $this->memberRow($owner, lock: false);
+        }
     }
 
     /**
@@ -100,6 +146,7 @@ final class MemberSessions
      */
     public function touch(string $token, ?int $knownMember = null): void
     {
+        $this->protectSession($token);
         $record = function () use ($token, $knownMember): void {
             $memberId = $this->authenticate($token, lock: true, knownMember: $knownMember)->requireMember();
             $updated = $this->db->execute(
@@ -143,6 +190,7 @@ final class MemberSessions
      */
     public function account(mixed $token): array
     {
+        $this->protectSession($token);
         try {
             return $this->db->transactional(function () use ($token): array {
                 $id = $this->authenticate($token)->requireMember();
@@ -226,8 +274,20 @@ final class MemberSessions
         mixed $previousToken = null,
         ?string $displayed = null,
     ): ?string {
+        $scope = MemberAdmission::current();
+        $newGeneration = Text::uuid();
+        if ($scope !== null) {
+            $scope->subject($profile['subject']);
+            $this->protectSignIn($profile['subject'], $previousToken, $newGeneration);
+        }
         try {
-            return $this->transaction(function () use ($profile, $accepted, $previousToken, $displayed): ?string {
+            return $this->transaction(function () use (
+                $profile,
+                $accepted,
+                $previousToken,
+                $displayed,
+                $newGeneration,
+            ): ?string {
                 $oldHash = self::tokenHash($previousToken);
                 $oldOwner = $oldHash === null ? null : $this->owner($oldHash);
                 $value = $this->db->execute(
@@ -245,7 +305,7 @@ final class MemberSessions
                         "INSERT INTO members (google_sub,email,incarnation_uuid,status,created,modified)
                          VALUES (?,?,?,'ACTIVE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
                          ON DUPLICATE KEY UPDATE id=members.id",
-                        [$profile['subject'], $profile['email'], Text::uuid()],
+                        [$profile['subject'], $profile['email'], $newGeneration],
                     );
                     $value = $this->db->execute(
                         'SELECT id FROM members WHERE google_sub=? FOR UPDATE',
@@ -307,9 +367,33 @@ final class MemberSessions
         }
     }
 
+    /** Resolve both existing owners under the provider lock before opening the write transaction. */
+    private function protectSignIn(string $subject, mixed $previousToken, string $newGeneration): void
+    {
+        $scope = MemberAdmission::current();
+        $hash = self::tokenHash($previousToken);
+        $owners = $this->db->execute(
+            'SELECT m.incarnation_uuid FROM members m WHERE m.google_sub = ? OR m.id IN '
+            . '(SELECT member_id FROM member_sessions WHERE token_hash = UNHEX(?)) ORDER BY m.incarnation_uuid',
+            [$subject, $hash],
+        )->fetchAll('assoc');
+        $generations = [$newGeneration];
+        foreach ($owners as $owner) {
+            if (!is_string($owner['incarnation_uuid'] ?? null)) {
+                throw new MemberAuthException(MemberAuthStatus::CorruptState);
+            }
+            $generations[] = $owner['incarnation_uuid'];
+        }
+        sort($generations, SORT_STRING);
+        foreach ($generations as $generation) {
+            $scope?->authorize($generation, $this->db);
+        }
+    }
+
     /** Commit revocation of the current session before calling the response successful. */
     public function revoke(mixed $token): void
     {
+        $this->protectSession($token);
         $hash = self::tokenHash($token);
         if ($hash === null) {
             return;
@@ -334,6 +418,7 @@ final class MemberSessions
     /** Revoke every device, optionally setting the member to SUSPENDED in the same transaction. */
     public function revokeAll(int $memberId, bool $suspend = false): void
     {
+        $this->protectMember($memberId);
         try {
             $this->transaction(function () use ($memberId, $suspend): void {
                 $member = $this->memberRow($memberId, lock: true);
@@ -397,6 +482,8 @@ final class MemberSessions
         ) {
             throw new MemberAuthException(MemberAuthStatus::CorruptState);
         }
+
+        MemberAdmission::current()?->authorize($row['incarnation_uuid'], $this->db);
 
         return ['status' => $row['status'], 'incarnation_uuid' => $row['incarnation_uuid']];
     }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Deletion;
 
 use App\Poc07\AtomicFile;
+use Cake\Database\Connection;
 use Closure;
 use RuntimeException;
 
@@ -12,12 +13,17 @@ use RuntimeException;
 final class IsolatedLedgerStorage implements LedgerStorage
 {
     /** Require a CLI sandbox with separate object and witness mounts. */
-    public function __construct(private readonly string $objects, private readonly string $witness)
-    {
+    public function __construct(
+        private readonly string $objects,
+        private readonly string $witness,
+        ?Connection $db = null,
+    ) {
         $objectStat = @stat($objects);
         $witnessStat = @stat($witness);
         if (
-            PHP_SAPI !== 'cli' || getenv('APP_ENV') !== 'gap011-isolated'
+            !((PHP_SAPI === 'cli' && getenv('APP_ENV') === 'gap011-isolated')
+                || ($db !== null && getenv('WITHDRAWAL_ADMISSION') === 'isolated'
+                    && MemberAdmission::isolatedDatabase($db)))
             || $objectStat === false || $witnessStat === false || !is_dir($objects) || !is_dir($witness)
             || $objectStat['dev'] === $witnessStat['dev']
             || ($objectStat['mode'] & 0077) !== 0 || ($witnessStat['mode'] & 0077) !== 0

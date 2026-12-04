@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Command;
 
+use App\Service\Deletion\MemberAdmission;
 use App\Service\Practice\OperationContext;
 use Cake\Command\Command;
 use Cake\Console\Arguments;
@@ -22,6 +23,11 @@ final class PurgeOperationReceiptsCommand extends Command
     /** Dry-run by default; an operator explicitly enables physical expiry deletion after cutover. */
     public function execute(Arguments $args, ConsoleIo $io): int
     {
+        if (MemberAdmission::required()) {
+            $io->err('Purge requires an admitted maintenance workflow.');
+
+            return self::CODE_ERROR;
+        }
         $removed = 0;
         try {
             $db = ConnectionManager::get('default');

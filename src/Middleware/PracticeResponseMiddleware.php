@@ -7,6 +7,7 @@ use App\Error\UiExceptionRenderer;
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
+use App\Service\Deletion\MemberAdmission;
 use App\Service\Practice\DuplicateConflict;
 use Cake\Database\Connection;
 use Cake\Datasource\ConnectionManager;
@@ -41,17 +42,16 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
         }
         $catalog = $request->getParam('controller') === 'Catalog';
         $token = $request->getCookie(MemberSessions::COOKIE);
-        if ($catalog && $token === null) {
+        if ($catalog && $token === null && !MemberAdmission::required()) {
             return $handler->handle($request)->withAddedHeader('Vary', 'Cookie');
         }
         if (!$catalog && !preg_match($pattern, $request->getPath())) {
             return $handler->handle($request);
         }
         try {
-            if ($catalog) {
-                $request = $this->memberNavigation($request, $token);
-            }
-            $response = $handler->handle($request);
+            $response = MemberAdmission::required()
+                ? $this->admitted($request, $handler, $catalog, $token)
+                : $handler->handle($catalog ? $this->memberNavigation($request, $token) : $request);
         } catch (Throwable $exception) {
             $status = $exception instanceof HttpException ? $exception->getCode() : 500;
             if ($exception instanceof MemberAuthException) {
@@ -105,6 +105,43 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
 
         return $catalog ? $response->withAddedHeader('Vary', 'Cookie')
             : $response->withHeader('X-Robots-Tag', 'noindex');
+    }
+
+    /** Keep the permit and generation lock across dispatch, rendering and commits. */
+    private function admitted(
+        ServerRequest $request,
+        RequestHandlerInterface $handler,
+        bool $catalog,
+        mixed $token,
+    ): ResponseInterface {
+        $db = ConnectionManager::get('default');
+        if (!$db instanceof Connection) {
+            throw new MemberAuthException(MemberAuthStatus::StorageUnavailable);
+        }
+
+        $dispatch = function () use ($request, $handler, $catalog, $token, $db): ResponseInterface {
+            $path = $request->getPath();
+            $deferred = $request->getParam('controller') === 'HistoryMigrations'
+                || in_array(
+                    $path,
+                    ['/account/login', '/account/login/callback', '/account/login/consent'],
+                    true,
+                );
+            if (!$deferred) {
+                $sessions = new MemberSessions($db);
+                if ($path === '/account/withdrawal' || str_starts_with($path, '/account/withdrawal/')) {
+                    $sessions->protectWithdrawal($token);
+                } else {
+                    $sessions->protectSession($token);
+                }
+            }
+
+            $prepared = $catalog && $token !== null ? $this->memberNavigation($request, $token) : $request;
+
+            return $handler->handle($prepared);
+        };
+
+        return MemberAdmission::run($db, $dispatch);
     }
 
     /**

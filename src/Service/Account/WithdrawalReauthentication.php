@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Account;
 
 use App\Poc\GoogleOidc;
+use App\Service\Deletion\MemberAdmission;
 use App\Service\Practice\OperationContext;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
@@ -384,18 +385,26 @@ final class WithdrawalReauthentication
     private function withMember(mixed $token, string $browser, Closure $operation): mixed
     {
         try {
-            return $this->db->transactional(function () use ($token, $browser, $operation): mixed {
-                $identity = $this->members->authenticate($token, lock: true);
-                $member = $identity->requireMember();
-                if ($browser === '' || $identity->sessionId === null || $identity->incarnationUuid === null) {
-                    throw new ForbiddenException();
-                }
+            $work = function () use ($token, $browser, $operation): mixed {
+                $this->members->protectWithdrawal($token);
 
-                return $operation([
-                    'member' => $member, 'generation' => $identity->incarnationUuid, 'session' => $identity->sessionId,
-                    'browser' => $browser, 'epoch' => $this->epoch,
-                ]);
-            });
+                return $this->db->transactional(function () use ($token, $browser, $operation): mixed {
+                    $identity = $this->members->authenticate($token, lock: true);
+                    $member = $identity->requireMember();
+                    if ($browser === '' || $identity->sessionId === null || $identity->incarnationUuid === null) {
+                        throw new ForbiddenException();
+                    }
+
+                    return $operation([
+                        'member' => $member, 'generation' => $identity->incarnationUuid,
+                        'session' => $identity->sessionId,
+                        'browser' => $browser, 'epoch' => $this->epoch,
+                    ]);
+                });
+            };
+            $scope = MemberAdmission::current();
+
+            return $scope === null ? $work() : $scope->phase($work);
         } catch (ForbiddenException | ConflictException | TooManyRequestsException | MemberAuthException $error) {
             throw $error;
         } catch (Throwable) {

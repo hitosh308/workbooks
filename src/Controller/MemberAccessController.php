@@ -9,6 +9,7 @@ use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
 use App\Service\Account\WithdrawalReauthentication;
+use App\Service\Deletion\MemberAdmission;
 use App\Service\Practice\GuestStore;
 use Cake\Database\Connection;
 use Cake\Datasource\ConnectionManager;
@@ -80,7 +81,12 @@ final class MemberAccessController extends AppController
     public function index(): void
     {
         $this->request->allowMethod(['get']);
-        $auth = $this->members->authenticate($this->request->getCookie(MemberSessions::COOKIE));
+        $hasGuestHistory = MemberAdmission::required() && $this->request->getCookie(MemberSessions::COOKIE) !== null
+            ? $this->hasGuestHistory()
+            : null;
+        $cookie = $this->request->getCookie(MemberSessions::COOKIE);
+        $this->members->protectSession($cookie);
+        $auth = $this->members->authenticate($cookie);
         $error = new MemberAuthException($auth->status);
         if ($error->getCode() === 503) {
             throw $error;
@@ -107,7 +113,7 @@ final class MemberAccessController extends AppController
             'loginContext' => $pending === null && $error->clearCookie()
                 ? MemberSessions::browserContext(null) : $this->browserContext(),
             'memberLogoutContext' => $signedIn ? $this->browserContext() : null,
-            'signedIn' => $signedIn, 'hasGuestHistory' => $signedIn && $this->hasGuestHistory(),
+            'signedIn' => $signedIn, 'hasGuestHistory' => $signedIn && ($hasGuestHistory ?? $this->hasGuestHistory()),
             'returnTo' => self::returnPath($this->request->getQuery('return_to')),
             'notice' => $notice
                 ?? ($auth->status === MemberAuthStatus::ReconsentRequired ? $error->getMessage() : null),
@@ -318,9 +324,10 @@ final class MemberAccessController extends AppController
             return $this->failed('Googleアカウントを確認できませんでした。', $returnTo);
         }
         $profile = ['subject' => $result['subject'], 'email' => $result['email']];
+        $guestHistory = $this->guestBeforeSignIn();
         $token = $this->members->signIn($profile, previousToken: $this->request->getCookie(MemberSessions::COOKIE));
         if ($token !== null) {
-            return $this->signedIn($token, $returnTo);
+            return $this->signedIn($token, $returnTo, $guestHistory);
         }
         $this->loginSession->renew();
         $this->loginSession->write('profile', $profile + [
@@ -367,6 +374,7 @@ final class MemberAccessController extends AppController
         if (!is_string($displayed) || !is_string($revision) || !hash_equals($displayed, $revision)) {
             return $this->failed('ログイン画面で最新の規約をご確認ください。', $profile['returnTo']);
         }
+        $guestHistory = $this->guestBeforeSignIn();
         try {
             $token = $this->members->signIn(
                 ['subject' => $profile['subject'], 'email' => $profile['email']],
@@ -384,7 +392,7 @@ final class MemberAccessController extends AppController
             throw new RuntimeException('A member session was not issued after consent.');
         }
 
-        return $this->signedIn($token, $profile['returnTo']);
+        return $this->signedIn($token, $profile['returnTo'], $guestHistory);
     }
 
     /** Revoke only the current member session. */
@@ -481,11 +489,12 @@ final class MemberAccessController extends AppController
     /**
      * @param string $token Newly issued member cookie.
      * @param string $returnTo Allowlisted public route.
+     * @param bool|null $guestHistory History checked before admission locks, when enabled.
      */
-    private function signedIn(string $token, string $returnTo): Response
+    private function signedIn(string $token, string $returnTo, ?bool $guestHistory): Response
     {
         $this->loginSession->destroy();
-        $destination = $this->hasGuestHistory()
+        $destination = $guestHistory ?? $this->hasGuestHistory()
             ? '/account/history-migration?' . http_build_query(['return_to' => $returnTo]) : $returnTo;
 
         return $this->response->withCookie(MemberSessions::cookie($token, $this->secure))
@@ -512,6 +521,17 @@ final class MemberAccessController extends AppController
     private function loginCookie(): Cookie
     {
         return new Cookie(self::LOGIN_COOKIE, '', null, '/account', null, $this->secure, true, 'Lax');
+    }
+
+    /** Resolve independent guest state before acquiring provider and member locks. */
+    private function guestBeforeSignIn(): ?bool
+    {
+        if (!MemberAdmission::required()) {
+            return null;
+        }
+        $this->loginSession->close();
+
+        return $this->hasGuestHistory();
     }
 
     /** Read guest history for the migration notice without changing it or extending its lifetime. */

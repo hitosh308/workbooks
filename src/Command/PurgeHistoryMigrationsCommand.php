@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Command;
 
+use App\Service\Deletion\MemberAdmission;
 use Cake\Command\Command;
 use Cake\Console\Arguments;
 use Cake\Console\ConsoleIo;
@@ -21,6 +22,11 @@ final class PurgeHistoryMigrationsCommand extends Command
     /** Count expired rows by default and delete only after an explicit apply. */
     public function execute(Arguments $args, ConsoleIo $io): int
     {
+        if (MemberAdmission::required()) {
+            $io->err('Purge requires an admitted maintenance workflow.');
+
+            return self::CODE_ERROR;
+        }
         $removed = 0;
         try {
             $db = ConnectionManager::get('default');
