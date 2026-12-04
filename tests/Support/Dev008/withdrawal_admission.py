@@ -58,6 +58,28 @@ def run(origin, container, executable, fixtures):
         assert control.goto(origin + "/account/settings").status == 200
         assert guest.goto(origin + "/questions/practice-example-1").status == 200
 
+        def google_callback(signin, google_subject, email):
+            signin.goto(origin + "/account/login")
+            login_fields = signin.locator('form[action="/account/login/start"]').evaluate(
+                "form => Object.fromEntries(new FormData(form))"
+            )
+            start = signin.request.post(origin + "/account/login/start", form=login_fields, max_redirects=0)
+            assert start.status == 303
+            query = {key: values[0] for key, values in parse_qs(urlparse(start.headers["location"]).query).items()}
+            code = b64encode(json.dumps({
+                "mode": "success", "sub": google_subject, "email": email,
+                "nonce": query["nonce"], "challenge": query["code_challenge"],
+            }).encode()).decode()
+            callback = query["redirect_uri"] + "?" + urlencode({"code": code, "state": query["state"]})
+            return signin.request.get(callback, max_redirects=0)
+
+        fresh = page()
+        assert google_callback(fresh, "admission-new-fixture", "new@example.invalid").status == 303
+        assert not any(cookie["name"] == "cw_member" for cookie in fresh.context.cookies())
+        assert fresh.goto(origin + "/account/login").status == 200
+        fresh.get_by_role("button", name="同意して続ける").click()
+        assert fresh.goto(origin + "/account/settings").status == 200
+
         snapshot = ledger("inspect")
         assert snapshot["access"] == "absent"
         assert ledger("prepare", root=snapshot["root"]) is True
@@ -77,6 +99,7 @@ def run(origin, container, executable, fixtures):
         assert owner.request.post(origin + "/api/v1/learning-sessions", data=intent, headers=headers).status == 200
 
         # Hold the real member row so a request takes the generation lock and then waits on MySQL.
+        browser_cookies = "; ".join(f"{item['name']}={item['value']}" for item in owner.context.cookies())
         mysql_lock = subprocess.Popen(mysql(container), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         try:
             mysql_lock.stdin.write(
@@ -86,7 +109,7 @@ def run(origin, container, executable, fixtures):
             assert mysql_lock.stdout.readline().strip().isdigit()
 
             def replay_intent():
-                replay_headers = headers | {"Cookie": f"cw_member={tokens['owner']}",
+                replay_headers = headers | {"Cookie": browser_cookies,
                                              "Content-Type": "application/json"}
                 request = Request(origin + "/api/v1/learning-sessions", json.dumps(intent).encode(), replay_headers)
                 with urlopen(request, timeout=10) as response:
@@ -107,7 +130,9 @@ def run(origin, container, executable, fixtures):
                         except BlockingIOError:
                             break
                         fcntl.flock(probe, fcntl.LOCK_UN)
-                        assert monotonic() < limit and not replay.done()
+                        if replay.done():
+                            raise AssertionError(("request failed before taking generation lock", replay.result()))
+                        assert monotonic() < limit
                         sleep(0.01)
                 writer = pool.submit(queue_pending)
                 assert not writer.done() and not replay.done()
@@ -124,19 +149,7 @@ def run(origin, container, executable, fixtures):
 
         before = sql(container, checksum)
         signin = page()
-        signin.goto(origin + "/account/login")
-        login_fields = signin.locator('form[action="/account/login/start"]').evaluate(
-            "form => Object.fromEntries(new FormData(form))"
-        )
-        start = signin.request.post(origin + "/account/login/start", form=login_fields, max_redirects=0)
-        assert start.status == 303
-        query = {key: values[0] for key, values in parse_qs(urlparse(start.headers["location"]).query).items()}
-        code = b64encode(json.dumps({
-            "mode": "success", "sub": subject, "email": "changed@example.invalid",
-            "nonce": query["nonce"], "challenge": query["code_challenge"],
-        }).encode()).decode()
-        callback = query["redirect_uri"] + "?" + urlencode({"code": code, "state": query["state"]})
-        assert signin.request.get(callback, max_redirects=0).status == 403
+        assert google_callback(signin, subject, "changed@example.invalid").status == 403
         assert not any(cookie["name"] == "cw_member" for cookie in signin.context.cookies())
         assert pending["access"] == "pending"
         reads = [
@@ -186,10 +199,10 @@ def run(origin, container, executable, fixtures):
                 waiting = pool.submit(request_settings)
                 sleep(0.2)
                 assert not waiting.done()
-                assert ledger("pending", root=prepared["root"]) is True
+                assert ledger("authorize", root=pending["root"], version=pending["pending"]) is True
             assert waiting.result(timeout=8) == 403
 
-        pending = ledger("inspect")
+        assert ledger("inspect")["access"] == "authorized"
         assert owner.request.get(origin + "/account/settings").status == 403
         assert sql(container, checksum) == before
 
