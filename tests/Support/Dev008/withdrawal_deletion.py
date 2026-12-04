@@ -18,6 +18,8 @@ def run(origin, container, executable, fixtures):
     def query(statement):
         return sql(container, statement).strip()
 
+    assert query("SELECT COUNT(DISTINCT table_name), COUNT(*) FROM information_schema.columns "
+                 "WHERE table_schema=DATABASE() AND table_name NOT IN ('cake_migrations','cake_seeds')") == "32\t283"
     member, generation = query(
         "SELECT id, incarnation_uuid FROM members WHERE email='changed@example.invalid'"
     ).split("\t")
@@ -40,6 +42,12 @@ def run(origin, container, executable, fixtures):
         return [
             query(f"SELECT * FROM members WHERE id={control}"),
             query(f"SELECT * FROM member_consents WHERE member_id={control} ORDER BY id"),
+            query(f"SELECT * FROM learning_sessions WHERE member_id={control} ORDER BY id"),
+            query(f"SELECT i.* FROM learning_session_items i JOIN learning_sessions s "
+                  f"ON s.id=i.learning_session_id WHERE s.member_id={control} ORDER BY i.id"),
+            query(f"SELECT * FROM answers WHERE member_id={control} ORDER BY id"),
+            query(f"SELECT operation_uuid,operation_type,HEX(request_hash),result_reference,expires_at,created,modified "
+                  f"FROM operation_receipts WHERE member_id={control} ORDER BY id"),
             query(f"SELECT id, member_id, HEX(token_hash), authenticated_at, last_accessed_at, expires_at, "
                   f"revoked_at, created, modified FROM member_sessions WHERE member_id={control} ORDER BY id"),
         ]
@@ -91,6 +99,17 @@ def run(origin, container, executable, fixtures):
                   "selected_choice_ids": [item["choices"][0]["id"]]}
         response = api_request(owner.context, origin, f"/learning-sessions/{sid}/answers", "POST", answer, actor)
         assert response.ok, (response.status, response.text())
+        assert other.goto(origin + "/practice/setup?certification_code=sample-ai&exam_version_code=2026").ok
+        control_actor = other.locator("input[name=actor]").input_value()
+        control_intent = intent | {"operation_id": str(uuid4())}
+        control_started = api_request(other.context, origin, "/learning-sessions", "POST", control_intent, control_actor)
+        assert control_started.ok
+        control_session = control_started.json()["data"]
+        control_path = f"/learning-sessions/{control_session['session_id']}"
+        control_item = api_request(other.context, origin, control_path + "/items/1", actor=control_actor).json()["data"]["item"]
+        control_answer = answer | {"answer_id": str(uuid4()), "revision": control_session["revision"],
+                                   "selected_choice_ids": [control_item["choices"][0]["id"]]}
+        assert api_request(other.context, origin, control_path + "/answers", "POST", control_answer, control_actor).ok
         migration = str(uuid4())
         snapshot = str(uuid4())
         expired_migration = str(uuid4())
@@ -206,8 +225,9 @@ def run(origin, container, executable, fixtures):
         for table in ("answers", "bookmarks", "learning_preferences", "learning_sessions",
                       "operation_receipts", "member_consents", "member_sessions"):
             assert query(f"SELECT COUNT(*) FROM {table} WHERE member_id={member}") == "0", table
-        for table in ("test_draft_answers", "test_domain_results", "test_results", "learning_session_items"):
+        for table in ("test_draft_answers", "test_domain_results", "test_results"):
             assert query(f"SELECT COUNT(*) FROM {table}") == "0", table
+        assert query("SELECT COUNT(*) FROM learning_session_items") == "1"
         minimized = query(f"SELECT member_id,migrated_counts,expires_at,HEX(source_guest_hash),HEX(snapshot_hash) "
                           f"FROM history_migrations WHERE migration_uuid='{migration}'").split("\t")
         assert minimized == ["NULL", "{}", expiry, source_hash.upper(), "00" * 32], minimized
