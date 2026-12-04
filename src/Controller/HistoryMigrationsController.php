@@ -112,7 +112,7 @@ final class HistoryMigrationsController extends AppController
         if ($this->request->getHeaderLine('X-CSRF-Token') === '') {
             throw new ForbiddenException();
         }
-        if (strtolower($this->request->contentType() ?? '') !== 'application/json') {
+        if (strtolower(trim(explode(';', $this->request->contentType() ?? '', 2)[0])) !== 'application/json') {
             throw new BadRequestException('JSONで送信してください。');
         }
         $input = $this->request->getParsedBody();

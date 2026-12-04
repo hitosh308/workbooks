@@ -250,6 +250,12 @@ def run(origin, container, executable, output):
             "X-CSRF-Token": signed["X-CSRF-Token"],
         }).status == 403
 
+        old_epoch = device_a.request.post(api, data={**payload, "consent": True}, headers=signed | {
+            "X-History-Test-Fault": "restore-epoch",
+        })
+        assert old_epoch.status == 403, old_epoch.text()
+        assert query("SELECT COUNT(*) FROM history_migrations") == "0"
+
         # Fail after the learning insert to prove rollback across all permanent tables.
         query("CREATE TRIGGER gap001_fail BEFORE INSERT ON history_migrations FOR EACH ROW "
               "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'fixture migration failure'")
@@ -286,6 +292,16 @@ def run(origin, container, executable, output):
         finally:
             directory.chmod(old_mode)
 
+        # A new guest exercise added after the DB commit must survive the old cleanup.
+        changed_guest, changed_page = learner()
+        original_cookie = next(value for value in device_a.cookies() if value["name"] == "cw_guest")
+        changed_guest.add_cookies([original_cookie])
+        changed_page.goto(origin + "/questions/practice-example-1")
+        changed_page.get_by_role("button", name="この問題を解く").click()
+        additional_exercise = changed_page.url
+        changed_page.locator("#question-answer .ui-choices input").first.check()
+        changed_page.get_by_role("button", name="回答する").click()
+
         replay = device_a.request.post(api, data={**payload, "consent": True}, headers=signed)
         assert replay.ok, replay.text()
         completed = replay.json()["data"]
@@ -293,12 +309,28 @@ def run(origin, container, executable, output):
         # Lose the response and resubmit the same operation after the guest data have been removed.
         assert device_a.request.post(api, data={**payload, "consent": True}, headers=signed).json()["data"] == completed
         assert device_a.request.get(lookup, headers=headers).json()["data"] == completed
+        assert changed_guest.request.get(additional_exercise).ok
+        assert changed_guest.request.get(guest_explanation).status == 404
         assert query("SELECT COUNT(*) FROM history_migrations") == "1"
         assert query("SELECT COUNT(*) FROM answers") == "1"
         assert query("SELECT COUNT(*) FROM operation_receipts WHERE operation_type='HISTORY_MIGRATION'") == "1"
         page_a.goto(origin + "/mypage/history")
         expect(page_a.get_by_role("heading", name="学習履歴")).to_be_visible()
         assert device_a.request.get(guest_explanation).ok
+        page.goto(origin + "/questions/practice-example-1")
+        other_actor = page.locator('form').filter(has=page.get_by_role("button", name="この問題を解く")).locator(
+            'input[name="actor"]'
+        ).input_value()
+        assert another.request.get(lookup, headers={"X-Actor-Context": other_actor}).status == 404
+        assert changed_guest.request.get(lookup, headers=headers).status == 401
+        original_date = query("SELECT completed_at FROM history_migrations")
+        try:
+            query("UPDATE history_migrations SET completed_at = UTC_TIMESTAMP(6) - INTERVAL 7 DAY + INTERVAL 5 SECOND")
+            assert device_a.request.get(lookup, headers=headers).ok
+            query("UPDATE history_migrations SET completed_at = UTC_TIMESTAMP(6) - INTERVAL 7 DAY")
+            assert device_a.request.get(lookup, headers=headers).status == 404
+        finally:
+            query(f"UPDATE history_migrations SET completed_at = '{original_date}'")
         print("GAP-001 PASS: mobile S020, skip and later migration, API15–17, consent, CSRF, "
               "transaction rollback, cleanup failure, replay, and member history")
         # Build a new source, then preview it independently as two different members.
@@ -347,23 +379,62 @@ def run(origin, container, executable, output):
             finally:
                 connection.close()
 
-        with ThreadPoolExecutor(max_workers=2) as workers:
+        with ThreadPoolExecutor(max_workers=3) as workers:
             winner = workers.submit(send, first, "hold-commit")
             try:
                 wait_for("history-commit-ready")
                 contender = workers.submit(send, second, "observe-worker")
-                wait_for("history-worker-ready")
-                assert not contender.done()
+                wait_for("history-observe-worker")
+                same_operation = workers.submit(send, first, "observe-replay")
+                wait_for("history-observe-replay")
+                assert not contender.done() and not same_operation.done()
                 assert query("SELECT COUNT(*) FROM history_migrations") == "1"
             finally:
                 (sandbox / "history-commit-release").touch()
             status, result = winner.result()
             assert status == 200, result
+            duplicate_status, duplicate_result = same_operation.result()
+            assert duplicate_status == 200 and duplicate_result == result, duplicate_result
             status, result = contender.result()
             assert status == 409, result
         assert query("SELECT COUNT(*) FROM history_migrations") == "2"
         assert query("SELECT COUNT(*) FROM answers") == "2"
         print("GAP-001 PASS: independent PHP workers, different member generations and snapshots, one commit")
+        # Register another new member, invalidate the first preview, and finish using only the SSR form.
+        newcomer, newcomer_page = learner()
+        newcomer_page.goto(public_question)
+        newcomer_page.get_by_role("button", name="この問題を解く").click()
+        paused_url = newcomer_page.url
+        choice_order = newcomer_page.locator("#question-answer .ui-choices input").evaluate_all(
+            "choices => choices.map(choice => choice.value)"
+        )
+        newcomer_page.get_by_role("button", name="中断", exact=True).click()
+        oauth(newcomer_page, subject="gap001-new-member", email="gap001-member@example.invalid")
+        newcomer_page.get_by_role("button", name="同意して続ける").click()
+        old_preview = prepare(newcomer, newcomer_page)
+        guest_only, guest_only_page = learner()
+        guest_only.add_cookies([next(value for value in newcomer.cookies() if value["name"] == "cw_guest")])
+        guest_only_page.goto(public_question)
+        guest_actor = guest_only_page.locator('form').filter(
+            has=guest_only_page.get_by_role("button", name="この問題を解く")
+        ).locator('input[name="actor"]').input_value()
+        marked = api_request(guest_only, origin, "/bookmarks/practice-example-1", "PUT",
+                             {"operation_id": uuid4()}, guest_actor)
+        assert marked.ok, marked.text()
+        assert send(old_preview, "")[0] == 409
+        assert query("SELECT COUNT(*) FROM history_migrations") == "2"
+        newcomer_page.reload()
+        consent = newcomer_page.get_by_role("button", name="学習履歴を引き継ぐ")
+        consent.focus()
+        consent.press("Enter")
+        expect(newcomer_page.get_by_role("heading", name="学習履歴の引き継ぎが完了しました")).to_be_visible()
+        assert query("SELECT COUNT(*) FROM history_migrations") == "3"
+        assert newcomer_page.goto(paused_url).ok
+        newcomer_page.get_by_role("button", name="再開", exact=True).click()
+        assert newcomer_page.locator("#question-answer .ui-choices input").evaluate_all(
+            "choices => choices.map(choice => choice.value)"
+        ) == choice_order
+        print("GAP-001 PASS: new registration, stale snapshot rejection, keyboard SSR consent and paused exercise resume")
         browser.close()
 
 

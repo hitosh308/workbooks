@@ -333,13 +333,12 @@ final class HistoryMigration
                 $finished = true;
             }
             if ($finished) {
-                $this->db->update(
-                    'history_migrations',
-                    ['migrated_counts' => json_encode(
-                        array_replace($row['metadata'], ['cleanup_pending' => false]),
-                        JSON_THROW_ON_ERROR,
-                    )],
-                    ['id' => $row['id'], 'member_id' => $this->member, 'migrated_counts' => $row['migrated_counts']],
+                $this->db->execute(
+                    "UPDATE history_migrations
+                     SET migrated_counts = JSON_SET(migrated_counts, '$.cleanup_pending', CAST('false' AS JSON))
+                     WHERE id = ? AND member_id = ?
+                     AND JSON_UNQUOTE(JSON_EXTRACT(migrated_counts, '$.member_incarnation_uuid')) = ?",
+                    [$row['id'], $this->member, $this->generation],
                 );
                 $row = $this->owned($row['migration_uuid']);
             }

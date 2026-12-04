@@ -22,8 +22,12 @@ if (
             ConnectionManager::setConfig('default', $config);
         });
     }
-    if ($fault === 'observe-worker') {
+    if ($fault === 'restore-epoch') {
+        putenv('OPERATION_CONTEXT_EPOCH=restored-gap001-fixture');
+        putenv('LEARNING_SESSION_EPOCH=restored-gap001-fixture');
+    }
+    if (in_array($fault, ['observe-worker', 'observe-replay'], true)) {
         $socket = (string)getenv('DEV004_MYSQL_SOCKET');
-        touch(dirname($socket, 2) . '/history-worker-ready');
+        touch(dirname($socket, 2) . '/history-' . $fault);
     }
 }
