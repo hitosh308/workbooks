@@ -7,6 +7,8 @@ use Cake\Http\Client\Response;
 use Firebase\JWT\JWT;
 use Psr\Http\Message\RequestInterface;
 
+require __DIR__ . '/history-fault.php';
+
 // The isolated CLI web server loads this fixture explicitly. Production never loads it.
 $keyFile = getenv('DEV009_OIDC_FIXTURE_KEY');
 if (

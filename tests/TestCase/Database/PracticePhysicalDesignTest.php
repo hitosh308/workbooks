@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace App\Test\TestCase\Database;
 
+use App\Service\Practice\MemberStore;
+use App\Service\Practice\OperationContext;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Datasource\ConnectionManager;
@@ -148,6 +150,7 @@ final class PracticePhysicalDesignTest extends TestCase
             $this->verifyHistoryStorage($db);
             self::assertTrue($migrations->seed($options + ['seed' => 'DevelopmentPracticeSeed']));
             $this->verifyTestStorage($writer, $otherDb, $owner);
+            $this->verifyGuestImport($otherDb, $owner, $slot, $answerA['id']);
             try {
                 $migrations->rollback($stepOne);
                 self::fail('Rollback must preserve existing migration and test rows.');
@@ -471,6 +474,100 @@ final class PracticePhysicalDesignTest extends TestCase
         $db->delete('learning_session_items', ['learning_session_id' => $session]);
         self::assertSame(1, $db->delete('learning_sessions', ['id' => $session])->rowCount());
         self::assertTrue($db->rollback());
+    }
+
+    /** Import multiple exam versions with equal timestamps, stopped bookmarks and conflicting member settings. */
+    private function verifyGuestImport(Connection $db, int $member, array $slot, string $existingAnswer): void
+    {
+        $other = $db->execute(
+            'SELECT id, exam_version_id, question_id, question_version_id FROM exam_questions
+             WHERE exam_version_id <> ? ORDER BY id LIMIT 1',
+            [$slot['exam_version_id']],
+        )->fetch('assoc');
+        self::assertIsArray($other);
+        $stoppedBookmark = $db->execute(
+            'SELECT id FROM questions WHERE id <> ? ORDER BY id LIMIT 1',
+            [$slot['question_id']],
+        )->fetchColumn(0);
+        self::assertNotFalse($stoppedBookmark);
+        $sessions = [];
+        $last = Text::uuid();
+        $first = Text::uuid();
+        foreach ([[$slot, $last, 2, false], [$other, $first, 1, true]] as [$item, $answer, $order, $valid]) {
+            $id = Text::uuid();
+            $sessions[$id] = [
+                'id' => $id, 'settings' => [], 'question_code' => null, 'reason' => null,
+                'exam_id' => $item['exam_version_id'], 'mode' => 'PRACTICE', 'status' => 'PAUSED',
+                'revision' => 4, 'position' => 1, 'started_at' => 1796259723, 'ended_at' => null,
+                'slots' => [1 => [
+                    'inclusion' => $item['id'], 'version' => $item['question_version_id'],
+                    'question' => $item['question_id'], 'choices' => [2, 1], 'excluded' => false,
+                ]],
+                'answers' => [1 => [
+                    'id' => $answer, 'selected' => [2], 'correct' => true, 'confidence' => 'HIGH',
+                    'answered_at' => '2026-12-03T01:02:03.123456Z', 'valid' => $valid,
+                    'guest_order' => $order, 'sequence' => 1,
+                ]],
+            ];
+        }
+        $data = [
+            'sessions' => $sessions, 'bookmarks' => [$slot['question_id'] => 1796259723, $stoppedBookmark => 1796259723],
+            'preferences' => [$slot['exam_version_id'] => ['question_count' => 20],
+                $other['exam_version_id'] => ['question_count' => 5]],
+        ];
+        $store = new MemberStore($db, $member, 'isolated-insert-fixture', new OperationContext($db));
+        $existingWhere = ['member_id' => $member, 'exam_version_id' => $slot['exam_version_id']];
+        $db->begin();
+        try {
+            $db->insert('bookmarks', [
+                'member_id' => $member, 'question_id' => $slot['question_id'],
+                'created' => self::NOW, 'modified' => self::NOW,
+            ]);
+            $db->insert('learning_preferences', $existingWhere + [
+                'settings' => '{"question_count":10}', 'revision' => 2, 'created' => self::NOW, 'modified' => self::NOW,
+            ]);
+            $db->update('questions', ['status' => 'SUSPENDED'], ['id' => $stoppedBookmark]);
+            $counts = $store->importGuest($data);
+            self::assertSame(['sessions' => 2, 'answers' => 2, 'bookmarks' => 1, 'tests' => 0], $counts);
+            $rows = $db->execute(
+                'SELECT id, exam_version_id, question_version_id, selected_choices, is_correct, confidence,
+                    answered_at, invalidated_at FROM answers WHERE member_id = ? ORDER BY answered_at, accepted_sequence',
+                [$member],
+            )->fetchAll('assoc');
+            [$left, $right] = array_slice($rows, -2);
+            self::assertSame($first, $left['id']);
+            self::assertSame($last, $right['id']);
+            self::assertContains($existingAnswer, array_column(array_slice($rows, 0, -2), 'id'));
+            self::assertSame($other['exam_version_id'], $left['exam_version_id']);
+            self::assertSame($slot['question_version_id'], $right['question_version_id']);
+            self::assertSame([2], json_decode($right['selected_choices'], true, 4, JSON_THROW_ON_ERROR));
+            self::assertSame(1, (int)$right['is_correct']);
+            self::assertSame('HIGH', $right['confidence']);
+            self::assertSame(self::NOW, $right['answered_at']);
+            self::assertNotNull($right['invalidated_at']);
+            self::assertNull($left['invalidated_at']);
+            self::assertSame(2, (int)$db->execute(
+                'SELECT COUNT(*) FROM bookmarks WHERE member_id = ?',
+                [$member],
+            )->fetchColumn(0));
+            [$kept, $imported] = array_map('intval', array_column($db->execute(
+                'SELECT JSON_EXTRACT(settings, "$.question_count") AS count FROM learning_preferences
+                 WHERE member_id = ? ORDER BY exam_version_id = ? DESC',
+                [$member, $slot['exam_version_id']],
+            )->fetchAll('assoc'), 'count'));
+            self::assertSame([10, 5], [$kept, $imported]);
+        } finally {
+            self::assertTrue($db->rollback(true));
+        }
+        $id = array_key_first($sessions);
+        $sessions[$id]['answers'][1]['id'] = $existingAnswer;
+        $db->begin();
+        try {
+            $this->rejectSql(fn() => $store->importGuest(['sessions' => $sessions] + $data), 1062, 'PRIMARY');
+        } finally {
+            self::assertTrue($db->rollback(true));
+        }
+        self::assertFalse($db->execute('SELECT 1 FROM learning_sessions WHERE id = ?', [$id])->fetchColumn(0));
     }
 
     /** Create a fixed learning session and return the matching answer payload. */

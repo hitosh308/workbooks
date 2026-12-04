@@ -18,12 +18,18 @@ final class GuestStore implements PracticeStore
 {
     public const COOKIE = 'cw_guest';
     private const KEY = 'GuestLearning';
+    private const MIGRATION_KEY = 'GuestMigration';
     private const SCHEMA = 1;
     private const COOKIE_SECONDS = 691200;
 
     private ?Session $session = null;
     private ?GuestSessionFiles $files = null;
     private bool $writing = false;
+
+    /**
+     * @var array<string,mixed>
+     */
+    private array $originalLearning = [];
 
     /**
      * @var array<string, string>
@@ -191,7 +197,7 @@ final class GuestStore implements PracticeStore
         try {
             $beforePublish = ($scope['write'] ?? false) && $this->operations !== null
                 ? $this->operations->checkDeadline(...) : null;
-            $this->files = new GuestSessionFiles($directory, $id, $beforePublish);
+            $this->files = new GuestSessionFiles($directory, $id, $beforePublish, $scope['migration'] ?? false);
             $this->session = new Session(['timeout' => 0, 'ini' => $ini, 'handler' => ['engine' => $this->files]]);
             $this->session->id($id);
             if (!$this->session->start()) {
@@ -217,6 +223,7 @@ final class GuestStore implements PracticeStore
         $data = $this->session->read(self::KEY);
         if ($data === null && $create) {
             return [
+                'source_id' => bin2hex(random_bytes(32)),
                 'schema_version' => self::SCHEMA, 'created_at' => $now, 'activity_at' => $now,
                 'sessions' => [], 'operations' => [], 'bookmarks' => [], 'preferences' => [],
             ];
@@ -248,7 +255,7 @@ final class GuestStore implements PracticeStore
             throw new GoneException('ゲスト学習データの期限が切れたか、保存形式が更新されました。');
         }
 
-        return $data;
+        return $this->originalLearning = $data;
     }
 
     /** Detect migration candidates without writing or refreshing the guest session. */
@@ -274,8 +281,40 @@ final class GuestStore implements PracticeStore
         if ($touch) {
             $data['activity_at'] = time();
         }
+        $data['source_id'] ??= $this->migrationMetadata()['source_id'] ?? bin2hex(random_bytes(32));
+        foreach (['bookmarks', 'preferences'] as $kind) {
+            $versions = [];
+            foreach ($data[$kind] as $id => $value) {
+                $versions[$id] = ($this->originalLearning[$kind][$id] ?? null) === $value
+                    ? ($data['item_revisions'][$kind][$id] ?? 'legacy') : Text::uuid();
+            }
+            $data['item_revisions'][$kind] = $versions;
+        }
         $data['snapshot_id'] = Text::uuid();
         $this->session->write(self::KEY, $data);
+        $this->close();
+    }
+
+    /** @return array<string,mixed> Preview metadata held under the native guest lock. */
+    public function migrationMetadata(): array
+    {
+        return $this->session?->read(self::MIGRATION_KEY) ?? [];
+    }
+
+    /**
+     * @param array<string,mixed> $metadata Migration references, separate from learning data.
+     * @param array<string,mixed>|null $remaining Learning data after confirmed migration.
+     */
+    public function saveMigration(array $metadata, ?array $remaining = null): void
+    {
+        if ($this->session === null) {
+            throw new RuntimeException('Guest migration session was not opened.');
+        }
+        $this->session->write(self::MIGRATION_KEY, $metadata);
+        if ($remaining !== null) {
+            $remaining['snapshot_id'] = Text::uuid();
+            $this->session->write(self::KEY, $remaining);
+        }
         $this->close();
     }
 
@@ -310,7 +349,7 @@ final class GuestStore implements PracticeStore
         if (session_status() === PHP_SESSION_ACTIVE) {
             session_abort();
         }
-        $this->files?->close();
+        $this->files?->release();
         foreach ($this->originalSettings as $key => $value) {
             ini_set($key, $value);
         }

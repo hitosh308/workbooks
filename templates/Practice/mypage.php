@@ -27,6 +27,9 @@ usort($results, static fn(array $a, array $b): int =>
     <p><?= $this->Html->link('無料会員登録・ログイン', '/account/login') ?></p>
 <?php else : ?>
     <p><?= $this->Html->link('学習履歴', '/mypage/history') ?></p>
+    <?php if (!empty($hasGuestHistory)) : ?>
+        <p><?= $this->Html->link('ゲストの学習履歴を引き継ぐ', '/account/history-migration') ?></p>
+    <?php endif; ?>
 <?php endif; ?>
 <?php if (!$history) : ?>
     <p>表示できる学習記録はありません。</p>

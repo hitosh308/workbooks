@@ -8,7 +8,9 @@
     <?php if ($signedIn) : ?>
         <p>ログインしています。</p>
         <?php if ($hasGuestHistory) : ?>
-            <p>このブラウザーにゲストの学習履歴が残っています。履歴の引き継ぎ機能は準備中です。</p>
+            <p><?= $this->Html->link('ゲストの学習履歴を引き継ぐ', [
+                'controller' => 'HistoryMigrations', 'action' => 'index', '?' => ['return_to' => $returnTo],
+            ]) ?></p>
         <?php endif; ?>
     <?php else : ?>
         <?php if ($pending) : ?>

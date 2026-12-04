@@ -584,6 +584,8 @@ final class Practice
                     }
                     if ($this->store instanceof GuestStore) {
                         Progress::makeAnswerSpace($data);
+                        $data['answer_order'] = ($data['answer_order'] ?? 0) + 1;
+                        $grade['guest_order'] = $data['answer_order'];
                     }
                     $session['answers'][$position] = $grade + [
                         'id' => $op, 'session_id' => $id, 'slot_id' => $slot['id'], 'question_id' => $slot['question'],
