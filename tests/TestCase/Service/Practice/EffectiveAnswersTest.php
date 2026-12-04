@@ -30,6 +30,11 @@ final class EffectiveAnswersTest extends TestCase
             [4 => true],
             ['a4'],
         ];
+        yield 'unpublished predecessor' => [
+            [3 => self::version(3, 2, ['status' => 'DRAFT'])] + $versions,
+            [4 => true],
+            ['a4'],
+        ];
         yield 'old scoring revoked' => [
             [3 => self::version(3, 2, ['score_invalidated_at' => '2026-12-04'])] + $versions,
             [4 => true],

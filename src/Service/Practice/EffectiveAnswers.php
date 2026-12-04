@@ -36,10 +36,14 @@ final class EffectiveAnswers
     public function project(int $exam, array $data, PracticeStore $store, bool $lock = false): array
     {
         $questions = $this->catalog->candidates($exam, [], null, $lock);
+        if (!$questions) {
+            return ['questions' => [], 'answers' => []];
+        }
+
         $ids = array_column($questions, 'question');
         $answers = $store instanceof MemberStore
             ? $store->acceptedAnswers($exam, $ids) : $this->guestAnswers($exam, $data);
-        if (!$answers || !$questions) {
+        if (!$answers) {
             return ['questions' => $questions, 'answers' => []];
         }
 
@@ -90,7 +94,7 @@ final class EffectiveAnswers
                 if (
                     !isset($approved[$current]) || !$version['inherits_history']
                     || $version['change_type'] !== self::MINOR_CHANGE || $version['status'] === 'DRAFT'
-                    || $parent === null || (int)$parent['question_id'] !== $id
+                    || $parent === null || $parent['status'] === 'DRAFT' || (int)$parent['question_id'] !== $id
                     || (int)$parent['version_no'] < 1 || (int)$parent['version_no'] >= (int)$version['version_no']
                 ) {
                     break;

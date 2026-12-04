@@ -18,11 +18,16 @@ $testRequest = getenv('GAP002_MOCK') === '1' && preg_match(
     '~\A/api/v1/learning-sessions/[a-f0-9-]{36}/(?:drafts/[0-9]+|submit|pause|terminate)\z~',
     $_SERVER['REQUEST_URI'] ?? '',
 );
-$reviewRequest = getenv('GAP003_REVIEW') === '1' && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
-    && preg_match(
+$reviewRequest = getenv('GAP003_REVIEW') === '1' && (
+    (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST' && preg_match(
         '~\A/api/v1/learning-sessions(?:/[a-f0-9-]{36}/(?:answers|submit))?\z~',
         $_SERVER['REQUEST_URI'] ?? '',
-    );
+    ))
+    || (($_SERVER['REQUEST_METHOD'] ?? '') === 'DELETE' && preg_match(
+        '~\A/api/v1/bookmarks/[a-z0-9-]+\z~',
+        $_SERVER['REQUEST_URI'] ?? '',
+    ))
+);
 if (
     PHP_SAPI === 'cli-server' && getenv('APP_ENV') === 'dev004-isolated'
     && ($reviewRequest || $testRequest || (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'

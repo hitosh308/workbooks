@@ -7,7 +7,7 @@ import subprocess
 import sys
 from time import monotonic, sleep
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import unquote, urlencode
 from urllib.request import Request, urlopen
 
 from playwright.sync_api import expect, sync_playwright
@@ -43,6 +43,11 @@ def run(origin, container, executable, fixture):
         WHERE q.code='{SINGLE}' AND e.code='2026'
     """)
     question, version, inclusion, exam = map(int, ids.split())
+    query(f'''
+        INSERT IGNORE INTO exam_question_domains (exam_question_id, exam_domain_id)
+        SELECT {inclusion}, id FROM exam_domains WHERE exam_version_id={exam} AND code='basics'
+    ''')
+    assert int(query(f"SELECT COUNT(*) FROM exam_question_domains WHERE exam_question_id={inclusion}")) > 1
     correct, wrong = query(f"""
         SELECT id FROM question_choices WHERE question_version_id={version} ORDER BY is_correct DESC
     """).splitlines()
@@ -64,26 +69,27 @@ def run(origin, container, executable, fixture):
             assert response.status == status, (path, response.status, response.text())
             return response
 
-        def summary(learner, incorrect, unanswered, bookmarked=0):
-            response = request(learner, "/review/summary" + PARAMETERS)
+        def summary(learner, incorrect, unanswered, bookmarked=0, parameters=PARAMETERS):
+            response = request(learner, "/review/summary" + parameters)
             assert response.headers["cache-control"] == "private, no-store"
             value = response.json()
             validator(spec, "/api/v1/review/summary", "get", 200).validate(value)
             assert value["data"] == {"incorrect": incorrect, "unanswered": unanswered, "bookmarked": bookmarked}
 
         def start_payload(mode):
-            return CODES | {"mode": mode, "question_count": 5, "operation_id": uuid4()}
+            return CODES | {"mode": mode, "question_count": 10 if mode == "MOCK_TEST" else 5,
+                            "operation_id": uuid4()}
 
         def offer(learner, payload, count):
             response = request(learner, "/learning-sessions", "POST", payload, 409).json()
             assert response["error"]["details"]["available_count"] == count, response
 
-        def start(learner, mode):
+        def start(learner, mode, count=1):
             payload = start_payload(mode)
-            offer(learner, payload, 1)
+            offer(learner, payload, count)
             payload["accept_adjusted_count"] = True
             session = request(learner, "/learning-sessions", "POST", payload).json()["data"]
-            assert session["mode"] == mode and session["question_count"] == 1
+            assert session["mode"] == mode and session["question_count"] == count
             replay = request(learner, "/learning-sessions", "POST", payload).json()["data"]
             assert replay["session_id"] == session["session_id"]
             return session
@@ -171,6 +177,12 @@ def run(origin, container, executable, fixture):
         summary(guest, 1, 0)
         request(owner, "/bookmarks/" + SINGLE, "PUT", {"operation_id": uuid4()})
         summary(owner, 1, 0, 1)
+        baseline = db_snapshot()
+        query(f"UPDATE exam_questions SET status='SUSPENDED' WHERE id={inclusion}")
+        summary(owner, 0, 0)
+        query(f"UPDATE exam_questions SET status='ACTIVE' WHERE id={inclusion}")
+        summary(owner, 1, 0, 1)
+        assert db_snapshot() == baseline
 
         query(f"UPDATE answers SET invalidated_at=UTC_TIMESTAMP(6) WHERE learning_session_id='{fixed['session_id']}'")
         summary(owner, 0, 0, 1)
@@ -197,6 +209,13 @@ def run(origin, container, executable, fixture):
         stale = start_payload(UNANSWERED)
         offer(owner, stale, 1)
         pending = start(owner, UNANSWERED)
+        abandoned = start(owner, UNANSWERED)
+        terminated = request(owner, route(abandoned) + "/terminate", "POST", {
+            "operation_id": uuid4(), "revision": abandoned["revision"],
+        }).json()["data"]
+        assert terminated["status"] == "TERMINATED"
+        assert request(owner, route(abandoned) + "/result").json()["data"]["denominator"] == 0
+        summary(owner, 0, 1, 1)
         answer(device, start(device, "PRACTICE"), correct)
         stale["accept_adjusted_count"] = True
         offer(owner, stale, 0)
@@ -210,14 +229,14 @@ def run(origin, container, executable, fixture):
         # Separate PHP workers and member DB transactions, synchronized immediately before commit.
         concurrent = start(owner, "PRACTICE")
 
-        def prepared(participant, endpoint, payload, fault):
+        def prepared(participant, endpoint, payload, fault, method="POST"):
             page, actor = participant
-            headers, failure = signed_update(page.context, origin, endpoint, "POST", payload, actor)
+            headers, failure = signed_update(page.context, origin, endpoint, method, payload, actor)
             assert failure is None
             headers["Cookie"] = "; ".join(f"{c['name']}={c['value']}" for c in page.context.cookies())
             headers["Content-Type"] = "application/json"
             headers["X-History-Test-Fault"] = fault
-            return Request(origin + "/api/v1" + endpoint, json.dumps(payload).encode(), headers, method="POST")
+            return Request(origin + "/api/v1" + endpoint, json.dumps(payload).encode(), headers, method=method)
 
         def send(value):
             try:
@@ -235,8 +254,8 @@ def run(origin, container, executable, fixture):
                 assert monotonic() < deadline, name
                 sleep(0.02)
 
-        def race(write, expected_status, expected_count):
-            reader = prepared(device, "/learning-sessions", start_payload(INCORRECT), "observe-worker")
+        def race(write, attendee, expected_count, mode=INCORRECT):
+            reader = prepared(attendee, "/learning-sessions", start_payload(mode), "observe-worker")
             for name in ("commit-ready", "commit-release", "observe-worker"):
                 marker(name).unlink(missing_ok=True)
             with ThreadPoolExecutor(max_workers=2) as workers:
@@ -248,11 +267,16 @@ def run(origin, container, executable, fixture):
                     assert not second.done()
                 finally:
                     marker("commit-release").touch()
-                assert first.result()[0] == expected_status, first.result()
+                assert first.result()[0] == 200, first.result()
                 status, response = second.result()
                 assert status == 409 and response["error"]["details"]["available_count"] == expected_count, response
 
-        race(prepared(owner, route(concurrent) + "/answers", answer_payload(concurrent, wrong), "hold-commit"), 200, 1)
+        failed_answer = prepared(owner, route(concurrent) + "/answers", answer_payload(concurrent, wrong),
+                                 "fail-commit")
+        assert send(failed_answer)[0] == 503
+        summary(owner, 0, 0, 1)
+        assert query(f"SELECT COUNT(*) FROM answers WHERE learning_session_id='{concurrent['session_id']}'") == "0"
+        race(prepared(owner, route(concurrent) + "/answers", answer_payload(concurrent, wrong), "hold-commit"), device, 1)
         summary(owner, 1, 0, 1)
 
         # Holding review start through commit also holds the catalog publication rows.
@@ -282,6 +306,76 @@ def run(origin, container, executable, fixture):
         request(owner, route(response["data"]) + "/items/1", status=410)
         summary(owner, 0, 0)
         query(f"UPDATE questions SET status='PUBLISHED' WHERE id={question}")
+
+        review_writer = start(owner, INCORRECT)
+        race(prepared(owner, route(review_writer) + "/answers", answer_payload(review_writer, correct),
+                      "hold-commit"), device, 0)
+        summary(owner, 0, 0, 1)
+        answer(owner, start(owner, "PRACTICE"), wrong)
+
+        race(prepared(owner, "/bookmarks/" + SINGLE, {"operation_id": uuid4()}, "hold-commit", "DELETE"),
+             device, 0, "REVIEW_BOOKMARK")
+        summary(owner, 1, 0)
+        request(owner, "/bookmarks/" + SINGLE, "PUT", {"operation_id": uuid4()})
+        summary(owner, 1, 0, 1)
+
+        # A draft and a blank test slot stay unanswered; only a submitted real answer enters R.
+        query(f"UPDATE exam_versions SET test_enabled=1 WHERE id={exam}; "
+              "UPDATE questions SET status='PUBLISHED' WHERE code='practice-example-2'")
+        mock = start(other, "MOCK_TEST", 2)
+        mock_position = next(position for position in (1, 2) if request(
+            other, route(mock) + f"/items/{position}"
+        ).json()["data"]["item"]["question_code"] == SINGLE)
+        draft = request(other, route(mock) + f"/drafts/{mock_position}", "PUT", {
+            "operation_id": uuid4(), "revision": mock["revision"], "selected_choice_ids": [wrong],
+            "confidence": None,
+        }).json()["data"]
+        summary(other, 0, 2)
+        race(prepared(other, route(mock) + "/submit", {
+            "operation_id": uuid4(), "revision": draft["revision"], "confirmed_unanswered": True,
+        }, "hold-commit"), other, 1)
+        summary(other, 1, 1)
+        score = request(other, route(mock) + "/result").json()["data"]
+        assert (score["answered_count"], score["incorrect_count"], score["unanswered_count"]) == (1, 1, 1)
+        query(f"UPDATE answers SET invalidated_at=UTC_TIMESTAMP(6) WHERE learning_session_id='{mock['session_id']}'")
+        summary(other, 0, 2)
+        assert request(other, route(mock) + "/result").json()["data"] == score
+        query("UPDATE questions SET status='SUSPENDED' WHERE code='practice-example-2'")
+
+        # The approved migration becomes visible atomically through the same member lock.
+        migrating = learner()
+        old_guest = start(migrating, UNANSWERED)
+        answer(migrating, old_guest, wrong)
+        summary(migrating, 1, 0)
+        transfer_page = migrating[0]
+        transfer_page.context.add_cookies([{"name": "cw_member", "value": tokens["other"], "url": origin}])
+        assert transfer_page.goto(origin + "/account/history-migration").ok
+        form = transfer_page.locator('form[action="/account/history-migration"]').evaluate(
+            "form => Object.fromEntries(new FormData(form))"
+        )
+        cookies = transfer_page.context.cookies()
+        headers = {
+            "Cookie": "; ".join(f"{cookie['name']}={cookie['value']}" for cookie in cookies),
+            "Content-Type": "application/json",
+            "X-CSRF-Token": unquote(next(cookie["value"] for cookie in cookies if cookie["name"] == "csrfToken")),
+            "X-Actor-Context": form["operation_context"],
+            "X-History-Test-Fault": "hold-commit",
+        }
+        payload = {"consent": True, "snapshot_id": form["snapshot_id"], "operation_id": form["operation_id"]}
+        migration = Request(origin + "/api/v1/history-migrations", json.dumps(payload).encode(), headers, method="POST")
+        race(migration, other, 1)
+        summary(other, 1, 0)
+        assert query(f"SELECT COUNT(*) FROM answers WHERE learning_session_id='{old_guest['session_id']}'") == "1"
+
+        # Even the same question version starts unanswered in another exam version.
+        query(f"""
+            INSERT INTO exam_questions
+                (exam_version_id,question_id,question_version_id,status,sort_order,created,modified)
+            SELECT other.id,{question},{version},'ACTIVE',10,UTC_TIMESTAMP(),UTC_TIMESTAMP()
+            FROM exam_versions other JOIN exam_versions current_exam ON current_exam.certification_id=other.certification_id
+            WHERE current_exam.id={exam} AND other.code='2025'
+        """)
+        summary(owner, 0, 1, 1, PARAMETERS.replace("2026", "2025"))
 
         old_slot = start(owner, INCORRECT)
         old_item = request(owner, route(old_slot) + "/items/1").json()["data"]
@@ -313,6 +407,10 @@ def run(origin, container, executable, fixture):
         query(f"UPDATE question_versions SET score_invalidated_at=UTC_TIMESTAMP(6) WHERE id={version}")
         summary(owner, 0, 1, 1)
         summary(guest, 0, 1)
+        query(f"UPDATE question_versions SET status='SUSPENDED' WHERE question_id={question} AND version_no=2")
+        summary(owner, 0, 0)
+        query(f"UPDATE question_versions SET status='PUBLISHED' WHERE question_id={question} AND version_no=2")
+        summary(owner, 0, 1, 1)
 
         baseline = db_snapshot()
         stored = {path: path.read_bytes() for path in guest_files.glob("sess_*")}
@@ -326,12 +424,15 @@ def run(origin, container, executable, fixture):
             EXPLAIN SELECT id,question_id,question_version_id,is_correct,answered_at,accepted_sequence,
                 invalidated_at IS NULL FROM answers
                 WHERE member_id={int(member)} AND exam_version_id={exam} AND question_id IN ({question});
+            EXPLAIN SELECT id,question_id,version_no,predecessor_version_id,change_type,inherits_history,
+                status,score_invalidated_at FROM question_versions WHERE question_id IN ({question})
+                ORDER BY question_id,id;
             SELECT @@session.time_zone;
         """))
         assert query("SELECT @@session.time_zone") == "+00:00"
         browser.close()
 
-    print("GAP-003: API01/03/13/21, actor parity, fixed slots, publication, ordering, read-only and concurrency passed")
+    print("GAP-003: API01/03/13/21, actor parity, fixed slots, publication, mock submission, migration, read-only and six concurrency cases passed")
 
 
 if __name__ == "__main__":
