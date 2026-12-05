@@ -2,14 +2,17 @@
 declare(strict_types=1);
 
 use App\Service\Account\MemberAuthException;
+use App\Service\Deletion\DeletionLedger;
 use App\Service\Deletion\DeletionRecord;
 use App\Service\Deletion\IsolatedBackupCatalog;
+use App\Service\Deletion\IsolatedLedgerStorage;
 use App\Service\Deletion\IsolatedReceiptKeys;
 use App\Service\Deletion\IsolatedRestoreFence;
 use App\Service\Deletion\MemberAdmission;
 use App\Service\Deletion\WithdrawalDeletionReceipts;
 use App\Service\Deletion\WithdrawalTransitionRejected;
 use Cake\Database\Connection;
+use Cake\Database\Driver\Mysql;
 use Cake\Datasource\ConnectionManager;
 use Migrations\Migrations;
 
@@ -98,6 +101,11 @@ function provision(array $roots, string $case): array
     putenv('WITHDRAWAL_RECEIPT_BOUNDARY=' . str_repeat('a', 32));
     putenv('WITHDRAWAL_RECEIPT_GENERATION=1');
 
+    touch($witness . '/lock');
+    $db = ConnectionManager::get('default');
+    $genesis = MemberAdmission::managementLedger($db)->genesis();
+    file_put_contents($witness . '/latest', json_encode($genesis->fields(), JSON_THROW_ON_ERROR));
+
     return [$root, $witness];
 }
 
@@ -134,6 +142,47 @@ $record = new DeletionRecord(
     time() - 5,
     time(),
 );
+// Authorize synthetic evidence using fixture storage before creating the signed TB47 row.
+putenv('APP_ENV=gap011-isolated');
+try {
+    $fixtureLedger = new DeletionLedger(
+        new IsolatedLedgerStorage((string)getenv('WITHDRAWAL_ADMISSION_OBJECTS'), $witness),
+        'fixture',
+        'withdrawals',
+        1,
+        [1 => (string)hex2bin((string)getenv('WITHDRAWAL_ADMISSION_KEY'))],
+    );
+    $now = time();
+    check($fixtureLedger->prepare(
+        $fixtureLedger->latest(),
+        $record->incarnation,
+        $record->operation,
+        $now - 5,
+        $now + 60,
+        $db,
+    ), 'Prepare the acquisition ledger fixture');
+    check($fixtureLedger->advance(
+        $fixtureLedger->latest(),
+        $record->incarnation,
+        $record->operation,
+        'pending',
+        null,
+        $db,
+    ), 'Begin fixture authorization');
+    $pending = $fixtureLedger->inspect($record->incarnation);
+    check($fixtureLedger->advance(
+        $pending['commit'],
+        $record->incarnation,
+        $record->operation,
+        'authorize',
+        $pending['pending'],
+        $db,
+    ), 'Authorize the acquisition ledger fixture');
+    $record = $fixtureLedger->lookup($record->incarnation);
+    check($record instanceof DeletionRecord, 'Read the authorized fixture');
+} finally {
+    putenv('APP_ENV=dev004-isolated');
+}
 $oldSigner = MemberAdmission::run($db, static function () use ($db, $record): WithdrawalDeletionReceipts {
     $receipts = WithdrawalDeletionReceipts::isolated($db);
     $db->transactional(static function () use ($receipts, $db, $record): void {
@@ -153,6 +202,13 @@ check(str_contains(file_get_contents($dump), $record->operation), 'Actual MySQL 
 check($catalog['base']['digest'] === hash_file('sha256', $dump), 'Dump digest corresponds to media bytes');
 check($catalog['child']['digest'] === hash_file('sha256', $copy), 'Copied media bytes match');
 check($catalog['child']['parents'] === ['base'], 'Copy source is tracked');
+check($catalog['base']['acquisition']['backupId'] === 'base', 'Evidence binds the original backup ID');
+check($catalog['child']['acquisition'] === $catalog['base']['acquisition'], 'Copy inherits evidence');
+check(
+    $catalog['base']['acquisition']['ledger'] === json_decode(file_get_contents($witness . '/latest'), true),
+    'Evidence binds the independently committed root',
+);
+check($catalog['base']['acquisition']['receipts'] !== hash('sha256', ''), 'Evidence binds real TB47 rows');
 check($catalog['child']['boundary'] === $catalog['base']['boundary'], 'Copy inherits acquisition boundary');
 check($catalog['base']['keyGenerations'] === [1] && $catalog['child']['keyGenerations'] === [1], 'Required key');
 check($catalog['base']['retainUntil'] - $catalog['base']['endedAt'] === 30 * 86400, '30 day lifetime');
@@ -261,6 +317,30 @@ operate(['acquire', 'base']);
 operate(['copy', 'child', 'base']);
 $catalogPath = $root . '/restore/catalog';
 $original = file_get_contents($catalogPath);
+$witnessPath = $witness . '/backup-catalog.sha256';
+$proofFixture = json_decode($original, true, flags: JSON_THROW_ON_ERROR);
+$proofBoundary = $proofFixture['base']['boundary'];
+$ledgerWitness = file_get_contents($witness . '/latest');
+unlink($witness . '/latest');
+operate(['stage-restore', 'missing-root', 'base', '--boundary', $proofBoundary], 1);
+file_put_contents($witness . '/latest', $ledgerWitness);
+$legacy = $proofFixture;
+unset($legacy['base']['acquisition'], $legacy['child']['acquisition']);
+$legacyBytes = json_encode($legacy, JSON_THROW_ON_ERROR);
+file_put_contents($catalogPath, $legacyBytes);
+file_put_contents($witnessPath, hash('sha256', $legacyBytes));
+operate(['stage-restore', 'legacy', 'child', '--boundary', $proofBoundary], 1);
+check(file_get_contents($catalogPath) === $legacyBytes, 'Legacy media never receive retroactive evidence');
+$tampered = $proofFixture;
+$tampered['base']['acquisition']['ledger'][3] = str_repeat('0', 64);
+$tampered['child']['acquisition'] = $tampered['base']['acquisition'];
+$tamperedBytes = json_encode($tampered, JSON_THROW_ON_ERROR);
+file_put_contents($catalogPath, $tamperedBytes);
+operate(['stage-restore', 'changed-proof', 'child', '--boundary', $proofBoundary], 1);
+file_put_contents($witnessPath, hash('sha256', $tamperedBytes));
+operate(['stage-restore', 'wrong-root', 'child', '--boundary', $proofBoundary], 1);
+file_put_contents($catalogPath, $original);
+file_put_contents($witnessPath, hash('sha256', $original));
 file_put_contents($catalogPath, '{}');
 operate(['rotate-key'], 1);
 check(file_get_contents($catalogPath) === '{}', 'Catalog mismatch must not trigger repair');
@@ -313,6 +393,28 @@ $acquisition = start(['acquire', 'base'], 'pause-acquisition', 0);
 try {
     check(fgets($acquisition[1][1]) === "acquisition\n", 'Acquisition did not enter fenced copy');
     operate(['rotate-key'], 1);
+    try {
+        MemberAdmission::run($db, static fn() => throw new RuntimeException('Withdrawal permit entered acquisition'));
+        throw new RuntimeException('Acquisition did not reject another publication permit');
+    } catch (MemberAuthException) {
+        // The acquisition worker owns the exclusive publication permit.
+    }
+    $config = $db->config();
+    $config['driver'] = Mysql::class;
+    $direct = new Connection($config);
+    $direct->execute('SET SESSION lock_wait_timeout = 1');
+    try {
+        $direct->execute('DELETE FROM withdrawal_deletion_receipts');
+        throw new RuntimeException('Direct writer entered the MySQL acquisition boundary');
+    } catch (PDOException $error) {
+        $cause = $error->getPrevious() ?? $error;
+        check(
+            $cause instanceof PDOException && (int)($cause->errorInfo[1] ?? 0) === 1205,
+            'Direct writer times out on acquisition READ lock',
+        );
+    } finally {
+        $direct->getWriteDriver()->disconnect();
+    }
 } finally {
     finish($acquisition, 0);
 }
@@ -334,4 +436,43 @@ try {
 } finally {
     finish($staging, 0);
 }
+[$root, $witness] = provision($fixtureRoots, 'restore-closed');
+$permit = fopen($root . '/gate.lock', 'rb');
+check(is_resource($permit) && flock($permit, LOCK_SH), 'Hold existing worker permit');
+$closure = start(['close-restore'], '', 0);
+try {
+    $deadline = hrtime(true) + 5_000_000_000;
+    do {
+        $publication = file_get_contents($root . '/publication');
+        if ($publication === 'CLOSED') {
+            break;
+        }
+        usleep(1000);
+    } while (hrtime(true) < $deadline);
+    check($publication === 'CLOSED', 'Closure is published before drain');
+    check(proc_get_status($closure[0])['running'], 'Closer waits for existing worker to exit');
+    operate(['acquire', 'closed-dump'], 1);
+    check(proc_terminate($closure[0], 9), 'Kill closer after CLOSED');
+} finally {
+    fclose($permit);
+    finish($closure, -9);
+}
+try {
+    MemberAdmission::run($db, static fn() => throw new RuntimeException('Closed worker was admitted'));
+    throw new RuntimeException('Admission bypassed CLOSED');
+} catch (MemberAuthException) {
+    check(file_get_contents($root . '/publication') === 'CLOSED', 'CLOSED survived closer death');
+}
+$session = file_get_contents($witness . '/restore-closed');
+operate(['close-restore']);
+check(file_get_contents($witness . '/restore-closed') === $session, 'Retry preserves restore session');
+file_put_contents($root . '/publication', IsolatedReceiptKeys::PUBLICATION);
+operate(['acquire', 'rolled-back-publication'], 1);
+try {
+    MemberAdmission::run($db, static fn() => throw new RuntimeException('Rolled-back worker was admitted'));
+    throw new RuntimeException('Publication rollback bypassed CLOSED');
+} catch (MemberAuthException) {
+    operate(['close-restore']);
+}
+
 echo "STEP5-A isolated MySQL backup media, receipt keys and STEP5-B restore staging PASS\n";

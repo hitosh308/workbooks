@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Deletion;
 
+use App\Poc07\AtomicFile;
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\OAuthRestartRequired;
@@ -16,6 +17,8 @@ use Throwable;
 // phpcs:disable Generic.PHP.NoSilencedErrors
 final class MemberAdmission
 {
+    private const RESTORE_CLOSED = 'restore-closed';
+
     private static ?self $active = null;
     private ?bool $flowExclusive = null;
     private bool $publishing = false;
@@ -86,11 +89,13 @@ final class MemberAdmission
             $storage = new IsolatedLedgerStorage($objects, $witness, $db);
             $ledger = new DeletionLedger($storage, 'fixture', 'withdrawals', 1, [1 => (string)hex2bin($key)]);
             $scope = new self($directory, new WithdrawalTransitions($ledger, $db), $ledger, $storage, $db);
+            self::requireNoClosure($witness);
             $scope->lock('gate', exclusive: false, existing: true);
         } catch (Throwable) {
             throw self::unavailable();
         }
         try {
+            self::requireNoClosure($witness);
             $publication = @file_get_contents($directory . '/publication');
             if (
                 !in_array($publication, ['ready', IsolatedReceiptKeys::PUBLICATION], true)
@@ -139,6 +144,69 @@ final class MemberAdmission
      */
     public static function manageReceipts(Connection $db, Closure $work): mixed
     {
+        [$directory, $witness] = self::managementRoots($db);
+        self::requireNoClosure($witness);
+        $gate = @fopen($directory . '/gate.lock', 'rbe');
+        if ($gate === false) {
+            throw self::unavailable();
+        }
+        try {
+            if (
+                !@flock($gate, LOCK_EX | LOCK_NB)
+                || @file_get_contents($directory . '/publication') !== IsolatedReceiptKeys::PUBLICATION
+            ) {
+                throw self::unavailable();
+            }
+
+            self::requireNoClosure($witness);
+
+            return $work($directory, $witness);
+        } finally {
+            fclose($gate);
+        }
+    }
+
+    /** Publish CLOSED before draining existing shared publication permits. */
+    public static function closeForRestore(Connection $db): void
+    {
+        [$directory, $witness] = self::managementRoots($db);
+        $fence = new IsolatedRestoreFence($directory . '/restore', $db);
+        $fence->run(static function (int $generation) use ($directory, $witness, $fence): void {
+            $publication = $directory . '/publication';
+            $marker = $witness . '/' . self::RESTORE_CLOSED;
+            $gate = @fopen($directory . '/gate.lock', 'rbe');
+            if ($gate === false) {
+                throw self::unavailable();
+            }
+            try {
+                $state = @file_get_contents($publication);
+                clearstatcache(true, $marker);
+                $session = @file_get_contents($marker, false, null, 0, 33);
+                if ($session === false) {
+                    self::requireNoClosure($witness);
+                    if ($state !== IsolatedReceiptKeys::PUBLICATION) {
+                        throw self::unavailable();
+                    }
+                    // Check that managed receipt state is actually provisioned before closing.
+                    (new IsolatedReceiptKeys($directory, $witness))->read();
+                    AtomicFile::replace($marker, bin2hex(random_bytes(16)));
+                } elseif (!preg_match('/\A[0-9a-f]{32}\z/', $session)) {
+                    throw self::unavailable();
+                }
+                AtomicFile::replace($publication, 'CLOSED');
+                if (!@flock($gate, LOCK_EX)) {
+                    throw self::unavailable();
+                }
+                $fence->requireCurrent($generation);
+            } finally {
+                fclose($gate);
+            }
+        });
+    }
+
+    /** @return array{string,string} Private gate and independent witness directories. */
+    private static function managementRoots(Connection $db): array
+    {
         if (
             PHP_SAPI !== 'cli' || !self::isolatedDatabase($db) || $db->inTransaction()
             || getenv('WITHDRAWAL_ADMISSION') !== 'isolated' || self::$active !== null
@@ -155,22 +223,31 @@ final class MemberAdmission
         ) {
             throw self::unavailable();
         }
-        $gate = @fopen($directory . '/gate.lock', 'rbe');
-        if ($gate === false) {
+
+        return [$directory, $witness];
+    }
+
+    /** A closure marker in the independent store also stops admission during publication or rollback. */
+    private static function requireNoClosure(string $witness): void
+    {
+        $files = @scandir($witness);
+        if ($files === false || in_array(self::RESTORE_CLOSED, $files, true)) {
             throw self::unavailable();
         }
-        try {
-            if (
-                !@flock($gate, LOCK_EX | LOCK_NB)
-                || @file_get_contents($directory . '/publication') !== IsolatedReceiptKeys::PUBLICATION
-            ) {
-                throw self::unavailable();
-            }
+    }
 
-            return $work($directory, $witness);
-        } finally {
-            fclose($gate);
+    /** Open the same ledger as admitted workers for read-only management checks. */
+    public static function managementLedger(Connection $db): DeletionLedger
+    {
+        [, $witness] = self::managementRoots($db);
+        $objects = self::privateDirectory('WITHDRAWAL_ADMISSION_OBJECTS');
+        $key = getenv('WITHDRAWAL_ADMISSION_KEY');
+        if (!is_string($key) || !preg_match('/\A[0-9a-f]{64}\z/', $key)) {
+            throw self::unavailable();
         }
+        $storage = new IsolatedLedgerStorage($objects, $witness, $db);
+
+        return new DeletionLedger($storage, 'fixture', 'withdrawals', 1, [1 => (string)hex2bin($key)]);
     }
 
     /** Read the public, non-identifying OAuth start generation from independently committed evidence. */

@@ -89,6 +89,7 @@ final class IsolatedBackupCatalog
      * Complete an acquisition. Missing boundary or key information remains explicitly unknown.
      *
      * @param list<int>|null $keyGenerations Verified required keys or null for unknown.
+     * @param array<string, mixed>|null $acquisition Independently witnessed acquisition evidence.
      */
     public function finish(
         int $generation,
@@ -97,6 +98,7 @@ final class IsolatedBackupCatalog
         ?string $boundary,
         ?array $keyGenerations,
         ?string $digest = null,
+        ?array $acquisition = null,
     ): void {
         $entries = $this->read($generation);
         $entry = $entries[$id] ?? null;
@@ -122,6 +124,9 @@ final class IsolatedBackupCatalog
             }
             $entry['digest'] = $digest;
             $entry['recoverability'] = 'available';
+        }
+        if ($acquisition !== null) {
+            $entry['acquisition'] = $acquisition;
         }
         $entries[$id] = $entry;
         $this->publish($generation, $entries);

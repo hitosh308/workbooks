@@ -24,25 +24,78 @@ final class IsolatedBackupMedia
         $this->run(function ($fence, $catalog, $keys, $directory, $generation) use ($id): void {
             $state = $keys->read();
             $path = $this->path($directory, $id);
-            $this->db->begin();
+            $ledger = MemberAdmission::managementLedger($this->db);
+            $tables = $this->tables();
+            $locked = implode(', ', array_map(static fn(string $table): string => "`$table` READ", $tables));
+            $connection = $this->db->execute('SELECT CONNECTION_ID()')->fetchColumn(0);
+            $this->db->execute('LOCK TABLES ' . $locked);
             try {
-                $required = WithdrawalDeletionReceipts::requiredGenerations($this->db, $state);
-                $nonTransactional = $this->db->execute(
-                    "SELECT COUNT(*) FROM information_schema.TABLES
-                    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' AND ENGINE <> 'InnoDB'",
-                )->fetchColumn(0);
-                if ((string)$nonTransactional !== '0') {
-                    throw self::unavailable();
-                }
+                $root = $ledger->latest();
+                $schema = $this->schemaDigest($tables);
+                $receipts = WithdrawalDeletionReceipts::acquisitionEvidence($this->db, $state, $ledger->scan($root));
                 $boundary = self::DUMP . $state['boundary'] . ':' . $generation;
                 $catalog->begin($generation, $id, 'dump', $id . '.sql', [], time());
                 $fence->requireCurrent($generation);
-                $digest = $this->write($path, fn($output) => $this->dump($output));
-                $catalog->finish($generation, $id, time(), $boundary, $required, $digest);
+                $digest = $this->write($path, fn($output) => $this->dump($output, $tables));
+                if (
+                    $this->db->execute('SELECT CONNECTION_ID()')->fetchColumn(0) !== $connection
+                    || $ledger->latest()->fields() !== $root->fields()
+                    || $this->schemaDigest($tables) !== $schema
+                ) {
+                    throw self::unavailable();
+                }
+                $catalog->finish($generation, $id, time(), $boundary, $receipts['keyGenerations'], $digest, [
+                    'backupId' => $id,
+                    'fence' => $generation,
+                    'ledger' => $root->fields(),
+                    'schema' => $schema,
+                    'receipts' => $receipts['digest'],
+                ]);
             } finally {
-                $this->db->rollback(true);
+                $this->db->execute('UNLOCK TABLES');
             }
         });
+    }
+
+    /** @return non-empty-list<string> The exact set of transactional tables to lock and dump. */
+    private function tables(): array
+    {
+        $rows = $this->db->execute(
+            'SELECT TABLE_NAME, TABLE_TYPE, ENGINE FROM information_schema.TABLES
+             WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME',
+        )->fetchAll('num');
+        $tables = [];
+        foreach ($rows as [$name, $type, $engine]) {
+            if ($type !== 'BASE TABLE' || $engine !== 'InnoDB' || !preg_match('/\A[a-z][a-z0-9_]*\z/', $name)) {
+                throw self::unavailable();
+            }
+            $tables[] = $name;
+        }
+
+        return $tables ?: throw self::unavailable();
+    }
+
+    /** @param non-empty-list<string> $tables Tables selected for this acquisition. */
+    private function schemaDigest(array $tables): string
+    {
+        MemberDeletion::verifySchema($this->db);
+        $totals = $this->db->execute(
+            "SELECT COUNT(DISTINCT TABLE_NAME), COUNT(*) FROM information_schema.COLUMNS
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT IN ('cake_migrations', 'cake_seeds')",
+        )->fetch('num');
+        if ($this->tables() !== $tables || $totals === false || array_map('intval', $totals) !== [33, 288]) {
+            throw self::unavailable();
+        }
+        $digest = hash_init('sha256');
+        foreach ($tables as $table) {
+            $row = $this->db->execute("SHOW CREATE TABLE `$table`")->fetch('num');
+            if ($row === false) {
+                throw self::unavailable();
+            }
+            hash_update($digest, json_encode($row, JSON_THROW_ON_ERROR) . "\n");
+        }
+
+        return hash_final($digest);
     }
 
     /** Copy a verified full dump or its verified derivative, carrying forward the acquisition boundary and keys. */
@@ -84,12 +137,16 @@ final class IsolatedBackupMedia
                     $available[] = $state['generation'] - 1;
                 }
                 if (
-                    $parent['boundary'] !== $boundary
+                    !isset($parent['acquisition'])
+                    || $parent['boundary'] !== $boundary
                     || !str_starts_with($boundary, self::DUMP . $state['boundary'] . ':')
                     || array_diff($parent['keyGenerations'], $available) !== []
                 ) {
                     throw self::unavailable();
                 }
+                MemberAdmission::managementLedger($this->db)->scan(DeletionLedger::commit(
+                    $parent['acquisition']['ledger'],
+                ));
                 $kind = 'restore';
             }
             $path = $this->path($directory, $id);
@@ -107,7 +164,15 @@ final class IsolatedBackupMedia
             if (!hash_equals($parent['digest'], $digest)) {
                 throw self::unavailable();
             }
-            $catalog->finish($generation, $id, time(), $parent['boundary'], $parent['keyGenerations'], $digest);
+            $catalog->finish(
+                $generation,
+                $id,
+                time(),
+                $parent['boundary'],
+                $parent['keyGenerations'],
+                $digest,
+                $parent['acquisition'] ?? null,
+            );
         });
     }
 
@@ -185,7 +250,7 @@ final class IsolatedBackupMedia
      * @param \Closure(\App\Service\Deletion\IsolatedRestoreFence, \App\Service\Deletion\IsolatedBackupCatalog,
      * \App\Service\Deletion\IsolatedReceiptKeys, string, int, array<string,
      * array{kind:string,parents:list<string>,startedAt:int,endedAt:int,retainUntil:int,boundary:string,
-     * keyGenerations:list<int>,digest:string,recoverability:string,erasure?:mixed}>):void $work Protected operation.
+     * keyGenerations:list<int>,digest:string,recoverability:string,erasure?:mixed,acquisition?:array<string,mixed>}>):void $work Protected operation.
      */
     private function run(Closure $work): void
     {
@@ -215,7 +280,7 @@ final class IsolatedBackupMedia
      * Verify the entire closed inventory, including lineage, hashes, and erasure evidence.
      *
      * @return array<string, array{kind:string,parents:list<string>,startedAt:int,endedAt:int,retainUntil:int,
-     * boundary:string,keyGenerations:list<int>,digest:string,recoverability:string,erasure?:mixed}>
+     * boundary:string,keyGenerations:list<int>,digest:string,recoverability:string,erasure?:mixed,acquisition?:array<string,mixed>}>
      */
     private function inventory(IsolatedBackupCatalog $catalog, string $directory, int $generation): array
     {
@@ -252,7 +317,7 @@ final class IsolatedBackupMedia
 
     /**
      * @phpstan-assert array{kind:string,parents:list<string>,startedAt:int,endedAt:int,retainUntil:int,boundary:string,
-     * keyGenerations:list<int>,digest:string,recoverability:string,erasure?:mixed} $entry
+     * keyGenerations:list<int>,digest:string,recoverability:string,erasure?:mixed,acquisition?:array<string,mixed>} $entry
      */
     private function validateEntry(string $id, mixed $entry, int $generation): void
     {
@@ -282,6 +347,23 @@ final class IsolatedBackupMedia
                 throw self::unavailable();
             }
         }
+        if (array_key_exists('acquisition', $entry)) {
+            $acquisition = $entry['acquisition'];
+            if (
+                !is_array($acquisition) || ($acquisition['fence'] ?? null) !== (int)$boundary[1]
+                || !is_string($acquisition['backupId'] ?? null)
+                || ($entry['kind'] === 'dump' && $acquisition['backupId'] !== $id)
+            ) {
+                throw self::unavailable();
+            }
+            foreach (['schema', 'receipts'] as $field) {
+                $digest = $acquisition[$field] ?? null;
+                if (!is_string($digest) || !preg_match('/\A[0-9a-f]{64}\z/', $digest)) {
+                    throw self::unavailable();
+                }
+            }
+            DeletionLedger::commit($acquisition['ledger'] ?? null);
+        }
         $proof = $entry['erasure'] ?? null;
         if (
             $entry['recoverability'] === 'erased' && (
@@ -297,7 +379,7 @@ final class IsolatedBackupMedia
 
     /**
      * @param array<string, array{kind:string,parents:list<string>,startedAt:int,endedAt:int,retainUntil:int,
-     * boundary:string,keyGenerations:list<int>,digest:string,recoverability:string,erasure?:mixed}> $entries Inventory.
+     * boundary:string,keyGenerations:list<int>,digest:string,recoverability:string,erasure?:mixed,acquisition?:array<string,mixed>}> $entries Inventory.
      */
     private function verifyLineage(array $entries): void
     {
@@ -310,6 +392,7 @@ final class IsolatedBackupMedia
                 count($entry['parents']) !== 1 || $parent === null || $parent['endedAt'] > $entry['startedAt']
                 || $parent['digest'] !== $entry['digest'] || $parent['boundary'] !== $entry['boundary']
                 || $parent['keyGenerations'] !== $entry['keyGenerations']
+                || ($parent['acquisition'] ?? null) !== ($entry['acquisition'] ?? null)
                 )
             ) {
                 throw self::unavailable();
@@ -367,14 +450,18 @@ final class IsolatedBackupMedia
         return $this->digest($path);
     }
 
-    /** @param resource $output Only the fence-owning PHP process may write to the medium. */
-    private function dump($output): bool
+    /**
+     * @param resource $output Only the fence-owning PHP process may write to the medium.
+     * @param non-empty-list<string> $tables Read-locked table set.
+     */
+    private function dump($output, array $tables): bool
     {
         $config = $this->db->config();
         $command = [
             'mysqldump', '--no-defaults', '--protocol=socket', '--socket=' . (string)$config['unix_socket'],
             '--user=' . (string)$config['username'], '--single-transaction', '--hex-blob', '--no-tablespaces',
-            '--set-gtid-purged=OFF', '--skip-add-locks', 'dev004_sandbox',
+            '--skip-lock-tables',
+            '--set-gtid-purged=OFF', '--skip-add-locks', 'dev004_sandbox', ...$tables,
         ];
         $process = @proc_open($command, [
             0 => ['file', '/dev/null', 'r'],

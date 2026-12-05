@@ -72,13 +72,41 @@ final class WithdrawalDeletionReceipts
         if (!MemberAdmission::isolatedDatabase($db) || !$db->inTransaction()) {
             throw self::invalid();
         }
+
+        return self::inspectRows($db, $state, null)['keyGenerations'];
+    }
+
+    /**
+     * Authenticate TB47 rows while the acquisition caller holds MySQL READ locks.
+     *
+     * @param array{environment:string,boundary:string,generation:int,current:string,previous:?string} $state Key ring.
+     * @param array<string, \App\Service\Deletion\DeletionRecord> $records Fixed acquisition ledger records.
+     * @return array{keyGenerations:list<int>,digest:string}
+     */
+    public static function acquisitionEvidence(Connection $db, array $state, array $records): array
+    {
+        if (!MemberAdmission::isolatedDatabase($db)) {
+            throw self::invalid();
+        }
+
+        return self::inspectRows($db, $state, $records);
+    }
+
+    /**
+     * @param array{environment:string,boundary:string,generation:int,current:string,previous:?string} $state Key ring.
+     * @param array<string, \App\Service\Deletion\DeletionRecord>|null $records Ledger, or null for key management.
+     * @return array{keyGenerations:list<int>,digest:string}
+     */
+    private static function inspectRows(Connection $db, array $state, ?array $records): array
+    {
         $receipts = self::managedWorker($state);
         $rows = $db->execute(
             'SELECT operation_uuid, incarnation_uuid, verified_at, verification_version, HEX(verification_mac) AS mac
-            FROM withdrawal_deletion_receipts FOR UPDATE',
+            FROM withdrawal_deletion_receipts ORDER BY operation_uuid' . ($records === null ? ' FOR UPDATE' : ''),
         );
         $now = $receipts->now($db);
         $required = [];
+        $digest = hash_init('sha256');
         while (($row = $rows->fetch('assoc')) !== false) {
             $verifiedAt = $row['verified_at'];
             if (
@@ -89,17 +117,32 @@ final class WithdrawalDeletionReceipts
             ) {
                 throw self::invalid();
             }
-            $record = new DeletionRecord($row['operation_uuid'], $row['incarnation_uuid'], 'AUTHORIZED', 1, 1);
+            if ($records === null) {
+                $record = new DeletionRecord($row['operation_uuid'], $row['incarnation_uuid'], 'AUTHORIZED', 1, 1);
+            } else {
+                $record = $records[$row['incarnation_uuid']] ?? null;
+                if (
+                    $record === null || $record->operation !== $row['operation_uuid']
+                    || !in_array($record->state, ['AUTHORIZED', 'COMPLETED'], true)
+                ) {
+                    throw self::invalid();
+                }
+                $receipts->validateTime($db, $record, $verifiedAt);
+            }
             foreach ($receipts->keys as $offset => $key) {
                 if (hash_equals($receipts->mac($record, $verifiedAt, $key), strtolower($row['mac']))) {
                     $required[$state['generation'] - $offset] = true;
+                    hash_update($digest, json_encode($row, JSON_THROW_ON_ERROR) . "\n");
                     continue 2;
                 }
             }
             throw self::invalid();
         }
 
-        return array_keys($required);
+        $generations = array_keys($required);
+        sort($generations);
+
+        return ['keyGenerations' => $generations, 'digest' => hash_final($digest)];
     }
 
     /**

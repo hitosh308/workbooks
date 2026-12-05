@@ -64,7 +64,7 @@ final class MemberDeletion
         $scope = MemberAdmission::current() ?? throw new WithdrawalTransitionRejected('Deletion permit required');
         $scope->hold($generation);
         $record = $scope->requireAuthorizedDeletion($generation, $operation);
-        $this->verifySchema($this->db);
+        self::verifySchema($this->db);
         $database = $this->deleteDatabase($record, WithdrawalDeletionReceipts::isolated($this->db));
         $proofs = 'unverified';
         if ($database === 'verified') {
@@ -108,7 +108,7 @@ final class MemberDeletion
                     $record = $scope->requireAuthorizedDeletion($generation, $operation);
                     $this->db->begin();
                     try {
-                        $this->verifySchema($this->db);
+                        self::verifySchema($this->db);
                         $this->verifyRemoval($this->db, $generation, []);
                         if (WithdrawalDeletionReceipts::isolated($this->db)->verifiedRow($this->db, $record) === null) {
                             $this->db->rollback();
@@ -223,7 +223,7 @@ final class MemberDeletion
             $config['persistent'] = false;
             $db = new Connection($config);
             try {
-                $this->verifySchema($db);
+                self::verifySchema($db);
             } catch (Throwable) {
                 return 'unknown';
             }
@@ -382,7 +382,7 @@ final class MemberDeletion
     }
 
     /** Require the deployed member FK boundary and the live FK checks before changing rows. */
-    private function verifySchema(Connection $db): void
+    public static function verifySchema(Connection $db): void
     {
         if (
             !MemberAdmission::isolatedDatabase($db)

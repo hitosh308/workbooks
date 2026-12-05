@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Command;
 
 use App\Service\Deletion\IsolatedBackupMedia;
+use App\Service\Deletion\MemberAdmission;
 use Cake\Command\Command;
 use Cake\Console\Arguments;
 use Cake\Console\ConsoleIo;
@@ -24,7 +25,7 @@ final class IsolatedBackupsCommand extends Command
         $arguments = match ($operation) {
             'acquire', 'erase' => $id !== null && $source === null,
             'copy', 'stage-restore' => $id !== null && $source !== null,
-            'rotate-key', 'discard-previous-key' => $id === null && $source === null,
+            'rotate-key', 'discard-previous-key', 'close-restore' => $id === null && $source === null,
             default => false,
         };
         try {
@@ -41,6 +42,7 @@ final class IsolatedBackupsCommand extends Command
                 'copy' => $media->copy((string)$source, (string)$id),
                 'stage-restore' => $media->stageRestore((string)$source, (string)$id, (string)$boundary),
                 'erase' => $media->erase((string)$id),
+                'close-restore' => MemberAdmission::closeForRestore($db),
                 default => $media->updateKeys($operation === 'rotate-key'),
             };
 
@@ -58,7 +60,9 @@ final class IsolatedBackupsCommand extends Command
         return parent::buildOptionParser($parser)
             ->addArgument('operation', [
                 'required' => true,
-                'choices' => ['acquire', 'copy', 'stage-restore', 'erase', 'rotate-key', 'discard-previous-key'],
+                'choices' => [
+                    'acquire', 'copy', 'stage-restore', 'erase', 'rotate-key', 'discard-previous-key', 'close-restore',
+                ],
             ])
             ->addArgument('id', ['help' => 'Media identifier (destination for copy).'])
             ->addArgument('source', ['help' => 'Source media identifier for copy or restore staging.'])
