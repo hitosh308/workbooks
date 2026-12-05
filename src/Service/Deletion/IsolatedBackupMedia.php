@@ -48,13 +48,52 @@ final class IsolatedBackupMedia
     /** Copy a verified full dump or its verified derivative, carrying forward the acquisition boundary and keys. */
     public function copy(string $source, string $id): void
     {
-        $this->run(function ($fence, $catalog, $keys, $directory, $generation, $entries) use ($source, $id): void {
+        $this->copyMedia($source, $id, null);
+    }
+
+    /** Stage an independently selected acquisition boundary as a tracked restore work file. */
+    public function stageRestore(string $source, string $id, string $boundary): void
+    {
+        $this->copyMedia($source, $id, $boundary);
+    }
+
+    /** Register and reproduce bytes under the same fence as key management. */
+    private function copyMedia(string $source, string $id, ?string $boundary): void
+    {
+        $this->run(function (
+            $fence,
+            $catalog,
+            $keys,
+            $directory,
+            $generation,
+            $entries,
+        ) use (
+            $source,
+            $id,
+            $boundary,
+        ): void {
             $parent = $entries[$source] ?? null;
             if ($parent === null || $parent['recoverability'] !== 'available') {
                 throw self::unavailable();
             }
+            $kind = 'derived';
+            if ($boundary !== null) {
+                $state = $keys->read();
+                $available = [$state['generation']];
+                if ($state['previous'] !== null) {
+                    $available[] = $state['generation'] - 1;
+                }
+                if (
+                    $parent['boundary'] !== $boundary
+                    || !str_starts_with($boundary, self::DUMP . $state['boundary'] . ':')
+                    || array_diff($parent['keyGenerations'], $available) !== []
+                ) {
+                    throw self::unavailable();
+                }
+                $kind = 'restore';
+            }
             $path = $this->path($directory, $id);
-            $catalog->begin($generation, $id, 'derived', $id . '.sql', [$source], time());
+            $catalog->begin($generation, $id, $kind, $id . '.sql', [$source], time());
             $fence->requireCurrent($generation);
             $input = @fopen($this->path($directory, $source), 'rb');
             if ($input === false) {
@@ -219,14 +258,19 @@ final class IsolatedBackupMedia
     {
         if (
             !is_array($entry) || ($entry['location'] ?? null) !== $id . '.sql'
-            || !in_array($entry['kind'] ?? null, ['dump', 'derived'], true)
+            || !in_array($entry['kind'] ?? null, ['dump', 'derived', 'restore'], true)
             || !is_array($entry['parents'] ?? null) || !array_is_list($entry['parents'])
             || !is_int($entry['startedAt'] ?? null) || $entry['startedAt'] < 1
             || !is_int($entry['endedAt'] ?? null) || $entry['endedAt'] < $entry['startedAt']
             || $entry['endedAt'] > time()
             || ($entry['retainUntil'] ?? null) !== $entry['endedAt'] + IsolatedBackupCatalog::RETENTION_SECONDS
             || !is_string($entry['boundary'] ?? null)
-            || !preg_match('/\Amysqldump-single-transaction:[0-9a-f]{32,128}:[1-9][0-9]*\z/', $entry['boundary'])
+            || !preg_match(
+                '/\Amysqldump-single-transaction:[0-9a-f]{32,128}:([1-9][0-9]*)\z/',
+                $entry['boundary'],
+                $boundary,
+            )
+            || (int)$boundary[1] >= $generation
             || !is_array($entry['keyGenerations'] ?? null) || !array_is_list($entry['keyGenerations'])
             || !is_string($entry['digest'] ?? null) || !preg_match('/\A[0-9a-f]{64}\z/', $entry['digest'])
             || !in_array($entry['recoverability'] ?? null, ['available', 'erased'], true)

@@ -20,21 +20,26 @@ final class IsolatedBackupsCommand extends Command
         $operation = $args->getArgument('operation');
         $id = $args->getArgument('id');
         $source = $args->getArgument('source');
+        $boundary = $args->getOption('boundary');
         $arguments = match ($operation) {
             'acquire', 'erase' => $id !== null && $source === null,
-            'copy' => $id !== null && $source !== null,
+            'copy', 'stage-restore' => $id !== null && $source !== null,
             'rotate-key', 'discard-previous-key' => $id === null && $source === null,
             default => false,
         };
         try {
             $db = ConnectionManager::get('default');
-            if (!$arguments || !$db instanceof Connection) {
+            if (
+                !$arguments || !$db instanceof Connection
+                || ($operation === 'stage-restore') !== is_string($boundary)
+            ) {
                 return self::CODE_ERROR;
             }
             $media = new IsolatedBackupMedia($db);
             match ($operation) {
                 'acquire' => $media->acquire((string)$id),
                 'copy' => $media->copy((string)$source, (string)$id),
+                'stage-restore' => $media->stageRestore((string)$source, (string)$id, (string)$boundary),
                 'erase' => $media->erase((string)$id),
                 default => $media->updateKeys($operation === 'rotate-key'),
             };
@@ -53,9 +58,10 @@ final class IsolatedBackupsCommand extends Command
         return parent::buildOptionParser($parser)
             ->addArgument('operation', [
                 'required' => true,
-                'choices' => ['acquire', 'copy', 'erase', 'rotate-key', 'discard-previous-key'],
+                'choices' => ['acquire', 'copy', 'stage-restore', 'erase', 'rotate-key', 'discard-previous-key'],
             ])
             ->addArgument('id', ['help' => 'Media identifier (destination for copy).'])
-            ->addArgument('source', ['help' => 'Source media identifier for copy.']);
+            ->addArgument('source', ['help' => 'Source media identifier for copy or restore staging.'])
+            ->addOption('boundary', ['help' => 'Expected acquisition boundary for restore staging.']);
     }
 }

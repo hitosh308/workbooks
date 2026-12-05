@@ -156,8 +156,29 @@ check($catalog['child']['parents'] === ['base'], 'Copy source is tracked');
 check($catalog['child']['boundary'] === $catalog['base']['boundary'], 'Copy inherits acquisition boundary');
 check($catalog['base']['keyGenerations'] === [1] && $catalog['child']['keyGenerations'] === [1], 'Required key');
 check($catalog['base']['retainUntil'] - $catalog['base']['endedAt'] === 30 * 86400, '30 day lifetime');
+$boundary = $catalog['base']['boundary'];
+operate(['stage-restore', 'wrong-boundary', 'child', '--boundary', $boundary . '0'], 1);
+operate(['stage-restore', 'restore-work', 'child', '--boundary', $boundary]);
+$staged = entries($root, $witness, $db)['restore-work'];
+check($staged['kind'] === 'restore' && $staged['parents'] === ['child'], 'Restore work lineage');
+check($staged['boundary'] === $boundary && $staged['keyGenerations'] === [1], 'Restore work provenance');
+check($staged['digest'] === hash_file('sha256', $root . '/restore/media/restore-work.sql'), 'Restore work digest');
+operate(['erase', 'restore-work'], 1);
 operate(['erase', 'base'], 1);
 check(is_file($dump), 'Retention refusal preserves real media');
+
+$keyPath = $root . '/receipt-keys';
+$keyWitness = $witness . '/receipt-keys.sha256';
+$initialKeys = file_get_contents($keyPath);
+$missingKey = $keys->read();
+$missingKey['generation']++;
+$missingKey['current'] = bin2hex(random_bytes(32));
+$missingKeyBytes = json_encode($missingKey, JSON_THROW_ON_ERROR);
+file_put_contents($keyPath, $missingKeyBytes);
+file_put_contents($keyWitness, hash('sha256', $missingKeyBytes));
+operate(['stage-restore', 'missing-key', 'base', '--boundary', $boundary], 1);
+file_put_contents($keyPath, $initialKeys);
+file_put_contents($keyWitness, hash('sha256', $initialKeys));
 
 operate(['rotate-key']);
 check($keys->read()['generation'] === 2 && $keys->read()['previous'] !== null, 'First safe rotation');
@@ -215,6 +236,9 @@ $catalog = entries($root, $witness, $db);
 check($catalog['child']['erasure']['digest'] === $catalog['child']['digest'], 'Erasure proof binds original media');
 check($catalog['child']['erasure']['at'] >= $catalog['child']['retainUntil'], 'Proof binds retention');
 operate(['erase', 'child'], 0, $elapsed);
+operate(['discard-previous-key'], 1, $elapsed);
+operate(['rotate-key'], 1, $elapsed);
+operate(['erase', 'restore-work'], 0, $elapsed);
 operate(['discard-previous-key'], 0, $elapsed);
 check($keys->read()['previous'] === null, 'Safe discard changes authoritative key state');
 operate(['rotate-key'], 0, $elapsed);
@@ -241,6 +265,7 @@ file_put_contents($catalogPath, '{}');
 operate(['rotate-key'], 1);
 check(file_get_contents($catalogPath) === '{}', 'Catalog mismatch must not trigger repair');
 unlink($catalogPath);
+operate(['stage-restore', 'missing-catalog', 'base', '--boundary', $boundary], 1);
 operate(['acquire', 'another'], 1);
 check(!is_file($catalogPath), 'Missing catalog must not trigger initialization');
 $witnessPath = $witness . '/backup-catalog.sha256';
@@ -263,6 +288,8 @@ operate(['rotate-key'], 1);
 unlink($root . '/restore/media/unregistered.sql');
 file_put_contents($root . '/restore/media/base.sql', 'changed', FILE_APPEND);
 operate(['copy', 'another', 'base'], 1);
+$corruptBoundary = $fixtureCatalog['base']['boundary'];
+operate(['stage-restore', 'changed-dump', 'base', '--boundary', $corruptBoundary], 1);
 operate(['rotate-key'], 1);
 
 [$root, $witness] = provision($fixtureRoots, 'acquisition-sigkill');
@@ -281,7 +308,7 @@ check(!isset(entries($root, $witness, $db)['base']['erasure']), 'Missing acknowl
 operate(['rotate-key'], 1, $elapsed);
 operate(['erase', 'base'], 1, $elapsed);
 
-[$root] = provision($fixtureRoots, 'concurrency');
+[$root, $witness] = provision($fixtureRoots, 'concurrency');
 $acquisition = start(['acquire', 'base'], 'pause-acquisition', 0);
 try {
     check(fgets($acquisition[1][1]) === "acquisition\n", 'Acquisition did not enter fenced copy');
@@ -289,13 +316,22 @@ try {
 } finally {
     finish($acquisition, 0);
 }
+$boundary = entries($root, $witness, $db)['base']['boundary'];
 $rotation = start(['rotate-key'], 'pause-rotation', 0);
 try {
     check(fgets($rotation[1][1]) === "rotation\n", 'Rotation did not enter publication');
     operate(['acquire', 'collision'], 1);
+    operate(['stage-restore', 'restore-collision', 'base', '--boundary', $boundary], 1);
     check(!file_exists($root . '/restore/media/collision.sql'), 'Racing acquisition changed storage');
 } finally {
     finish($rotation, 0);
 }
 operate(['acquire', 'after']);
-echo "STEP5-A isolated MySQL backup media and receipt keys PASS\n";
+$staging = start(['stage-restore', 'restore-after', 'base', '--boundary', $boundary], 'pause-acquisition', 0);
+try {
+    check(fgets($staging[1][1]) === "acquisition\n", 'Restore staging did not enter fenced copy');
+    operate(['rotate-key'], 1);
+} finally {
+    finish($staging, 0);
+}
+echo "STEP5-A isolated MySQL backup media, receipt keys and STEP5-B restore staging PASS\n";
