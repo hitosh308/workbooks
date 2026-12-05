@@ -2,8 +2,19 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      screenshots:
+        description: Retain screenshots even when full regression passes
+        type: boolean
+        default: false
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -11,13 +22,41 @@ permissions:
 jobs:
   checks:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
+    outputs:
+      profile: ${{ steps.select.outputs.profile }}
+      verified: ${{ steps.verify.outputs.verified }}
+    env:
+      DEV008_CHROMIUM: /usr/bin/google-chrome
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event.pull_request.draft && '0' || '1' }}
+
+      - name: Select CI profile
+        id: select
+        env:
+          PR_ACTION: ${{ github.event.action }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          profile=full
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$PR_ACTION" != ready_for_review &&
+                "$PR_DRAFT" == true ]]; then
+            profile=$(python3 .github/ci/classify.py "$PR_BASE" "$PR_HEAD")
+          fi
+          case "$profile" in docs|ui|catalog|statistics|full) ;; *) exit 1 ;; esac
+          echo "profile=$profile" >> "$GITHUB_OUTPUT"
+          {
+            echo "### CI profile: `$profile`"
+            echo "- Tested commit: `$GITHUB_SHA`"
+            echo "- Source HEAD: `${PR_HEAD:-$GITHUB_SHA}`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set up PHP
+        if: steps.select.outputs.profile != 'docs'
         uses: shivammathur/setup-php@v2
         with:
           php-version: '8.4'
@@ -26,191 +65,198 @@ jobs:
           coverage: none
           tools: composer:v2
 
+      - name: Locate Composer download cache
+        id: composer_cache
+        if: steps.select.outputs.profile != 'docs'
+        run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Composer downloads
+        if: steps.select.outputs.profile != 'docs'
+        uses: actions/cache@v5
+        with:
+          path: ${{ steps.composer_cache.outputs.dir }}
+          key: composer-files-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('composer.lock') }}
+          restore-keys: composer-files-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Validate Composer files
+        id: validate
+        if: steps.select.outputs.profile != 'docs'
         run: composer validate --strict
 
       - name: Install locked dependencies
         id: dependencies
+        if: steps.select.outputs.profile != 'docs'
         run: composer install --no-interaction --prefer-dist --no-progress
 
       - name: CakePHP coding standards
+        id: coding_standards
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: composer cs-check
 
       - name: PHPStan
+        id: phpstan
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: composer analyse
 
+      - name: CI classification tests
+        id: classification_tests
+        if: ${{ !cancelled() && steps.select.outputs.profile == 'full' }}
+        run: python3 -B -m unittest discover -s .github/ci
+
       - name: PHPUnit (SQLite and local HTTP)
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
-        run: composer test -- --display-skipped
+        id: phpunit
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && steps.select.outputs.profile == 'full' }}
+        run: |
+          composer test -- --display-skipped --fail-on-empty-test-suite --log-junit "$RUNNER_TEMP/phpunit.xml"
+          python3 .github/ci/verify-phpunit.py "$RUNNER_TEMP/phpunit.xml"
+
+      - name: Related PHPUnit tests
+        id: related_phpunit
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' &&
+                (steps.select.outputs.profile == 'ui' || steps.select.outputs.profile == 'statistics') }}
+        env:
+          PROFILE: ${{ steps.select.outputs.profile }}
+        run: |
+          case "$PROFILE" in
+            ui) composer test -- --fail-on-skipped --fail-on-empty-test-suite tests/TestCase/View/UiElementsTest.php \
+                  tests/TestCase/Controller/{Pages,UiPreview,QuestionPreview}ControllerTest.php ;;
+            statistics) composer test -- --fail-on-skipped --fail-on-empty-test-suite tests/TestCase/Service/Practice/LearningStatisticsTest.php ;;
+            *) exit 1 ;;
+          esac
 
       - name: DEV-004 foundation and DEV-006 catalog (isolated MySQL)
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        id: foundation
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' &&
+                (steps.select.outputs.profile == 'full' || steps.select.outputs.profile == 'catalog') }}
         run: bash tests/Support/Dev004/run-mysql.sh
 
-      - name: DEV-008 guest practice and DEV-009 Google fixtures (isolated MySQL and Chromium)
-        id: guest_practice
+      - name: Set up Chromium test dependencies
+        id: browser_setup
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
-        env:
-          DEV009_AUTH: '1'
-          DEV008_CHROMIUM: /usr/bin/google-chrome
-          DEV008_SCREENSHOTS: ${{ runner.temp }}/dev008-screenshots
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk
           python3 -m venv "$RUNNER_TEMP/dev008-python"
           source "$RUNNER_TEMP/dev008-python/bin/activate"
           python3 -m pip install 'playwright==1.58.0' 'PyYAML==6.0.3' 'jsonschema==4.26.0'
-          bash tests/Support/Dev008/run.sh
+          echo "$RUNNER_TEMP/dev008-python/bin" >> "$GITHUB_PATH"
 
-      - name: Upload DEV-008 screenshots
-        if: ${{ !cancelled() && steps.guest_practice.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: dev008-screenshots
-          path: ${{ runner.temp }}/dev008-screenshots/*.png
+      - name: DEV-008 guest practice and DEV-009 Google fixtures (isolated MySQL and Chromium)
+        id: guest_practice
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' &&
+                steps.select.outputs.profile != 'statistics' }}
+        env:
+          DEV009_AUTH: ${{ steps.select.outputs.profile == 'full' && '1' || '0' }}
+          DEV008_SCREENSHOTS: ${{ runner.temp }}/ci-screenshots/dev008
+        run: bash tests/Support/Dev008/run.sh
 
       - name: DEV-012 bookmark review (isolated MySQL and Chromium)
         id: bookmark_review
-        if: ${{ !cancelled() && steps.guest_practice.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
         env:
           DEV012_REVIEW: '1'
-          DEV008_CHROMIUM: /usr/bin/google-chrome
-          DEV008_SCREENSHOTS: ${{ runner.temp }}/dev012-screenshots
-        run: |
-          source "$RUNNER_TEMP/dev008-python/bin/activate"
-          bash tests/Support/Dev008/run.sh
-
-      - name: Upload DEV-012 screenshots
-        if: ${{ !cancelled() && steps.bookmark_review.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: dev012-screenshots
-          path: ${{ runner.temp }}/dev012-screenshots/*.png
+          DEV008_SCREENSHOTS: ${{ runner.temp }}/ci-screenshots/dev012
+        run: bash tests/Support/Dev008/run.sh
 
       - name: DEV-013 My Page (isolated MySQL and Chromium)
         id: mypage
-        if: ${{ !cancelled() && steps.guest_practice.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
         env:
           DEV013_MYPAGE: '1'
-          DEV008_CHROMIUM: /usr/bin/google-chrome
-          DEV008_SCREENSHOTS: ${{ runner.temp }}/dev013-screenshots
-        run: |
-          source "$RUNNER_TEMP/dev008-python/bin/activate"
-          bash tests/Support/Dev008/run.sh
-
-      - name: Upload DEV-013 screenshots
-        if: ${{ !cancelled() && steps.mypage.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: dev013-screenshots
-          path: ${{ runner.temp }}/dev013-screenshots/*.png
+          DEV008_SCREENSHOTS: ${{ runner.temp }}/ci-screenshots/dev013
+        run: bash tests/Support/Dev008/run.sh
 
       - name: DEV-014 account settings (isolated MySQL and Chromium)
         id: account_settings
-        if: ${{ !cancelled() && steps.guest_practice.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
         env:
           DEV014_SETTINGS: '1'
-          DEV008_CHROMIUM: /usr/bin/google-chrome
-          DEV008_SCREENSHOTS: ${{ runner.temp }}/dev014-screenshots
-        run: |
-          source "$RUNNER_TEMP/dev008-python/bin/activate"
-          bash tests/Support/Dev008/run.sh
-
-      - name: Upload DEV-014 screenshots
-        if: ${{ !cancelled() && steps.account_settings.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: dev014-screenshots
-          path: ${{ runner.temp }}/dev014-screenshots/*.png
+          DEV008_SCREENSHOTS: ${{ runner.temp }}/ci-screenshots/dev014
+        run: bash tests/Support/Dev008/run.sh
 
       - name: GAP-011 isolated member admission (MySQL and Chromium)
-        if: ${{ !cancelled() && steps.guest_practice.outcome != 'skipped' }}
+        id: admission_1
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
         env:
           GAP011_ADMISSION: '1'
           GAP011_IAC21_PART: '1'
-          DEV008_CHROMIUM: /usr/bin/google-chrome
+        run: bash tests/Support/Dev008/run.sh
+
+      - name: GAP-011 admission partitions 2–4 (isolated MySQL and Chromium)
+        id: admission_2_to_4
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
+        env:
+          GAP011_ADMISSION: '1'
         run: |
-          source "$RUNNER_TEMP/dev008-python/bin/activate"
-          bash tests/Support/Dev008/run.sh
+          result=0
+          for part in 2 3 4; do
+            echo "::group::GAP-011 admission partition $part"
+            GAP011_IAC21_PART="$part" bash tests/Support/Dev008/run.sh || result=1
+            echo "::endgroup::"
+          done
+          exit "$result"
 
       - name: GAP-011 isolated member deletion (MySQL and Chromium)
-        if: ${{ !cancelled() && steps.guest_practice.outcome != 'skipped' }}
+        id: member_deletion
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
         env:
           GAP011_DELETE: '1'
-          DEV008_CHROMIUM: /usr/bin/google-chrome
-        run: |
-          source "$RUNNER_TEMP/dev008-python/bin/activate"
-          bash tests/Support/Dev008/run.sh
+        run: bash tests/Support/Dev008/run.sh
 
       - name: GAP-011 formal withdrawal (MySQL and Chromium)
-        if: ${{ !cancelled() && steps.guest_practice.outcome != 'skipped' }}
+        id: formal_withdrawal
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
         env:
           GAP011_FINALIZE: '1'
-          DEV008_CHROMIUM: /usr/bin/google-chrome
-        run: |
-          source "$RUNNER_TEMP/dev008-python/bin/activate"
-          bash tests/Support/Dev008/run.sh
+        run: bash tests/Support/Dev008/run.sh
 
       - name: GAP-007 signed operation contexts and physical receipt purge
-        if: ${{ !cancelled() && steps.guest_practice.outcome != 'skipped' }}
+        id: operations
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
         env:
           GAP007_OPERATIONS: '1'
-          DEV008_CHROMIUM: /usr/bin/google-chrome
-        run: |
-          source "$RUNNER_TEMP/dev008-python/bin/activate"
-          bash tests/Support/Dev008/run.sh
+        run: bash tests/Support/Dev008/run.sh
 
       - name: GAP-002 and GAP-018 mock tests (isolated MySQL and Chromium)
-        if: ${{ !cancelled() && steps.guest_practice.outcome != 'skipped' }}
+        id: mock_tests
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
         env:
           GAP002_MOCK: '1'
-          DEV008_CHROMIUM: /usr/bin/google-chrome
-        run: |
-          source "$RUNNER_TEMP/dev008-python/bin/activate"
-          bash tests/Support/Dev008/run.sh
+        run: bash tests/Support/Dev008/run.sh
 
       - name: GAP-003 and GAP-018 review (isolated MySQL and Chromium)
-        if: ${{ !cancelled() && steps.guest_practice.outcome != 'skipped' }}
+        id: effective_review
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
         env:
           GAP003_REVIEW: '1'
-          DEV008_CHROMIUM: /usr/bin/google-chrome
-        run: |
-          source "$RUNNER_TEMP/dev008-python/bin/activate"
-          bash tests/Support/Dev008/run.sh
+        run: bash tests/Support/Dev008/run.sh
 
       - name: GAP-004 learning dashboard (isolated MySQL and Chromium)
         id: learning_statistics
-        if: ${{ !cancelled() && steps.guest_practice.outcome != 'skipped' }}
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' &&
+                (steps.select.outputs.profile == 'full' || steps.select.outputs.profile == 'statistics') }}
         env:
           GAP004_STATISTICS: '1'
-          DEV008_CHROMIUM: /usr/bin/google-chrome
-          DEV008_SCREENSHOTS: ${{ runner.temp }}/gap004-screenshots
-        run: |
-          source "$RUNNER_TEMP/dev008-python/bin/activate"
-          bash tests/Support/Dev008/run.sh
-
-      - name: Upload GAP-004 screenshots
-        if: ${{ !cancelled() && steps.learning_statistics.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: gap004-screenshots
-          path: ${{ runner.temp }}/gap004-screenshots/*.png
+          DEV008_SCREENSHOTS: ${{ runner.temp }}/ci-screenshots/gap004
+        run: bash tests/Support/Dev008/run.sh
 
       - name: POC-03 (isolated MySQL)
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        id: poc03
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && steps.select.outputs.profile == 'full' }}
         run: bash tests/Support/Poc03/run-mysql.sh
 
       - name: POC-04 (isolated MySQL)
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        id: poc04
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && steps.select.outputs.profile == 'full' }}
         run: bash tests/Support/Poc04/run.sh tests/TestCase/Poc04 --fail-on-skipped
 
       - name: POC-07 (isolated MySQL and local substitutes)
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        id: poc07
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && steps.select.outputs.profile == 'full' }}
         run: bash tests/Support/Poc07/run-mysql.sh --fail-on-skipped
 
       - name: External PoC status
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.select.outputs.profile == 'full' }}
         run: |
           {
             echo '### External PoC checks'
@@ -219,32 +265,62 @@ jobs:
             echo '- See docs/poc-results.md for acceptance results.'
           } >> "$GITHUB_STEP_SUMMARY"
 
-  withdrawal-admission:
-    name: GAP-011 admission partition ${{ matrix.part }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [2, 3, 4]
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: shivammathur/setup-php@v2
-        with:
-          php-version: '8.4'
-          extensions: curl, intl, mbstring, dom, simplexml, xml, xmlwriter, pdo_sqlite, pdo_mysql, pcntl, posix
-          coverage: none
-          tools: composer:v2
-      - run: composer install --no-interaction --prefer-dist --no-progress
-      - name: Verify admitted member operations (MySQL and Chromium)
+      - name: Verify selected checks ran successfully
+        id: verify
+        if: ${{ !cancelled() }}
         env:
-          GAP011_ADMISSION: '1'
-          GAP011_IAC21_PART: ${{ matrix.part }}
-          DEV008_CHROMIUM: /usr/bin/google-chrome
+          PROFILE: ${{ steps.select.outputs.profile }}
+          STEP_RESULTS: ${{ toJSON(steps) }}
         run: |
-          python3 -m venv "$RUNNER_TEMP/dev008-python"
-          source "$RUNNER_TEMP/dev008-python/bin/activate"
-          python3 -m pip install 'playwright==1.58.0' 'PyYAML==6.0.3' 'jsonschema==4.26.0'
-          bash tests/Support/Dev008/run.sh
+          required=(select)
+          if [[ "$PROFILE" != docs ]]; then
+            required+=(validate dependencies coding_standards phpstan browser_setup)
+          fi
+          case "$PROFILE" in
+            docs) ;;
+            ui) required+=(related_phpunit guest_practice) ;;
+            catalog) required+=(foundation guest_practice) ;;
+            statistics) required+=(related_phpunit learning_statistics) ;;
+            full) required+=(classification_tests phpunit foundation guest_practice bookmark_review mypage account_settings
+                             admission_1 admission_2_to_4 member_deletion formal_withdrawal operations
+                             mock_tests effective_review learning_statistics poc03 poc04 poc07) ;;
+            *) exit 1 ;;
+          esac
+          for step in "${required[@]}"; do
+            if ! jq -e --arg step "$step" '.[$step].outcome == "success"' <<< "$STEP_RESULTS" >/dev/null; then
+              echo "::error::Required step $step did not succeed ($PROFILE)."
+              exit 1
+            fi
+          done
+          echo 'verified=true' >> "$GITHUB_OUTPUT"
+
+      - name: Upload browser screenshots
+        if: ${{ !cancelled() && (failure() || inputs.screenshots == true) }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: browser-screenshots
+          path: ${{ runner.temp }}/ci-screenshots/**/*.png
+          if-no-files-found: ignore
+          compression-level: 0
+          retention-days: 7
+
+  full-regression:
+    name: Full regression
+    needs: checks
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require successful full regression for this revision
+        env:
+          PROFILE: ${{ needs.checks.outputs.profile }}
+          RESULT: ${{ needs.checks.result }}
+          VERIFIED: ${{ needs.checks.outputs.verified }}
+        run: |
+          if [[ "$RESULT" != success || "$VERIFIED" != true || "$PROFILE" != full ]]; then
+            echo "::error::Full regression is required (profile=${PROFILE:-unknown}, checks=$RESULT)."
+            if [[ "$RESULT" == success && "$VERIFIED" == true && "$PROFILE" != full ]]; then
+              echo "Selected draft checks passed. Mark the PR ready for review to run full regression."
+            fi
+            exit 1
+          fi
