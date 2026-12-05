@@ -804,6 +804,11 @@ foreach (['b', 'c', 'd', 'e'] as $phase) {
             check(file_put_contents($proofDirectory . '/records', $emptyProof) === strlen($emptyProof), 'Alter proof fixture');
             operate($branchApply, 1);
             check(
+                entries($branchRoot, $branchWitness, $db)['restored-live-b']['result'] === 'sql-verified'
+                && (int)$branchTarget->query('SELECT COUNT(*) FROM member_sessions')->fetchColumn() === 0,
+                'Proof mismatch is rejected after SQL verification and session invalidation',
+            );
+            check(
                 file_get_contents($proofDirectory . '/records') === $emptyProof
                 && file_get_contents($proofWitness . '/latest') === hash('sha256', $proofState),
                 'A mismatched empty proof and independent witness are not silently repaired',

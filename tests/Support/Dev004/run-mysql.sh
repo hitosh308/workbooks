@@ -28,28 +28,41 @@ trap cleanup EXIT
 
 export DEV004_MYSQL_PASSWORD
 DEV004_MYSQL_PASSWORD=$(php -r 'echo bin2hex(random_bytes(20));')
-container=$(docker run --rm -d --network none --tmpfs /var/lib/mysql:rw,size=512m \
-    --env MYSQL_RANDOM_ROOT_PASSWORD=yes --env MYSQL_DATABASE=dev004_sandbox \
-    --env MYSQL_USER=dev004_sandbox --env MYSQL_PASSWORD="$DEV004_MYSQL_PASSWORD" \
-    --mount "type=bind,src=$run_dir/socket,dst=/dev004" \
-    mysql:8.4.13 --skip-networking --mysqlx=OFF --socket=/dev004/mysql.sock)
-
-for ((attempt = 0; attempt < 60; attempt++)); do
-    if docker exec "$container" bash -ec '[[ $(cat /proc/1/comm) = mysqld ]] &&
-        mysqladmin --no-defaults --socket=/dev004/mysql.sock ping' >/dev/null 2>&1; then
-        break
+start_source_mysql() {
+    docker run --rm -d --network none --tmpfs /var/lib/mysql:rw,size=512m \
+        --env MYSQL_RANDOM_ROOT_PASSWORD=yes --env MYSQL_DATABASE=dev004_sandbox \
+        --env MYSQL_USER=dev004_sandbox --env MYSQL_PASSWORD="$DEV004_MYSQL_PASSWORD" \
+        --mount "type=bind,src=$run_dir/socket,dst=/dev004" \
+        mysql:8.4.13 --skip-networking --mysqlx=OFF --socket=/dev004/mysql.sock
+}
+wait_source_mysql() {
+    local attempt
+    for ((attempt = 0; attempt < 60; attempt++)); do
+        if docker exec "$container" bash -ec '[[ $(cat /proc/1/comm) = mysqld ]] &&
+            mysqladmin --no-defaults --socket=/dev004/mysql.sock ping' >/dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+    if ((attempt == 60)); then
+        echo 'The disposable DEV-004 MySQL server did not become ready.' >&2
+        exit 1
     fi
-    sleep 1
-done
-if ((attempt == 60)); then
-    echo 'The disposable DEV-004 MySQL server did not become ready.' >&2
-    exit 1
-fi
+    docker exec "$container" chmod 0777 /dev004
+}
 
-docker exec "$container" chmod 0777 /dev004
+container=$(start_source_mysql)
+wait_source_mysql
 export APP_ENV=dev004-isolated DEV004_MYSQL_SOCKET="$run_dir/socket/mysql.sock"
 if [[ "${STEP5_MEDIA_ONLY:-0}" != 1 ]]; then
     php vendor/bin/phpunit tests/TestCase/Database --fail-on-skipped
+    # The completed DB tests leave legacy TB26 fixtures. Reuse the image with a fresh
+    # disposable server for media, so their data is never treated as restore evidence.
+    docker rm -f "$container" >/dev/null
+    container=
+    rm -f -- "$run_dir/socket/mysql.sock" "$run_dir/socket/mysql.sock.lock"
+    container=$(start_source_mysql)
+    wait_source_mysql
 fi
 
 # Reuse the disposable server and its matching MySQL client for STEP5-A.
@@ -107,4 +120,17 @@ fi
 docker exec "$restore_container" chmod 0777 /restore
 RESTORE
 chmod 700 "$run_dir/start-restore-target"
-php tests/Support/Deletion/backup-media-mysql.php "$run_dir/backup-fixtures" "$backup_ram" "$run_dir"
+
+# The media replay erases Guest sessions, so give it a private application TMP.
+# Keep the checkout's existing test sessions and reuse its source and dependencies.
+media_app="$run_dir/media-app"
+mkdir -p "$media_app/bin" "$media_app/tmp/cache/models" "$media_app/tmp/cache/persistent" "$media_app/logs"
+cp -a config "$media_app/config"
+cp bin/cake.php "$media_app/bin/cake.php"
+for directory in vendor src tests; do
+    ln -s "$PWD/$directory" "$media_app/$directory"
+done
+(
+    cd "$media_app"
+    php tests/Support/Deletion/backup-media-mysql.php "$run_dir/backup-fixtures" "$backup_ram" "$run_dir"
+)

@@ -106,7 +106,15 @@ done
 
 - 今回の作業開始HEADは `ddbb30aa025a7dc866fed25b87d7b57d18f1e521`。[失敗CI](https://github.com/hitosh308/workbooks/actions/runs/47489258239) の媒体試験準備では、会員Sessionフィクスチャの期限1日が既存の30日CHECKに違反した。修正後に、CLOSED中の隔離DB確認と、C完了CAS後の資産目録の旧台帳版を使った再試行にも不整合を確認した。原因・修正・試験詳細は[STEP5-B CI障害修正](gap-005-011.md#step5-b-ci障害修正2026-12-05)を参照。
 - 既存制約どおりのSessionフィクスチャ、隔離DBを確認するストレージ、CLOSEDと復元フェンスで限定した完了CAS、完了遷移だけを認める目録の版照合を適用。復旧マーカーなしの短命証跡・独立ダイジェスト不一致は拒否する。通常CAS、認証、認可、排他、TB26保守を緩和していない。
-- PHP 8.4.28・`pdo_mysql`・MySQL 8.4.13で `STEP5_MEDIA_ONLY=1 bash tests/Support/Dev004/run-mysql.sh` は成功。A/Bの再削除、Cの完了CASと直後のSIGKILL後再試行、D/Eの受理、同一数値IDの別世代、TB26不一致・取得証跡欠損拒否、エポック・短命証跡不一致拒否、周辺状態消去中のSIGKILL後再試行とCLOSED維持を確認した。
+- PHP 8.4.28・`pdo_mysql`・MySQL 8.4.13で `STEP5_MEDIA_ONLY=1 bash tests/Support/Dev004/run-mysql.sh` は `dd05450` 時点で成功。A/Bの再削除、Cの完了CASと直後のSIGKILL後再試行、D/Eの受理、同一数値IDの別世代、TB26不一致・取得証跡欠損拒否、エポック・短命証跡不一致拒否、周辺状態消去中のSIGKILL後再試行とCLOSED維持を確認した。
 - Composer厳格検証・PHPCS・PHPStan、台帳／復元フェンス24件97アサーション、短命証跡ストア4件15アサーション、正式退会と会員削除の隔離MySQL・Chromium回帰は成功。全PHPUnitは287件1,778アサーションで、専用環境未設定の56件はskip。変更後のCIで専用DB・全経路の回帰を確認する。
 - 作業ブランチは `fix/gap-005-011-withdrawal`、既存[ドラフトPR #38](https://github.com/hitosh308/workbooks/pull/38)。再開時はリモートHEADと、この文書を含む最新コミットの[CI](https://github.com/hitosh308/workbooks/actions?query=branch%3Afix%2Fgap-005-011-withdrawal)を確認する。最新CIが全ジョブ成功した場合にSTEP5-Bを隔離検証PASSとし、それまではCI確認待ちとする。
 - STEP5-C残工程は最新CIの成功確認後に着手可能。WDR-08は公開再開フェンスの検証完了までPARTIAL。STEP5-D、IAC24〜37の全件判定、78件の正式受入、本番公開、mainへのマージは保留。追加オーナー判断事項はない。
+
+
+## 最新更新 — STEP5-B CI追試（2026-12-05）
+
+- `dd05450f92f0637c0f4410e1a367eb585300dfe1` の[CI 47494470430](https://github.com/hitosh308/workbooks/actions/runs/47494470430) は3/4ジョブ成功。失敗した媒体Bは、先行DB試験が残した架空TB26行2件の未最小化ハッシュを `MemberDeletion::verifyRestoreMigrations` が `RuntimeException: Restore migration state unverifiable` と拒否した。照合条件は正しく、緩和しない。
+- [ランナー](../tests/Support/Dev004/run-mysql.sh)はDB試験の終了後に同じMySQLイメージから新しい使い捨てサーバーを起動し、媒体試験のGuest Sessionも専用一時アプリ領域に分離する。既存ファイルは削除・移動しない。証跡不一致の拒否がSQL照合後の目的位置で起きたことを試験で明示する。
+- 最終版の `bash tests/Support/Dev004/run-mysql.sh` はDB試験5件・471アサーションと媒体A〜E・異常系・再試行を成功。先行試験のGuestファイル8件は内容・権限を保持。正式退会・会員削除回帰、PHPUnit等は一つ前の更新の記録を参照。
+- この更新を含む最新HEADの[CI](https://github.com/hitosh308/workbooks/actions?query=branch%3Afix%2Fgap-005-011-withdrawal)が全ジョブ成功した場合にSTEP5-Bを隔離検証PASSとし、STEP5-C残工程に着手可能。それまではCI確認待ち。WDR-08はPARTIAL、STEP5-D・78件の正式受入・本番公開・mainへのマージは保留。追加オーナー判断事項はない。
