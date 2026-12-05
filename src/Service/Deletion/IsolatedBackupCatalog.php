@@ -163,6 +163,7 @@ final class IsolatedBackupCatalog
         string $location,
         string $session,
         LedgerCommit $latest,
+        DeletionLedger $ledger,
     ): void {
         $entries = $this->read($generation);
         $previous = $entries[$id] ?? null;
@@ -187,7 +188,7 @@ final class IsolatedBackupCatalog
             }
             $root = DeletionLedger::commit($previous['ledger'] ?? null);
             if ($root->fields() !== $latest->fields()) {
-                throw self::unavailable();
+                MemberAdmission::requireRestoreLedgerAdvance($ledger, $root, $latest, $this->fence, $generation);
             }
         }
         $entries[$id] = $identity + [

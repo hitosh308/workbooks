@@ -338,6 +338,20 @@ final class MemberAdmission
         return $changes > 0 && $changes === $latest->generation - $anchor->generation;
     }
 
+    /** Reconcile a restore asset only across completions made under the same closed fence. */
+    public static function requireRestoreLedgerAdvance(
+        DeletionLedger $ledger,
+        LedgerCommit $previous,
+        LedgerCommit $latest,
+        IsolatedRestoreFence $fence,
+        int $generation,
+    ): void {
+        self::requireClosedRestore($fence, $generation);
+        if ($previous->fields() !== $latest->fields() && !self::restoreCompletionOnly($ledger, $previous, $latest)) {
+            throw self::unavailable();
+        }
+    }
+
     /** Keep restore-only database authorization inside the drained gate scope. */
     public static function requireClosedRestore(IsolatedRestoreFence $fence, int $generation): void
     {
@@ -393,7 +407,7 @@ final class MemberAdmission
         }
     }
 
-    /** Open the same ledger as admitted workers for read-only management checks. */
+    /** Open the admitted ledger for management checks and fenced restore completion. */
     public static function managementLedger(Connection $db): DeletionLedger
     {
         [, $witness] = self::managementRoots($db);
@@ -402,7 +416,7 @@ final class MemberAdmission
         if (!is_string($key) || !preg_match('/\A[0-9a-f]{64}\z/', $key)) {
             throw self::unavailable();
         }
-        $storage = new IsolatedLedgerStorage($objects, $witness, self::$closedRestore === null ? $db : null);
+        $storage = new IsolatedLedgerStorage($objects, $witness, $db);
 
         return new DeletionLedger($storage, 'fixture', 'withdrawals', 1, [1 => (string)hex2bin($key)]);
     }

@@ -17,10 +17,35 @@ use App\Service\Practice\OperationContext;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Datasource\ConnectionManager;
+use Cake\Http\Exception\ServiceUnavailableException;
 use Migrations\Migrations;
 
 require 'vendor/autoload.php';
 require 'config/bootstrap.php';
+
+// This CLI fixture must not render the application's generic HTTP error page on failure.
+// Report locations and validated constraint names only: messages and arguments may contain fixture secrets.
+$diagnosticCase = 'setup';
+set_exception_handler(static function (Throwable $exception) use (&$diagnosticCase): void {
+    fwrite(STDERR, 'STEP5 media case: ' . $diagnosticCase . PHP_EOL);
+    do {
+        fwrite(STDERR, $exception::class . ' at ' . basename($exception->getFile()) . ':' . $exception->getLine() . PHP_EOL);
+        if (
+            $exception instanceof PDOException && is_array($exception->errorInfo)
+            && is_string($exception->errorInfo[2] ?? null)
+            && preg_match("/\\ACheck constraint '[A-Za-z0-9_]+' is violated\\.\\z/", $exception->errorInfo[2])
+        ) {
+            fwrite(STDERR, $exception->errorInfo[2] . PHP_EOL);
+        }
+        foreach ($exception->getTrace() as $frame) {
+            if (isset($frame['file'], $frame['line'])) {
+                fwrite(STDERR, '  at ' . basename($frame['file']) . ':' . $frame['line'] . PHP_EOL);
+            }
+        }
+        $exception = $exception->getPrevious();
+    } while ($exception !== null);
+    exit(1);
+});
 
 function check(bool $condition, string $message): void
 {
@@ -65,6 +90,9 @@ function finish(array $worker, int $expected): void
     proc_close($process);
     check(!$status['running'], 'Worker did not exit');
     $actual = $status['signaled'] ? -$status['termsig'] : $status['exitcode'];
+    if ($actual !== $expected) {
+        fwrite(STDERR, 'STEP5 worker exit: expected ' . $expected . ', actual ' . $actual . PHP_EOL);
+    }
     check($actual === $expected, 'Unexpected worker status ' . $actual . ': ' . $error);
 }
 
@@ -75,6 +103,8 @@ function operate(array $args, int $expected = 0, int $clockOffset = 0, string $f
 
 function provision(array $roots, string $case): array
 {
+    global $diagnosticCase;
+    $diagnosticCase = $case;
     [$base, $evidence] = $roots;
     $directory = $base . '/' . $case;
     foreach (['', '/root', '/objects', '/root/restore', '/root/restore/media'] as $suffix) {
@@ -546,7 +576,12 @@ $db->execute(
     "INSERT INTO member_sessions
     (member_id,token_hash,authenticated_at,last_accessed_at,expires_at,revoked_at,created,modified)
     VALUES (9101,UNHEX(REPEAT('dd',32)),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),
-      UTC_TIMESTAMP(6) + INTERVAL 1 DAY,NULL,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
+      UTC_TIMESTAMP(6) + INTERVAL 30 DAY,NULL,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
+);
+check(
+    (int)$db->execute('SELECT COUNT(*) FROM member_sessions WHERE member_id = 9101
+        AND expires_at = authenticated_at + INTERVAL 30 DAY AND revoked_at IS NULL')->fetchColumn(0) === 1,
+    'The media fixture contains an unrevoked session satisfying the existing 30-day constraint',
 );
 $expiry = gmdate('Y-m-d\TH:i:s\Z', time() + 12 * 3600);
 $db->execute(
@@ -615,6 +650,7 @@ putenv('LEARNING_SESSION_EPOCH=' . str_repeat('d', 32));
 $recovery = ['--target', $live, '--apply'];
 $replacement = 'f4aaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
 foreach (['b', 'c', 'd', 'e'] as $phase) {
+    $diagnosticCase = 'restore-apply-' . $phase;
     if ($phase === 'c' || $phase === 'd') {
         $fault = $phase === 'c' ? 'kill-before-completion' : 'kill-completion';
         finish(start($recovery, $fault, 0, 'recover_withdrawals'), -9);
@@ -688,6 +724,74 @@ foreach (['b', 'c', 'd', 'e'] as $phase) {
             file_put_contents($proofDirectory . '/records', $proofState);
             file_put_contents($proofWitness . '/latest', hash('sha256', $proofState));
             operate(['close-restore']);
+
+            // CLOSED authorizes only a restore completion, not an ordinary ledger CAS;
+            // the restore permit must also stop working as soon as its fence is released.
+            $closedStorage = new IsolatedLedgerStorage($branchObjects, $branchWitness, $db);
+            $closedLedger = MemberAdmission::managementLedger($db);
+            $closedHead = $closedLedger->latest();
+            $earlierHead = DeletionLedger::commit(json_decode($before, true, flags: JSON_THROW_ON_ERROR));
+            $detachedFence = null;
+            $detachedGeneration = null;
+            MemberAdmission::manageClosedRestore($db, static function (
+                string $directory,
+                string $witness,
+                string $session,
+                IsolatedRestoreFence $fence,
+                int $generation,
+            ) use (
+                $closedStorage,
+                $closedHead,
+                &$detachedFence,
+                &$detachedGeneration,
+            ): void {
+                $rejected = false;
+                try {
+                    $closedStorage->compareAndSwap($closedHead, $closedHead);
+                } catch (MemberAuthException) {
+                    $rejected = true;
+                }
+                check($rejected, 'Ordinary ledger CAS is rejected while the restore gate is CLOSED');
+                $detachedFence = $fence;
+                $detachedGeneration = $generation;
+            });
+            check($detachedFence instanceof IsolatedRestoreFence && is_int($detachedGeneration), 'Capture test fence');
+            $rejected = false;
+            try {
+                $closedStorage->compareAndSwapForRestore($closedHead, $closedHead, $detachedFence, $detachedGeneration);
+            } catch (MemberAuthException) {
+                $rejected = true;
+            }
+            check($rejected, 'Restore CAS is rejected after the closed fence is released');
+
+            $epochPath = $branchWitness . '/restore-auth-epoch';
+            $epochBytes = file_get_contents($epochPath);
+            check(is_string($epochBytes) && strlen($epochBytes) === 65, 'Read the isolated restore epoch');
+            $wrongEpoch = ($epochBytes[0] === '0' ? '1' : '0') . substr($epochBytes, 1);
+            check(file_put_contents($epochPath, $wrongEpoch) === strlen($wrongEpoch), 'Alter isolated epoch fixture');
+            try {
+                foreach (
+                    [
+                        static fn() => $tokenHash->invoke(null, $oldToken),
+                        static fn() => $sign->invoke(null, 'identity', $guestIdentity),
+                        static fn() => $context->configuration(),
+                    ] as $authentication
+                ) {
+                    $rejected = false;
+                    try {
+                        $authentication();
+                    } catch (Throwable $error) {
+                        if (!$error instanceof RuntimeException && !$error instanceof ServiceUnavailableException) {
+                            throw $error;
+                        }
+                        $rejected = true;
+                    }
+                    check($rejected, 'A restore epoch not bound to CLOSED is rejected');
+                }
+            } finally {
+                check(file_put_contents($epochPath, $epochBytes) === strlen($epochBytes), 'Restore epoch fixture');
+            }
+
             $newOperationEpoch = $context->configuration()[1];
             $newTokenHash = $tokenHash->invoke(null, $oldToken);
             check($newOperationEpoch !== $oldOperationEpoch, 'Restore invalidated old operation context');
@@ -696,11 +800,41 @@ foreach (['b', 'c', 'd', 'e'] as $phase) {
 
             $branchTarget = selectRestoreTarget($argv[3], 'live-b');
             $branchApply = ['apply-restore', 'restored-live-b', 'work-b'];
+            $emptyProof = '{"version":1,"records":[]}';
+            check(file_put_contents($proofDirectory . '/records', $emptyProof) === strlen($emptyProof), 'Alter proof fixture');
+            operate($branchApply, 1);
+            check(
+                file_get_contents($proofDirectory . '/records') === $emptyProof
+                && file_get_contents($proofWitness . '/latest') === hash('sha256', $proofState),
+                'A mismatched empty proof and independent witness are not silently repaired',
+            );
+            check(file_get_contents($branchRoot . '/publication') === 'CLOSED', 'Proof mismatch remains CLOSED');
+            check(file_put_contents($proofDirectory . '/records', $proofState) === strlen($proofState), 'Restore proof fixture');
             operate($branchApply, -9, 0, 'kill-proof-clear');
             check(
                 str_starts_with((string)file_get_contents($proofWitness . '/latest'), 'restore-clear:'),
                 'SIGKILL left the idempotent proof-clear marker',
             );
+
+            $branchCatalogPath = $branchRoot . '/restore/catalog';
+            $branchCatalogWitness = $branchWitness . '/backup-catalog.sha256';
+            $catalogBytes = file_get_contents($branchCatalogPath);
+            check(is_string($catalogBytes), 'Read the restore catalog fixture');
+            $catalog = json_decode($catalogBytes, true, flags: JSON_THROW_ON_ERROR);
+            $catalog['restored-live-b']['ledger'] = $earlierHead->fields();
+            $changedCatalog = json_encode($catalog, JSON_THROW_ON_ERROR);
+            file_put_contents($branchCatalogPath, $changedCatalog);
+            file_put_contents($branchCatalogWitness, hash('sha256', $changedCatalog));
+            try {
+                operate($branchApply, 1);
+                check(
+                    str_starts_with((string)file_get_contents($proofWitness . '/latest'), 'restore-clear:'),
+                    'A non-completion ledger change cannot advance the interrupted restore',
+                );
+            } finally {
+                file_put_contents($branchCatalogPath, $catalogBytes);
+                file_put_contents($branchCatalogWitness, hash('sha256', $catalogBytes));
+            }
             operate($branchApply);
             check(
                 entries($branchRoot, $branchWitness, $db)['restored-live-b']['result'] === 'replayed',
@@ -860,6 +994,7 @@ foreach (['b', 'c', 'd', 'e'] as $phase) {
     }
 }
 
+$diagnosticCase = 'restore-apply-a';
 $target = selectRestoreTarget($argv[3], 'a');
 $apply = ['apply-restore', 'restored', 'staged'];
 operate($apply, 1);
@@ -940,6 +1075,7 @@ operate(['apply-restore', 'duplicate', 'staged'], 1);
 operate(['rotate-key'], 1);
 
 foreach (['b', 'c', 'd', 'e'] as $phase) {
+    $diagnosticCase = 'restore-apply-' . $phase;
     $target = selectRestoreTarget($argv[3], $phase);
     $id = 'restored-' . $phase;
     operate(['apply-restore', $id, 'work-' . $phase]);

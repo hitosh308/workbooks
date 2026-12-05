@@ -175,7 +175,15 @@ final class IsolatedBackupMedia
                     throw self::unavailable();
                 }
                 $this->requireNoStoredPrograms($db);
-                $catalog->beginRestoreDatabase($generation, $id, $workId, $target->location(), $session, $latest);
+                $catalog->beginRestoreDatabase(
+                    $generation,
+                    $id,
+                    $workId,
+                    $target->location(),
+                    $session,
+                    $latest,
+                    $ledger,
+                );
                 $path = $this->path($directory, $workId);
                 $sql = @file_get_contents($path);
                 if ($sql === false || !hash_equals($work['digest'], hash('sha256', $sql))) {

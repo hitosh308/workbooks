@@ -384,7 +384,7 @@ final class DeletionLedger
         $completed = new DeletionRecord($operation, $generation, 'COMPLETED', $record->authorizedAt, $now);
         $index[$generation] = $this->save('record', $completed->fields());
 
-        return $this->commitUpdate($current, $index, $intents, null);
+        return $this->commitUpdate($current, $index, $intents, null, $fence, $fenceGeneration);
     }
 
     /** Create the freshness guard that runs after the candidate is durable and local lock waits finish. */
@@ -403,8 +403,14 @@ final class DeletionLedger
      * @param array<string,array{string,int,int,?int,?int}> $intents Pending and intent metadata.
      * @param (\Closure():void)|null $guard Pre-publication check.
      */
-    private function commitUpdate(LedgerCommit $current, array $index, array $intents, ?Closure $guard): bool
-    {
+    private function commitUpdate(
+        LedgerCommit $current,
+        array $index,
+        array $intents,
+        ?Closure $guard,
+        ?IsolatedRestoreFence $restoreFence = null,
+        ?int $restoreGeneration = null,
+    ): bool {
         if ($current->generation === PHP_INT_MAX || $this->activeKey < $current->keyGeneration) {
             throw self::invalid();
         }
@@ -420,6 +426,16 @@ final class DeletionLedger
             }
         };
         try {
+            if ($restoreFence !== null) {
+                if (
+                    !$this->storage instanceof IsolatedLedgerStorage || $restoreGeneration === null || $check !== null
+                ) {
+                    throw self::rejected();
+                }
+
+                return $this->storage->compareAndSwapForRestore($current, $next, $restoreFence, $restoreGeneration);
+            }
+
             return $this->storage->compareAndSwap($current, $next, $check);
         } catch (WithdrawalTransitionRejected $error) {
             throw $error;

@@ -143,15 +143,6 @@ final class WithdrawalRecordStore
                 }
 
                 return true;
-            } elseif (preg_match('/\A[0-9a-f]{64}\z/', $latest) && $snapshot['records'] === []) {
-                // A prior attempt may have published the empty state before its matching witness.
-                MemberAdmission::requireClosedRestore($fence, $generation);
-                AtomicFile::replace($witnessPath, hash('sha256', $state));
-                if ($this->snapshot()['records'] !== []) {
-                    throw new RuntimeException('Restore proof erasure unconfirmed');
-                }
-
-                return true;
             } else {
                 throw new RuntimeException('Restore proof erasure state invalid');
             }

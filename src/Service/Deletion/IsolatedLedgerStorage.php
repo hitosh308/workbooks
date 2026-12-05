@@ -82,6 +82,31 @@ final class IsolatedLedgerStorage implements LedgerStorage
             $scope->requireLedgerPublication($this);
         }
 
+        return $this->swap($expected, $replacement, $beforeCommit);
+    }
+
+    /** Publish a restore completion only while the isolated, drained restore fence is held. */
+    public function compareAndSwapForRestore(
+        LedgerCommit $expected,
+        LedgerCommit $replacement,
+        IsolatedRestoreFence $fence,
+        int $generation,
+    ): bool {
+        if ($this->db === null || !MemberAdmission::isolatedDatabase($this->db)) {
+            throw self::unavailable();
+        }
+        MemberAdmission::requireClosedRestore($fence, $generation);
+
+        return $this->swap(
+            $expected,
+            $replacement,
+            static fn() => MemberAdmission::requireClosedRestore($fence, $generation),
+        );
+    }
+
+    /** Hold the witness lock and repeat the caller's permit check just before publication. */
+    private function swap(LedgerCommit $expected, LedgerCommit $replacement, ?Closure $beforeCommit): bool
+    {
         return $this->locked(true, function () use ($expected, $replacement, $beforeCommit): bool {
             if ($this->readWitness()->fields() !== $expected->fields()) {
                 return false;
