@@ -1,12 +1,12 @@
 # Codex引継ぎ — GAP-005・GAP-011
 
-STEP5は **PARTIAL**。STEP5-Aの隔離資産目録と復元管理排他の基礎を追加。実媒体の接続とWDR-05の鍵更新境界から再開する。STEP4-C追加実装もPARTIAL。
+STEP5は **PARTIAL**。STEP5-A・WDR-05は隔離検証 **PASS**。STEP5-Bの非公開隔離復元から再開する。
 
 ## ブランチと基準
 
 - リポジトリは `hitosh308/workbooks`。作業ブランチは `fix/gap-005-011-withdrawal`。
 - [ドラフトPR #38](https://github.com/hitosh308/workbooks/pull/38) を継続使用。ベースは `main`。
-- 最新コードは `b3917895ae0d00e9c3573cdaa31b2d7678792204`。最新CIは[作業ブランチのActions](https://github.com/hitosh308/workbooks/actions?query=branch%3Afix%2Fgap-005-011-withdrawal)で、この引継ぎを含む先端SHAと照合する。
+- 最新コードは `4b4004ad261c4ed7a0ceba3793af34bc0467c3e9`。最新CIは[作業ブランチのActions](https://github.com/hitosh308/workbooks/actions?query=branch%3Afix%2Fgap-005-011-withdrawal)で、この引継ぎを含む先端SHAと照合する。起点 `071d1e2` の[指定CI](https://github.com/hitosh308/workbooks/actions/runs/47476520115) はキャンセル済み。
 - STEP4-Cの実装・検証基準は `e7ddeace8b83f347fffcd47c3b91445c67a21f86`。[基準CIは4/4成功](https://github.com/hitosh308/workbooks/actions/runs/47474667792)。
 - 引継ぎ作成時のリモートmainは `e32945fca123b81c6f6dce8012f85d2c953fa9e6`。再開時にHEAD・PR・main・CIを再確認する。
 
@@ -33,24 +33,25 @@ STEP5は **PARTIAL**。STEP5-Aの隔離資産目録と復元管理排他の基�
 ## 検証済み
 
 - 空DBへの全適用、既存DBへのTB47追加、前進復旧、物理 **33表288列**。隔離DB専用PHPUnitは5件・471アサーション。
-- WDR-01〜04・06〜07はPASS。WDR-05の改ざん・欠損・異なる環境や復元境界・旧鍵欠損の拒否を確認。
+- WDR-01〜07の隔離条件はPASS。WDR-05の既存条件はSTEP4-Cの記録を参照。STEP5-Aでは実ダンプ・コピー・期限後消去、取得中および消去直後のSIGKILL、目録欠損・改ざん、旧鍵廃棄・更新条件、取得との両順序の競合、旧ワーカー拒否を確認。
 - IAC20・21・22は各62/62経路PASS。正式退会E2E、無効時503・証跡非消費、認証・学習回帰も基準CIで成功。
 - ケース別結果は[実装・試験記録](gap-005-011.md#追加実装の隔離検証記録)を参照。
 
-## STEP5-Aで追加した基礎
+## STEP5-A 実媒体と鍵管理
 
-- [復元管理排他](../src/Service/Deletion/IsolatedRestoreFence.php) は既設のDB外ロックを保持し、操作開始前に世代を永続化する。[独立資産目録](../src/Service/Deletion/IsolatedBackupCatalog.php) は媒体情報を記録し、独立したダイジェスト証跡と照合する。
-- 専用PHPUnit 6件・14アサーション。旧・競合フェンスの拒否、別PHPワーカーのSIGKILL、世代欠損、30日期限と派生元の記録、目録改ざんの拒否を確認した。WDR-05はPARTIAL。WDR-08、IAC24〜37は未実施。
-- 専用試験は `vendor/bin/phpunit tests/TestCase/Service/Deletion/IsolatedRestoreFenceTest.php`。`APP_ENV=gap011-isolated` のCLI専用。試験が権限0700のDB外ディレクトリ、既設 `lock`、初回のみ `generation` の `0`、空の `{}` 目録と別ファイルのSHA-256ダイジェストを準備する。通常運用からの初期化経路はない。
-- 目録更新と証跡更新の間に中断すると読取停止。証跡の巻戻りと同時改ざんを排除する実配備はDEV-021。媒体コマンドに接続するまではテスト対象の隔離部品として使用する。
+- [実装・検証結果](gap-005-011.md#step5-a-実媒体tb47鍵更新) を参照。取得・コピー・期限後消去、独立目録、TB47鍵照合を同じ復元フェンスに接続した。
+- [管理CLI](../src/Command/IsolatedBackupsCommand.php) の `acquire ID`、`copy 新ID 元ID`、`erase ID`、`rotate-key`、`discard-previous-key`。隔離MySQLの完全な論理SQLダンプと完全コピーを扱う。内部実装は [IsolatedBackupMedia](../src/Service/Deletion/IsolatedBackupMedia.php)。
+- 排他順は既設公開ゲート→復元管理フェンス→DBロック。作業開始・終了、取得境界、派生元、必要鍵世代、SHA-256、終了から30日、確定消去証跡を外部目録へ保存する。進行状態不明・未知の媒体・目録や証跡の不一致では安全側停止する。
+- 管理モードは独立証跡付き鍵状態を使い、最新鍵世代と環境・境界が一致するワーカーだけに署名を許可する。現用と旧鍵1本を使い、旧鍵が必要なTB47・媒体がある場合は通常更新も止める。
+- 隔離管理モードの初回準備は [MySQL試験の provision](../tests/Support/Deletion/backup-media-mysql.php) を参照。専用 `/dev/shm` 配下のプライベートな公開許可ルート、既設 `gate.lock` と `restore/lock`、初回だけ世代 `0`・空目録・鍵状態、別デバイスに独立ダイジェストを準備する。既存ワーカーを停止し、モード `ready:managed-receipts` をセットする。状態の欠損時は再準備しない。
+- 管理モードのワーカーは `WITHDRAWAL_RECEIPT_GENERATION` と環境・境界を鍵状態に一致させる。鍵文字列の環境変数は既存隔離回帰モードでのみ使用する。新しい復元境界への切替と安全な再開はSTEP5-B以降。
 
-## 未解消事項とSTEP5の再開位置
+## 残件と次回の再開位置
 
-1. **WDR-05残件** — まず実媒体の開始・終了をフェンス保持中の目録操作に接続し、復元不能証跡を記録・検証する。次にTB47現存行と全復元可能媒体の必要鍵を照合する。通常鍵更新・廃棄を拒否する境界と競合を検証する。署名鍵は既存のTB47専用HMACを再利用する。
-2. **WDR-08／IAC24〜37** — [J05](gap-011.md#j05-保持と安全な消去)・[J06](gap-011.md#j06-隔離復元と公開再開) を起点に、復元管理排他・独立フェンス・隔離DBへの実復元から進める。
-3. 固定した最新台帳からAUTHORIZED・COMPLETED世代を再適用し、全旧認証・ゲスト・操作文脈を失効。TB47の旧境界行は現在の完了証拠に使わず、再検証まで閉鎖を維持する。
-4. 台帳廃棄と媒体の復元不能確認を整合させる。履歴の圧縮・廃棄後もJ01の認証フロー世代を単調増加させる。
-5. 実ストレージ・運用鍵・権限・監視はDEV-021、実環境受入はDEV-022。78件の正式受入と本番公開は保留。
+1. **STEP5-B／WDR-08・IAC24〜37** — [J05](gap-011.md#j05-保持と安全な消去)・[J06](gap-011.md#j06-隔離復元と公開再開) に従い、最初に非公開・ジョブ停止の隔離DBへ実ダンプを復元する管理経路を接続する。復元作業コピーと依存媒体も目録に登録し、同じ排他で鍵更新と直列化する。
+2. 固定した最新台帳からAUTHORIZED・COMPLETED世代を再適用し、旧認証・ゲスト・操作文脈を失効する。旧境界のTB47行は由来検証専用とし、新境界での現物再検証まで閉鎖を維持する。
+3. STEP5-C〜Dで台帳廃棄と媒体の復元不能確認を整合させ、履歴圧縮・廃棄後もJ01の認証フロー世代を単調増加させる。
+4. スナップショット・差分・binlog・レプリカ・外部コピー等の取り扱い、実ストレージ・運用鍵・権限分離・監視はDEV-021以降。DEV-022は実環境受入。78件の正式受入と本番公開は保留。
 
 ## 隔離環境と試験コマンド
 
@@ -61,8 +62,10 @@ STEP5は **PARTIAL**。STEP5-Aの隔離資産目録と復元管理排他の基�
 
 ```bash
 composer validate --strict
-composer check
-bash tests/Support/Dev004/run-mysql.sh
+composer cs-check
+composer analyse
+vendor/bin/phpunit tests/TestCase/Service/Deletion/IsolatedRestoreFenceTest.php
+STEP5_MEDIA_ONLY=1 bash tests/Support/Dev004/run-mysql.sh
 GAP011_FINALIZE=1 bash tests/Support/Dev008/run.sh
 GAP011_DELETE=1 bash tests/Support/Dev008/run.sh
 for part in 1 2 3 4; do
