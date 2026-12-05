@@ -128,6 +128,7 @@ jobs:
         if: ${{ !cancelled() && steps.guest_practice.outcome != 'skipped' }}
         env:
           GAP011_ADMISSION: '1'
+          GAP011_IAC21_PART: '1'
           DEV008_CHROMIUM: /usr/bin/google-chrome
         run: |
           source "$RUNNER_TEMP/dev008-python/bin/activate"
@@ -208,3 +209,33 @@ jobs:
             echo '- POC-07: BLOCKED — live Google, external storage and cache/session integration are outside CI.'
             echo '- See docs/poc-results.md for acceptance results.'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  withdrawal-admission:
+    name: GAP-011 admission partition ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [2, 3, 4]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: curl, intl, mbstring, dom, simplexml, xml, xmlwriter, pdo_sqlite, pdo_mysql, pcntl, posix
+          coverage: none
+          tools: composer:v2
+      - run: composer install --no-interaction --prefer-dist --no-progress
+      - name: Verify admitted member operations (MySQL and Chromium)
+        env:
+          GAP011_ADMISSION: '1'
+          GAP011_IAC21_PART: ${{ matrix.part }}
+          DEV008_CHROMIUM: /usr/bin/google-chrome
+        run: |
+          python3 -m venv "$RUNNER_TEMP/dev008-python"
+          source "$RUNNER_TEMP/dev008-python/bin/activate"
+          python3 -m pip install 'playwright==1.58.0' 'PyYAML==6.0.3' 'jsonschema==4.26.0'
+          bash tests/Support/Dev008/run.sh

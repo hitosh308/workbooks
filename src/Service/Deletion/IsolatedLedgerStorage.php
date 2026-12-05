@@ -4,8 +4,6 @@ declare(strict_types=1);
 namespace App\Service\Deletion;
 
 use App\Poc07\AtomicFile;
-use App\Service\Account\MemberAuthException;
-use App\Service\Account\MemberAuthStatus;
 use Cake\Database\Connection;
 use Closure;
 use RuntimeException;
@@ -18,7 +16,7 @@ final class IsolatedLedgerStorage implements LedgerStorage
     public function __construct(
         private readonly string $objects,
         private readonly string $witness,
-        ?Connection $db = null,
+        private readonly ?Connection $db = null,
     ) {
         $objectStat = @stat($objects);
         $witnessStat = @stat($witness);
@@ -32,18 +30,6 @@ final class IsolatedLedgerStorage implements LedgerStorage
         ) {
             throw self::unavailable();
         }
-    }
-
-    /**
-     * Keep the existing witness permit through an OAuth registration decision and its DB commit.
-     *
-     * @template T
-     * @param \Closure():T $operation Registration or consent operation.
-     * @return T
-     */
-    public function registration(Closure $operation): mixed
-    {
-        return $this->locked(false, $operation, registration: true);
     }
 
     /** @inheritDoc */
@@ -90,6 +76,12 @@ final class IsolatedLedgerStorage implements LedgerStorage
         LedgerCommit $replacement,
         ?Closure $beforeCommit = null,
     ): bool {
+        if ($this->db !== null) {
+            $scope = MemberAdmission::current()
+                ?? throw new WithdrawalTransitionRejected('Withdrawal publication permit required');
+            $scope->requireLedgerPublication($this);
+        }
+
         return $this->locked(true, function () use ($expected, $replacement, $beforeCommit): bool {
             if ($this->readWitness()->fields() !== $expected->fields()) {
                 return false;
@@ -118,14 +110,13 @@ final class IsolatedLedgerStorage implements LedgerStorage
      * @template T
      * @param bool $exclusive Whether to lock for update.
      * @param \Closure(): T $operation Witness operation.
-     * @param bool $registration Report a closed registration boundary to the HTTP caller.
      * @return T
      */
-    private function locked(bool $exclusive, Closure $operation, bool $registration = false): mixed
+    private function locked(bool $exclusive, Closure $operation): mixed
     {
         $lock = @fopen($this->witness . '/lock', 'rb');
         if ($lock === false) {
-            throw $registration ? new MemberAuthException(MemberAuthStatus::StorageUnavailable) : self::unavailable();
+            throw self::unavailable();
         }
         try {
             $deadline = hrtime(true) + 2_000_000_000;
@@ -137,7 +128,7 @@ final class IsolatedLedgerStorage implements LedgerStorage
                 usleep(10000);
             } while (hrtime(true) < $deadline);
 
-            throw $registration ? new MemberAuthException(MemberAuthStatus::StorageUnavailable) : self::unavailable();
+            throw self::unavailable();
         } finally {
             fclose($lock);
         }

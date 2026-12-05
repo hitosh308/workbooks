@@ -4,11 +4,13 @@ from hashlib import sha256
 from hmac import new as hmac_new
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import json
 import os
+import select
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -19,6 +21,12 @@ from playwright.sync_api import sync_playwright
 
 from browser import api_request, mysql, signed_update, sql
 from rev02 import setup_media
+
+
+class PreserveRedirect(HTTPRedirectHandler):
+    """Keep the response from the operation being raced."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def complete_fixture(env, authorized, incarnation):
@@ -464,7 +472,7 @@ def run(origin, container, executable, fixtures):
             assert not any(cookie["name"] == "cw_member" for cookie in signed_in.context.cookies())
             return member_fields
 
-        def allowed_withdrawal():
+        def allowed_withdrawal(owner=owner):
             assert owner.goto(origin + "/account/withdrawal").ok
             fields = owner.locator('form[action="/account/withdrawal/reauth"]').evaluate(
                 "form => Object.fromEntries(new FormData(form))"
@@ -718,12 +726,12 @@ def run(origin, container, executable, fixtures):
             policy_lock.stdin.write("START TRANSACTION; SELECT MIN(id) FROM policy_versions FOR UPDATE;\n")
             policy_lock.stdin.flush()
             assert policy_lock.stdout.readline().strip().isdigit()
-            # Wait for the live HTTP registration to hold the witness while its DB transaction waits on the policy row.
+            # Wait for the live HTTP registration to hold the registration permit while its DB transaction waits on the policy row.
             with ThreadPoolExecutor(max_workers=3) as pool, generation_lock.open("rb") as locked:
                 fcntl.flock(locked, fcntl.LOCK_EX)
                 registering = pool.submit(register)
                 try:
-                    with witness.with_name("lock").open("rb") as witness_lock:
+                    with (root / "auth-flow.lock").open("rb") as witness_lock:
                         limit = monotonic() + 1.5
                         while True:
                             try:
@@ -734,7 +742,8 @@ def run(origin, container, executable, fixtures):
                             assert not registering.done() and monotonic() < limit
                             sleep(0.01)
                     waiting = pool.submit(request_settings)
-                    authorizing = pool.submit(ledger, "authorize", root=pending["root"], version=pending["pending"])
+                    authorizing = pool.submit(ledger, "authorize", root=pending["root"], version=pending["pending"],
+                                              boundary="registration-fixture")
                     sleep(0.15)
                     assert not registering.done() and not authorizing.done() and not waiting.done()
                 finally:
@@ -830,6 +839,482 @@ def run(origin, container, executable, fixtures):
             root.chmod(original_mode)
         assert sql(container, checksum) == checksum_before_faults
         assert sql(container, f"SELECT COUNT(*) FROM answers WHERE learning_session_id='{fresh_sid}'").strip() == "0"
+        # Business writer uses A, the account's real subject and generation locks, row locks,
+        # and the consumed-proof continuation. The following never publishes a raw CAS.
+        def binding(email):
+            return sql(container, f"SELECT incarnation_uuid FROM members WHERE email='{email}'").strip()
+
+        def business_fields(target, **options):
+            clock = int(sql(container, "SELECT UNIX_TIMESTAMP()").strip())
+            return {"boundary": "business", "action": "confirm", "generation": target,
+                    "operation": str(uuid4()), "authenticated": clock - 1, "expires": clock + 240} | options
+
+        def business(fields):
+            return ledger("confirm", **{k: v for k, v in fields.items() if k != "action"})
+
+        def start_writer(fields, point):
+            writer = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            writer.stdin.write(json.dumps(fields | {"barrier": point}) + "\n")
+            writer.stdin.flush()
+            try:
+                assert select.select([writer.stdout], [], [], 8)[0]
+                assert writer.stdout.readline().strip() == point
+            except BaseException:
+                writer.kill()
+                writer.communicate()
+                raise
+            return writer
+
+        def resume_writer(writer):
+            output, _ = writer.communicate("go\n", timeout=8)
+            assert writer.returncode == 0
+            return json.loads(output)
+
+        def require_marker(marker, future):
+            limit = monotonic() + 5
+            while not marker.exists():
+                assert not future.done() and monotonic() < limit
+                sleep(0.01)
+
+        def admitted_request(client, inputs, pool):
+            barrier = uuid4().hex
+            marker = Path(env["MEMBER_LOGIN_SESSION_BASE"], f"render-{barrier}")
+            cookies = "; ".join(f"{item['name']}={item['value']}" for item in client.context.cookies())
+
+            verb, path, payload, headers = inputs
+
+            def read():
+                body = payload.encode() if isinstance(payload, str) else (
+                    json.dumps(payload).encode() if payload is not None else None
+                )
+                request = Request(origin + path, body, {
+                    "Cookie": cookies, "X-Admission-Test-Render": barrier, "Content-Type": "application/json",
+                } | headers, method=verb)
+                try:
+                    with build_opener(PreserveRedirect()).open(request, timeout=10) as response:
+                        return response.status, response.read()
+                except HTTPError as error:
+                    return error.code, error.read()
+
+            return marker, pool.submit(read)
+
+        reader_first_gen = binding("new@example.invalid")
+        writer_first_gen = binding("pending@example.invalid")
+        assert reader_first_gen and writer_first_gen and reader_first_gen != writer_first_gen
+        ordered = business_fields(reader_first_gen)
+        assert business(ordered | {"probe": "publication"}) == "rejected"
+        assert business(ordered | {"authenticated": now - 300, "expires": now}) == "rejected"
+        assert business(ordered | {"reverse": True}) == "unavailable"
+        held = start_writer(ordered, "upper")
+        try:
+            assert ledger("inspect", generation=reader_first_gen)["access"] == "absent"
+            assert business(ordered) == "unavailable"
+            assert control.request.get(origin + "/account/settings").ok
+        finally:
+            held.kill()
+            held.communicate(timeout=8)
+        assert held.returncode == -signal.SIGKILL
+        assert business(ordered | {"exception": True}) == "rejected"
+        assert ledger("inspect", generation=reader_first_gen)["access"] == "absent"
+
+        setup_query = "?certification_code=sample-ai&exam_version_code=2026"
+        routes = [
+            ("B2-01", "/"), ("B2-02", "/certifications"), ("B2-03", "/certifications/search?q=AI"),
+            ("B2-04", "/categories/sample-it"), ("B2-05", "/certifications/sample-ai"),
+            ("B2-06", "/certifications/sample-ai/2026"), ("B2-07", "/account/login"),
+            ("B2-12", "/account/settings"), ("B2-13", "/account/withdrawal"), ("B2-19", "/mypage"),
+            ("B2-20", "/mypage/history"), ("B2-21", "/mypage/statistics/sample-ai/2026"),
+            ("B2-22", "/review"), ("B2-23", "/review/bookmarks"), ("B2-24", "/mock-test/setup" + setup_query),
+            ("B2-25", "/practice/setup" + setup_query), ("B2-26", "/questions/practice-example-1"),
+        ]
+        routes.extend((f"B2-{number:02}", None) for number in (
+            8, 9, 10, 11, 14, 15, 16, 17, 18, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
+            44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62,
+        ))
+        def prepare_case(case, client, path):
+            if path is not None:
+                return "GET", path, None, {}
+
+            assert client.goto(origin + "/practice/setup" + setup_query).ok
+            actor = client.locator("input[name=actor]").input_value()
+            start_intent = {
+                "certification_code": "sample-ai", "exam_version_code": "2026", "mode": "SINGLE_QUESTION",
+                "question_code": "practice-example-1", "question_count": 1, "operation_id": str(uuid4()),
+            }
+
+            def accepted(route, method="GET", payload=None):
+                response = api_request(client.context, origin, route, method, payload, actor)
+                assert response.ok, (case, route, response.status, response.text())
+                return response.json()["data"]
+
+            def request(method, route, payload=None):
+                headers, failure = signed_update(client.context, origin, route, method, payload, actor)
+                assert failure is None, case
+                return method, "/api/v1" + route, payload, headers
+
+            def form_request(button):
+                action, encoded = button.evaluate("""button => [
+                    button.getAttribute('formaction') || button.form.action,
+                    new URLSearchParams(new FormData(button.form, button)).toString(),
+                ]""")
+                assert parse_qs(encoded).get("_csrfToken"), case
+                return "POST", urlparse(action).path, encoded, {
+                    "Content-Type": "application/x-www-form-urlencoded",
+                }
+
+            if case in ("B2-08", "B2-11"):
+                fields = account_fields(client)
+                path = "/account/login/start" if case == "B2-08" else "/account/logout"
+                return "POST", path, urlencode(fields), {"Content-Type": "application/x-www-form-urlencoded"}
+            if case == "B2-15":
+                _, confirm, _ = allowed_withdrawal(client)
+                return "POST", "/account/withdrawal/confirm", urlencode(confirm), {
+                    "Content-Type": "application/x-www-form-urlencoded", "X-Admission-Test-Stage": "startup",
+                }
+            if case == "B2-14":
+                assert client.goto(origin + "/account/withdrawal").ok
+                return form_request(client.locator('form[action="/account/withdrawal/reauth"] button[value="start"]'))
+            if case in ("B2-16", "B2-17", "B2-18", "B2-45", "B2-46", "B2-47"):
+                visitor = page()
+                assert visitor.goto(origin + "/questions/practice-example-1").ok
+                visitor.get_by_role("button", name="ブックマーク登録").click()
+                client.context.add_cookies([c for c in visitor.context.cookies() if c["name"] == "cw_guest"])
+                assert client.goto(origin + "/account/history-migration").ok
+                form = client.locator('form[action="/account/history-migration"]')
+                fields = form.evaluate("form => Object.fromEntries(new FormData(form))")
+                if case == "B2-16":
+                    return "GET", "/account/history-migration", None, {}
+                if case == "B2-17":
+                    return form_request(form.get_by_role("button", name="学習履歴を引き継ぐ"))
+                if case == "B2-45":
+                    return request("GET", "/history-migrations/preview")
+                payload = {k: fields[k] for k in ("snapshot_id", "operation_id")} | {"consent": True}
+                signed = {"X-Actor-Context": fields["operation_context"],
+                          "X-CSRF-Token": unquote(fields["_csrfToken"])}
+                migration = "/api/v1/history-migrations"
+                if case == "B2-46":
+                    return "POST", migration, payload, signed
+                response = client.request.post(origin + migration, data=payload, headers=signed)
+                assert response.ok, (case, response.status)
+                result_id = response.json()["data"]["migration_id"]
+                if case == "B2-47":
+                    return request("GET", "/history-migrations/" + result_id)
+                return "GET", "/account/history-migration/" + result_id, None, {}
+            if case in ("B2-34", "B2-42"):
+                assert client.goto(origin + "/questions/practice-example-1").ok
+                label = "この問題を解く" if case == "B2-34" else "ブックマーク登録"
+                return form_request(client.get_by_role("button", name=label, exact=True))
+            if case == "B2-43":
+                return form_request(client.get_by_role("button", name="設定を保存", exact=True))
+
+            if case == "B2-44":
+                method, route, _, headers = request("PUT", "/analytics-consent")
+                payload = {"operation_id": str(uuid4()), "analytics_enabled": True}
+                return method, route, payload, headers
+            if case == "B2-48":
+                return request("POST", "/operation-contexts", {
+                    "operation": "start", "target": {key: start_intent[key] for key in
+                        ("certification_code", "exam_version_code", "mode", "question_code")},
+                })
+            if case == "B2-49":
+                return request("GET", "/review/summary" + setup_query)
+            if case == "B2-50":
+                return request("POST", "/learning-sessions", start_intent)
+            if case == "B2-62":
+                return request("PUT", "/learning-preferences/2026", {
+                    "certification_code": "sample-ai", "domain_codes": [], "question_count": 5,
+                    "order": "REGISTERED", "shuffle_choices": False, "operation_id": str(uuid4()),
+                })
+            if case in ("B2-60", "B2-61"):
+                bookmark = "/bookmarks/practice-example-1"
+                if case == "B2-61":
+                    accepted(bookmark, "PUT", {"operation_id": str(uuid4())})
+                return request("PUT" if case == "B2-60" else "DELETE", bookmark, {"operation_id": str(uuid4())})
+
+            if case in ("B2-27", "B2-28", "B2-29", "B2-39", "B2-40", "B2-41", "B2-53", "B2-54", "B2-55"):
+                mock = {"certification_code": "sample-ai", "exam_version_code": "2026", "mode": "MOCK_TEST",
+                        "question_count": 50, "operation_id": str(uuid4())}
+                offer = api_request(client.context, origin, "/learning-sessions", "POST", mock, actor)
+                assert offer.status == 409, (case, offer.status)
+                mock["accept_adjusted_count"] = True
+                session = accepted("/learning-sessions", "POST", mock)
+            else:
+                session = accepted("/learning-sessions", "POST", start_intent)
+            session_path = "/learning-sessions/" + session["session_id"]
+            session_id = session["session_id"]
+            if case in ("B2-35", "B2-36", "B2-37", "B2-38"):
+                if case == "B2-37":
+                    accepted(session_path + "/pause", "POST", {
+                        "revision": session["revision"], "operation_id": str(uuid4()),
+                    })
+                assert client.goto(origin + f"/practice/{session_id}").ok
+                label = {"B2-35": "回答する", "B2-36": "中断", "B2-37": "再開", "B2-38": "途中終了"}[case]
+                if case == "B2-35":
+                    client.locator("#question-answer .ui-choices input").first.check()
+                return form_request(client.get_by_role("button", name=label, exact=True))
+            if case in ("B2-39", "B2-40", "B2-41"):
+                assert client.goto(origin + f"/mock-test/{session_id}").ok
+                label = {"B2-39": "次の問題", "B2-40": "仮回答を保存", "B2-41": "提出する"}[case]
+                if case == "B2-40":
+                    item = accepted(session_path + "/items/1")["item"]
+                    choices = sql(container, f"""
+                        SELECT c.id FROM question_choices c JOIN question_versions v ON v.id=c.question_version_id
+                        JOIN questions q ON q.id=v.question_id WHERE q.code='{item["question_code"]}'
+                            AND v.version_no={item["question_version"]} AND c.is_correct=1
+                    """).splitlines()
+                    for choice in choices:
+                        client.locator(f'#mock-draft .ui-choices input[value="{choice}"]').check()
+                if case == "B2-41":
+                    client.get_by_text("提出内容を確認", exact=True).click()
+                    client.get_by_label("未回答の問題があることを確認しました").check()
+                return form_request(client.get_by_role("button", name=label, exact=True))
+            if case == "B2-27":
+                return "GET", f"/mock-test/{session_id}", None, {}
+            if case in ("B2-28", "B2-29"):
+                accepted(session_path + "/submit", "POST", {
+                    "revision": session["revision"], "confirmed_unanswered": True, "operation_id": str(uuid4()),
+                })
+                suffix = "explanation/1" if case == "B2-28" else "result"
+                return "GET", f"/mock-test/{session_id}/{suffix}", None, {}
+            if case == "B2-30":
+                return "GET", f"/practice/{session_id}", None, {}
+            if case in ("B2-31", "B2-32"):
+                item = accepted(session_path + "/items/1")["item"]
+                accepted(session_path + "/answers", "POST", {
+                    "position": 1, "revision": session["revision"], "answer_id": str(uuid4()),
+                    "confidence": "HIGH", "selected_choice_ids": [item["choices"][0]["id"]],
+                })
+                suffix = "explanation/1" if case == "B2-31" else "media/1/explanation-diagram"
+                return "GET", f"/practice/{session_id}/{suffix}", None, {}
+            if case == "B2-33":
+                accepted(session_path + "/terminate", "POST", {
+                    "revision": session["revision"], "operation_id": str(uuid4()),
+                })
+                return "GET", f"/practice/{session_id}/result", None, {}
+            if case == "B2-51":
+                return request("GET", session_path)
+            if case == "B2-52":
+                return request("GET", session_path + "/items/1")
+            if case in ("B2-53", "B2-55"):
+                payload = {"revision": session["revision"], "confirmed_unanswered": True,
+                           "operation_id": str(uuid4())}
+                if case == "B2-55":
+                    return request("POST", session_path + "/submit", payload)
+                accepted(session_path + "/submit", "POST", payload)
+                return request("GET", session_path + "/result")
+            if case == "B2-54":
+                item = accepted(session_path + "/items/1")["item"]
+                choices = sql(container, f"""
+                    SELECT c.id FROM question_choices c JOIN question_versions v ON v.id=c.question_version_id
+                    JOIN questions q ON q.id=v.question_id
+                    WHERE q.code='{item["question_code"]}' AND v.version_no={item["question_version"]}
+                        AND c.is_correct=1 ORDER BY c.id
+                """).splitlines()
+                return request("PUT", session_path + "/drafts/1", {
+                    "revision": session["revision"], "selected_choice_ids": choices,
+                    "confidence": "HIGH", "operation_id": str(uuid4()),
+                })
+            if case == "B2-56":
+                item = accepted(session_path + "/items/1")["item"]
+                return request("POST", session_path + "/answers", {
+                    "position": 1, "revision": session["revision"], "answer_id": str(uuid4()),
+                    "confidence": "HIGH", "selected_choice_ids": [item["choices"][0]["id"]],
+                })
+            action = {"B2-57": "pause", "B2-58": "resume", "B2-59": "terminate"}[case]
+            if action == "resume":
+                session = accepted(session_path + "/pause", "POST", {
+                    "revision": session["revision"], "operation_id": str(uuid4()),
+                })
+            return request("POST", session_path + "/" + action, {
+                "revision": session["revision"], "operation_id": str(uuid4()),
+            })
+
+        selected = os.getenv("GAP011_IAC21_IDS")
+        if selected:
+            ids = set(selected.split(","))
+            assert ids <= {case for case, _ in routes}, ids
+            routes = [(case, path) for case, path in routes if case in ids]
+        partition = os.getenv("GAP011_IAC21_PART")
+        if partition is not None:
+            assert partition in {"1", "2", "3", "4"}, partition
+            routes = [(case, path) for case, path in routes
+                      if (int(case.split("-")[1]) - 1) // 16 + 1 == int(partition)]
+        assert routes, "No IAC21 cases selected"
+        actor_count = 2 * sum(case != "B2-01" for case, _ in routes)
+        actors = iter(json.loads(subprocess.check_output([
+            "php", str(Path(__file__).with_name("member-fixtures.php")), "admission-matrix", str(actor_count),
+        ], text=True, timeout=45))) if actor_count else iter(())
+
+        def oauth_race(case, first, second, first_fields, second_fields):
+            def prepare_oauth(profile, generation):
+                client = page()
+                email = profile["email"]
+                headers = {"X-Admission-Test-Stage": "entry"}
+                if case == "B2-09":
+                    callback = urlparse(start_google(client, email, email))
+                    return client, ("GET", callback.path + "?" + callback.query, None, headers)
+
+                # Re-consent is required for this account; the installed policy remains current.
+                sql(container, f"""DELETE c FROM member_consents c JOIN members m ON m.id=c.member_id
+                    JOIN policy_versions p ON p.id=c.policy_version_id
+                    WHERE m.incarnation_uuid='{generation}' AND p.version_no='fixture-2'""")
+                assert google_callback(client, email, email).status == 303
+                assert client.goto(origin + "/account/login").ok
+                form = client.locator('form[action="/account/login/consent"]')
+                encoded = form.evaluate("form => new URLSearchParams(new FormData(form)).toString()") + "&consent=1"
+                return client, ("POST", "/account/login/consent", encoded, headers | {
+                    "Content-Type": "application/x-www-form-urlencoded",
+                })
+
+            def session_count(generation):
+                return int(sql(container, f"""SELECT COUNT(*) FROM member_sessions s JOIN members m
+                    ON m.id=s.member_id WHERE m.incarnation_uuid='{generation}'""").strip())
+
+            first_gen, second_gen = first_fields["generation"], second_fields["generation"]
+            client, inputs = prepare_oauth(first, first_gen)
+            blocked_client, blocked_inputs = prepare_oauth(second, second_gen)
+            before_login = session_count(first_gen)
+            row = subprocess.Popen(mysql(container), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                held = None
+                try:
+                    row.stdin.write(f"START TRANSACTION; SELECT id FROM members "
+                                    f"WHERE incarnation_uuid='{first_gen}' FOR UPDATE;\n")
+                    row.stdin.flush()
+                    assert row.stdout.readline().strip().isdigit()
+                    _, login = admitted_request(client, inputs, pool)
+                    with (root / "auth-flow.lock").open("rb") as probe:
+                        limit = monotonic() + 1.5
+                        while True:
+                            try:
+                                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            except BlockingIOError:
+                                break
+                            fcntl.flock(probe, fcntl.LOCK_UN)
+                            assert not login.done() and monotonic() < limit, case
+                            sleep(0.01)
+                    held = start_writer(first_fields, "entry")
+                    held.stdin.write("go\n")
+                    held.stdin.flush()
+                    assert ledger("inspect", generation=first_gen)["access"] == "absent"
+                    assert not login.done() and held.poll() is None
+                    row.stdin.write("COMMIT;\n")
+                    row.stdin.flush()
+                    assert login.result(timeout=8)[0] == 303
+                    assert json.loads(held.communicate(timeout=8)[0]) is True, case
+                finally:
+                    row.stdin.close()
+                    row.wait(timeout=8)
+                    row.stdout.close()
+                    if held is not None and held.poll() is None:
+                        held.kill()
+                        held.communicate(timeout=8)
+            assert session_count(first_gen) == before_login + 1
+            assert ledger("inspect", generation=first_gen)["access"] == "authorized"
+
+            before_blocked = session_count(second_gen)
+            held = start_writer(second_fields, "generation")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                marker, login = admitted_request(blocked_client, blocked_inputs, pool)
+                try:
+                    require_marker(marker.with_suffix(".entered"), login)
+                    assert resume_writer(held) is True, case
+                    assert login.result(timeout=8)[0] == 403
+                finally:
+                    if held.poll() is None:
+                        held.kill()
+                        held.communicate(timeout=8)
+            assert session_count(second_gen) == before_blocked
+
+        for case, path in routes:
+            if case == "B2-01":
+                first_client, second_client = fresh, pending_signup
+                first_fields = ordered
+                second_fields = business_fields(writer_first_gen)
+            else:
+                first, second = next(actors), next(actors)
+                first_client, second_client = page(first["cookie"]), page(second["cookie"])
+                first_fields = business_fields(binding(first["email"]))
+                second_fields = business_fields(binding(second["email"]))
+
+            if case in ("B2-09", "B2-10"):
+                oauth_race(case, first, second, first_fields, second_fields)
+                print(f"IAC21 {case} PASS: OAuth finalization and business authorization in both orders")
+                continue
+            first_inputs = prepare_case(case, first_client, path)
+            second_inputs = prepare_case(case, second_client, path)
+            proof_before_case = Path(env["WITHDRAWAL_TEST_STATE"], "records").read_bytes() if case == "B2-15" else None
+            commit_checked = {"B2-50", "B2-54", "B2-55", "B2-56", "B2-60", "B2-61", "B2-62"}
+
+            def receipt_count(inputs):
+                payload = inputs[2]
+                operation_id = payload.get("answer_id", payload.get("operation_id"))
+                return sql(container, f"SELECT COUNT(*) FROM operation_receipts "
+                                      f"WHERE operation_uuid='{operation_id}'").strip()
+
+            # Member response first. The writer has A but cannot enter the member's generation.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                marker, reader = admitted_request(first_client, first_inputs, pool)
+                held = None
+                try:
+                    require_marker(marker.with_suffix(".ready"), reader)
+                    if case in commit_checked:
+                        assert receipt_count(first_inputs) == "1", case
+                    held = start_writer(first_fields, "upper")
+                    held.stdin.write("go\n")
+                    held.stdin.flush()
+                    assert select.select([held.stdout], [], [], 5)[0]
+                    assert held.stdout.readline().strip() == "waiting-member"
+                    target = first_fields["generation"]
+                    with (root / f"generation-{target}.lock").open("rb") as probe:
+                        try:
+                            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            pass
+                        else:
+                            raise AssertionError((case, "Member response released its generation lock"))
+                    assert ledger("inspect", generation=target)["access"] == "absent"
+                    marker.with_suffix(".release").touch()
+                    status, body = reader.result(timeout=8)
+                    if case == "B2-15":
+                        assert status == 503 and body, (case, status)
+                    else:
+                        assert status == 303 or (200 <= status < 300 and body), (case, status)
+                    assert json.loads(held.communicate(timeout=8)[0]) is True, case
+                finally:
+                    marker.with_suffix(".release").touch()
+                    if held is not None and held.poll() is None:
+                        held.kill()
+                        held.communicate(timeout=8)
+            assert ledger("inspect", generation=target)["access"] == "authorized"
+
+            # Withdrawal first. The independent HTTP request is in the worker while the writer owns the generation.
+            held = start_writer(second_fields, "generation")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                marker, reader = admitted_request(second_client, second_inputs, pool)
+                try:
+                    require_marker(marker.with_suffix(".entered"), reader)
+                    assert not marker.with_suffix(".ready").exists()
+                    assert resume_writer(held) is True, case
+                    status, body = reader.result(timeout=8)
+                    assert status == 403 and b'/account/logout' not in body, (case, status)
+                    assert not marker.with_suffix(".ready").exists(), case
+                    if case in commit_checked:
+                        assert receipt_count(second_inputs) == "0", case
+                finally:
+                    marker.with_suffix(".release").touch()
+                    if held.poll() is None:
+                        held.kill()
+                        held.communicate(timeout=8)
+            assert ledger("inspect", generation=second_fields["generation"])["access"] == "authorized"
+            if proof_before_case is not None:
+                assert Path(env["WITHDRAWAL_TEST_STATE"], "records").read_bytes() == proof_before_case
+            print(f"IAC21 {case} PASS: member response and business authorization in both orders")
+
+        assert business(ordered) is True
+        assert business(ordered | {"operation": str(uuid4())}) == "rejected"
+        assert control.request.get(origin + "/account/settings").ok
+
         (root / "publication").write_text("closed")
         assert control.request.get(origin + "/account/settings").status == 503
         assert guest.request.get(origin + "/questions/practice-example-1").status == 503

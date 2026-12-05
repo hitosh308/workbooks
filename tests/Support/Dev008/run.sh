@@ -160,7 +160,7 @@ if [[ "${GAP011_ADMISSION:-0}" == 1 ]]; then
     WITHDRAWAL_ADMISSION_KEY=$(printf '61%.0s' {1..32})
     mkdir "$WITHDRAWAL_ADMISSION_ROOT" "$WITHDRAWAL_ADMISSION_OBJECTS"
     printf ready >"$WITHDRAWAL_ADMISSION_ROOT/publication"
-    touch "$WITHDRAWAL_ADMISSION_ROOT/gate.lock"
+    touch "$WITHDRAWAL_ADMISSION_ROOT/gate.lock" "$WITHDRAWAL_ADMISSION_ROOT/auth-flow.lock"
     printf '%s\n' '{"action":"init"}' | php tests/Support/Deletion/transition.php \
         "$WITHDRAWAL_ADMISSION_OBJECTS" "$WITHDRAWAL_ADMISSION_WITNESS" >/dev/null
 fi

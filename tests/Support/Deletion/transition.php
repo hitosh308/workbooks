@@ -1,11 +1,13 @@
 <?php
 declare(strict_types=1);
 
+use App\Service\Account\MemberAuthException;
 use App\Service\Deletion\DeletionLedger;
 use App\Service\Deletion\IsolatedLedgerStorage;
 use App\Service\Deletion\LedgerCommit;
 use App\Service\Deletion\LedgerStorage;
 use App\Service\Deletion\LedgerWriteUnknown;
+use App\Service\Deletion\MemberAdmission;
 use App\Service\Deletion\WithdrawalTransitionRejected;
 use App\Service\Deletion\WithdrawalTransitions;
 use Cake\Database\Connection;
@@ -26,6 +28,86 @@ if (
     exit(1);
 }
 $request = json_decode((string)fgets(STDIN), true, 12, JSON_THROW_ON_ERROR);
+if (($request['boundary'] ?? null) === 'business') {
+    try {
+        $outcome = MemberAdmission::run($db, static function () use ($db, $request): bool {
+            $scope = MemberAdmission::current() ?? throw new RuntimeException('Missing isolated admission');
+            if (($request['probe'] ?? null) === 'publication') {
+                return $scope->withdrawalFinalization(static function () use ($db): bool {
+                    $storage = new IsolatedLedgerStorage(
+                        (string)getenv('WITHDRAWAL_ADMISSION_OBJECTS'),
+                        (string)getenv('WITHDRAWAL_ADMISSION_WITNESS'),
+                        $db,
+                    );
+                    $head = $storage->latest();
+
+                    return $storage->compareAndSwap($head, $head);
+                });
+            }
+            if (($request['reverse'] ?? false) === true) {
+                $scope->hold($request['generation']);
+            }
+
+            if (($request['barrier'] ?? null) === 'entry') {
+                echo "entry\n";
+                fgets(STDIN);
+            }
+
+            return $scope->withdrawalFinalization(static function () use ($db, $request, $scope): bool {
+                if (($request['barrier'] ?? null) === 'upper') {
+                    echo "upper\n";
+                    fgets(STDIN);
+                }
+                $identity = $db->execute(
+                    'SELECT id, google_sub FROM members WHERE incarnation_uuid = ?',
+                    [$request['generation']],
+                )->fetch('assoc');
+                if (!$identity) {
+                    throw new WithdrawalTransitionRejected('Missing synthetic member');
+                }
+                if (($request['barrier'] ?? null) === 'upper') {
+                    echo "waiting-member\n";
+                }
+                $scope->subject($identity['google_sub']);
+                $scope->hold($request['generation']);
+                if (($request['barrier'] ?? null) === 'generation') {
+                    echo "generation\n";
+                    fgets(STDIN);
+                }
+                if (($request['exception'] ?? false) === true) {
+                    throw new WithdrawalTransitionRejected('Injected exception inside the permit');
+                }
+                $db->begin();
+                try {
+                    $db->execute('SELECT id FROM members WHERE id = ? FOR UPDATE', [$identity['id']]);
+                    $db->execute('SELECT id FROM member_sessions WHERE member_id = ? FOR UPDATE', [$identity['id']])
+                        ->fetchAll();
+                    $result = $scope->confirmWithdrawal([
+                        'operation' => $request['operation'], 'generation' => $request['generation'],
+                        'authenticated' => $request['authenticated'], 'expires' => $request['expires'],
+                        'purpose' => 'withdrawal-reauth', 'member' => (int)$identity['id'],
+                    ]);
+                    $db->commit();
+
+                    return $result;
+                } catch (Throwable $error) {
+                    if ($db->inTransaction()) {
+                        $db->rollback();
+                    }
+                    throw $error;
+                }
+            });
+        });
+    } catch (WithdrawalTransitionRejected) {
+        $outcome = 'rejected';
+    } catch (MemberAuthException) {
+        $outcome = 'unavailable';
+    } catch (LedgerWriteUnknown) {
+        $outcome = 'unknown';
+    }
+    echo json_encode($outcome, JSON_THROW_ON_ERROR) . "\n";
+    exit(0);
+}
 putenv('APP_ENV=gap011-isolated');
 $inner = new IsolatedLedgerStorage($argv[1], $argv[2]);
 $storage = new class ($inner, $db, $request) implements LedgerStorage {
@@ -76,6 +158,23 @@ $ledger = new DeletionLedger($storage, 'fixture', 'withdrawals', 1, [1 => str_re
 $transitions = new WithdrawalTransitions($ledger, $db);
 if (isset($request['now'])) {
     $db->execute('SET timestamp = ' . (int)$request['now']);
+}
+if (($request['boundary'] ?? null) === 'registration-fixture') {
+    putenv('APP_ENV=dev004-isolated');
+    $outcome = MemberAdmission::run($db, static function () use ($ledger, $request, $db): bool {
+        $scope = MemberAdmission::current() ?? throw new RuntimeException('Missing isolated admission');
+
+        return $scope->withdrawalFinalization(static fn(): bool => $ledger->advance(
+            DeletionLedger::commit($request['root']),
+            $request['generation'],
+            $request['operation'],
+            'authorize',
+            $request['version'],
+            $db,
+        ));
+    });
+    echo json_encode($outcome, JSON_THROW_ON_ERROR) . "\n";
+    exit(0);
 }
 try {
     switch ($request['action']) {

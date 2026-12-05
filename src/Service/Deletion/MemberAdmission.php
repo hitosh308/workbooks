@@ -17,7 +17,8 @@ use Throwable;
 final class MemberAdmission
 {
     private static ?self $active = null;
-    private bool $oauthPermit = false;
+    private ?bool $flowExclusive = null;
+    private bool $publishing = false;
 
     /**
      * @var array<string,resource>
@@ -30,6 +31,7 @@ final class MemberAdmission
         private readonly WithdrawalTransitions $transitions,
         private readonly DeletionLedger $ledger,
         private readonly IsolatedLedgerStorage $storage,
+        private readonly Connection $db,
     ) {
     }
 
@@ -82,7 +84,7 @@ final class MemberAdmission
             }
             $storage = new IsolatedLedgerStorage($objects, $witness, $db);
             $ledger = new DeletionLedger($storage, 'fixture', 'withdrawals', 1, [1 => (string)hex2bin($key)]);
-            $scope = new self($directory, new WithdrawalTransitions($ledger, $db), $ledger, $storage);
+            $scope = new self($directory, new WithdrawalTransitions($ledger, $db), $ledger, $storage, $db);
             $scope->lock('gate', exclusive: false, existing: true);
         } catch (Throwable) {
             throw self::unavailable();
@@ -117,7 +119,7 @@ final class MemberAdmission
     }
 
     /**
-     * Hold the shared witness permit before subject, generation and DB row locks.
+     * Hold the shared registration permit before subject, generation and DB row locks.
      *
      * @template T
      * @param \Closure():T $work OAuth finalization, performed after external provider communication.
@@ -126,29 +128,82 @@ final class MemberAdmission
     public static function oauthFinalization(Closure $work): mixed
     {
         $scope = self::current();
-        if ($scope === null) {
-            return $work();
-        }
 
-        if ($scope->oauthPermit || array_keys($scope->held) !== ['gate']) {
+        return $scope === null ? $work() : $scope->flowPermit(false, $work);
+    }
+
+    /**
+     * Isolated withdrawal boundary. Acquire before authenticating or opening a transaction.
+     *
+     * @template T
+     * @param \Closure():T $work Protected withdrawal operation.
+     * @return T
+     */
+    public function withdrawalFinalization(Closure $work): mixed
+    {
+        return $this->flowPermit(true, $work);
+    }
+
+    /**
+     * The flow lock and the short witness lock protect different operations.
+     *
+     * @template T
+     * @param bool $exclusive Whether to fence new registrations for a withdrawal.
+     * @param \Closure():T $work Protected operation.
+     * @return T
+     */
+    private function flowPermit(bool $exclusive, Closure $work): mixed
+    {
+        if ($this->flowExclusive !== null || array_keys($this->held) !== ['gate'] || $this->db->inTransaction()) {
             throw self::unavailable();
         }
 
-        return $scope->storage->registration(static function () use ($scope, $work) {
-            $scope->oauthPermit = true;
+        return $this->phase(function () use ($exclusive, $work) {
+            $this->lock('auth-flow', exclusive: $exclusive, existing: true);
+            $this->flowExclusive = $exclusive;
             try {
                 return $work();
             } finally {
-                $scope->oauthPermit = false;
+                $this->flowExclusive = null;
             }
         });
+    }
+
+    /** Reject an admitted CAS that is outside the exclusive withdrawal boundary. */
+    public function requireLedgerPublication(IsolatedLedgerStorage $storage): void
+    {
+        if (!$this->publishing || $this->flowExclusive !== true || $this->storage !== $storage) {
+            throw new WithdrawalTransitionRejected('Withdrawal publication permit required');
+        }
+    }
+
+    /**
+     * Confirm a durably consumed proof using the ledger bound to this permit.
+     *
+     * @param array{operation:string,generation:string,authenticated:int,expires:int,purpose:string,member:int} $proof
+     *   Internal handoff.
+     */
+    public function confirmWithdrawal(array $proof): bool
+    {
+        if (
+            $this->flowExclusive !== true || $this->publishing
+            || !isset($this->held['generation-' . $proof['generation']])
+        ) {
+            throw new WithdrawalTransitionRejected('Withdrawal publication permit required');
+        }
+        $this->publishing = true;
+        try {
+            return $this->transitions->confirmConsumed($proof);
+        } finally {
+            $this->publishing = false;
+        }
     }
 
     /** Verify registration eligibility within the witness permit. */
     public static function requireRegistration(int $started): void
     {
         $scope = self::current();
-        if ($scope !== null && !$scope->oauthPermit) {
+        if ($scope !== null && $scope->flowExclusive !== false) {
             throw self::unavailable();
         }
         $flow = $scope?->authenticationFlow() ?? ['generation' => 0, 'deletionInProgress' => false];
@@ -192,7 +247,7 @@ final class MemberAdmission
     public function requireWithdrawal(string $generation, string $subject): void
     {
         $provider = 'subject-' . hash_hmac('sha256', $subject, Security::getSalt());
-        if (!isset($this->held[$provider], $this->held['generation-' . $generation])) {
+        if ($this->flowExclusive !== true || !isset($this->held[$provider], $this->held['generation-' . $generation])) {
             throw self::unavailable();
         }
     }
