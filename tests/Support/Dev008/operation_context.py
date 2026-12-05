@@ -17,7 +17,7 @@ from jsonschema import Draft202012Validator
 from playwright.sync_api import sync_playwright
 import yaml
 
-from browser import mysql, sql, uuid4
+from browser import mysql, mysqldump, sql, uuid4
 
 
 SETUP = "/practice/setup?certification_code=sample-ai&exam_version_code=2026"
@@ -54,13 +54,7 @@ def run(origin, container, executable, fixture):
         return result.stdout.strip()
 
     def dump():
-        cmd = [
-            "docker", "exec", "-i", container, "sh", "-c",
-            'test "$MYSQL_DATABASE" = dev004_sandbox && MYSQL_PWD="$MYSQL_PASSWORD" '
-            'mysqldump --single-transaction --hex-blob --no-tablespaces --set-gtid-purged=OFF --skip-add-locks '
-            '-S /dev008/mysql.sock -u "$MYSQL_USER" "$MYSQL_DATABASE"',
-        ]
-        return subprocess.run(cmd, text=True, capture_output=True, check=True).stdout
+        return subprocess.run(mysqldump(container), text=True, capture_output=True, check=True).stdout
 
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=executable, args=["--no-sandbox"])

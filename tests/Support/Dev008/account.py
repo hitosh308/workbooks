@@ -20,7 +20,7 @@ from jsonschema import Draft202012Validator
 from playwright.sync_api import expect, sync_playwright
 import yaml
 
-from browser import api_request, sql, uuid4
+from browser import api_request, mysqldump, sql, uuid4
 from withdrawal_crashes import exercise_crashes, exercise_update_races, exercise_wait_deadline
 from withdrawal_transitions import exercise_transitions
 
@@ -1114,12 +1114,7 @@ def run(origin, container, executable, output):
         old_guest_cookie = next(value for value in restore_guest.cookies() if value["name"] == "cw_guest")
         newcomer.add_cookies([old_guest_cookie])
         restore_operation = prepare(newcomer, newcomer_page)
-        dump = subprocess.check_output([
-            "docker", "exec", "-i", container, "sh", "-c",
-            'test "$MYSQL_DATABASE" = dev004_sandbox && MYSQL_PWD="$MYSQL_PASSWORD" '
-            'mysqldump --single-transaction --hex-blob --no-tablespaces --set-gtid-purged=OFF --skip-add-locks '
-            '-S /dev008/mysql.sock -u "$MYSQL_USER" "$MYSQL_DATABASE"',
-        ], text=True)
+        dump = subprocess.check_output(mysqldump(container), text=True)
         assert send(restore_operation, "")[0] == 200
         assert query("SELECT COUNT(*) FROM history_migrations") == "5"
         query(dump)

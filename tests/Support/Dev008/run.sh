@@ -21,7 +21,11 @@ cleanup() {
     if [[ -n "$server" ]]; then
         kill -- "-$server" 2>/dev/null || true
     fi
-    docker rm -f "$container" >/dev/null 2>&1 || true
+    if [[ -z "$container" ]]; then
+        stop_native_mysql
+    else
+        docker rm -f "$container" >/dev/null 2>&1 || true
+    fi
     rm -rf "$sandbox"
     if [[ -n "$admission_witness" ]]; then
         rm -rf "$admission_witness"
@@ -31,7 +35,9 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
-mkdir -m 777 "$sandbox/socket"
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir -m 700 "$sandbox/socket"
 export MEMBER_LOGIN_SESSION_BASE="$sandbox"
 mkdir -m 700 "$MEMBER_LOGIN_SESSION_BASE/member-login"
 
@@ -46,24 +52,41 @@ OPERATION_CONTEXT_KEYS=$(php -r 'echo json_encode(["browser" => bin2hex(random_b
 
 export DATABASE_URL="mysql://dev004_sandbox:${DEV004_MYSQL_PASSWORD}@localhost/dev004_sandbox?unix_socket=${DEV004_MYSQL_SOCKET}&timezone=UTC"
 
-docker run --rm -d --name "$container" --network none --tmpfs /var/lib/mysql:rw,size=512m \
-    --env MYSQL_RANDOM_ROOT_PASSWORD=yes --env MYSQL_DATABASE=dev004_sandbox \
-    --env MYSQL_USER=dev004_sandbox --env MYSQL_PASSWORD="$DEV004_MYSQL_PASSWORD" \
-    --mount "type=bind,src=$sandbox/socket,dst=/dev008" \
-    mysql:8.4.13 --skip-networking --skip-log-bin --default-time-zone=+00:00 --mysqlx=OFF --socket=/dev008/mysql.sock >/dev/null
-for ((attempt = 0; attempt < 60; attempt++)); do
-    if docker exec "$container" bash -ec '[[ $(cat /proc/1/comm) = mysqld ]] &&
-        mysqladmin --no-defaults --socket=/dev008/mysql.sock ping' >/dev/null 2>&1; then
-        break
-    fi
-    sleep 1
-done
-[[ "$attempt" -lt 60 ]]
+if [[ -n "${WORKBOOKS_MYSQL_ROOT:-}" ]]; then
+    source tests/Support/native-mysql.sh
+    container=
+    export SECURITY_SALT
+    SECURITY_SALT=$(php -r 'echo bin2hex(random_bytes(32));')
+    start_native_mysql "$sandbox"
+    export DEV008_NATIVE_MYSQL_CONFIG="$native_mysql_client"
+else
+    chmod 777 "$sandbox/socket"
+    docker run --rm -d --name "$container" --network none --tmpfs /var/lib/mysql:rw,size=512m \
+        --env MYSQL_RANDOM_ROOT_PASSWORD=yes --env MYSQL_DATABASE=dev004_sandbox \
+        --env MYSQL_USER=dev004_sandbox --env MYSQL_PASSWORD="$DEV004_MYSQL_PASSWORD" \
+        --mount "type=bind,src=$sandbox/socket,dst=/dev008" \
+        mysql:8.4.13 --skip-networking --skip-log-bin --default-time-zone=+00:00 --mysqlx=OFF --socket=/dev008/mysql.sock >/dev/null
+    for ((attempt = 0; attempt < 60; attempt++)); do
+        if docker exec "$container" bash -ec '[[ $(cat /proc/1/comm) = mysqld ]] &&
+            mysqladmin --no-defaults --socket=/dev008/mysql.sock ping' >/dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+    [[ "$attempt" -lt 60 ]]
+fi
 
 php -r '
 require "vendor/autoload.php";
 try {
     require "config/bootstrap.php";
+    $connection = Cake\Datasource\ConnectionManager::get("default")->config();
+    if ($connection["database"] !== "dev004_sandbox"
+        || ($connection["unix_socket"] ?? null) !== getenv("DEV004_MYSQL_SOCKET")
+        || $connection["username"] !== "dev004_sandbox") {
+        fwrite(STDERR, "The migration requires the runner-owned MySQL socket and database. Check config/app_local.php." . PHP_EOL);
+        exit(1);
+    }
     $migrations = new Migrations\Migrations();
     if (!$migrations->migrate()) {
         exit(1);
@@ -79,11 +102,16 @@ try {
 }'
 
 if [[ -n "${REV02_OPENAPI:-}" ]]; then
-    docker exec -i "$container" sh -ec '
-        test "$MYSQL_DATABASE" = dev004_sandbox
-        MYSQL_PWD="$MYSQL_PASSWORD" mysql --default-character-set=utf8mb4 --batch --protocol=socket \
-            -S /dev008/mysql.sock -u "$MYSQL_USER" "$MYSQL_DATABASE"
-    ' <docs/rev-02-inventory.sql
+    if [[ -z "$container" ]]; then
+        "$WORKBOOKS_MYSQL_ROOT/usr/bin/mysql" --defaults-file="$native_mysql_client" --no-login-paths \
+            --batch dev004_sandbox <docs/rev-02-inventory.sql
+    else
+        docker exec -i "$container" sh -ec '
+            test "$MYSQL_DATABASE" = dev004_sandbox
+            MYSQL_PWD="$MYSQL_PASSWORD" mysql --default-character-set=utf8mb4 --batch --protocol=socket \
+                -S /dev008/mysql.sock -u "$MYSQL_USER" "$MYSQL_DATABASE"
+        ' <docs/rev-02-inventory.sql
+    fi
 fi
 php -r '
 require "vendor/autoload.php";
