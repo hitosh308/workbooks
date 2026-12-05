@@ -7,7 +7,7 @@ STEP5は **PARTIAL**。STEP5-A・WDR-05は隔離検証 **PASS**。STEP5-Bは **P
 - リポジトリは `hitosh308/workbooks`。作業ブランチは `fix/gap-005-011-withdrawal`。
 - [ドラフトPR #38](https://github.com/hitosh308/workbooks/pull/38) を継続使用。ベースは `main`。
 - 今回の基準は `2635b2c5d4d48f1c224b91b3e687b956fb06d72e`。[基準CI](https://github.com/hitosh308/workbooks/actions/runs/47478835639) は3分割成功、`checks` の隔離MySQLステップ失敗。過去の[CI](https://github.com/hitosh308/workbooks/actions/runs/47478047700) は全4ジョブキャンセル。
-- 今回の最新コードと引継ぎは同じコミット。再開時は `git log -1 --format=%H -- docs/handoff.md` とPRのHEADを照合する。[最新CI](https://github.com/hitosh308/workbooks/actions?query=branch%3Afix%2Fgap-005-011-withdrawal) は同じSHAの実行を参照する。
+- 最新のコードと引継ぎの基準は、隔離DB試験と媒体試験の連続実行を修正したコミット。再開時は `git log -1 --format=%H -- docs/handoff.md` とPRのHEADを照合する。[最新CI](https://github.com/hitosh308/workbooks/actions?query=branch%3Afix%2Fgap-005-011-withdrawal) は同じSHAの実行を参照する。
 - STEP4-Cの実装・検証基準は `e7ddeace8b83f347fffcd47c3b91445c67a21f86`。[基準CIは4/4成功](https://github.com/hitosh308/workbooks/actions/runs/47474667792)。
 - 引継ぎ作成時のリモートmainは `e32945fca123b81c6f6dce8012f85d2c953fa9e6`。再開時にHEAD・PR・main・CIを再確認する。
 

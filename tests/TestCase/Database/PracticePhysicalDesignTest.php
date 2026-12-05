@@ -231,6 +231,8 @@ final class PracticePhysicalDesignTest extends TestCase
         } catch (RuntimeException $exception) {
             self::assertStringContainsString('requires forward recovery', $exception->getMessage());
         }
+        // The media suite reuses this disposable database with a separately provisioned key and ledger.
+        $db->delete($table, ['operation_uuid' => $record['operation_uuid']]);
     }
 
     private function verifyConstraints(
