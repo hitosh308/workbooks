@@ -16,12 +16,12 @@ from threading import Barrier
 from time import monotonic, sleep
 from urllib.error import HTTPError
 from urllib.request import Request, build_opener, urlopen
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 from uuid import uuid4
 
 from playwright.sync_api import sync_playwright
 
-from browser import api_request, sql
+from browser import api_request, signed_update, sql
 from withdrawal_admission import PreserveRedirect, complete_fixture, withdrawal_form
 
 
@@ -324,7 +324,8 @@ def run(origin, container, executable, fixtures):
                   flush=True)
 
             worker = ["php", str(Path(__file__).with_name("withdrawal-worker.php"))]
-            maintenance_env = dict(env, WITHDRAWAL_MAINTENANCE="isolated", OPERATION_RECEIPT_PURGE="1")
+            maintenance_env = dict(env, WITHDRAWAL_MAINTENANCE="isolated", WITHDRAWAL_RECOVERY="isolated",
+                                   OPERATION_RECEIPT_PURGE="1")
 
             def cli(mode, *args, clock=0, check=True):
                 return subprocess.run(worker + [str(clock), mode, *args], env=maintenance_env,
@@ -418,6 +419,124 @@ def run(origin, container, executable, fixtures):
                         paused.communicate(timeout=5)
             print("STEP4-C maintenance-first PASS: live withdrawal waited through receipt commit", flush=True)
 
+            # Use distinct expired rows of the same member. Live requests retain valid inputs
+            # and compete for the same generation lock without changing the authority clock.
+            control_gen = query(f"SELECT incarnation_uuid FROM members WHERE id={control}")
+            start_headers, error = signed_update(other.context, origin, "/learning-sessions", "POST",
+                                                 control_intent, control_actor)
+            assert error is None
+            def new_migration_request():
+                donor = page()
+                assert donor.goto(origin + "/questions/practice-example-1").ok
+                donor.get_by_role("button", name="ブックマーク登録").click()
+                other.context.add_cookies([c for c in donor.context.cookies() if c["name"] == "cw_guest"])
+                assert other.goto(origin + "/account/history-migration").ok
+                fields = other.locator('form[action="/account/history-migration"]').evaluate(
+                    "form => Object.fromEntries(new FormData(form))"
+                )
+                return "/api/v1/history-migrations", {
+                    "consent": True, "snapshot_id": fields["snapshot_id"], "operation_id": fields["operation_id"],
+                }, {"X-Actor-Context": fields["operation_context"], "X-CSRF-Token": unquote(fields["_csrfToken"])}
+
+            def test_live_maintenance(mode, maintenance_first):
+                marker = uuid4().hex
+                prefix = Path(env["MEMBER_LOGIN_SESSION_BASE"], f"render-{marker}")
+                ready = prefix.with_suffix(".ready")
+                release = prefix.with_suffix(".release")
+                extra = {"X-Admission-Test-Render": marker}
+                if maintenance_first:
+                    ready = prefix.with_suffix(".entered")
+                    extra["X-Admission-Test-Stage"] = "entry"
+                marker_id = str(uuid4())
+                if mode == "history":
+                    source_id = str(uuid4())
+                    meta = json.dumps({
+                        "guest_absolute_expires_at": datetime.fromtimestamp(now - 172800, timezone.utc)
+                        .strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "member_incarnation_uuid": control_gen, "counts": {},
+                    })
+                    query(f"""INSERT INTO history_migrations
+                        (migration_uuid,source_snapshot_uuid,member_id,snapshot_hash,source_guest_hash,
+                         migrated_counts,completed_at,expires_at,created)
+                        VALUES ('{marker_id}','{source_id}',{control},UNHEX(REPEAT('ef',32)),
+                        UNHEX(SHA2('{source_id}',256)),'{meta}',FROM_UNIXTIME({now - 691200}),
+                        FROM_UNIXTIME({now - 86400}),FROM_UNIXTIME({now - 691200}))""")
+                    exists = f"SELECT COUNT(*) FROM history_migrations WHERE migration_uuid='{marker_id}'"
+                    path, body, headers = new_migration_request()
+                    if not maintenance_first:
+                        ready = Path(env["MEMBER_LOGIN_SESSION_BASE"], "history-commit-ready")
+                        release = ready.with_name("history-commit-release")
+                        extra = {"X-History-Test-Fault": "hold-commit"}
+                else:
+                    query(f"""INSERT INTO operation_receipts
+                        (operation_uuid,member_id,operation_type,request_hash,result_reference,expires_at,created,modified)
+                        VALUES ('{marker_id}',{control},'START',UNHEX(REPEAT('11',32)),JSON_OBJECT(),
+                        FROM_UNIXTIME({now - 600}),FROM_UNIXTIME({now - 600 - 30 * 86400}),
+                        FROM_UNIXTIME({now - 600 - 30 * 86400}))""")
+                    exists = f"SELECT COUNT(*) FROM operation_receipts WHERE operation_uuid='{marker_id}'"
+                    path, body, headers = "/api/v1/learning-sessions", control_intent, start_headers
+
+                member_cookies = "; ".join(f"{c['name']}={c['value']}" for c in other.context.cookies())
+                request = Request(origin + path, json.dumps(body).encode(), headers | extra | {
+                    "Cookie": member_cookies, "Content-Type": "application/json",
+                })
+
+                def send():
+                    with build_opener(PreserveRedirect()).open(request, timeout=12) as response:
+                        return response.status
+
+                def wait_for_entry(future):
+                    deadline = monotonic() + 2
+                    while not ready.exists():
+                        assert not future.done() and monotonic() < deadline, mode
+                        sleep(0.01)
+
+                args = worker + ["0", mode, "--apply"]
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    if maintenance_first:
+                        process = subprocess.Popen(args, env=dict(maintenance_env, GAP011_DELETE_FAULT="pause-maintenance"),
+                                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                                   text=True)
+                        try:
+                            assert select.select([process.stdout], [], [], 10)[0]
+                            assert process.stdout.readline().strip() == "ready"
+                            live = pool.submit(send)
+                            wait_for_entry(live)
+                            assert query(exists) == "1" and not live.done()
+                            process.communicate("release\n", timeout=10)
+                            assert process.returncode == 0
+                            assert live.result(timeout=12) in {200, 201}
+                        finally:
+                            if process.poll() is None:
+                                process.kill()
+                                process.communicate(timeout=5)
+                    else:
+                        live = pool.submit(send)
+                        expired = None
+                        try:
+                            wait_for_entry(live)
+                            expired = subprocess.Popen(
+                                args, env=dict(maintenance_env, GAP011_DELETE_FAULT="observe-maintenance"),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            )
+                            assert select.select([expired.stdout], [], [], 10)[0]
+                            assert expired.stdout.readline().strip() == "entered"
+                            assert query(exists) == "1" and expired.poll() is None
+                        finally:
+                            release.touch()
+                            if expired is not None:
+                                output, errors = expired.communicate(timeout=12)
+                        assert live.result(timeout=12) in {200, 201}
+                        assert expired.returncode == 0 and output.strip().endswith(": 1"), errors
+                assert query(exists) == "0"
+                print(f"STEP4-C {mode} {'maintenance-first' if maintenance_first else 'request-first'} PASS",
+                      flush=True)
+
+            for domain in ("history", "receipts"):
+                for maintenance_first in (True, False):
+                    test_live_maintenance(domain, maintenance_first)
+            controls = control_data()
+
             fault_cases = [
                 ("prepared", 409, "prepared", True), ("pending", 503, "pending", True),
                 ("authorized", 202, "authorized", True), ("disconnect", 202, "authorized", True),
@@ -460,8 +579,8 @@ def run(origin, container, executable, fixtures):
                     query(f"""INSERT INTO operation_receipts
                         (operation_uuid,member_id,operation_type,request_hash,result_reference,expires_at,created,modified)
                         VALUES ('{blocked_receipt}',{target},'START',UNHEX(REPEAT('11',32)),JSON_OBJECT(),
-                        FROM_UNIXTIME({maintenance_time - 300}),FROM_UNIXTIME({maintenance_time - 300 - 30 * 86400}),
-                        FROM_UNIXTIME({maintenance_time - 300 - 30 * 86400}))""")
+                        FROM_UNIXTIME({now - 600}),FROM_UNIXTIME({now - 600 - 30 * 86400}),
+                        FROM_UNIXTIME({now - 600 - 30 * 86400}))""")
                 before_fault = query(checksums)
                 before_flow = ledger("flow")["generation"]
                 held = None
@@ -568,10 +687,18 @@ def run(origin, container, executable, fixtures):
                     assert recover(target_gen, "--apply", clock=now + 600)["action"] == "fenced"
                     assert ledger("inspect", generation=target_gen)["access"] == "absent"
                 if fault == "authorized":
-                    cli("receipts", "--apply", clock=maintenance_time)
+                    cli("receipts", "--apply")
                     assert query(f"SELECT COUNT(*) FROM operation_receipts "
                                  f"WHERE operation_uuid='{blocked_receipt}'") == "1"
                     assert recover(target_gen)["action"] == "retry-available"
+                    inspection_env = dict(maintenance_env)
+                    for variable in ("WITHDRAWAL_FINALIZATION", "WITHDRAWAL_RECOVERY", "WITHDRAWAL_TEST_STATE"):
+                        inspection_env.pop(variable, None)
+                    inspection = ["php", "bin/cake.php", "recover_withdrawals", "--target", target_gen]
+                    result = subprocess.run(inspection, env=inspection_env, check=True, capture_output=True, text=True)
+                    assert json.loads(result.stdout)["state"] == "AUTHORIZED"
+                    assert subprocess.run(inspection + ["--apply"], env=inspection_env,
+                                          capture_output=True).returncode != 0
                     assert query(checksums) == before_fault
                     stop_worker(["0", "recover", "--target", target_gen, "--apply"],
                                 {"GAP011_DELETE_FAULT": "pause-delete"})

@@ -22,13 +22,18 @@ final class WithdrawalRecovery
         bool $apply,
         ?string $after = null,
     ): array {
-        if (!WithdrawalReauthentication::finalizationEnabled($db) || $limit < 1 || $limit > 100) {
+        if (
+            !MemberAdmission::isolatedDatabase($db) || getenv('WITHDRAWAL_ADMISSION') !== 'isolated'
+            || ($apply && getenv('WITHDRAWAL_RECOVERY') !== 'isolated') || $limit < 1 || $limit > 100
+        ) {
             throw new WithdrawalTransitionRejected('Isolated recovery is unavailable');
         }
-        $reauth = WithdrawalReauthentication::isolated($db, new MemberSessions($db))
-            ?? throw new WithdrawalTransitionRejected('Isolated withdrawal state unavailable');
+        $reauth = $apply ? WithdrawalReauthentication::isolated($db, new MemberSessions($db)) : null;
+        if ($apply && $reauth === null) {
+            throw new WithdrawalTransitionRejected('Isolated withdrawal state unavailable');
+        }
 
-        return MemberAdmission::run($db, function () use ($limit, $filter, $apply, $after, $reauth): array {
+        return MemberAdmission::run($db, function () use ($limit, $filter, $after, $reauth): array {
             $scope = MemberAdmission::current() ?? throw new WithdrawalTransitionRejected('Admission required');
             $records = $scope->withdrawalRecords();
             ksort($records);
@@ -48,7 +53,7 @@ final class WithdrawalRecovery
                     'COMPLETED' => 'none',
                     default => 'verify-ledger',
                 };
-                if ($apply && in_array($state, ['AUTHORIZED', 'pending'], true)) {
+                if ($reauth !== null && in_array($state, ['AUTHORIZED', 'pending'], true)) {
                     [$state, $action] = $this->attempt($scope, $record, $reauth->deletionService());
                 }
                 $results[] = [

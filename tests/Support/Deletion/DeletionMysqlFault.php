@@ -18,10 +18,17 @@ final class DeletionMysqlFault extends Mysql
         $fault = $_SERVER['HTTP_X_WITHDRAWAL_TEST_FAULT'] ?? getenv('GAP011_DELETE_FAULT');
         if (
             PHP_SAPI === 'cli' && $fault === 'pause-maintenance'
-            && str_starts_with($sql, 'DELETE FROM operation_receipts WHERE id =')
+            && (str_starts_with($sql, 'DELETE FROM operation_receipts WHERE id =')
+                || str_starts_with($sql, 'DELETE FROM history_migrations WHERE id ='))
         ) {
             echo "ready\n";
             fgets(STDIN);
+        }
+        if (
+            PHP_SAPI === 'cli' && $fault === 'observe-maintenance'
+            && str_starts_with($sql, 'SELECT r.id, r.member_id, m.incarnation_uuid')
+        ) {
+            echo "entered\n";
         }
         if (!str_starts_with($sql, 'DELETE FROM answers')) {
             return $statement;
