@@ -472,7 +472,7 @@ def run(origin, container, executable, fixtures):
             assert not any(cookie["name"] == "cw_member" for cookie in signed_in.context.cookies())
             return member_fields
 
-        def allowed_withdrawal(owner=owner):
+        def allowed_withdrawal(owner=owner, google_subject=subject, email="changed@example.invalid"):
             assert owner.goto(origin + "/account/withdrawal").ok
             fields = owner.locator('form[action="/account/withdrawal/reauth"]').evaluate(
                 "form => Object.fromEntries(new FormData(form))"
@@ -487,16 +487,16 @@ def run(origin, container, executable, fixtures):
                 sleep(0.05)
             query = {key: values[0] for key, values in parse_qs(urlparse(started.headers["location"]).query).items()}
             signed_code = b64encode(json.dumps({
-                "mode": "withdrawal-fresh", "sub": subject, "email": "changed@example.invalid",
+                "mode": "withdrawal-fresh", "sub": google_subject, "email": email,
                 "nonce": query["nonce"], "challenge": query["code_challenge"],
             }).encode()).decode()
             callback = query["redirect_uri"] + "?" + urlencode({"code": signed_code, "state": query["state"]})
             response = owner.request.get(callback, max_redirects=0)
             assert response.status == 303 and response.headers["location"] == "/account/withdrawal"
             assert owner.goto(origin + "/account/withdrawal").ok
-            confirm = owner.locator('form[action="/account/withdrawal/confirm"]').evaluate(
-                "form => Object.fromEntries(new FormData(form))"
-            ) | {"confirmed": "1"}
+            confirmation_form = owner.locator('form[action="/account/withdrawal/confirm"]')
+            assert confirmation_form.count() == 1, "Synthetic withdrawal confirmation was not issued"
+            confirm = confirmation_form.evaluate("form => Object.fromEntries(new FormData(form))") | {"confirmed": "1"}
             proofs = Path(env["WITHDRAWAL_TEST_STATE"], "records")
             digest = sha256(proofs.read_bytes()).hexdigest()
             response = owner.request.post(origin + "/account/withdrawal/confirm", form=confirm, max_redirects=0)
@@ -931,7 +931,7 @@ def run(origin, container, executable, fixtures):
             8, 9, 10, 11, 14, 15, 16, 17, 18, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43,
             44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62,
         ))
-        def prepare_case(case, client, path):
+        def prepare_case(case, client, path, provider_subject):
             if path is not None:
                 return "GET", path, None, {}
 
@@ -967,7 +967,7 @@ def run(origin, container, executable, fixtures):
                 path = "/account/login/start" if case == "B2-08" else "/account/logout"
                 return "POST", path, urlencode(fields), {"Content-Type": "application/x-www-form-urlencoded"}
             if case == "B2-15":
-                _, confirm, _ = allowed_withdrawal(client)
+                _, confirm, _ = allowed_withdrawal(client, provider_subject, provider_subject)
                 return "POST", "/account/withdrawal/confirm", urlencode(confirm), {
                     "Content-Type": "application/x-www-form-urlencoded", "X-Admission-Test-Stage": "startup",
                 }
@@ -1241,8 +1241,8 @@ def run(origin, container, executable, fixtures):
                 oauth_race(case, first, second, first_fields, second_fields)
                 print(f"IAC21 {case} PASS: OAuth finalization and business authorization in both orders")
                 continue
-            first_inputs = prepare_case(case, first_client, path)
-            second_inputs = prepare_case(case, second_client, path)
+            first_inputs = prepare_case(case, first_client, path, subject if case == "B2-01" else first["email"])
+            second_inputs = prepare_case(case, second_client, path, subject if case == "B2-01" else second["email"])
             proof_before_case = Path(env["WITHDRAWAL_TEST_STATE"], "records").read_bytes() if case == "B2-15" else None
             commit_checked = {"B2-50", "B2-54", "B2-55", "B2-56", "B2-60", "B2-61", "B2-62"}
 
