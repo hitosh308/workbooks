@@ -1134,7 +1134,7 @@ def run(origin, container, executable, fixtures):
             ids = set(selected.split(","))
             assert ids <= {case for case, _ in routes}, ids
             routes = [(case, path) for case, path in routes if case in ids]
-        partition = os.getenv("GAP011_IAC21_PART")
+        partition = os.getenv("GAP011_IAC21_PART", None if selected else "1")
         if partition is not None:
             assert partition in {"1", "2", "3", "4"}, partition
             routes = [(case, path) for case, path in routes
@@ -1418,6 +1418,16 @@ def run(origin, container, executable, fixtures):
             assert ledger("pending", root=prepared["root"], unknown=True, **pending_fields) == "unknown"
             pending = ledger("inspect", generation=pending_fields["generation"])
             assert pending["access"] == "pending"
+            if case == "B2-01":
+                # A lost AUTHORIZED request before CAS has no commit result to adopt.
+                stalled = start_writer(pending_fields | {
+                    "action": "authorize", "root": pending["root"], "version": pending["pending"],
+                    "pause": "before",
+                }, "paused")
+                stalled.kill()
+                output, _ = stalled.communicate(timeout=8)
+                assert stalled.returncode == -signal.SIGKILL and output == ""
+                assert ledger("inspect", generation=pending_gen) == pending
             response = request_without_test_barrier(pending_client, pending_inputs)
             assert response.status == 403, (case, "unknown pending", response.status)
 

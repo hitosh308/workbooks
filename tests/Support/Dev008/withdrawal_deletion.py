@@ -283,9 +283,17 @@ def run(origin, container, executable, fixtures):
         assert ledger("pending", root=ledger("inspect")["root"]) is True
         assert remove() == "denied"
         with ThreadPoolExecutor(max_workers=2) as pool:
-            resumed, resume_barrier, _, resume = waiting_exchange(pool)
+            resumed, resume_barrier, resume_pid, resume = waiting_exchange(pool)
             terminated, kill_barrier, pid, killed = waiting_exchange(pool)
             try:
+                # The PHP server coordinator can also handle requests. Kill a
+                # child so the independent callback can still resume.
+                if os.getpgid(pid) == pid:
+                    resumed, terminated = terminated, resumed
+                    resume_barrier, kill_barrier = kill_barrier, resume_barrier
+                    resume_pid, pid = pid, resume_pid
+                    resume, killed = killed, resume
+                assert pid != resume_pid and os.getpgid(pid) != pid
                 pending = ledger("inspect")
                 assert ledger("authorize", root=pending["root"], version=pending["pending"]) is True
                 assert remove(str(uuid4())) == "denied"
@@ -317,7 +325,8 @@ def run(origin, container, executable, fixtures):
                 os.kill(pid, signal.SIGKILL)
                 assert killed.result(timeout=8) == "disconnected"
                 resume_barrier.with_suffix(".release").touch()
-                assert resume.result(timeout=8) == 200
+                resumed_status = resume.result(timeout=8)
+                assert resumed_status == 200, resumed_status
             finally:
                 resume_barrier.with_suffix(".release").touch()
                 kill_barrier.with_suffix(".release").touch()
