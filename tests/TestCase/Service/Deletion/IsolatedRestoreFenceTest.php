@@ -5,7 +5,11 @@ namespace App\Test\TestCase\Service\Deletion;
 
 use App\Service\Deletion\IsolatedBackupCatalog;
 use App\Service\Deletion\IsolatedRestoreFence;
+use App\Service\Deletion\MemberAdmission;
 use App\Service\Deletion\WithdrawalTransitionRejected;
+use App\Service\Practice\GuestSessionFiles;
+use Cake\Database\Connection;
+use Cake\Database\Driver\Mysql;
 use PHPUnit\Framework\TestCase;
 
 final class IsolatedRestoreFenceTest extends TestCase
@@ -62,6 +66,95 @@ final class IsolatedRestoreFenceTest extends TestCase
             $this->expectException(WithdrawalTransitionRejected::class);
             $second->run(static fn(int $next): int => $next);
         });
+    }
+
+    public function testConditionalFenceConsumesANewGenerationAndRejectsStaleInspection(): void
+    {
+        $fence = new IsolatedRestoreFence($this->directory);
+        $inspected = $fence->run(static fn(int $generation): int => $generation);
+        $applied = $fence->runIfUnchanged($inspected, function (int $generation) use ($fence, $inspected): int {
+            $fence->requireCurrent($generation);
+            $this->assertSame($inspected + 1, $generation);
+
+            return $generation;
+        });
+        try {
+            $fence->runIfUnchanged($inspected, static fn(int $generation): int => $generation);
+            $this->fail('Stale inspected generation was accepted');
+        } catch (WithdrawalTransitionRejected) {
+            $this->assertSame((string)$applied, file_get_contents($this->directory . '/generation'));
+        }
+        $this->assertSame($applied + 1, $fence->run(static fn(int $generation): int => $generation));
+    }
+
+    public function testGuestInspectionDistinguishesAbsentFromUnverifiableNamespace(): void
+    {
+        $names = ['APP_ENV', 'DEV004_MYSQL_SOCKET', 'WITHDRAWAL_ADMISSION', 'WITHDRAWAL_ADMISSION_ROOT',
+            'WITHDRAWAL_ADMISSION_WITNESS'];
+        $old = [];
+        foreach ($names as $name) {
+            $old[$name] = getenv($name);
+        }
+        $root = $this->directory . '/root';
+        $witness = '/dev/shm/guest-restore-' . bin2hex(random_bytes(12));
+        $guest = $this->directory . '/guest';
+        mkdir($root, 0700);
+        mkdir($root . '/restore', 0700);
+        mkdir($witness, 0700);
+        mkdir($guest, 0700);
+        touch($root . '/gate.lock');
+        touch($root . '/restore/lock');
+        file_put_contents($root . '/restore/generation', '0');
+        file_put_contents($root . '/publication', 'CLOSED');
+        file_put_contents($witness . '/restore-closed', str_repeat('a', 32) . ':' . str_repeat('b', 64));
+        $socketPath = $this->directory . '/mysql.sock';
+        $socket = stream_socket_server('unix://' . $socketPath);
+        $this->assertIsResource($socket);
+        putenv('APP_ENV=dev004-isolated');
+        putenv('DEV004_MYSQL_SOCKET=' . $socketPath);
+        putenv('WITHDRAWAL_ADMISSION=isolated');
+        putenv('WITHDRAWAL_ADMISSION_ROOT=' . $root);
+        putenv('WITHDRAWAL_ADMISSION_WITNESS=' . $witness);
+        try {
+            $db = new Connection([
+                'driver' => Mysql::class,
+                'database' => 'dev004_sandbox',
+                'unix_socket' => $socketPath,
+            ]);
+            symlink($guest . '/missing', $guest . '/broken');
+            mkdir($guest . '/active', 0700);
+            file_put_contents($guest . '/active/sess_' . str_repeat('a', 64), 'fixture');
+            MemberAdmission::manageClosedRestore($db, function (
+                string $directory,
+                string $witnessDirectory,
+                string $session,
+                IsolatedRestoreFence $fence,
+                int $generation,
+            ) use ($guest): void {
+                $this->assertTrue(GuestSessionFiles::restoreIsEmpty($guest . '/absent', $fence, $generation));
+                $this->assertTrue(GuestSessionFiles::restoreIsEmpty($guest . '/missing/namespace', $fence, $generation));
+                $this->assertFalse(GuestSessionFiles::restoreIsEmpty($guest . '/broken/namespace', $fence, $generation));
+                $this->assertFalse(GuestSessionFiles::restoreIsEmpty($guest . '/active', $fence, $generation));
+            });
+        } finally {
+            fclose($socket);
+            unlink($socketPath);
+            unlink($guest . '/active/sess_' . str_repeat('a', 64));
+            rmdir($guest . '/active');
+            unlink($guest . '/broken');
+            rmdir($guest);
+            unlink($root . '/gate.lock');
+            unlink($root . '/restore/lock');
+            unlink($root . '/restore/generation');
+            rmdir($root . '/restore');
+            unlink($root . '/publication');
+            rmdir($root);
+            unlink($witness . '/restore-closed');
+            rmdir($witness);
+            foreach ($old as $name => $value) {
+                putenv($value === false ? $name : $name . '=' . $value);
+            }
+        }
     }
 
     public function testKilledWorkerLeavesItsGenerationConsumed(): void

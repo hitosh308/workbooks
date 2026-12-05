@@ -41,6 +41,35 @@ final class IsolatedRestoreFence
      */
     public function run(Closure $operation): mixed
     {
+        return $this->acquire(null, $operation);
+    }
+
+    /**
+     * Acquire a new generation only when no management work followed the inspected generation.
+     * The approval must bind the next generation, which is consumed even if the worker dies.
+     *
+     * @template T
+     * @param int $previous Inspected generation.
+     * @param \Closure(int): T $operation Work requiring the newly advanced fence.
+     * @return T
+     */
+    public function runIfUnchanged(int $previous, Closure $operation): mixed
+    {
+        if ($previous < 0) {
+            throw self::unavailable();
+        }
+
+        return $this->acquire($previous, $operation);
+    }
+
+    /**
+     * @template T
+     * @param int|null $previous Required preceding generation, or null for normal management.
+     * @param \Closure(int): T $operation Work under the newly advanced fence.
+     * @return T
+     */
+    private function acquire(?int $previous, Closure $operation): mixed
+    {
         $lock = @fopen($this->directory . '/lock', 'rbe');
         if ($lock === false) {
             throw self::unavailable();
@@ -50,7 +79,7 @@ final class IsolatedRestoreFence
                 throw self::unavailable();
             }
             $generation = $this->read();
-            if ($generation === PHP_INT_MAX) {
+            if ($generation === PHP_INT_MAX || ($previous !== null && $generation !== $previous)) {
                 throw self::unavailable();
             }
             $generation++;

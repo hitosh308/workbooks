@@ -89,6 +89,14 @@ final class WithdrawalReauthentication
         return $this->store->eraseAllForRestore($session, $fence, $generation);
     }
 
+    /** Recheck the authenticated short-lived state without changing it. */
+    public function restoreIsEmpty(IsolatedRestoreFence $fence, int $generation): bool
+    {
+        MemberAdmission::requireClosedRestore($fence, $generation);
+
+        return $this->store->read()['records'] === [];
+    }
+
     /** Verify and consume the proof, then hand the locked generation to a separate deletion TX. */
     public function finalize(mixed $token, string $browser, mixed $operation, mixed $context): string
     {

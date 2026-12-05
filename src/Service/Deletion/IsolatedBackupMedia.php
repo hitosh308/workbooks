@@ -122,6 +122,214 @@ final class IsolatedBackupMedia
         $this->copyMedia($source, $id, $boundary);
     }
 
+    /**
+     * Inspect a restored target without issuing an authorization or opening the gate.
+     * The fingerprint is an observation, not yet a publication precondition.
+     *
+     * @return array<string,mixed> Non-identifying isolated inspection summary.
+     */
+    public function inspectRestore(string $id): array
+    {
+        $summary = null;
+        MemberAdmission::manageClosedRestore($this->db, function (
+            string $root,
+            string $witness,
+            string $session,
+            IsolatedRestoreFence $fence,
+            int $generation,
+        ) use (
+            $id,
+            &$summary,
+        ): void {
+            $catalog = new IsolatedBackupCatalog(
+                $fence,
+                $root . '/restore/catalog',
+                $witness . '/backup-catalog.sha256',
+            );
+            $media = $this->inventory($catalog, $root . '/restore/media', $generation, true);
+            $initialCatalogDigest = @file_get_contents($witness . '/backup-catalog.sha256');
+            $asset = $catalog->read($generation)[$id] ?? null;
+            $parent = is_array($asset) && is_array($asset['parents'] ?? null) ? $asset['parents'] : [];
+            $work = count($parent) === 1 && is_string($parent[0]) ? ($media[$parent[0]] ?? null) : null;
+            if (
+                !is_array($asset) || ($asset['kind'] ?? null) !== 'restore-database'
+                || ($asset['result'] ?? null) !== 'replayed' || ($asset['session'] ?? null) !== $session
+                || ($asset['recoverability'] ?? null) !== 'unknown'
+                || !is_int($asset['attemptFence'] ?? null) || $asset['attemptFence'] < 1
+                || $asset['attemptFence'] >= $generation
+                || !is_array($work) || $work['kind'] !== 'restore' || $work['recoverability'] !== 'available'
+                || ($asset['keyGenerations'] ?? null) !== $work['keyGenerations']
+                || !is_array($work['acquisition'] ?? null)
+            ) {
+                throw self::unavailable();
+            }
+            $keys = (new IsolatedReceiptKeys($root, $witness))->read();
+            $available = [$keys['generation']];
+            if ($keys['previous'] !== null) {
+                $available[] = $keys['generation'] - 1;
+            }
+            if (
+                !str_starts_with($work['boundary'], self::DUMP . $keys['boundary'] . ':')
+                || array_diff($work['keyGenerations'], $available) !== []
+            ) {
+                throw self::unavailable();
+            }
+            $ledger = MemberAdmission::managementLedger($this->db);
+            $latest = $ledger->latest();
+            $ledger->requireSettled($latest);
+            MemberAdmission::requireRestoreLedger($ledger, $witness, $latest);
+            MemberAdmission::requireRestoreLedgerAdvance(
+                $ledger,
+                DeletionLedger::commit($asset['ledger'] ?? null),
+                $latest,
+                $fence,
+                $generation,
+            );
+            $reauth = WithdrawalReauthentication::isolated($this->db, new MemberSessions($this->db));
+            $guest = TMP . 'sessions' . DIRECTORY_SEPARATOR . 'guest-practice';
+            if (
+                $reauth === null || !$reauth->restoreIsEmpty($fence, $generation)
+                || !LoginSessionFiles::restoreIsEmpty($fence, $generation)
+                || !GuestSessionFiles::restoreIsEmpty($guest, $fence, $generation)
+            ) {
+                throw self::unavailable();
+            }
+            $epoch = IsolatedRestoreEpoch::effective('');
+            $target = IsolatedRestoreTarget::open($this->db, $fence, $generation);
+            try {
+                if (($asset['location'] ?? null) !== $target->location()) {
+                    throw self::unavailable();
+                }
+                $db = $target->connection();
+                $tables = $this->tables($db);
+                $this->requireNoStoredPrograms($db);
+                $locks = [];
+                foreach ($tables as $table) {
+                    $locks[] = "`$table` READ";
+                    $locks[] = "`$table` AS `c_$table` READ";
+                    $locks[] = "`$table` AS `p_$table` READ";
+                }
+                $db->execute('LOCK TABLES ' . implode(', ', $locks));
+                try {
+                    $schema = $this->schemaDigest($tables, $target);
+                    if ($schema !== ($work['acquisition']['schema'] ?? null)) {
+                        throw self::unavailable();
+                    }
+                    $this->verifyRestoredReferences($db);
+                    $this->inspectRestoreRows($db, $ledger->scan($latest));
+                    $fingerprint = $this->databaseFingerprint($db, $tables, $schema);
+                    $target->connection();
+                    $ledger->requireSettled($latest);
+                    MemberAdmission::requireRestoreLedger($ledger, $witness, $latest);
+                    $catalogDigest = @file_get_contents($witness . '/backup-catalog.sha256');
+                    $catalog->read($generation);
+                    if (
+                        !is_string($catalogDigest) || !preg_match('/\A[0-9a-f]{64}\z/', $catalogDigest)
+                        || !is_string($initialCatalogDigest) || !hash_equals($initialCatalogDigest, $catalogDigest)
+                    ) {
+                        throw self::unavailable();
+                    }
+                    $summary = [
+                        'status' => 'preliminary-only',
+                        'openAuthorized' => false,
+                        'environment' => $keys['environment'],
+                        'session' => $session,
+                        'asset' => $id,
+                        'target' => $target->location(),
+                        'ledger' => $latest->fields(),
+                        'fence' => $generation,
+                        'epochDigest' => $epoch,
+                        'catalogDigest' => $catalogDigest,
+                        'schemaDigest' => $schema,
+                        'databaseDigest' => $fingerprint,
+                    ];
+                } finally {
+                    $db->execute('UNLOCK TABLES');
+                }
+            } finally {
+                $target->close();
+            }
+        });
+
+        return $summary ?? throw self::unavailable();
+    }
+
+    /** @param array<string, \App\Service\Deletion\DeletionRecord> $records Authenticated latest ledger. */
+    private function inspectRestoreRows(Connection $db, array $records): void
+    {
+        foreach ($records as $record) {
+            if (
+                $record->state !== 'PREPARED'
+                && $db->execute('SELECT 1 FROM members WHERE incarnation_uuid = ?', [$record->incarnation])
+                    ->fetchColumn(0) !== false
+            ) {
+                throw self::unavailable();
+            }
+        }
+        if (
+            (int)$db->execute('SELECT COUNT(*) FROM member_sessions')->fetchColumn(0) !== 0
+            || (int)$db->execute('SELECT COUNT(*) FROM withdrawal_deletion_receipts')->fetchColumn(0) !== 0
+        ) {
+            throw self::unavailable();
+        }
+        $rows = $db->execute(
+            'SELECT id, migrated_counts, completed_at, expires_at, HEX(snapshot_hash) AS digest
+             FROM history_migrations WHERE member_id IS NULL ORDER BY id',
+        );
+        while (($row = $rows->fetch('assoc')) !== false) {
+            if (
+                (int)$row['id'] < 1 || $row['migrated_counts'] !== '{}' || $row['digest'] !== str_repeat('0', 64)
+                || !MemberSessions::validDate($row['completed_at']) || !MemberSessions::validDate($row['expires_at'])
+                || $row['expires_at'] <= $row['completed_at']
+            ) {
+                throw self::unavailable();
+            }
+        }
+    }
+
+    /**
+     * Hash a locked snapshot without retaining or printing its rows.
+     *
+     * @param list<string> $tables Verified transactional tables.
+     */
+    private function databaseFingerprint(Connection $db, array $tables, string $schema): string
+    {
+        $digest = hash_init('sha256');
+        hash_update($digest, 'restore-inspection:' . $schema);
+        foreach ($tables as $table) {
+            $rows = $db->execute("SELECT * FROM `$table`");
+            $hashes = [];
+            while (($row = $rows->fetch('num')) !== false) {
+                $rowHash = hash_init('sha256');
+                foreach ($row as $value) {
+                    if ($value === null) {
+                        hash_update($rowHash, 'N');
+                    } else {
+                        if (!is_string($value) && !is_int($value) && !is_float($value) && !is_bool($value)) {
+                            throw self::unavailable();
+                        }
+                        $bytes = (string)$value;
+                        if (strlen($bytes) > 0xffffffff) {
+                            throw self::unavailable();
+                        }
+                        hash_update($rowHash, 'V' . pack('N', strlen($bytes)) . $bytes);
+                    }
+                }
+                $hashes[] = hash_final($rowHash);
+            }
+            sort($hashes, SORT_STRING);
+            if (count($hashes) > 0xffffffff) {
+                throw self::unavailable();
+            }
+            hash_update($digest, pack('N', strlen($table)) . $table . pack('N', count($hashes)));
+            foreach ($hashes as $hash) {
+                hash_update($digest, $hash);
+            }
+        }
+
+        return hash_final($digest);
+    }
+
     /** Import a staged work file into the provisioned isolated server under durable CLOSED. */
     public function applyRestore(string $id, string $workId): void
     {
@@ -489,10 +697,12 @@ final class IsolatedBackupMedia
                     throw self::unavailable();
                 }
             }
+            $child = 'c_' . $table;
+            $parentAlias = 'p_' . $parent;
             $references[$table][$name]['parent'] = $parent;
-            $references[$table][$name]['match'][] = "p.`$parentColumn` = c.`$column`";
-            $references[$table][$name]['present'][] = "c.`$column` IS NOT NULL";
-            $references[$table][$name]['missing'] = "p.`$parentColumn` IS NULL";
+            $references[$table][$name]['match'][] = "`$parentAlias`.`$parentColumn` = `$child`.`$column`";
+            $references[$table][$name]['present'][] = "`$child`.`$column` IS NOT NULL";
+            $references[$table][$name]['missing'] = "`$parentAlias`.`$parentColumn` IS NULL";
         }
         foreach ($references as $table => $constraints) {
             foreach ($constraints as $constraint) {
@@ -500,9 +710,12 @@ final class IsolatedBackupMedia
                 $match = implode(' AND ', $constraint['match']);
                 $present = implode(' AND ', $constraint['present']);
                 $missing = $constraint['missing'];
+                $child = 'c_' . $table;
+                $parentAlias = 'p_' . $parent;
                 if (
                     $db->execute(
-                        "SELECT 1 FROM `$table` c LEFT JOIN `$parent` p ON $match WHERE $present AND $missing LIMIT 1",
+                        "SELECT 1 FROM `$table` AS `$child` LEFT JOIN `$parent` AS `$parentAlias` ON $match "
+                        . "WHERE $present AND $missing LIMIT 1",
                     )->fetchColumn(0) !== false
                 ) {
                     throw self::unavailable();

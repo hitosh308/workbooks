@@ -5,6 +5,7 @@ namespace App\Service\Account;
 
 use App\Poc\GoogleOidc;
 use App\Poc07\AtomicFile;
+use App\Service\Deletion\IsolatedRestoreFence;
 use App\Service\Deletion\MemberAdmission;
 use Cake\Http\Session;
 use Closure;
@@ -171,6 +172,19 @@ final class LoginSessionFiles
         } catch (Throwable) {
             return 'unknown';
         }
+    }
+
+    /** Confirm that the fenced restore left no OAuth or pending-consent session files. */
+    public static function restoreIsEmpty(IsolatedRestoreFence $fence, int $generation): bool
+    {
+        MemberAdmission::requireClosedRestore($fence, $generation);
+
+        return self::locked(LOCK_EX, static function () use ($fence, $generation): bool {
+            MemberAdmission::requireClosedRestore($fence, $generation);
+            $entries = @scandir(self::directory());
+
+            return is_array($entries) && array_diff($entries, ['.', '..']) === [];
+        });
     }
 
     /** Read a native session without instantiating any classes or emitting contents. */

@@ -23,7 +23,7 @@ final class IsolatedBackupsCommand extends Command
         $source = $args->getArgument('source');
         $boundary = $args->getOption('boundary');
         $arguments = match ($operation) {
-            'acquire', 'erase' => $id !== null && $source === null,
+            'acquire', 'erase', 'inspect-restore' => $id !== null && $source === null,
             'copy', 'stage-restore', 'apply-restore' => $id !== null && $source !== null,
             'rotate-key', 'discard-previous-key', 'close-restore' => $id === null && $source === null,
             default => false,
@@ -37,15 +37,19 @@ final class IsolatedBackupsCommand extends Command
                 return self::CODE_ERROR;
             }
             $media = new IsolatedBackupMedia($db);
-            match ($operation) {
+            $result = match ($operation) {
                 'acquire' => $media->acquire((string)$id),
                 'copy' => $media->copy((string)$source, (string)$id),
                 'stage-restore' => $media->stageRestore((string)$source, (string)$id, (string)$boundary),
                 'apply-restore' => $media->applyRestore((string)$id, (string)$source),
+                'inspect-restore' => $media->inspectRestore((string)$id),
                 'erase' => $media->erase((string)$id),
                 'close-restore' => MemberAdmission::closeForRestore($db),
                 default => $media->updateKeys($operation === 'rotate-key'),
             };
+            if ($operation === 'inspect-restore') {
+                $io->out(json_encode($result, JSON_THROW_ON_ERROR));
+            }
 
             return self::CODE_SUCCESS;
         } catch (Throwable) {
@@ -62,7 +66,7 @@ final class IsolatedBackupsCommand extends Command
             ->addArgument('operation', [
                 'required' => true,
                 'choices' => [
-                    'acquire', 'copy', 'stage-restore', 'apply-restore', 'erase',
+                    'acquire', 'copy', 'stage-restore', 'apply-restore', 'inspect-restore', 'erase',
                     'rotate-key', 'discard-previous-key', 'close-restore',
                 ],
             ])

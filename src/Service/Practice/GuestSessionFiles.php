@@ -254,6 +254,44 @@ final class GuestSessionFiles implements SessionHandlerInterface
         return 'erased';
     }
 
+    /** Inspect the dedicated Guest namespace after admitted requests have drained. */
+    public static function restoreIsEmpty(string $directory, IsolatedRestoreFence $fence, int $generation): bool
+    {
+        MemberAdmission::requireClosedRestore($fence, $generation);
+        clearstatcache(true, $directory);
+        if (@lstat($directory) === false) {
+            $parent = dirname($directory);
+            $entries = @scandir($parent);
+            if ($entries !== false) {
+                return realpath($parent) === $parent && !in_array(basename($directory), $entries, true);
+            }
+            $ancestors = @scandir(dirname($parent));
+
+            return $ancestors !== false && realpath(dirname($parent)) === dirname($parent)
+                && !in_array(basename($parent), $ancestors, true);
+        }
+        $mode = @fileperms($directory);
+        if (realpath($directory) !== $directory || !is_dir($directory) || $mode === false || ($mode & 0077) !== 0) {
+            return false;
+        }
+        $entries = @scandir($directory);
+        if ($entries === false) {
+            return false;
+        }
+        foreach (array_diff($entries, ['.', '..']) as $entry) {
+            $stat = @lstat($directory . '/' . $entry);
+            if (
+                !preg_match('/\Alock_[0-9a-f]{2}\z/', $entry) || $stat === false
+                || ($stat['mode'] & 0170077) !== 0100000 || $stat['nlink'] !== 1
+            ) {
+                return false;
+            }
+        }
+        MemberAdmission::requireClosedRestore($fence, $generation);
+
+        return true;
+    }
+
     // phpcs:enable Generic.PHP.NoSilencedErrors
 
     /**

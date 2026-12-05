@@ -60,6 +60,60 @@ final class MemberAdmission
     }
 
     /**
+     * Hold a shared drain permit around an entire HTTP request or console command.
+     * The narrower member permit may be acquired inside this boundary.
+     *
+     * @template T
+     * @param \Cake\Database\Connection $db Configured application database.
+     * @param \Closure():T $work Work to drain before restore management begins.
+     * @return T
+     */
+    public static function drainBoundary(Connection $db, Closure $work): mixed
+    {
+        if (!self::required()) {
+            return $work();
+        }
+        try {
+            if (!self::isolatedDatabase($db) || getenv('WITHDRAWAL_ADMISSION') !== 'isolated') {
+                throw self::unavailable();
+            }
+            $directory = self::privateDirectory('WITHDRAWAL_ADMISSION_ROOT');
+            $witness = self::privateDirectory('WITHDRAWAL_ADMISSION_WITNESS');
+            if ($directory === $witness) {
+                throw self::unavailable();
+            }
+            self::requireNoClosure($witness);
+            $gate = @fopen($directory . '/gate.lock', 'rb');
+            if ($gate === false) {
+                throw self::unavailable();
+            }
+            $deadline = hrtime(true) + 2_000_000_000;
+            $locked = false;
+            do {
+                if (@flock($gate, LOCK_SH | LOCK_NB)) {
+                    $locked = true;
+                    break;
+                }
+                usleep(10000);
+            } while (hrtime(true) < $deadline);
+            if (!$locked) {
+                fclose($gate);
+                throw self::unavailable();
+            }
+        } catch (Throwable) {
+            throw self::unavailable();
+        }
+        try {
+            self::requireNoClosure($witness);
+            self::requireReadyPublication($directory, $witness);
+
+            return $work();
+        } finally {
+            fclose($gate);
+        }
+    }
+
+    /**
      * Run the whole request under the publication permit.
      *
      * @template T
@@ -98,16 +152,7 @@ final class MemberAdmission
         }
         try {
             self::requireNoClosure($witness);
-            $publication = @file_get_contents($directory . '/publication');
-            if (
-                !in_array($publication, ['ready', IsolatedReceiptKeys::PUBLICATION], true)
-                || ($publication === 'ready' && (
-                    @lstat($directory . '/receipt-keys') !== false
-                    || @lstat($witness . '/receipt-keys.sha256') !== false
-                ))
-            ) {
-                throw self::unavailable();
-            }
+            $publication = self::requireReadyPublication($directory, $witness);
             $scope->managedReceipts = $publication === IsolatedReceiptKeys::PUBLICATION;
             self::$active = $scope;
 
@@ -230,8 +275,9 @@ final class MemberAdmission
      * Hold the drained publication gate and the restore fence throughout a closed operation.
      *
      * @param \Closure(string,string,string,\App\Service\Deletion\IsolatedRestoreFence,int):void $work Restore operation.
+     * @param int|null $previousGeneration Previously inspected fence, for a conditional next generation.
      */
-    public static function manageClosedRestore(Connection $db, Closure $work): void
+    public static function manageClosedRestore(Connection $db, Closure $work, ?int $previousGeneration = null): void
     {
         [$directory, $witness] = self::managementRoots($db);
         self::closedSession($directory, $witness);
@@ -245,7 +291,7 @@ final class MemberAdmission
             }
             $session = self::closedSession($directory, $witness);
             $fence = new IsolatedRestoreFence($directory . '/restore', $db);
-            $fence->run(static function (int $generation) use ($directory, $witness, $session, $fence, $work): void {
+            $operation = static function (int $generation) use ($directory, $witness, $session, $fence, $work): void {
                 if (self::closedSession($directory, $witness) !== $session) {
                     throw self::unavailable();
                 }
@@ -255,7 +301,12 @@ final class MemberAdmission
                 } finally {
                     self::$closedRestore = null;
                 }
-            });
+            };
+            if ($previousGeneration === null) {
+                $fence->run($operation);
+            } else {
+                $fence->runIfUnchanged($previousGeneration, $operation);
+            }
         } finally {
             fclose($gate);
         }
@@ -402,9 +453,29 @@ final class MemberAdmission
     private static function requireNoClosure(string $witness): void
     {
         $files = @scandir($witness);
-        if ($files === false || in_array(self::RESTORE_CLOSED, $files, true)) {
+        if (
+            $files === false || in_array(self::RESTORE_CLOSED, $files, true)
+            || in_array(self::RESTORE_LEDGER, $files, true) || in_array('restore-auth-epoch', $files, true)
+        ) {
             throw self::unavailable();
         }
+    }
+
+    /** Reject missing or downgraded publication state at both admission boundaries. */
+    private static function requireReadyPublication(string $directory, string $witness): string
+    {
+        $publication = @file_get_contents($directory . '/publication');
+        if (
+            !in_array($publication, ['ready', IsolatedReceiptKeys::PUBLICATION], true)
+            || ($publication === 'ready' && (
+                @lstat($directory . '/receipt-keys') !== false
+                || @lstat($witness . '/receipt-keys.sha256') !== false
+            ))
+        ) {
+            throw self::unavailable();
+        }
+
+        return $publication;
     }
 
     /** Open the admitted ledger for management checks and fenced restore completion. */

@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 
+use App\Middleware\RestoreDrainMiddleware;
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberSessions;
 use App\Service\Deletion\DeletionLedger;
@@ -18,7 +19,12 @@ use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Datasource\ConnectionManager;
 use Cake\Http\Exception\ServiceUnavailableException;
+use Cake\Http\Response;
+use Cake\Http\ServerRequest;
 use Migrations\Migrations;
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\ServerRequestInterface;
+use Psr\Http\Server\RequestHandlerInterface;
 
 require 'vendor/autoload.php';
 require 'config/bootstrap.php';
@@ -69,11 +75,12 @@ function start(array $args, string $fault, int $clockOffset, string $commandName
     return [$process, $pipes];
 }
 
-function finish(array $worker, int $expected): void
+function finish(array $worker, int $expected): string
 {
     [$process, $pipes] = $worker;
     fclose($pipes[0]);
     $error = stream_get_contents($pipes[2]);
+    $output = stream_get_contents($pipes[1]);
     fclose($pipes[1]);
     fclose($pipes[2]);
     $deadline = hrtime(true) + 10_000_000_000;
@@ -94,6 +101,8 @@ function finish(array $worker, int $expected): void
         fwrite(STDERR, 'STEP5 worker exit: expected ' . $expected . ', actual ' . $actual . PHP_EOL);
     }
     check($actual === $expected, 'Unexpected worker status ' . $actual . ': ' . $error);
+
+    return $output . $error;
 }
 
 function operate(array $args, int $expected = 0, int $clockOffset = 0, string $fault = ''): void
@@ -488,8 +497,83 @@ try {
     finish($staging, 0);
 }
 [$root, $witness] = provision($fixtureRoots, 'restore-closed');
-$permit = fopen($root . '/gate.lock', 'rb');
-check(is_resource($permit) && flock($permit, LOCK_SH), 'Hold existing worker permit');
+$handler = new class implements RequestHandlerInterface {
+    public int $calls = 0;
+
+    public function handle(ServerRequestInterface $request): ResponseInterface
+    {
+        $this->calls++;
+
+        return new Response();
+    }
+};
+$middleware = new RestoreDrainMiddleware();
+check(
+    $middleware->process(new ServerRequest(['url' => '/pages/home']), $handler)->getStatusCode() === 200,
+    'An ordinary HTTP handler is admitted before closure',
+);
+$latestBytes = file_get_contents($witness . '/latest');
+check(is_string($latestBytes), 'Read the independent ledger witness');
+file_put_contents($witness . '/latest', 'corrupt');
+try {
+    check(
+        $middleware->process(new ServerRequest(['url' => '/pages/home']), $handler)->getStatusCode() === 200,
+        'A public handler remains available during an unrelated member ledger failure',
+    );
+    $rejected = false;
+    try {
+        MemberAdmission::run($db, static fn() => MemberAdmission::current()?->withdrawalRecords());
+    } catch (JsonException) {
+        $rejected = true;
+    }
+    check($rejected, 'A corrupt ledger rejects member authorization');
+} finally {
+    file_put_contents($witness . '/latest', $latestBytes);
+}
+$witnessLock = fopen($witness . '/lock', 'rb');
+check(is_resource($witnessLock) && flock($witnessLock, LOCK_EX), 'Hold independent witness lock');
+try {
+    check(
+        $middleware->process(new ServerRequest(['url' => '/pages/home']), $handler)->getStatusCode() === 200,
+        'An unrelated public handler remains available during a member witness timeout',
+    );
+    $rejected = false;
+    try {
+        MemberAdmission::run($db, static fn() => MemberAdmission::current()?->withdrawalRecords());
+    } catch (RuntimeException) {
+        $rejected = true;
+    }
+    check($rejected, 'Witness timeout rejects member authorization instead of using a cached permit');
+} finally {
+    fclose($witnessLock);
+}
+$objects = (string)getenv('WITHDRAWAL_ADMISSION_OBJECTS');
+check(rename($objects, $objects . '-parked'), 'Hide the independent ledger objects');
+try {
+    check(
+        $middleware->process(new ServerRequest(['url' => '/pages/home']), $handler)->getStatusCode() === 200,
+        'A public handler remains available when member ledger objects are missing',
+    );
+    $rejected = false;
+    try {
+        MemberAdmission::run($db, static fn() => MemberAdmission::current()?->withdrawalRecords());
+    } catch (MemberAuthException) {
+        $rejected = true;
+    }
+    check($rejected, 'Missing ledger objects reject member authorization');
+} finally {
+    check(rename($objects . '-parked', $objects), 'Restore the independent ledger objects');
+}
+$worker = proc_open(
+    ['php', 'tests/Support/Deletion/drain-worker.php'],
+    [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']],
+    $pipes,
+    null,
+    getenv(),
+);
+check(is_resource($worker), 'HTTP drain worker failed to start');
+stream_set_timeout($pipes[1], 10);
+check(fgets($pipes[1]) === "entered\n", 'HTTP worker did not enter the publication gate');
 $closure = start(['close-restore'], '', 0);
 try {
     $deadline = hrtime(true) + 5_000_000_000;
@@ -501,11 +585,25 @@ try {
         usleep(1000);
     } while (hrtime(true) < $deadline);
     check($publication === 'CLOSED', 'Closure is published before drain');
-    check(proc_get_status($closure[0])['running'], 'Closer waits for existing worker to exit');
+    check(proc_get_status($closure[0])['running'], 'Closer waits for the admitted HTTP worker to exit');
+    foreach (['/pages/home', '/api/v1/learning-sessions', '/poc/example'] as $path) {
+        check(
+            $middleware->process(new ServerRequest(['url' => $path]), $handler)->getStatusCode() === 503,
+            'HTTP entry is unavailable after closure',
+        );
+    }
+    check($handler->calls === 4, 'Closed HTTP requests never reach their handlers');
+    check(
+        str_contains(finish(start([], '', 0, 'poc02_purge'), 1), 'Restore admission unavailable.'),
+        'Ordinary maintenance CLI is rejected by the shared drain gate',
+    );
     operate(['acquire', 'closed-dump'], 1);
     check(proc_terminate($closure[0], 9), 'Kill closer after CLOSED');
 } finally {
-    fclose($permit);
+    fclose($pipes[0]);
+    fclose($pipes[1]);
+    fclose($pipes[2]);
+    check(proc_close($worker) === 0, 'HTTP drain worker exits after release');
     finish($closure, -9);
 }
 try {
@@ -522,6 +620,10 @@ check(
 );
 file_put_contents($root . '/publication', IsolatedReceiptKeys::PUBLICATION);
 operate(['acquire', 'rolled-back-publication'], 1);
+check(
+    $middleware->process(new ServerRequest(['url' => '/pages/home']), $handler)->getStatusCode() === 503,
+    'Independent closure rejects rolled-back HTTP publication',
+);
 try {
     MemberAdmission::run($db, static fn() => throw new RuntimeException('Rolled-back worker was admitted'));
     throw new RuntimeException('Publication rollback bypassed CLOSED');
@@ -867,6 +969,10 @@ foreach (['b', 'c', 'd', 'e'] as $phase) {
             check(unlink($branchWitness . '/restore-closed'), 'Open simulation removes the CLOSED marker');
             file_put_contents($branchRoot . '/publication', IsolatedReceiptKeys::PUBLICATION);
             check(
+                $middleware->process(new ServerRequest(['url' => '/pages/home']), $handler)->getStatusCode() === 503,
+                'Removing CLOSED without an independent OPEN cannot admit HTTP requests',
+            );
+            check(
                 $tokenHash->invoke(null, $oldToken) === $newTokenHash,
                 'External member epoch stays active after the future publication boundary',
             );
@@ -1076,6 +1182,24 @@ check(
     'Source server unchanged',
 );
 check(file_get_contents($witness . '/latest') === $latest, 'Restore does not rewrite latest independent witness');
+$inspection = json_decode(finish(start(['inspect-restore', 'restored'], '', 0), 0), true, flags: JSON_THROW_ON_ERROR);
+check(
+    is_array($inspection) && $inspection['status'] === 'preliminary-only' && $inspection['openAuthorized'] === false
+    && $inspection['asset'] === 'restored' && $inspection['target'] === $asset['location']
+    && $inspection['ledger'] === json_decode((string)$latest, true, flags: JSON_THROW_ON_ERROR)
+    && preg_match('/\A[0-9a-f]{64}\z/', $inspection['databaseDigest']) === 1,
+    'Read-only restore inspection identifies the fenced target without authorizing OPEN',
+);
+check(file_get_contents($root . '/publication') === 'CLOSED', 'Inspection leaves the gate closed');
+$target->exec("UPDATE certifications SET name = 'Synthetic changed value' WHERE code = 'restore-control'");
+$changed = json_decode(finish(start(['inspect-restore', 'restored'], '', 0), 0), true, flags: JSON_THROW_ON_ERROR);
+check($changed['databaseDigest'] !== $inspection['databaseDigest'], 'Target data changes alter the snapshot fingerprint');
+$target->exec("UPDATE certifications SET name = 'Synthetic shared certification' WHERE code = 'restore-control'");
+$restored = json_decode(finish(start(['inspect-restore', 'restored'], '', 0), 0), true, flags: JSON_THROW_ON_ERROR);
+check($restored['databaseDigest'] === $inspection['databaseDigest'], 'The same target contents give the same fingerprint');
+putenv('WITHDRAWAL_RESTORE_SERVER_UUID=00000000-0000-0000-0000-000000000000');
+operate(['inspect-restore', 'restored'], 1);
+putenv('WITHDRAWAL_RESTORE_SERVER_UUID=' . $server);
 operate(['apply-restore', 'duplicate', 'staged'], 1);
 operate(['rotate-key'], 1);
 
@@ -1147,3 +1271,4 @@ check(file_get_contents($root . '/publication') === 'CLOSED', 'Pending refusal p
 
 echo "STEP5-B A/B replayed; normal C/D/E accepted with TB47 cleanup and restore authentication invalidation\n";
 echo "STEP5-A isolated MySQL backup media, receipt keys and STEP5-B restore staging PASS\n";
+echo "STEP5-C preliminary drain and inspection checks PASS; OPEN remains unimplemented\n";
