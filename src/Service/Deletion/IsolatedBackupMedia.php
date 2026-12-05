@@ -26,6 +26,7 @@ final class IsolatedBackupMedia
             $path = $this->path($directory, $id);
             $ledger = MemberAdmission::managementLedger($this->db);
             $tables = $this->tables();
+            $this->requireNoStoredPrograms($this->db);
             $locked = implode(', ', array_map(static fn(string $table): string => "`$table` READ", $tables));
             $connection = $this->db->execute('SELECT CONNECTION_ID()')->fetchColumn(0);
             $this->db->execute('LOCK TABLES ' . $locked);
@@ -57,10 +58,10 @@ final class IsolatedBackupMedia
         });
     }
 
-    /** @return non-empty-list<string> The exact set of transactional tables to lock and dump. */
-    private function tables(): array
+    /** @return list<string> Transactional tables to lock and dump. */
+    private function tables(?Connection $db = null, bool $allowEmpty = false): array
     {
-        $rows = $this->db->execute(
+        $rows = ($db ?? $this->db)->execute(
             'SELECT TABLE_NAME, TABLE_TYPE, ENGINE FROM information_schema.TABLES
              WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME',
         )->fetchAll('num');
@@ -72,23 +73,28 @@ final class IsolatedBackupMedia
             $tables[] = $name;
         }
 
-        return $tables ?: throw self::unavailable();
+        return $tables !== [] || $allowEmpty ? $tables : throw self::unavailable();
     }
 
-    /** @param non-empty-list<string> $tables Tables selected for this acquisition. */
-    private function schemaDigest(array $tables): string
+    /** @param list<string> $tables Tables selected for this acquisition. */
+    private function schemaDigest(array $tables, ?IsolatedRestoreTarget $target = null): string
     {
-        MemberDeletion::verifySchema($this->db);
-        $totals = $this->db->execute(
+        $db = $target?->connection() ?? $this->db;
+        if ($target === null) {
+            MemberDeletion::verifySchema($db);
+        } else {
+            MemberDeletion::verifyRestoreSchema($target);
+        }
+        $totals = $db->execute(
             "SELECT COUNT(DISTINCT TABLE_NAME), COUNT(*) FROM information_schema.COLUMNS
              WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT IN ('cake_migrations', 'cake_seeds')",
         )->fetch('num');
-        if ($this->tables() !== $tables || $totals === false || array_map('intval', $totals) !== [33, 288]) {
+        if ($this->tables($db) !== $tables || $totals === false || array_map('intval', $totals) !== [33, 288]) {
             throw self::unavailable();
         }
         $digest = hash_init('sha256');
         foreach ($tables as $table) {
-            $row = $this->db->execute("SHOW CREATE TABLE `$table`")->fetch('num');
+            $row = $db->execute("SHOW CREATE TABLE `$table`")->fetch('num');
             if ($row === false) {
                 throw self::unavailable();
             }
@@ -108,6 +114,170 @@ final class IsolatedBackupMedia
     public function stageRestore(string $source, string $id, string $boundary): void
     {
         $this->copyMedia($source, $id, $boundary);
+    }
+
+    /** Import a staged work file into the provisioned isolated server under durable CLOSED. */
+    public function applyRestore(string $id, string $workId): void
+    {
+        MemberAdmission::manageClosedRestore($this->db, function (
+            string $root,
+            string $witness,
+            string $session,
+            IsolatedRestoreFence $fence,
+            int $generation,
+        ) use (
+            $id,
+            $workId,
+): void {
+            $catalog = new IsolatedBackupCatalog(
+                $fence,
+                $root . '/restore/catalog',
+                $witness . '/backup-catalog.sha256',
+            );
+            $directory = $root . '/restore/media';
+            $entries = $this->inventory($catalog, $directory, $generation, true);
+            $work = $entries[$workId] ?? null;
+            if (
+                $work === null || $work['kind'] !== 'restore' || $work['recoverability'] !== 'available'
+                || !isset($work['acquisition'])
+            ) {
+                throw self::unavailable();
+            }
+            $keys = (new IsolatedReceiptKeys($root, $witness))->read();
+            $available = [$keys['generation']];
+            if ($keys['previous'] !== null) {
+                $available[] = $keys['generation'] - 1;
+            }
+            if (
+                !str_starts_with($work['boundary'], self::DUMP . $keys['boundary'] . ':')
+                || array_diff($work['keyGenerations'], $available) !== []
+            ) {
+                throw self::unavailable();
+            }
+            $ledger = MemberAdmission::managementLedger($this->db);
+            $latest = $ledger->latest();
+            MemberAdmission::requireRestoreLedger($ledger, $witness, $latest);
+            $ledger->requireSettled($latest);
+            $proof = $work['acquisition'];
+            $acquired = $ledger->scan(DeletionLedger::commit($proof['ledger']));
+            $target = IsolatedRestoreTarget::open($this->db, $fence, $generation);
+            try {
+                $db = $target->connection();
+                $tables = $this->tables($db, true);
+                $existing = $catalog->read($generation)[$id] ?? null;
+                if (($existing === null && $tables !== []) || array_diff($tables, $this->tables()) !== []) {
+                    throw self::unavailable();
+                }
+                $this->requireNoStoredPrograms($db);
+                $catalog->beginRestoreDatabase($generation, $id, $workId, $target->location(), $session, $latest);
+                $path = $this->path($directory, $workId);
+                $sql = @file_get_contents($path);
+                if ($sql === false || !hash_equals($work['digest'], hash('sha256', $sql))) {
+                    throw self::unavailable();
+                }
+                $this->applySql($target, $sql);
+                $actual = WithdrawalDeletionReceipts::restoreEvidence($target, $keys, $acquired);
+                if (
+                    $this->schemaDigest($this->tables($db), $target) !== $proof['schema']
+                    || $actual['digest'] !== $proof['receipts'] || $actual['keyGenerations'] !== $work['keyGenerations']
+                ) {
+                    throw self::unavailable();
+                }
+                $this->verifyRestoredReferences($db);
+                $ledger->requireSettled($latest);
+                $catalog->recordRestoreResult($generation, $id, 'sql-verified');
+                $replay = MemberDeletion::replayRestore($target, $this->db, $latest, $acquired);
+                if ($replay['missing'] > 0) {
+                    $catalog->recordRestoreResult($generation, $id, 'evidence-insufficient');
+                    throw self::unavailable();
+                }
+                if ($replay['removed'] > 0) {
+                    $catalog->recordRestoreResult($generation, $id, 'replayed');
+                }
+            } finally {
+                $target->close();
+            }
+        });
+    }
+
+    /** Reject SQL assets outside the ordinary transactional-table dump format. */
+    private function requireNoStoredPrograms(Connection $db): void
+    {
+        if (
+            (int)$db->execute(
+                'SELECT (SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE())
+                + (SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA = DATABASE())
+                + (SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE())',
+            )->fetchColumn(0) !== 0
+        ) {
+            throw self::unavailable();
+        }
+    }
+
+    /** MySQL does not retroactively validate rows when restoring FOREIGN_KEY_CHECKS. */
+    private function verifyRestoredReferences(Connection $db): void
+    {
+        $rows = $db->execute(
+            'SELECT TABLE_NAME, CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME,
+                    REFERENCED_TABLE_SCHEMA = DATABASE()
+             FROM information_schema.KEY_COLUMN_USAGE
+             WHERE CONSTRAINT_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL
+             ORDER BY TABLE_NAME, CONSTRAINT_NAME, ORDINAL_POSITION',
+        )->fetchAll('num');
+        $references = [];
+        foreach ($rows as [$table, $name, $column, $parent, $parentColumn, $local]) {
+            if ((int)$local !== 1) {
+                throw self::unavailable();
+            }
+            foreach ([$table, $column, $parent, $parentColumn] as $identifier) {
+                if (!preg_match('/\A[a-z][a-z0-9_]*\z/i', $identifier)) {
+                    throw self::unavailable();
+                }
+            }
+            $references[$table][$name]['parent'] = $parent;
+            $references[$table][$name]['match'][] = "p.`$parentColumn` = c.`$column`";
+            $references[$table][$name]['present'][] = "c.`$column` IS NOT NULL";
+            $references[$table][$name]['missing'] = "p.`$parentColumn` IS NULL";
+        }
+        foreach ($references as $table => $constraints) {
+            foreach ($constraints as $constraint) {
+                $parent = $constraint['parent'];
+                $match = implode(' AND ', $constraint['match']);
+                $present = implode(' AND ', $constraint['present']);
+                $missing = $constraint['missing'];
+                if (
+                    $db->execute(
+                        "SELECT 1 FROM `$table` c LEFT JOIN `$parent` p ON $match WHERE $present AND $missing LIMIT 1",
+                    )->fetchColumn(0) !== false
+                ) {
+                    throw self::unavailable();
+                }
+            }
+        }
+    }
+
+    /** Execute complete statements in the verified mysqldump format on the lease-owning connection. */
+    private function applySql(IsolatedRestoreTarget $target, string $sql): void
+    {
+        $driver = $target->connection()->getWriteDriver();
+        $statement = '';
+        $offset = 0;
+        while (($end = strpos($sql, "\n", $offset)) !== false) {
+            $line = substr($sql, $offset, $end - $offset);
+            $offset = $end + 1;
+            if ($statement === '' && ($line === '' || str_starts_with($line, '--'))) {
+                continue;
+            }
+            $statement .= $line . "\n";
+            if (str_ends_with($line, ';')) {
+                $driver->execute($statement)->closeCursor();
+                $statement = '';
+            }
+        }
+        if ($statement !== '' || $offset !== strlen($sql)) {
+            throw self::unavailable();
+        }
+        $target->connection();
     }
 
     /** Register and reproduce bytes under the same fence as key management. */
@@ -282,8 +452,16 @@ final class IsolatedBackupMedia
      * @return array<string, array{kind:string,parents:list<string>,startedAt:int,endedAt:int,retainUntil:int,
      * boundary:string,keyGenerations:list<int>,digest:string,recoverability:string,erasure?:mixed,acquisition?:array<string,mixed>}>
      */
-    private function inventory(IsolatedBackupCatalog $catalog, string $directory, int $generation): array
-    {
+    private function inventory(
+        IsolatedBackupCatalog $catalog,
+        string $directory,
+        int $generation,
+        bool $allowRestoreDatabases = false,
+    ): array {
+        $mode = @fileperms($directory);
+        if (realpath($directory) !== $directory || $mode === false || ($mode & 0077) !== 0) {
+            throw self::unavailable();
+        }
         clearstatcache();
         $files = @scandir($directory);
         if ($files === false) {
@@ -293,6 +471,9 @@ final class IsolatedBackupMedia
         $known = ['.', '..'];
         $validated = [];
         foreach ($entries as $id => $entry) {
+            if ($allowRestoreDatabases && ($entry['kind'] ?? null) === 'restore-database') {
+                continue;
+            }
             $this->validateEntry($id, $entry, $generation);
             $validated[$id] = $entry;
             $path = $this->path($directory, $id);
@@ -452,7 +633,7 @@ final class IsolatedBackupMedia
 
     /**
      * @param resource $output Only the fence-owning PHP process may write to the medium.
-     * @param non-empty-list<string> $tables Read-locked table set.
+     * @param list<string> $tables Read-locked table set.
      */
     private function dump($output, array $tables): bool
     {
@@ -460,7 +641,7 @@ final class IsolatedBackupMedia
         $command = [
             'mysqldump', '--no-defaults', '--protocol=socket', '--socket=' . (string)$config['unix_socket'],
             '--user=' . (string)$config['username'], '--single-transaction', '--hex-blob', '--no-tablespaces',
-            '--skip-lock-tables',
+            '--skip-lock-tables', '--skip-triggers',
             '--set-gtid-purged=OFF', '--skip-add-locks', 'dev004_sandbox', ...$tables,
         ];
         $process = @proc_open($command, [

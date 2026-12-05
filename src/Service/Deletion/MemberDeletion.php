@@ -109,7 +109,7 @@ final class MemberDeletion
                     $this->db->begin();
                     try {
                         self::verifySchema($this->db);
-                        $this->verifyRemoval($this->db, $generation, []);
+                        self::verifyRemoval($this->db, $generation, []);
                         if (WithdrawalDeletionReceipts::isolated($this->db)->verifiedRow($this->db, $record) === null) {
                             $this->db->rollback();
 
@@ -183,14 +183,14 @@ final class MemberDeletion
                     $id = (int)$member['id'];
                     $db->execute('SELECT id FROM member_sessions WHERE member_id = ? ORDER BY id FOR UPDATE', [$id])
                         ->fetchAll('num');
-                    $expectedMigrations = $this->removeRows($db, $id, $generation);
-                    $this->verifyRemoval($db, $generation, $expectedMigrations);
+                    $expectedMigrations = self::removeRows($db, $id, $generation);
+                    self::verifyRemoval($db, $generation, $expectedMigrations);
                     if ($receipts->verifiedRow($db, $record) !== null) {
                         throw new WithdrawalTransitionRejected('Receipt contradicts live member');
                     }
                     $receipts->insert($db, $record);
                 } else {
-                    $this->verifyRemoval($db, $generation, []);
+                    self::verifyRemoval($db, $generation, []);
                     if ($receipts->verifiedRow($db, $record) === null) {
                         $db->rollback();
 
@@ -232,8 +232,72 @@ final class MemberDeletion
         return 'unknown';
     }
 
+    /**
+     * Replay database removal for extant generations from the fixed latest independent ledger.
+     *
+     * @param array<string, \App\Service\Deletion\DeletionRecord> $records Acquisition snapshot.
+     * @return array{removed:int,missing:int}
+     */
+    public static function replayRestore(
+        IsolatedRestoreTarget $target,
+        Connection $source,
+        LedgerCommit $latest,
+        array $records,
+    ): array {
+        $ledger = MemberAdmission::managementLedger($source);
+        $ledger->requireSettled($latest);
+        $active = $ledger->scan($latest);
+        $db = $target->connection();
+
+        $db->begin();
+        try {
+            $removed = 0;
+            $missing = 0;
+            foreach ($active as $record) {
+                if ($record->state === 'PREPARED') {
+                    continue;
+                }
+                $generation = $record->incarnation;
+                $id = $db->getWriteDriver()->execute(
+                    'SELECT id FROM members WHERE incarnation_uuid = ? FOR UPDATE',
+                    [$generation],
+                )->fetchColumn(0);
+                if ($id === false) {
+                    $missing++;
+                    continue;
+                }
+                if ((int)$id < 1 || ($records[$generation]->state ?? null) === 'COMPLETED') {
+                    throw new WithdrawalTransitionRejected('Restore generation contradicts the acquisition ledger');
+                }
+                $receipt = $db->execute(
+                    'SELECT 1 FROM withdrawal_deletion_receipts WHERE incarnation_uuid = ? OR operation_uuid = ?',
+                    [$generation, $record->operation],
+                )->fetchColumn(0);
+                if ($receipt !== false) {
+                    throw new WithdrawalTransitionRejected('Restore receipt contradicts a live generation');
+                }
+                $migrations = self::removeRows($db, (int)$id, $generation);
+                self::verifyRemoval($db, $generation, $migrations);
+                $removed++;
+            }
+            $target->connection();
+            $ledger->requireSettled($latest);
+
+            if (!$db->commit()) {
+                throw new WithdrawalTransitionRejected('Restore deletion commit could not be confirmed');
+            }
+
+            return ['removed' => $removed, 'missing' => $missing];
+        } catch (Throwable $error) {
+            if ($db->inTransaction()) {
+                $db->rollback(true);
+            }
+            throw $error;
+        }
+    }
+
     /** @return array<int,?string> Exact minimized TB26 expiry values or confirmed expiry deletion. */
-    private function removeRows(Connection $db, int $id, string $generation): array
+    private static function removeRows(Connection $db, int $id, string $generation): array
     {
         $db->execute('DELETE FROM answers WHERE member_id = ? ORDER BY id', [$id]);
         $db->execute(
@@ -258,7 +322,7 @@ final class MemberDeletion
         foreach (self::DIRECT as $table) {
             $db->execute("DELETE FROM $table WHERE member_id = ? ORDER BY id", [$id]);
         }
-        $expected = $this->minimizeMigrations($db, $id, $generation);
+        $expected = self::minimizeMigrations($db, $id, $generation);
         $db->execute('DELETE FROM member_sessions WHERE member_id = ? ORDER BY id', [$id]);
         $removed = $db->execute(
             'DELETE FROM members WHERE id = ? AND incarnation_uuid = ?',
@@ -272,7 +336,7 @@ final class MemberDeletion
     }
 
     /** @return array<int,?string> Planned TB26 expiry values or confirmed expiry deletion. */
-    private function minimizeMigrations(Connection $db, int $id, string $generation): array
+    private static function minimizeMigrations(Connection $db, int $id, string $generation): array
     {
         $expected = [];
         $now = $db->execute('SELECT UTC_TIMESTAMP(6)')->fetchColumn(0);
@@ -330,7 +394,7 @@ final class MemberDeletion
     }
 
     /** @param array<int,?string> $migrations Verified original expiry or confirmed expiry deletion. */
-    private function verifyRemoval(Connection $db, string $generation, array $migrations): void
+    private static function verifyRemoval(Connection $db, string $generation, array $migrations): void
     {
         $member = $db->execute('SELECT id FROM members WHERE incarnation_uuid = ? FOR UPDATE', [$generation]);
         if ($member->fetchColumn(0) !== false) {
@@ -384,10 +448,22 @@ final class MemberDeletion
     /** Require the deployed member FK boundary and the live FK checks before changing rows. */
     public static function verifySchema(Connection $db): void
     {
-        if (
-            !MemberAdmission::isolatedDatabase($db)
-            || (int)$db->execute('SELECT @@foreign_key_checks')->fetchColumn(0) !== 1
-        ) {
+        if (!MemberAdmission::isolatedDatabase($db)) {
+            throw new RuntimeException('Deletion requires an isolated writer');
+        }
+        self::verifyForeignKeys($db);
+    }
+
+    /** Verify the same schema rules over the fenced restore connection. */
+    public static function verifyRestoreSchema(IsolatedRestoreTarget $target): void
+    {
+        self::verifyForeignKeys($target->connection());
+    }
+
+    /** Check the deployed FK boundary on an authorized connection. */
+    private static function verifyForeignKeys(Connection $db): void
+    {
+        if ((int)$db->execute('SELECT @@foreign_key_checks')->fetchColumn(0) !== 1) {
             throw new RuntimeException('Deletion FK checks unavailable');
         }
         $engine = $db->execute(

@@ -26,13 +26,13 @@ function check(bool $condition, string $message): void
     }
 }
 
-function start(array $args, string $fault, int $clockOffset): array
+function start(array $args, string $fault, int $clockOffset, string $commandName = 'isolated_backups'): array
 {
     $environment = getenv();
     $environment['STEP5_TEST_FAULT'] = $fault;
     $environment['STEP5_TEST_CLOCK_OFFSET'] = (string)$clockOffset;
     $command = ['php', '-d', 'auto_prepend_file=' . __DIR__ . '/backup-media-fault.php',
-        'bin/cake.php', 'isolated_backups', ...$args];
+        'bin/cake.php', $commandName, ...$args];
     $process = proc_open($command, [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes, null, $environment);
     check(is_resource($process), 'worker failed to start');
     stream_set_timeout($pipes[1], 10);
@@ -465,7 +465,10 @@ try {
 }
 $session = file_get_contents($witness . '/restore-closed');
 operate(['close-restore']);
-check(file_get_contents($witness . '/restore-closed') === $session, 'Retry preserves restore session');
+check(
+    substr((string)file_get_contents($witness . '/restore-closed'), 0, 32) === $session,
+    'Retry preserves restore session',
+);
 file_put_contents($root . '/publication', IsolatedReceiptKeys::PUBLICATION);
 operate(['acquire', 'rolled-back-publication'], 1);
 try {
@@ -475,4 +478,286 @@ try {
     operate(['close-restore']);
 }
 
+function selectRestoreTarget(string $runDir, string $phase): PDO
+{
+    $process = proc_open(
+        ["$runDir/start-restore-target", $runDir, $phase],
+        [STDIN, STDOUT, STDERR],
+        $pipes,
+    );
+    check(is_resource($process) && proc_close($process) === 0, 'Provision restore target ' . $phase);
+    $socket = "$runDir/restore-$phase/mysql.sock";
+    $target = new PDO(
+        'mysql:unix_socket=' . $socket . ';dbname=dev004_sandbox',
+        'restore_sandbox',
+        getenv('WITHDRAWAL_RESTORE_PASSWORD'),
+    );
+    putenv('WITHDRAWAL_RESTORE_SOCKET=' . $socket);
+    putenv('WITHDRAWAL_RESTORE_SERVER_UUID=' . $target->query('SELECT @@server_uuid')->fetchColumn());
+
+    return $target;
+}
+
+[$root, $witness] = provision($fixtureRoots, 'restore-apply');
+$live = 'feaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+$control = 'fdaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+$operation = 'fbaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+$second = 'f7aaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+$secondOperation = 'f6aaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+$db->execute(
+    "INSERT INTO members (id,incarnation_uuid,google_sub,email,status,created,modified)
+    VALUES (9101,?,'synthetic-restore-target','target@example.invalid','ACTIVE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)),
+    (9102,?,'synthetic-restore-control','control@example.invalid','ACTIVE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)),
+    (9103,?,'synthetic-restore-second','second@example.invalid','ACTIVE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
+    [$live, $control, $second],
+);
+$db->execute(
+    "INSERT INTO operation_receipts
+    (operation_uuid,member_id,operation_type,request_hash,result_reference,expires_at,created,modified)
+    VALUES ('f5aaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',9101,'START',UNHEX(REPEAT('11',32)),JSON_OBJECT(),
+      UTC_TIMESTAMP(6) + INTERVAL 30 DAY,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
+);
+$db->execute(
+    "INSERT INTO certifications (code,name,status,created,modified)
+    VALUES ('restore-control','Synthetic shared certification','ACTIVE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
+);
+$expiry = gmdate('Y-m-d\TH:i:s\Z', time() + 12 * 3600);
+$db->execute(
+    "INSERT INTO history_migrations
+    (migration_uuid,source_snapshot_uuid,member_id,snapshot_hash,source_guest_hash,
+     migrated_counts,completed_at,expires_at,created)
+    VALUES (?, ?, 9101, UNHEX(REPEAT('ab',32)), UNHEX(REPEAT('bc',32)), ?, UTC_TIMESTAMP(6),
+     UTC_TIMESTAMP(6) + INTERVAL 7 DAY, UTC_TIMESTAMP(6))",
+    ['fcaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'f9aaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+        json_encode(['guest_absolute_expires_at' => $expiry, 'member_incarnation_uuid' => $live], JSON_THROW_ON_ERROR)],
+);
+operate(['acquire', 'base']);
+$boundary = entries($root, $witness, $db)['base']['boundary'];
+operate(['stage-restore', 'staged', 'base', '--boundary', $boundary]);
+$before = file_get_contents($witness . '/latest');
+putenv('APP_ENV=gap011-isolated');
+try {
+    $ledger = new DeletionLedger(
+        new IsolatedLedgerStorage((string)getenv('WITHDRAWAL_ADMISSION_OBJECTS'), $witness),
+        'fixture',
+        'withdrawals',
+        1,
+        [1 => (string)hex2bin((string)getenv('WITHDRAWAL_ADMISSION_KEY'))],
+    );
+    $now = time();
+    check($ledger->prepare(
+        $ledger->latest(),
+        $control,
+        'f8aaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+        $now - 5,
+        $now + 60,
+        $db,
+    ), 'Prepare control');
+    foreach ([[$live, $operation], [$second, $secondOperation]] as [$generation, $op]) {
+        check($ledger->prepare($ledger->latest(), $generation, $op, $now - 5, $now + 60, $db), 'Prepare target');
+        check($ledger->advance($ledger->latest(), $generation, $op, 'pending', null, $db), 'Begin authorization');
+        $pending = $ledger->inspect($generation);
+        check(
+            $ledger->advance($pending['commit'], $generation, $op, 'authorize', $pending['pending'], $db),
+            'Authorize target',
+        );
+    }
+} finally {
+    putenv('APP_ENV=dev004-isolated');
+}
+$proofDirectory = dirname($root) . '/proofs';
+$proofWitness = $witness . '/proofs';
+mkdir($proofDirectory, 0700);
+mkdir($proofWitness, 0700);
+mkdir(dirname($root) . '/member-login', 0700);
+touch($root . '/auth-flow.lock');
+touch($proofWitness . '/lock');
+$emptyProofs = '{"version":0,"records":{}}';
+file_put_contents($proofDirectory . '/records', $emptyProofs);
+file_put_contents($proofWitness . '/latest', hash('sha256', $emptyProofs));
+putenv('MEMBER_LOGIN_SESSION_BASE=' . dirname($root));
+putenv('WITHDRAWAL_TEST_STATE=' . $proofDirectory);
+putenv('WITHDRAWAL_TEST_WITNESS=' . $proofWitness);
+putenv('WITHDRAWAL_TEST_AUTH_EPOCH=' . str_repeat('a', 32));
+putenv('OPERATION_CONTEXT_ACTIVE_KEY=k1');
+putenv('OPERATION_CONTEXT_EPOCH=' . str_repeat('b', 32));
+putenv('OPERATION_CONTEXT_KEYS=' . json_encode(['k1' => str_repeat('c', 64)], JSON_THROW_ON_ERROR));
+putenv('WITHDRAWAL_FINALIZATION=isolated');
+putenv('WITHDRAWAL_RECOVERY=isolated');
+$recovery = ['--target', $live, '--apply'];
+$replacement = 'f4aaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
+foreach (['b', 'c', 'd', 'e'] as $phase) {
+    if ($phase === 'c' || $phase === 'd') {
+        $fault = $phase === 'c' ? 'kill-before-completion' : 'kill-completion';
+        finish(start($recovery, $fault, 0, 'recover_withdrawals'), -9);
+        check(
+            (int)$db->execute('SELECT COUNT(*) FROM withdrawal_deletion_receipts')->fetchColumn(0) === 1,
+            'Real withdrawal receipt retained at phase ' . $phase,
+        );
+        $state = MemberAdmission::managementLedger($db)->lookup($live)?->state;
+        check($state === ($phase === 'c' ? 'AUTHORIZED' : 'COMPLETED'), 'Ledger state at phase ' . $phase);
+    }
+    if ($phase === 'e') {
+        finish(start([...$recovery, '--cleanup-receipts'], '', 0, 'recover_withdrawals'), 0);
+        check(
+            (int)$db->execute('SELECT COUNT(*) FROM withdrawal_deletion_receipts')->fetchColumn(0) === 0,
+            'E acquired after ordinary TB47 cleanup',
+        );
+        $db->execute(
+            "INSERT INTO members (id,incarnation_uuid,google_sub,email,status,created,modified)
+            VALUES (9101,?,'synthetic-restore-replacement','replacement@example.invalid',
+                    'ACTIVE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
+            [$replacement],
+        );
+    }
+    operate(['acquire', 'media-' . $phase]);
+    $phaseBoundary = entries($root, $witness, $db)['media-' . $phase]['boundary'];
+    operate(['stage-restore', 'work-' . $phase, 'media-' . $phase, '--boundary', $phaseBoundary]);
+}
+
+$target = selectRestoreTarget($argv[3], 'a');
+$apply = ['apply-restore', 'restored', 'staged'];
+operate($apply, 1);
+operate(['close-restore']);
+$server = getenv('WITHDRAWAL_RESTORE_SERVER_UUID');
+putenv('WITHDRAWAL_RESTORE_SERVER_UUID=00000000-0000-0000-0000-000000000000');
+operate($apply, 1);
+check(!isset(entries($root, $witness, $db)['restored']), 'Wrong server must not register an asset');
+putenv('WITHDRAWAL_RESTORE_SERVER_UUID=' . $server);
+$sourceUuid = $db->execute('SELECT @@server_uuid')->fetchColumn(0);
+check($target->query('SELECT @@server_uuid')->fetchColumn() !== $sourceUuid, 'Separate MySQL server');
+operate($apply, -9, 0, 'kill-apply');
+$asset = entries($root, $witness, $db)['restored'];
+check($asset['recoverability'] === 'unknown' && $asset['result'] === 'applying', 'Partial DB stays tracked');
+check((int)$target->query('SELECT COUNT(*) FROM information_schema.TABLES
+    WHERE TABLE_SCHEMA = DATABASE()')->fetchColumn() > 0, 'SIGKILL left real partial SQL on target');
+check(file_get_contents($root . '/publication') === 'CLOSED', 'Interrupted import stays closed');
+$latest = file_get_contents($witness . '/latest');
+foreach ([null, 'tampered', $before] as $badLedger) {
+    if ($badLedger === null) {
+        unlink($witness . '/latest');
+    } else {
+        file_put_contents($witness . '/latest', $badLedger);
+    }
+    operate($apply, 1);
+    check(entries($root, $witness, $db)['restored'] === $asset, 'Invalid ledger must not advance restore attempt');
+    file_put_contents($witness . '/latest', $latest);
+}
+$replay = start($apply, 'pause-replay', 0);
+try {
+    check(fgets($replay[1][1]) === "replay\n", 'Restore reached real deletion readback');
+    operate($apply, 1);
+    operate(['rotate-key'], 1);
+    putenv('WITHDRAWAL_MAINTENANCE=isolated');
+    finish(start(['--apply'], '', 0, 'purge_history_migrations'), 1);
+} finally {
+    proc_terminate($replay[0], 9);
+    finish($replay, -9);
+}
+check(
+    (int)$target->query('SELECT COUNT(*) FROM members WHERE id = 9101')->fetchColumn() === 1,
+    'Killed replay rolled back the removal transaction',
+);
+check(
+    entries($root, $witness, $db)['restored']['result'] === 'sql-verified',
+    'Interrupted replay must not be recorded as replayed',
+);
+operate($apply);
+$asset = entries($root, $witness, $db)['restored'];
+check($asset['result'] === 'replayed', 'Verified replay recorded');
+check(
+    $asset['location'] === $server . '/dev004_sandbox/' . hash('sha256', (string)getenv('WITHDRAWAL_RESTORE_SOCKET')),
+    'Verified target identity tracked',
+);
+check((int)$target->query('SELECT COUNT(*) FROM information_schema.TABLES
+    WHERE TABLE_SCHEMA = DATABASE()')->fetchColumn() > 33, 'Imported real MySQL schema');
+check(file_get_contents($root . '/publication') === 'CLOSED', 'Verified import stays closed');
+check(
+    (int)$target->query('SELECT COUNT(*) FROM members WHERE id = 9101')->fetchColumn() === 0,
+    'Authorized generation removed',
+);
+check(
+    $target->query('SELECT incarnation_uuid FROM members WHERE id = 9102')->fetchColumn() === $control,
+    'Prepared control remains unchanged',
+);
+$minimized = $target->query("SELECT member_id, migrated_counts, HEX(snapshot_hash), expires_at
+    FROM history_migrations WHERE migration_uuid = 'fcaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'")->fetch(PDO::FETCH_NUM);
+check(
+    $minimized === [null, '{}', str_repeat('0', 64), str_replace(['T', 'Z'], [' ', '.000000'], $expiry)],
+    'TB26 minimized with original Guest expiry',
+);
+check(
+    (int)$db->execute('SELECT COUNT(*) FROM members WHERE id = 9101')->fetchColumn(0) === 1,
+    'Source server unchanged',
+);
+check(file_get_contents($witness . '/latest') === $latest, 'Restore does not rewrite latest independent witness');
+operate(['apply-restore', 'duplicate', 'staged'], 1);
+operate(['rotate-key'], 1);
+
+foreach (['b', 'c', 'd', 'e'] as $phase) {
+    $target = selectRestoreTarget($argv[3], $phase);
+    $id = 'restored-' . $phase;
+    operate(['apply-restore', $id, 'work-' . $phase], $phase === 'b' ? 0 : 1);
+    $result = entries($root, $witness, $db)[$id]['result'];
+    check($result === ($phase === 'b' ? 'replayed' : 'evidence-insufficient'), 'Restore outcome ' . $phase);
+    $remaining = $target->prepare('SELECT COUNT(*) FROM members WHERE incarnation_uuid IN (?,?)');
+    $remaining->execute([$live, $second]);
+    check((int)$remaining->fetchColumn() === 0, 'Both effective generations absent at phase ' . $phase);
+    if ($phase === 'e') {
+        check(
+            $target->query('SELECT incarnation_uuid FROM members WHERE id = 9101')->fetchColumn() === $replacement,
+            'Replacement with the same numeric ID is preserved',
+        );
+    }
+    check(
+        $target->query('SELECT incarnation_uuid FROM members WHERE id = 9102')->fetchColumn() === $control,
+        'PREPARED control held at phase ' . $phase,
+    );
+    $receiptCount = in_array($phase, ['c', 'd'], true) ? 1 : 0;
+    check(
+        (int)$target->query('SELECT COUNT(*) FROM withdrawal_deletion_receipts')->fetchColumn() === $receiptCount,
+        'Old TB47 physical state at phase ' . $phase,
+    );
+    check(
+        (int)$target->query('SELECT COUNT(*) FROM operation_receipts WHERE member_id = 9101')->fetchColumn() === 0,
+        'TB23 removed at phase ' . $phase,
+    );
+    check($target->query("SELECT name FROM certifications WHERE code = 'restore-control'")->fetchColumn()
+        === 'Synthetic shared certification', 'Shared data held at phase ' . $phase);
+    check(file_get_contents($witness . '/latest') === $latest, 'Latest ledger unchanged at phase ' . $phase);
+    check(file_get_contents($root . '/publication') === 'CLOSED', 'CLOSED held at phase ' . $phase);
+}
+[$root, $witness] = provision($fixtureRoots, 'restore-pending');
+operate(['acquire', 'base']);
+$boundary = entries($root, $witness, $db)['base']['boundary'];
+operate(['stage-restore', 'staged', 'base', '--boundary', $boundary]);
+putenv('APP_ENV=gap011-isolated');
+try {
+    $ledger = new DeletionLedger(
+        new IsolatedLedgerStorage((string)getenv('WITHDRAWAL_ADMISSION_OBJECTS'), $witness),
+        'fixture',
+        'withdrawals',
+        1,
+        [1 => (string)hex2bin((string)getenv('WITHDRAWAL_ADMISSION_KEY'))],
+    );
+    $now = time();
+    check(
+        $ledger->prepare($ledger->latest(), $second, $secondOperation, $now - 5, $now + 60, $db),
+        'Prepare unresolved authorization',
+    );
+    check(
+        $ledger->advance($ledger->latest(), $second, $secondOperation, 'pending', null, $db),
+        'Leave authorization pending',
+    );
+} finally {
+    putenv('APP_ENV=dev004-isolated');
+}
+$pendingLatest = file_get_contents($witness . '/latest');
+operate(['close-restore']);
+operate($apply, 1);
+check(!isset(entries($root, $witness, $db)['restored']), 'Unresolved pending prevented DB registration');
+check(file_get_contents($witness . '/latest') === $pendingLatest, 'Restore must not change pending witness');
+check(file_get_contents($root . '/publication') === 'CLOSED', 'Pending refusal preserved CLOSED');
+
+echo "STEP5-B A/B applied and replayed, C/D/E applied and held for insufficient evidence\n";
 echo "STEP5-A isolated MySQL backup media, receipt keys and STEP5-B restore staging PASS\n";

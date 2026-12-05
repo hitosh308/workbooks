@@ -18,8 +18,10 @@ use Throwable;
 final class MemberAdmission
 {
     private const RESTORE_CLOSED = 'restore-closed';
+    private const RESTORE_LEDGER = 'restore-ledger';
 
     private static ?self $active = null;
+    private static ?IsolatedRestoreFence $closedRestore = null;
     private ?bool $flowExclusive = null;
     private bool $publishing = false;
     private bool $managedReceipts = false;
@@ -171,7 +173,7 @@ final class MemberAdmission
     {
         [$directory, $witness] = self::managementRoots($db);
         $fence = new IsolatedRestoreFence($directory . '/restore', $db);
-        $fence->run(static function (int $generation) use ($directory, $witness, $fence): void {
+        $fence->run(static function (int $generation) use ($db, $directory, $witness, $fence): void {
             $publication = $directory . '/publication';
             $marker = $witness . '/' . self::RESTORE_CLOSED;
             $gate = @fopen($directory . '/gate.lock', 'rbe');
@@ -181,7 +183,7 @@ final class MemberAdmission
             try {
                 $state = @file_get_contents($publication);
                 clearstatcache(true, $marker);
-                $session = @file_get_contents($marker, false, null, 0, 33);
+                $session = @file_get_contents($marker, false, null, 0, 98);
                 if ($session === false) {
                     self::requireNoClosure($witness);
                     if ($state !== IsolatedReceiptKeys::PUBLICATION) {
@@ -189,8 +191,9 @@ final class MemberAdmission
                     }
                     // Check that managed receipt state is actually provisioned before closing.
                     (new IsolatedReceiptKeys($directory, $witness))->read();
-                    AtomicFile::replace($marker, bin2hex(random_bytes(16)));
-                } elseif (!preg_match('/\A[0-9a-f]{32}\z/', $session)) {
+                    $session = bin2hex(random_bytes(16));
+                    AtomicFile::replace($marker, $session);
+                } elseif (!preg_match('/\A[0-9a-f]{32}(?::[0-9a-f]{64})?\z/', $session)) {
                     throw self::unavailable();
                 }
                 AtomicFile::replace($publication, 'CLOSED');
@@ -198,10 +201,101 @@ final class MemberAdmission
                     throw self::unavailable();
                 }
                 $fence->requireCurrent($generation);
+                $ledger = self::managementLedger($db);
+                $anchor = $witness . '/' . self::RESTORE_LEDGER;
+                $latest = $ledger->latest();
+                if (strlen($session) === 32) {
+                    if (@lstat($anchor) === false) {
+                        AtomicFile::replace($anchor, json_encode($latest->fields(), JSON_THROW_ON_ERROR));
+                    }
+                    $bytes = @file_get_contents($anchor);
+                    if (
+                        $bytes === false
+                        || DeletionLedger::commit(json_decode($bytes, true, 8, JSON_THROW_ON_ERROR))->fields()
+                            !== $latest->fields()
+                    ) {
+                        throw self::unavailable();
+                    }
+                    AtomicFile::replace($marker, $session . ':' . hash('sha256', $bytes));
+                }
+                self::requireRestoreLedger($ledger, $witness, $latest);
             } finally {
                 fclose($gate);
             }
         });
+    }
+
+    /**
+     * Hold the drained publication gate and the restore fence throughout a closed operation.
+     *
+     * @param \Closure(string,string,string,\App\Service\Deletion\IsolatedRestoreFence,int):void $work Restore operation.
+     */
+    public static function manageClosedRestore(Connection $db, Closure $work): void
+    {
+        [$directory, $witness] = self::managementRoots($db);
+        self::closedSession($directory, $witness);
+        $gate = @fopen($directory . '/gate.lock', 'rbe');
+        if ($gate === false) {
+            throw self::unavailable();
+        }
+        try {
+            if (!@flock($gate, LOCK_EX | LOCK_NB)) {
+                throw self::unavailable();
+            }
+            $session = self::closedSession($directory, $witness);
+            $fence = new IsolatedRestoreFence($directory . '/restore', $db);
+            $fence->run(static function (int $generation) use ($directory, $witness, $session, $fence, $work): void {
+                if (self::closedSession($directory, $witness) !== $session) {
+                    throw self::unavailable();
+                }
+                self::$closedRestore = $fence;
+                try {
+                    $work($directory, $witness, $session, $fence, $generation);
+                } finally {
+                    self::$closedRestore = null;
+                }
+            });
+        } finally {
+            fclose($gate);
+        }
+    }
+
+    /** Reject a latest ledger that differs from the independently fixed closed-session root. */
+    public static function requireRestoreLedger(DeletionLedger $ledger, string $witness, LedgerCommit $latest): void
+    {
+        $bytes = @file_get_contents($witness . '/' . self::RESTORE_LEDGER);
+        $marker = @file_get_contents($witness . '/' . self::RESTORE_CLOSED, false, null, 0, 98);
+        if (
+            $bytes === false || $marker === false || !preg_match('/\A[0-9a-f]{32}:[0-9a-f]{64}\z/', $marker)
+            || !hash_equals(substr($marker, 33), hash('sha256', $bytes))
+            || DeletionLedger::commit(json_decode($bytes, true, 8, JSON_THROW_ON_ERROR))->fields() !== $latest->fields()
+            || $ledger->latest()->fields() !== $latest->fields()
+        ) {
+            throw self::unavailable();
+        }
+    }
+
+    /** Keep restore-only database authorization inside the drained gate scope. */
+    public static function requireClosedRestore(IsolatedRestoreFence $fence, int $generation): void
+    {
+        if (self::$closedRestore !== $fence) {
+            throw self::unavailable();
+        }
+        $fence->requireCurrent($generation);
+    }
+
+    /** Read both independent closure records before accepting a restore operation. */
+    private static function closedSession(string $directory, string $witness): string
+    {
+        $session = @file_get_contents($witness . '/' . self::RESTORE_CLOSED, false, null, 0, 98);
+        if (
+            $session === false || !preg_match('/\A[0-9a-f]{32}:[0-9a-f]{64}\z/', $session)
+            || @file_get_contents($directory . '/publication') !== 'CLOSED'
+        ) {
+            throw self::unavailable();
+        }
+
+        return substr($session, 0, 32);
     }
 
     /** @return array{string,string} Private gate and independent witness directories. */

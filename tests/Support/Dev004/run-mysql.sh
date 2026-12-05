@@ -9,9 +9,13 @@ if ! php -r 'exit(extension_loaded("pdo_mysql") ? 0 : 1);'; then
 fi
 run_dir=$(mktemp -d /tmp/dev004-ci.XXXXXXXX)
 mkdir "$run_dir/socket"
+chmod 0777 "$run_dir/socket"
 container=
 backup_ram=
 cleanup() {
+    if [[ -s "$run_dir/restore-container" ]]; then
+        docker rm -f "$(cat "$run_dir/restore-container")" >/dev/null
+    fi
     if [[ -n "$container" ]]; then
         docker rm -f "$container" >/dev/null
     fi
@@ -66,4 +70,41 @@ DUMP
 chmod 700 "$run_dir/backup-bin/mysqldump"
 export PATH="$run_dir/backup-bin:$PATH"
 export DATABASE_URL="mysql://dev004_sandbox:${DEV004_MYSQL_PASSWORD}@localhost/dev004_sandbox?unix_socket=${DEV004_MYSQL_SOCKET}&timezone=UTC"
-php tests/Support/Deletion/backup-media-mysql.php "$run_dir/backup-fixtures" "$backup_ram"
+export WITHDRAWAL_RESTORE_PASSWORD
+WITHDRAWAL_RESTORE_PASSWORD=$(php -r 'echo bin2hex(random_bytes(20));')
+printf '%s\n' "RENAME USER 'restore_sandbox'@'%' TO 'restore_sandbox'@'localhost';" >"$run_dir/restore-user.sql"
+chmod 0644 "$run_dir/restore-user.sql"
+cat >"$run_dir/start-restore-target" <<'RESTORE'
+#!/usr/bin/env bash
+set -euo pipefail
+run_dir=$1
+phase=$2
+if [[ -s "$run_dir/restore-container" ]]; then
+    docker rm -f "$(cat "$run_dir/restore-container")" >/dev/null
+    rm "$run_dir/restore-container"
+fi
+mkdir "$run_dir/restore-$phase"
+chmod 0777 "$run_dir/restore-$phase"
+restore_container=$(docker run --rm -d --network none --tmpfs /var/lib/mysql:rw,size=512m \
+    --env MYSQL_RANDOM_ROOT_PASSWORD=yes --env MYSQL_DATABASE=dev004_sandbox \
+    --env MYSQL_USER=restore_sandbox --env MYSQL_PASSWORD="$WITHDRAWAL_RESTORE_PASSWORD" \
+    --mount "type=bind,src=$run_dir/restore-$phase,dst=/restore" \
+    --mount "type=bind,src=$run_dir/restore-user.sql,dst=/docker-entrypoint-initdb.d/restore-user.sql,readonly" \
+    mysql:8.4.13 --skip-networking --mysqlx=OFF --event-scheduler=OFF --socket=/restore/mysql.sock \
+    --innodb-buffer-pool-size=32M --performance-schema=OFF)
+printf '%s\n' "$restore_container" >"$run_dir/restore-container"
+for ((attempt = 0; attempt < 90; attempt++)); do
+    if docker exec "$restore_container" bash -ec '[[ $(cat /proc/1/comm) = mysqld ]] &&
+        mysqladmin --no-defaults --socket=/restore/mysql.sock ping' >/dev/null 2>&1; then
+        break
+    fi
+    sleep 1
+done
+if ((attempt == 90)); then
+    echo 'The disposable restore MySQL server did not become ready.' >&2
+    exit 1
+fi
+docker exec "$restore_container" chmod 0777 /restore
+RESTORE
+chmod 700 "$run_dir/start-restore-target"
+php tests/Support/Deletion/backup-media-mysql.php "$run_dir/backup-fixtures" "$backup_ram" "$run_dir"

@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace App\Service\Deletion;
 
+use function str_ends_with as nativeEndsWith;
+use function str_repeat as nativeRepeat;
 use function stream_copy_to_stream as nativeCopy;
 use function time as nativeTime;
 use function unlink as nativeUnlink;
@@ -42,6 +44,27 @@ function unlink(string $path): bool
     return $success;
 }
 
+/** Kill after real CREATE TABLE statements have reached the restore server. */
+function str_ends_with(string $haystack, string $needle): bool
+{
+    if (getenv('STEP5_TEST_FAULT') === 'kill-apply' && str_starts_with($haystack, 'DROP TABLE IF EXISTS `cake_migrations`')) {
+        posix_kill(getmypid(), 9);
+    }
+
+    return nativeEndsWith($haystack, $needle);
+}
+
+/** Kill after deletion reaches the TB26 readback inside the replay transaction. */
+function str_repeat(string $string, int $times): string
+{
+    if ($string === '0' && $times === 64 && getenv('STEP5_TEST_FAULT') === 'pause-replay') {
+        fwrite(STDOUT, "replay\n");
+        fgets(STDIN);
+    }
+
+    return nativeRepeat($string, $times);
+}
+
 namespace App\Poc07;
 
 use function rename as nativeRename;
@@ -49,6 +72,23 @@ use function rename as nativeRename;
 /** Pause rotation after its safety checks and before publication. */
 function rename(string $source, string $target): bool
 {
+    if (
+        $target === getenv('WITHDRAWAL_ADMISSION_WITNESS') . '/latest'
+        && getenv('STEP5_TEST_FAULT') === 'kill-before-completion'
+    ) {
+        posix_kill(getmypid(), 9);
+    }
+    if (
+        $target === getenv('WITHDRAWAL_ADMISSION_WITNESS') . '/latest'
+        && getenv('STEP5_TEST_FAULT') === 'kill-completion'
+    ) {
+        $renamed = nativeRename($source, $target);
+        if ($renamed) {
+            posix_kill(getmypid(), 9);
+        }
+
+        return $renamed;
+    }
     if (basename($target) === 'receipt-keys' && getenv('STEP5_TEST_FAULT') === 'pause-rotation') {
         fwrite(STDOUT, "rotation\n");
         fgets(STDIN);

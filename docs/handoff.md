@@ -1,13 +1,13 @@
 # Codex引継ぎ — GAP-005・GAP-011
 
-STEP5は **PARTIAL**。STEP5-A・WDR-05は隔離検証 **PASS**。STEP5-Bは **PARTIAL**。独立取得証跡、復元用SQL作業コピー、既存許可のCLOSEDと排出まで実装済み。非公開隔離DBへの適用から再開する。
+STEP5は **PARTIAL**。STEP5-A・WDR-05は隔離検証 **PASS**。STEP5-Bは **PARTIAL**。別の非公開MySQLへのSQL適用、復元DBの目録登録、現存退会世代のDB再削除を実装した。C〜Eは取得証跡を照合し、消去済み世代の根拠不足でCLOSEDを維持する。
 
 ## ブランチと基準
 
 - リポジトリは `hitosh308/workbooks`。作業ブランチは `fix/gap-005-011-withdrawal`。
 - [ドラフトPR #38](https://github.com/hitosh308/workbooks/pull/38) を継続使用。ベースは `main`。
-- 今回の基準は `2635b2c5d4d48f1c224b91b3e687b956fb06d72e`。[基準CI](https://github.com/hitosh308/workbooks/actions/runs/47478835639) は3分割成功、`checks` の隔離MySQLステップ失敗。過去の[CI](https://github.com/hitosh308/workbooks/actions/runs/47478047700) は全4ジョブキャンセル。
-- 最新のコードと引継ぎの基準は、隔離DB試験と媒体試験の連続実行を修正したコミット。再開時は `git log -1 --format=%H -- docs/handoff.md` とPRのHEADを照合する。[最新CI](https://github.com/hitosh308/workbooks/actions?query=branch%3Afix%2Fgap-005-011-withdrawal) は同じSHAの実行を参照する。
+- 作業前HEADは `bf4d80ad8fec395bfb9c40d2c27e701819115815`。[基準CIは4/4成功](https://github.com/hitosh308/workbooks/actions/runs/47480178610)。
+- 再開時にPR #38のHEADと `git log -1 --format=%H -- docs/handoff.md` を照合し、[同じSHAのCI](https://github.com/hitosh308/workbooks/actions?query=branch%3Afix%2Fgap-005-011-withdrawal) を確認する。
 - STEP4-Cの実装・検証基準は `e7ddeace8b83f347fffcd47c3b91445c67a21f86`。[基準CIは4/4成功](https://github.com/hitosh308/workbooks/actions/runs/47474667792)。
 - 引継ぎ作成時のリモートmainは `e32945fca123b81c6f6dce8012f85d2c953fa9e6`。再開時にHEAD・PR・main・CIを再確認する。
 
@@ -47,21 +47,20 @@ STEP5は **PARTIAL**。STEP5-A・WDR-05は隔離検証 **PASS**。STEP5-Bは **P
 - 隔離管理モードの初回準備は [MySQL試験の provision](../tests/Support/Deletion/backup-media-mysql.php) を参照。専用 `/dev/shm` 配下のプライベートな公開許可ルート、既設 `gate.lock` と `restore/lock`、初回だけ世代 `0`・空目録・鍵状態、別デバイスに独立ダイジェストを準備する。既存ワーカーを停止し、モード `ready:managed-receipts` をセットする。状態の欠損時は再準備しない。
 - 管理モードのワーカーは `WITHDRAWAL_RECEIPT_GENERATION` と環境・境界を鍵状態に一致させる。鍵文字列の環境変数は既存隔離回帰モードでのみ使用する。新しい復元境界への切替と安全な再開はSTEP5-B以降。
 
-## STEP5-B 取得証跡と閉鎖
+## STEP5-B 適用と再削除
 
-- [J01承認と条件別記録](gap-005-011.md#step5-b-j01承認と残件対応partial)。案B「独立取得証跡と復元先の現物照合」を承認済み。
-- `acquire` は既存公開ゲート、復元フェンス、MySQL READロックで取得を保護し、取得時台帳ルート、スキーマとTB47の検証ダイジェスト、必要鍵、取得境界、実媒体SHA-256を独立ダイジェスト付き目録で確定する。取得元MySQLにはDBの `LOCK TABLES` 権限が必要。台帳オブジェクトと独立最新証跡は事前準備済みのものを使う。
-- `stage-restore 作業ID 元媒体ID --boundary 取得境界` は実媒体、派生関係、取得証跡、取得時の台帳ルートへの到達性、必要鍵を照合し、SQL作業コピーを登録する。旧媒体には取得証跡を付与しない。CLOSED操作の前に作業コピーを準備する。
-- `close-restore` は独立証跡ディレクトリの `restore-closed` に復元セッションを記録し、`publication` をCLOSEDにしてから既存共有許可を排出する。同じ操作の再試行は同じ復元セッションを保持。実運用の独立証跡は再起動・再構築後にも残る配置が必要。試験は専用の一時領域を使用。
-- 実MySQL 8.4.13の媒体試験は成功。独立ワーカーと直接SQL更新の排他、証跡・ルート・鍵の異常拒否、旧媒体、CLOSED直後のSIGKILL・再試行を確認。既存隔離DB 5件・471アサーション、既存フェンス6件・14アサーション、規約と静的解析も成功。
-- SQL適用経路、復元DB資産、再削除、旧TB47やEの現物照合、全入口・ジョブの閉鎖とVPS再起動試験は未実施。復元先の公開は保留。
+- [承認、条件別判定、媒体別結果](gap-005-011.md#step5-b-隔離mysql適用と退会世代の再削除) を参照。J01案B承認済み。追加オーナー判断事項なし。
+- SQL適用前に `stage-restore 作業ID 元媒体ID --boundary 取得境界`、次に `close-restore`。独立側の閉鎖記録を先に確定し公開ゲートをCLOSEDにする。排出後に独立最新台帳を固定する。
+- `apply-restore DB資産ID 作業ID` は同じゲートと復元フェンスを保持。 `WITHDRAWAL_RESTORE_SOCKET`、 `WITHDRAWAL_RESTORE_SERVER_UUID`、 `WITHDRAWAL_RESTORE_PASSWORD` は非公開・ジョブ停止済みの別MySQLを事前配置して設定。具体的な権限と起動設定は[隔離ランナー](../tests/Support/Dev004/run-mysql.sh)。
+- 目録の `applying` はSQL途中、 `sql-verified` はSQLと現物照合済み、 `replayed` は現存退会世代のDB再削除済み、 `evidence-insufficient` は消去済み世代の受理停止。再試行は同一のDB資産IDと作業IDで実行する。復元中の資産を消去せず、通常公開を保留する。
+- 隔離MySQL 8.4.13と独立PHPワーカーでA〜E、SQLと再削除途中のSIGKILLと再試行、台帳異常、pending、鍵更新とTB26保守の競合を確認した。既存隔離DBは5件・471アサーション、復元フェンスは6件・14アサーション。
+- A/Bでは現存するAUTHORIZED・COMPLETED世代を再削除。C/D/Eでは取得時と最新の台帳、旧TB47または清掃後の不存在、スキーマ・FK現物を照合する。元Guest期限や短命状態の根拠不足を補完しない。
 
 ## 残件と次回の再開位置
 
-1. **STEP5-B／WDR-08・IAC24〜37** — [J05](gap-011.md#j05-保持と安全な消去)・[J06](gap-011.md#j06-隔離復元と公開再開) に従い、`IsolatedBackupMedia::stageRestore` と `MemberAdmission::closeForRestore` の先から再開。CLOSEDと排出済みを確認できる同じ管理フェンス内で、通常DBとは別の非公開・ジョブ停止済みMySQLを識別してから実ダンプを適用する。DB資産をSQL適用前に目録登録し、途中停止と再試行を実MySQLで検証する。
-2. 固定した最新台帳からAUTHORIZED・COMPLETED世代を再適用し、旧認証・ゲスト・操作文脈を失効する。旧境界のTB47行は由来検証専用とし、新境界での現物再検証まで閉鎖を維持する。
-3. STEP5-Cは着手保留。STEP5-Dで台帳廃棄と媒体の復元不能確認を整合させ、履歴圧縮・廃棄後もJ01の認証フロー世代を単調増加させる。
-4. スナップショット・差分・binlog・レプリカ・外部コピー等の取り扱い、実ストレージ・運用鍵・権限分離・監視はDEV-021以降。DEV-022は実環境受入。78件の正式受入と本番公開は保留。
+1. **STEP5-B／WDR-08・IAC24〜37** — `IsolatedBackupMedia::applyRestore` の `evidence-insufficient` 判定から再開。取得時の信頼できる対象別確認根拠が利用できる媒体について、C〜Eの元Guest絶対期限、TB26・TB23・依存行、復元境界の短命状態の照合と受理を接続する。旧TB47は由来照合専用。完了確定と清掃は周辺状態の確認後。
+2. 復元後の旧認証・ゲスト・操作文脈の失効、全HTTP入口・ジョブ・通知の閉鎖、VPS再起動と公開再開フェンスの検証が残る。STEP5-Cは着手保留。
+3. STEP5-Dで台帳廃棄と媒体の復元不能確認を整合させ、履歴圧縮・廃棄後もJ01の認証フロー世代を単調増加させる。外部媒体、実ストレージ、運用鍵、権限分離、監視はDEV-021以降。DEV-022は実環境受入。78件の正式受入、本番公開、mainへのマージは保留。
 
 ## 隔離環境と試験コマンド
 

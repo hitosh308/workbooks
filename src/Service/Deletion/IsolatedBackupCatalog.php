@@ -155,6 +155,70 @@ final class IsolatedBackupCatalog
         $this->publish($generation, $entries);
     }
 
+    /** Register before the first SQL statement and preserve incomplete attempts on retry. */
+    public function beginRestoreDatabase(
+        int $generation,
+        string $id,
+        string $parent,
+        string $location,
+        string $session,
+        LedgerCommit $latest,
+    ): void {
+        $entries = $this->read($generation);
+        $previous = $entries[$id] ?? null;
+        $identity = [
+            'kind' => 'restore-database', 'location' => $location, 'parents' => [$parent], 'session' => $session,
+        ];
+        if (!self::validId($id) || ($entries[$parent]['kind'] ?? null) !== 'restore') {
+            throw self::unavailable();
+        }
+        $database = dirname($location);
+        foreach ($entries as $other => $entry) {
+            if (
+                $other !== $id && ($entry['kind'] ?? null) === 'restore-database'
+                && is_string($entry['location'] ?? null) && dirname($entry['location']) === $database
+            ) {
+                throw self::unavailable();
+            }
+        }
+        if ($previous !== null) {
+            if (array_intersect_key($previous, $identity) !== $identity) {
+                throw self::unavailable();
+            }
+            $root = DeletionLedger::commit($previous['ledger'] ?? null);
+            if ($root->fields() !== $latest->fields()) {
+                throw self::unavailable();
+            }
+        }
+        $entries[$id] = $identity + [
+            'ledger' => $latest->fields(),
+            'keyGenerations' => $entries[$parent]['keyGenerations'],
+            'startedAt' => $previous['startedAt'] ?? time(),
+            'retainUntil' => max($previous['retainUntil'] ?? 0, time() + self::RETENTION_SECONDS),
+            'attemptFence' => $generation,
+            'recoverability' => 'unknown',
+            'result' => 'applying',
+        ];
+        $this->publish($generation, $entries);
+    }
+
+    /** Record the verified SQL result separately from withdrawal replay acceptance. */
+    public function recordRestoreResult(int $generation, string $id, string $result): void
+    {
+        $entries = $this->read($generation);
+        if (
+            ($entries[$id]['kind'] ?? null) !== 'restore-database'
+            || ($entries[$id]['attemptFence'] ?? null) !== $generation
+            || !in_array($result, ['sql-verified', 'evidence-insufficient', 'replayed'], true)
+        ) {
+            throw self::unavailable();
+        }
+        $entries[$id]['result'] = $result;
+        $entries[$id]['checkedAt'] = time();
+        $entries[$id]['retainUntil'] = time() + self::RETENTION_SECONDS;
+        $this->publish($generation, $entries);
+    }
+
     /**
      * Persist the catalog before advancing its independent digest. A crash between writes blocks reads.
      *

@@ -93,6 +93,18 @@ final class WithdrawalDeletionReceipts
     }
 
     /**
+     * Compare old receipts with the fixed acquisition ledger for provenance only.
+     *
+     * @param array{environment:string,boundary:string,generation:int,current:string,previous:?string} $state Key ring.
+     * @param array<string, \App\Service\Deletion\DeletionRecord> $records Fixed acquisition ledger records.
+     * @return array{keyGenerations:list<int>,digest:string}
+     */
+    public static function restoreEvidence(IsolatedRestoreTarget $target, array $state, array $records): array
+    {
+        return self::inspectRows($target->connection(), $state, $records);
+    }
+
+    /**
      * @param array{environment:string,boundary:string,generation:int,current:string,previous:?string} $state Key ring.
      * @param array<string, \App\Service\Deletion\DeletionRecord>|null $records Ledger, or null for key management.
      * @return array{keyGenerations:list<int>,digest:string}

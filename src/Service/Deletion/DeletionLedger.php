@@ -108,6 +108,20 @@ final class DeletionLedger
         return $result ?? throw self::invalid();
     }
 
+    /** Reject unresolved authorizations at the fixed latest restore head. */
+    public function requireSettled(LedgerCommit $fixed): void
+    {
+        if ($this->latest()->fields() !== $fixed->fields()) {
+            throw self::invalid();
+        }
+        [, , , $intents] = $this->readRoot($fixed);
+        foreach ($intents as $intent) {
+            if (($intent[3] ?? 0) > 0) {
+                throw self::invalid();
+            }
+        }
+    }
+
     /**
      * @return \Generator<int,array{\App\Service\Deletion\LedgerCommit,array<string,\App\Service\Deletion\DeletionRecord>,array<string,string>}>
      */

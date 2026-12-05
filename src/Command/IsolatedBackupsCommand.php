@@ -24,7 +24,7 @@ final class IsolatedBackupsCommand extends Command
         $boundary = $args->getOption('boundary');
         $arguments = match ($operation) {
             'acquire', 'erase' => $id !== null && $source === null,
-            'copy', 'stage-restore' => $id !== null && $source !== null,
+            'copy', 'stage-restore', 'apply-restore' => $id !== null && $source !== null,
             'rotate-key', 'discard-previous-key', 'close-restore' => $id === null && $source === null,
             default => false,
         };
@@ -41,6 +41,7 @@ final class IsolatedBackupsCommand extends Command
                 'acquire' => $media->acquire((string)$id),
                 'copy' => $media->copy((string)$source, (string)$id),
                 'stage-restore' => $media->stageRestore((string)$source, (string)$id, (string)$boundary),
+                'apply-restore' => $media->applyRestore((string)$id, (string)$source),
                 'erase' => $media->erase((string)$id),
                 'close-restore' => MemberAdmission::closeForRestore($db),
                 default => $media->updateKeys($operation === 'rotate-key'),
@@ -61,11 +62,12 @@ final class IsolatedBackupsCommand extends Command
             ->addArgument('operation', [
                 'required' => true,
                 'choices' => [
-                    'acquire', 'copy', 'stage-restore', 'erase', 'rotate-key', 'discard-previous-key', 'close-restore',
+                    'acquire', 'copy', 'stage-restore', 'apply-restore', 'erase',
+                    'rotate-key', 'discard-previous-key', 'close-restore',
                 ],
             ])
-            ->addArgument('id', ['help' => 'Media identifier (destination for copy).'])
-            ->addArgument('source', ['help' => 'Source media identifier for copy or restore staging.'])
+            ->addArgument('id', ['help' => 'Media identifier or restore database asset identifier.'])
+            ->addArgument('source', ['help' => 'Source media identifier or staged restore work identifier.'])
             ->addOption('boundary', ['help' => 'Expected acquisition boundary for restore staging.']);
     }
 }
