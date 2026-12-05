@@ -11,15 +11,17 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Barrier
 from time import monotonic, sleep
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+from urllib.request import Request, build_opener, urlopen
 from urllib.parse import parse_qs, urlencode, urlparse
 from uuid import uuid4
 
 from playwright.sync_api import sync_playwright
 
 from browser import api_request, sql
-from withdrawal_admission import complete_fixture
+from withdrawal_admission import PreserveRedirect, complete_fixture, withdrawal_form
 
 
 def run(origin, container, executable, fixtures):
@@ -193,13 +195,13 @@ def run(origin, container, executable, fixtures):
             )
             return json.loads(output.stdout)
 
-        def start_oauth(signin, fields, barrier=None):
+        def start_oauth(signin, fields, barrier=None, identity=None):
             start = signin.request.post(origin + "/account/login/start", form=fields, max_redirects=0)
             assert start.status == 303
             oauth = {key: values[0] for key, values in parse_qs(urlparse(start.headers["location"]).query).items()}
             code = b64encode(json.dumps({
                 "mode": "success" if barrier is None else "admission-exchange-pause",
-                "barrier": barrier, "sub": subject, "email": "changed@example.invalid",
+                "barrier": barrier, "sub": identity or subject, "email": identity or "changed@example.invalid",
                 "nonce": oauth["nonce"], "challenge": oauth["code_challenge"],
             }).encode()).decode()
             return oauth["redirect_uri"] + "?" + urlencode({"code": code, "state": oauth["state"]})
@@ -248,6 +250,211 @@ def run(origin, container, executable, fixtures):
         unaffected_file = login_file(unaffected)
         unaffected_digest = sha256(unaffected_file.read_bytes()).hexdigest()
 
+
+        if env.get("GAP011_FINALIZE") == "1":
+            assert owner.goto(origin + "/account/settings").ok
+            owner.get_by_role("link", name="退会手続きの案内").click()
+            assert owner.url.endswith("/account/withdrawal")
+            before = query(checksums)
+            shared_before = query(shared)
+            controls = control_data()
+            form = owner.locator('form[action="/account/withdrawal/reauth"]')
+            fields = form.evaluate("form => Object.fromEntries(new FormData(form))")
+            confirm_path = origin + "/account/withdrawal/confirm"
+            assert owner.request.post(confirm_path, form=fields | {"confirmed": "1"}).status == 403
+            _, confirmation = withdrawal_form(origin, container, owner, subject, "changed@example.invalid")
+            assert owner.request.post(confirm_path, form=confirmation | {"confirmed": "0"}).status == 400
+            assert device.goto(origin + "/account/withdrawal").ok
+            device_fields = device.locator('form[action="/account/withdrawal/reauth"]').evaluate(
+                "form => Object.fromEntries(new FormData(form))"
+            )
+            assert device.request.post(confirm_path, form=confirmation | device_fields).status == 403
+            assert other.goto(origin + "/account/withdrawal").ok
+            other_fields = other.locator('form[action="/account/withdrawal/reauth"]').evaluate(
+                "form => Object.fromEntries(new FormData(form))"
+            )
+            assert other.request.post(confirm_path, form=confirmation | other_fields).status == 403
+            assert query(checksums) == before and ledger("inspect")["access"] == "absent"
+            owner.get_by_role("checkbox", name="削除内容を確認し、退会を希望します。").check()
+            with owner.expect_navigation() as navigation:
+                owner.get_by_role("button", name="退会を確定する").click()
+            assert navigation.value.status == 200, owner.locator("body").inner_text()
+            assert owner.get_by_role("heading", name="退会が完了しました").is_visible()
+            completed = ledger("inspect")
+            assert completed["access"] == "completed" and completed["record"][0] == confirmation["withdrawal_operation"]
+            assert ledger("flow")["generation"] == 1
+            assert device.request.get(origin + "/mypage", max_redirects=0).status == 401
+            assert owner.request.post(confirm_path, form=confirmation).status in {401, 403}
+            assert not any(cookie["name"] == "cw_member" for cookie in owner.context.cookies())
+            for table in ("members", "member_sessions", "answers", "learning_sessions", "bookmarks",
+                          "learning_preferences", "operation_receipts", "member_consents"):
+                column = "id" if table == "members" else "member_id"
+                assert query(f"SELECT COUNT(*) FROM {table} WHERE {column}={member}") == "0", table
+            assert query(f"SELECT COUNT(*) FROM learning_session_items WHERE learning_session_id='{sid}'") == "0"
+            minimized = query(f"SELECT member_id, migrated_counts, expires_at, HEX(snapshot_hash) "
+                              f"FROM history_migrations WHERE migration_uuid='{migration}'")
+            assert minimized == "NULL\t{}\t" + expiry + "\t" + "0" * 64, minimized
+            assert not bound_file.exists() and not consent_file.exists()
+            assert sha256(unaffected_file.read_bytes()).hexdigest() == unaffected_digest
+            records = json.loads(Path(env["WITHDRAWAL_TEST_STATE"], "records").read_bytes())["records"]
+            assert records == [], "the target proof and rate record must be physically removed"
+            assert query(shared) == shared_before and control_data() == controls
+            assert sha256(source_file.read_bytes()).hexdigest() == guest_digest
+            assert anonymous.request.get(anonymous_callback).ok
+            assert not any(cookie["name"] == "cw_member" for cookie in anonymous.context.cookies())
+            assert anonymous.goto(origin + "/account/login").ok
+            assert anonymous.locator('form[action="/account/login/consent"]').count() == 0
+            fresh_fields = anonymous.locator('form[action="/account/login/start"]').evaluate(
+                "form => Object.fromEntries(new FormData(form))"
+            )
+            assert anonymous.request.get(start_oauth(anonymous, fresh_fields), max_redirects=0).status == 303
+            assert anonymous.goto(origin + "/account/login").ok
+            anonymous.get_by_role("button", name="同意して続ける").click()
+            assert anonymous.goto(origin + "/account/settings").ok
+            new_member, new_generation = query(
+                "SELECT id, incarnation_uuid FROM members WHERE email='changed@example.invalid'"
+            ).split("\t")
+            assert new_member != member and new_generation != generation
+            assert query(f"SELECT COUNT(*) FROM learning_sessions WHERE member_id={new_member}") == "0"
+            for table in ("test_draft_answers", "test_domain_results", "test_results"):
+                assert query(f"SELECT COUNT(*) FROM {table}") == "0", table
+            assert query(f"SELECT COUNT(*) FROM history_migrations WHERE migration_uuid='{expired_migration}'") == "0"
+            print("STEP4-B3 PASS: formal withdrawal, physical cleanup, ledger completion, and new registration",
+                  flush=True)
+
+            fault_cases = [
+                ("prepared", 409, "prepared", True), ("pending", 503, "pending", True),
+                ("authorized", 202, "authorized", True), ("disconnect", 202, "authorized", True),
+                ("lost-commit", 200, "completed", False), ("completed", 200, "completed", False),
+                ("session-unlink", 202, "authorized", False), ("session-lock", 202, "authorized", False),
+                ("witness-missing", 503, "absent", True), ("root-tampered", 503, "absent", True),
+                ("double-submit", 200, "completed", False), ("different-operation", 200, "completed", False),
+            ]
+            actors = json.loads(subprocess.check_output([
+                "php", str(Path(__file__).with_name("member-fixtures.php")), "admission-matrix",
+                str(len(fault_cases)),
+            ], text=True, timeout=35))
+            for (fault, expected_status, expected_state, remains), profile in zip(fault_cases, actors, strict=True):
+                email = profile["email"]
+                target, target_gen = query(
+                    f"SELECT id, incarnation_uuid FROM members WHERE email='{email}'"
+                ).split("\t")
+                client = page(profile["cookie"])
+                assert client.goto(origin + "/account/settings").ok
+                session_fields = client.locator('form[action="/account/logout"]').evaluate(
+                    "form => Object.fromEntries(new FormData(form))"
+                )
+                start_oauth(client, session_fields, identity=email)
+                pending_file = login_file(client)
+                _, payload = withdrawal_form(origin, container, client, email, email)
+                op = payload["withdrawal_operation"]
+                if fault == "prepared":
+                    proof_data = json.loads(Path(env["WITHDRAWAL_TEST_STATE"], "records").read_bytes())["records"]
+                    record = next(row for row in proof_data.values() if row.get("operation") == op)
+                    expired = client.request.post(confirm_path, form=payload, headers={
+                        "X-History-Test-Fault": "operation-deadline", "X-History-Test-Time": str(record["expires"]),
+                    })
+                    assert expired.status == 403
+                    assert ledger("inspect", generation=target_gen)["access"] == "absent"
+
+                before_fault = query(checksums)
+                before_flow = ledger("flow")["generation"]
+                held = None
+                witness = Path(env["WITHDRAWAL_ADMISSION_WITNESS"], "latest")
+                parked = witness.with_name("parked")
+                root_object = Path(env["WITHDRAWAL_ADMISSION_OBJECTS"], json.loads(witness.read_bytes())[3])
+                root_bytes = None
+                try:
+                    if fault == "session-lock":
+                        held = subprocess.Popen(["php", "-r", """
+                            $h = fopen($argv[1], 'rb'); flock($h, LOCK_SH); echo "ready\n"; fgets(STDIN);
+                        """, str(login_dir)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                        assert held.stdout.readline().strip() == "ready"
+                    if fault == "witness-missing":
+                        witness.rename(parked)
+                    if fault == "root-tampered":
+                        root_bytes = root_object.read_bytes()
+                        root_object.write_bytes(b"invalid")
+                    if fault in {"double-submit", "different-operation"}:
+                        alternate, alternate_payload = client, payload
+                        if fault == "different-operation":
+                            alternate = page()
+                            assert alternate.goto(origin + "/account/login").ok
+                            login_fields = alternate.locator('form[action="/account/login/start"]').evaluate(
+                                "form => Object.fromEntries(new FormData(form))"
+                            )
+                            callback = start_oauth(alternate, login_fields, identity=email)
+                            assert alternate.request.get(callback, max_redirects=0).status == 303
+                            assert alternate.goto(origin + "/account/settings").ok
+                            _, alternate_payload = withdrawal_form(origin, container, alternate, email, email)
+                            assert alternate_payload["withdrawal_operation"] != op
+
+                        def request_data(browser_page, fields):
+                            cookies = "; ".join(f"{c['name']}={c['value']}" for c in browser_page.context.cookies())
+                            return Request(confirm_path, urlencode(fields).encode(), {
+                                "Content-Type": "application/x-www-form-urlencoded", "Cookie": cookies,
+                            })
+
+                        barrier = Barrier(2)
+
+                        def send(request):
+                            barrier.wait(timeout=5)
+                            try:
+                                with build_opener(PreserveRedirect()).open(request, timeout=12) as response:
+                                    return response.status
+                            except HTTPError as error:
+                                return error.code
+
+                        requests = (request_data(client, payload), request_data(alternate, alternate_payload))
+                        with ThreadPoolExecutor(max_workers=2) as pool:
+                            statuses = list(pool.map(send, requests))
+                        assert statuses.count(200) == 1 and any(code in {401, 403} for code in statuses), statuses
+                        if statuses[1] == 200:
+                            op = alternate_payload["withdrawal_operation"]
+                        if alternate is not client:
+                            alternate.context.close()
+                        status = 200
+                    else:
+                        response = client.request.post(
+                            confirm_path, form=payload, headers={"X-Withdrawal-Test-Fault": fault}, max_redirects=0,
+                        )
+                        status = response.status
+                        if status == 202:
+                            assert "退会が確定しました" in response.text() and "退会が完了しました" not in response.text()
+                            assert not any(c["name"] == "cw_member" for c in client.context.cookies())
+                finally:
+                    if held is not None:
+                        held.communicate("release\n", timeout=5)
+                    if parked.exists():
+                        parked.rename(witness)
+                    if root_bytes is not None:
+                        root_object.write_bytes(root_bytes)
+                assert status == expected_status, (fault, status, expected_status)
+                state = ledger("inspect", generation=target_gen)
+                assert state["access"] == expected_state, (fault, state)
+                assert (query(f"SELECT COUNT(*) FROM members WHERE id={target}") == "1") == remains
+                if remains:
+                    assert query(checksums) == before_fault, fault
+                if expected_state != "absent":
+                    assert state["record"][0] == op
+                if expected_state in {"pending", "authorized", "completed"}:
+                    stale_device = page(profile["cookie"])
+                    assert stale_device.request.get(origin + "/account/settings").status in {401, 403}
+                    assert stale_device.request.post(confirm_path, form=payload).status in {400, 401, 403}
+                    stale_device.context.close()
+                assert ledger("flow")["generation"] == before_flow + (
+                    1 if expected_state in {"authorized", "completed"} else 0
+                )
+                if fault in {"session-unlink", "session-lock"}:
+                    assert pending_file.is_file()
+                    assert ledger("complete", generation=target_gen, operation=op) == "rejected"
+                    assert ledger("inspect", generation=target_gen)["access"] == "authorized"
+                client.context.close()
+                print(f"STEP4-B3 {fault} PASS: {status}, {expected_state}", flush=True)
+            assert query(shared) == shared_before and control_data() == controls
+            assert sha256(source_file.read_bytes()).hexdigest() == guest_digest
+
+            return
 
         def exchange_request(callback, cookies):
             try:

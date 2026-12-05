@@ -311,6 +311,33 @@ final class DeletionLedger
         return $this->commitUpdate($current, $index, $intents, $guard);
     }
 
+    /** Publish completion for the deletion execution guarded by the admission permit. */
+    public function complete(string $generation, string $operation, Connection $db): bool
+    {
+        $scope = MemberAdmission::current() ?? throw self::rejected();
+        if (!$this->storage instanceof IsolatedLedgerStorage) {
+            throw self::rejected();
+        }
+        $scope->requireLedgerPublication($this->storage);
+        $current = $this->storage->latest();
+        [, , $index, $intents] = $this->readRoot($current);
+        $record = $this->scanFrom($current, $current)[$generation] ?? null;
+        if ($record === null || $record->operation !== $operation || $record->authorizedAt === null) {
+            throw self::rejected();
+        }
+        if ($record->state === 'COMPLETED') {
+            return true;
+        }
+        $now = OperationContext::now($db);
+        if ($record->state !== 'AUTHORIZED' || $now < $record->updatedAt) {
+            throw self::rejected();
+        }
+        $completed = new DeletionRecord($operation, $generation, 'COMPLETED', $record->authorizedAt, $now);
+        $index[$generation] = $this->save('record', $completed->fields());
+
+        return $this->commitUpdate($current, $index, $intents, null);
+    }
+
     /** Create the freshness guard that runs after the candidate is durable and local lock waits finish. */
     private function freshness(Connection $db, int $authenticated, int $expires, int $checked): Closure
     {

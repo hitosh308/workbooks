@@ -9,11 +9,18 @@ use RuntimeException;
 
 final class DeletionMysqlFault extends Mysql
 {
+    private bool $deleting = false;
+
     /** Stop the actual isolated MySQL connection after an early child delete. */
     public function execute(string $sql, array $params = [], array $types = []): StatementInterface
     {
         $statement = parent::execute($sql, $params, $types);
-        if (getenv('GAP011_DELETE_FAULT') === 'disconnect' && str_starts_with($sql, 'DELETE FROM answers')) {
+        $fault = $_SERVER['HTTP_X_WITHDRAWAL_TEST_FAULT'] ?? getenv('GAP011_DELETE_FAULT');
+        if (!str_starts_with($sql, 'DELETE FROM answers')) {
+            return $statement;
+        }
+        $this->deleting = true;
+        if ($fault === 'disconnect') {
             $config = $this->config();
             if (
                 getenv('APP_ENV') !== 'dev004-isolated' || $config['database'] !== 'dev004_sandbox'
@@ -34,7 +41,10 @@ final class DeletionMysqlFault extends Mysql
     public function commitTransaction(): bool
     {
         $committed = parent::commitTransaction();
-        if ($committed && getenv('GAP011_DELETE_FAULT') === 'lost-commit') {
+        $fault = $_SERVER['HTTP_X_WITHDRAWAL_TEST_FAULT'] ?? getenv('GAP011_DELETE_FAULT');
+        $deleting = $this->deleting;
+        $this->deleting = false;
+        if ($committed && $deleting && $fault === 'lost-commit') {
             $this->disconnect();
             throw new RuntimeException('Injected lost deletion commit response');
         }

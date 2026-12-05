@@ -18,6 +18,14 @@ final class MemberDeletion
     private const DIRECT = ['learning_sessions', 'bookmarks', 'learning_preferences',
         'operation_receipts', 'member_consents'];
 
+    /**
+     * Deletion verified against the live rows in this execution.
+     *
+     * @var array{string,string}|null
+     */
+    private ?array $verified = null;
+    private bool $loginVerified = false;
+
     /** Use the isolated writer and its matching short-lived withdrawal record store. */
     public function __construct(private readonly Connection $db, private readonly WithdrawalRecordStore $proofs)
     {
@@ -30,38 +38,13 @@ final class MemberDeletion
      */
     public function execute(string $generation, string $operation): array
     {
-        if (!MemberAdmission::isolatedDatabase($this->db) || $this->db->inTransaction()) {
-            throw new WithdrawalTransitionRejected('Deletion requires an isolated writer');
-        }
-
-        $result = MemberAdmission::run($this->db, function () use ($generation, $operation): array {
-            $scope = MemberAdmission::current() ?? throw new WithdrawalTransitionRejected('Deletion permit required');
-            $scope->hold($generation);
-            $scope->requireAuthorizedDeletion($generation, $operation);
-            $this->verifySchema($this->db);
-            $database = $this->deleteDatabase($generation);
-            $proofs = 'unverified';
-            if ($database === 'verified') {
-                $scope->requireAuthorizedDeletion($generation, $operation);
-                try {
-                    $proofs = $this->proofs->eraseGeneration($generation) ? 'verified' : 'unknown';
-                } catch (Throwable) {
-                    $proofs = 'unknown';
-                }
-            }
-
-            return [
-                'database' => $database, 'withdrawalProofs' => $proofs,
-                'oauth' => 'unverified', 'complete' => false,
-            ];
-        });
+        $result = MemberAdmission::run($this->db, fn(): array => $this->deleteLocked($generation, $operation));
         if ($result['database'] === 'verified') {
             try {
-                $result['oauth'] = MemberAdmission::run($this->db, fn(): string => LoginSessionFiles::purge(
-                    time(),
-                    $generation,
-                    MemberAdmission::oauthFlowGeneration(),
-                ));
+                $result['oauth'] = MemberAdmission::run(
+                    $this->db,
+                    fn(): string => $this->purgeLogin($generation),
+                );
             } catch (Throwable) {
                 $result['oauth'] = 'unknown';
             }
@@ -70,8 +53,81 @@ final class MemberDeletion
         return $result;
     }
 
+    /** @return array{database:string,withdrawalProofs:string,oauth:string,complete:bool} */
+    public function deleteLocked(string $generation, string $operation): array
+    {
+        $this->verified = null;
+        $this->loginVerified = false;
+        if (!MemberAdmission::isolatedDatabase($this->db) || $this->db->inTransaction()) {
+            throw new WithdrawalTransitionRejected('Deletion requires an isolated writer');
+        }
+        $scope = MemberAdmission::current() ?? throw new WithdrawalTransitionRejected('Deletion permit required');
+        $scope->hold($generation);
+        $scope->requireAuthorizedDeletion($generation, $operation);
+        $this->verifySchema($this->db);
+        $observedRemoval = false;
+        $database = $this->deleteDatabase($generation, $observedRemoval);
+        $proofs = 'unverified';
+        if ($database === 'verified') {
+            $scope->requireAuthorizedDeletion($generation, $operation);
+            try {
+                $proofs = $this->proofs->eraseGeneration($generation) ? 'verified' : 'unknown';
+            } catch (Throwable) {
+                $proofs = 'unknown';
+            }
+        }
+        if ($observedRemoval && $proofs === 'verified') {
+            $this->verified = [$generation, $operation];
+        }
+
+        return [
+            'database' => $database, 'withdrawalProofs' => $proofs,
+            'oauth' => 'unverified', 'complete' => false,
+        ];
+    }
+
+    /** Confirm cleanup after the lower locks and the registration permit have been released. */
+    public function complete(string $generation, string $operation): bool
+    {
+        if ($this->verified !== [$generation, $operation]) {
+            return false;
+        }
+        $scope = MemberAdmission::current() ?? throw new WithdrawalTransitionRejected('Deletion permit required');
+        $scope->requirePublicationOnly();
+        if (!in_array($this->purgeLogin($generation), ['absent', 'erased'], true)) {
+            return false;
+        }
+
+        $this->loginVerified = true;
+        try {
+            return $scope->withdrawalFinalization(
+                fn(): bool => $scope->recordCompletion($this, $generation, $operation),
+            );
+        } finally {
+            $this->loginVerified = false;
+        }
+    }
+
+    /** @internal Check evidence belonging to the same execution. */
+    public function confirmsRemoval(string $generation, string $operation): bool
+    {
+        return $this->verified === [$generation, $operation] && $this->loginVerified;
+    }
+
+    /** Reconcile target login state under the native session directory lock. */
+    private function purgeLogin(string $generation): string
+    {
+        try {
+            $result = LoginSessionFiles::purge(time(), $generation, MemberAdmission::oauthFlowGeneration());
+
+            return $result;
+        } catch (Throwable) {
+            return 'unknown';
+        }
+    }
+
     /** Delete in one transaction and reconcile ambiguous commit on a distinct connection. */
-    private function deleteDatabase(string $generation): string
+    private function deleteDatabase(string $generation, bool &$observedRemoval): string
     {
         $expectedMigrations = [];
         $db = $this->db;
@@ -91,6 +147,7 @@ final class MemberDeletion
                     $db->execute('SELECT id FROM member_sessions WHERE member_id = ? ORDER BY id FOR UPDATE', [$id])
                         ->fetchAll('num');
                     $expectedMigrations = $this->removeRows($db, $id, $generation);
+                    $observedRemoval = true;
                 }
                 $this->verifyRemoval($db, $generation, $expectedMigrations);
                 $commitAttempted = true;

@@ -259,6 +259,47 @@ final class MemberAdmission
         $this->lock('generation-' . $generation);
     }
 
+    /** Read the same operation from the latest authenticated ledger. */
+    public function withdrawalState(string $generation, string $operation): string
+    {
+        $snapshot = $this->ledger->inspect($generation);
+        $record = $snapshot['record'];
+        if ($record === null || $record->operation !== $operation) {
+            return 'unknown';
+        }
+
+        return $snapshot['pending'] === null ? $record->state : 'pending';
+    }
+
+    /** Ensure login-file cleanup starts outside every lower lock and transaction. */
+    public function requirePublicationOnly(): void
+    {
+        if (array_keys($this->held) !== ['gate'] || $this->db->inTransaction()) {
+            throw self::unavailable();
+        }
+    }
+
+    /** Publish only evidence verified by the deletion execution. */
+    public function recordCompletion(MemberDeletion $deletion, string $generation, string $operation): bool
+    {
+        if (
+            $this->flowExclusive !== true || $this->publishing || !$deletion->confirmsRemoval($generation, $operation)
+        ) {
+            throw new WithdrawalTransitionRejected('Deletion evidence required');
+        }
+        $this->hold($generation);
+        $this->publishing = true;
+        try {
+            $this->ledger->complete($generation, $operation, $this->db);
+        } catch (LedgerWriteUnknown) {
+            // The CAS may already be durable. Only an authenticated read can decide.
+        } finally {
+            $this->publishing = false;
+        }
+
+        return $this->withdrawalState($generation, $operation) === 'COMPLETED';
+    }
+
     /** Admit only the authorized deletion operation under the protected generation. */
     public function requireAuthorizedDeletion(string $generation, string $operation): void
     {

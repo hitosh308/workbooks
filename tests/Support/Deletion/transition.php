@@ -205,6 +205,9 @@ try {
         case 'access':
             $outcome = $transitions->access($request['generation']);
             break;
+        case 'complete':
+            $outcome = $ledger->complete($request['generation'], $request['operation'], $db);
+            break;
         case 'prepare':
             $outcome = $ledger->prepare(
                 DeletionLedger::commit($request['root']),

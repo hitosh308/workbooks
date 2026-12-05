@@ -9,6 +9,15 @@ use Psr\Http\Message\RequestInterface;
 
 require __DIR__ . '/history-fault.php';
 require __DIR__ . '/admission-fault.php';
+if (
+    PHP_SAPI === 'cli-server' && getenv('APP_ENV') === 'dev004-isolated'
+    && getenv('WITHDRAWAL_FINALIZATION') === 'isolated'
+    && ($_SERVER['REQUEST_URI'] ?? '') === '/account/withdrawal/confirm'
+    && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
+    && isset($_SERVER['HTTP_X_WITHDRAWAL_TEST_FAULT'])
+) {
+    require __DIR__ . '/withdrawal-finalization-fault.php';
+}
 
 // The isolated CLI web server loads this fixture explicitly. Production never loads it.
 $keyFile = getenv('DEV009_OIDC_FIXTURE_KEY');

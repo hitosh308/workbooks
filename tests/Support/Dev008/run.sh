@@ -2,6 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 umask 077
+if [[ "${GAP011_FINALIZE:-0}" == 1 ]]; then
+    export GAP011_DELETE=1 WITHDRAWAL_FINALIZATION=isolated
+fi
 if [[ "${GAP011_DELETE:-0}" == 1 ]]; then
     export GAP011_ADMISSION=1
 fi

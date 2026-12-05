@@ -143,6 +143,15 @@ jobs:
           source "$RUNNER_TEMP/dev008-python/bin/activate"
           bash tests/Support/Dev008/run.sh
 
+      - name: GAP-011 formal withdrawal (MySQL and Chromium)
+        if: ${{ !cancelled() && steps.guest_practice.outcome != 'skipped' }}
+        env:
+          GAP011_FINALIZE: '1'
+          DEV008_CHROMIUM: /usr/bin/google-chrome
+        run: |
+          source "$RUNNER_TEMP/dev008-python/bin/activate"
+          bash tests/Support/Dev008/run.sh
+
       - name: GAP-007 signed operation contexts and physical receipt purge
         if: ${{ !cancelled() && steps.guest_practice.outcome != 'skipped' }}
         env:

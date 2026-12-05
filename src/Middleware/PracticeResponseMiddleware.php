@@ -8,6 +8,7 @@ use App\Service\Account\LoginSessionFiles;
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
+use App\Service\Account\WithdrawalReauthentication;
 use App\Service\Deletion\MemberAdmission;
 use App\Service\Practice\DuplicateConflict;
 use Cake\Database\Connection;
@@ -126,7 +127,9 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
 
         $dispatch = function () use ($request, $handler, $catalog, $token, $db): ResponseInterface {
             $path = $request->getPath();
-            $deferred = $request->getParam('controller') === 'HistoryMigrations'
+            $deferred = ($path === '/account/withdrawal/confirm'
+                && WithdrawalReauthentication::finalizationEnabled($db))
+                || $request->getParam('controller') === 'HistoryMigrations'
                 || in_array(
                     $path,
                     ['/account/login', '/account/login/callback', '/account/login/consent'],

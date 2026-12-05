@@ -5,6 +5,7 @@ namespace App\Service\Account;
 
 use App\Poc\GoogleOidc;
 use App\Service\Deletion\MemberAdmission;
+use App\Service\Deletion\MemberDeletion;
 use App\Service\Practice\OperationContext;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
@@ -65,6 +66,86 @@ final class WithdrawalReauthentication
         [, $operationEpoch] = (new OperationContext($db))->configuration();
 
         return new self($db, $members, new WithdrawalRecordStore($state, $witness), $authEpoch . ':' . $operationEpoch);
+    }
+
+    /** Opt in only within the already isolated admission environment. */
+    public static function finalizationEnabled(Connection $db): bool
+    {
+        return getenv('WITHDRAWAL_FINALIZATION') === 'isolated'
+            && getenv('WITHDRAWAL_ADMISSION') === 'isolated'
+            && MemberAdmission::isolatedDatabase($db);
+    }
+
+    /** Verify and consume the proof, then hand the locked generation to a separate deletion TX. */
+    public function finalize(mixed $token, string $browser, mixed $operation, mixed $context): string
+    {
+        $scope = MemberAdmission::current();
+        if ($scope === null || !self::finalizationEnabled($this->db)) {
+            throw new ServiceUnavailableException();
+        }
+        $deletion = new MemberDeletion($this->db, $this->store);
+        $generation = null;
+        $accepted = null;
+        $result = $scope->withdrawalFinalization(function () use (
+            $scope,
+            $token,
+            $browser,
+            $operation,
+            $context,
+            $deletion,
+            &$generation,
+            &$accepted,
+        ): string {
+            $this->members->protectWithdrawal($token);
+            $error = null;
+            try {
+                $this->confirm($token, $browser, $operation, $context, static function (array $proof) use (
+                    $scope,
+                    &$generation,
+                    &$accepted,
+                ): void {
+                    $generation = $proof['generation'];
+                    $accepted = $proof['operation'];
+                    $scope->confirmWithdrawal($proof);
+                });
+            } catch (Throwable $failure) {
+                if ($accepted === null) {
+                    throw $failure;
+                }
+                $error = $failure;
+            }
+            if ($generation === null || $accepted === null) {
+                return 'unknown';
+            }
+            try {
+                $state = $scope->withdrawalState($generation, $accepted);
+            } catch (Throwable) {
+                return 'unknown';
+            }
+            if ($state !== 'AUTHORIZED') {
+                return $state === 'PREPARED' ? 'unconfirmed' : 'unknown';
+            }
+            if ($error === null) {
+                try {
+                    $deletion->deleteLocked($generation, $accepted);
+                } catch (Throwable) {
+                    // The independent authorization remains effective.
+                }
+            }
+
+            return 'processing';
+        });
+        if ($result === 'processing' && $generation !== null && $accepted !== null) {
+            try {
+                if ($deletion->complete($generation, $accepted)) {
+                    return 'completed';
+                }
+            } catch (Throwable) {
+                // A verified authorization still warrants the processing response.
+            }
+        }
+
+        return $result;
     }
 
     /** Start or cancel the current session's challenge. */
@@ -305,7 +386,7 @@ final class WithdrawalReauthentication
                 'purpose' => self::PURPOSE,
                 'member' => $binding['member'],
             ]);
-        });
+        }, requireCommit: $afterConsumption !== null);
     }
 
     /**
@@ -380,15 +461,16 @@ final class WithdrawalReauthentication
      * @param mixed $token Current member cookie.
      * @param string $browser Browser binding.
      * @param \Closure(array{member:int,generation:string,session:int,browser:string,epoch:string}): T $operation Action.
+     * @param bool $requireCommit Require a confirmed authentication commit before DB deletion.
      * @return T
      */
-    private function withMember(mixed $token, string $browser, Closure $operation): mixed
+    private function withMember(mixed $token, string $browser, Closure $operation, bool $requireCommit = false): mixed
     {
         try {
-            $work = function () use ($token, $browser, $operation): mixed {
+            $work = function () use ($token, $browser, $operation, $requireCommit): mixed {
                 $this->members->protectWithdrawal($token);
 
-                return $this->db->transactional(function () use ($token, $browser, $operation): mixed {
+                $transaction = function () use ($token, $browser, $operation): mixed {
                     $identity = $this->members->authenticate($token, lock: true);
                     $member = $identity->requireMember();
                     if ($browser === '' || $identity->sessionId === null || $identity->incarnationUuid === null) {
@@ -400,7 +482,26 @@ final class WithdrawalReauthentication
                         'session' => $identity->sessionId,
                         'browser' => $browser, 'epoch' => $this->epoch,
                     ]);
-                });
+                };
+                if (!$requireCommit) {
+                    return $this->db->transactional($transaction);
+                }
+
+                $this->db->begin();
+                try {
+                    $result = $transaction();
+                    if (!$this->db->commit()) {
+                        $this->db->getWriteDriver()->disconnect();
+                        throw new ServiceUnavailableException();
+                    }
+
+                    return $result;
+                } catch (Throwable $failure) {
+                    if ($this->db->inTransaction()) {
+                        $this->db->rollback(true);
+                    }
+                    throw $failure;
+                }
             };
             $scope = MemberAdmission::current();
 

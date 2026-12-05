@@ -51,6 +51,34 @@ def complete_fixture(env, authorized, incarnation):
     return completed_root
 
 
+def withdrawal_form(origin, container, owner, google_subject, email):
+    assert owner.goto(origin + "/account/withdrawal").ok
+    fields = owner.locator('form[action="/account/withdrawal/reauth"]').evaluate(
+        "form => Object.fromEntries(new FormData(form))"
+    )
+    started = owner.request.post(origin + "/account/withdrawal/reauth",
+                                 form=fields | {"intent": "start"}, max_redirects=0)
+    assert started.status == 303
+    started_at = int(sql(container, "SELECT UNIX_TIMESTAMP()").strip())
+    limit = monotonic() + 4
+    while int(sql(container, "SELECT UNIX_TIMESTAMP()").strip()) <= started_at:
+        assert monotonic() < limit
+        sleep(0.05)
+    query = {key: values[0] for key, values in parse_qs(urlparse(started.headers["location"]).query).items()}
+    signed_code = b64encode(json.dumps({
+        "mode": "withdrawal-fresh", "sub": google_subject, "email": email,
+        "nonce": query["nonce"], "challenge": query["code_challenge"],
+    }).encode()).decode()
+    callback = query["redirect_uri"] + "?" + urlencode({"code": signed_code, "state": query["state"]})
+    response = owner.request.get(callback, max_redirects=0)
+    assert response.status == 303 and response.headers["location"] == "/account/withdrawal"
+    assert owner.goto(origin + "/account/withdrawal").ok
+    confirmation_form = owner.locator('form[action="/account/withdrawal/confirm"]')
+    assert confirmation_form.count() == 1, "Synthetic withdrawal confirmation was not issued"
+    confirm = confirmation_form.evaluate("form => Object.fromEntries(new FormData(form))") | {"confirmed": "1"}
+    return fields, confirm
+
+
 def run(origin, container, executable, fixtures):
     tokens = json.loads(Path(fixtures).read_text())
     incarnation = sql(container, "SELECT incarnation_uuid FROM members WHERE email='changed@example.invalid'").strip()
@@ -473,30 +501,7 @@ def run(origin, container, executable, fixtures):
             return member_fields
 
         def allowed_withdrawal(owner=owner, google_subject=subject, email="changed@example.invalid"):
-            assert owner.goto(origin + "/account/withdrawal").ok
-            fields = owner.locator('form[action="/account/withdrawal/reauth"]').evaluate(
-                "form => Object.fromEntries(new FormData(form))"
-            )
-            started = owner.request.post(origin + "/account/withdrawal/reauth",
-                                         form=fields | {"intent": "start"}, max_redirects=0)
-            assert started.status == 303
-            started_at = int(sql(container, "SELECT UNIX_TIMESTAMP()").strip())
-            limit = monotonic() + 4
-            while int(sql(container, "SELECT UNIX_TIMESTAMP()").strip()) <= started_at:
-                assert monotonic() < limit
-                sleep(0.05)
-            query = {key: values[0] for key, values in parse_qs(urlparse(started.headers["location"]).query).items()}
-            signed_code = b64encode(json.dumps({
-                "mode": "withdrawal-fresh", "sub": google_subject, "email": email,
-                "nonce": query["nonce"], "challenge": query["code_challenge"],
-            }).encode()).decode()
-            callback = query["redirect_uri"] + "?" + urlencode({"code": signed_code, "state": query["state"]})
-            response = owner.request.get(callback, max_redirects=0)
-            assert response.status == 303 and response.headers["location"] == "/account/withdrawal"
-            assert owner.goto(origin + "/account/withdrawal").ok
-            confirmation_form = owner.locator('form[action="/account/withdrawal/confirm"]')
-            assert confirmation_form.count() == 1, "Synthetic withdrawal confirmation was not issued"
-            confirm = confirmation_form.evaluate("form => Object.fromEntries(new FormData(form))") | {"confirmed": "1"}
+            fields, confirm = withdrawal_form(origin, container, owner, google_subject, email)
             proofs = Path(env["WITHDRAWAL_TEST_STATE"], "records")
             digest = sha256(proofs.read_bytes()).hexdigest()
             response = owner.request.post(origin + "/account/withdrawal/confirm", form=confirm, max_redirects=0)

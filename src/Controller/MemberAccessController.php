@@ -154,7 +154,7 @@ final class MemberAccessController extends AppController
         ]);
     }
 
-    /** Explain the effects of withdrawal while the destructive path is blocked. */
+    /** Explain withdrawal and render the current verified confirmation. */
     public function withdrawal(): void
     {
         $this->request->allowMethod(['get']);
@@ -207,17 +207,40 @@ final class MemberAccessController extends AppController
         return is_string($csrf) && $csrf !== '' ? hash('sha256', $csrf . ':' . $this->browserContext()) : '';
     }
 
-    /** Validate this confirmation while withdrawal finalization is unavailable. */
-    public function withdrawalConfirm(): never
+    /** Verify the explicit consent and return the independently confirmed result. */
+    public function withdrawalConfirm(): Response
     {
         $this->request->allowMethod(['post']);
         $token = $this->request->getCookie(MemberSessions::COOKIE);
-        $this->members->authenticate($token)->requireMember();
+        $enabled = WithdrawalReauthentication::finalizationEnabled($this->connection);
+        if (!$enabled) {
+            $this->members->authenticate($token)->requireMember();
+        }
         $this->requireBrowserContext();
         $reauth = $this->withdrawalReauthentication();
         if ($reauth !== null) {
             if ($this->request->getData('confirmed') !== '1') {
                 throw new BadRequestException('退会の意思を確認してください。');
+            }
+            if ($enabled) {
+                $result = $reauth->finalize(
+                    $token,
+                    $this->withdrawalBrowser(),
+                    $this->request->getData('withdrawal_operation'),
+                    $this->request->getData('withdrawal_context'),
+                );
+                $this->set(compact('result'));
+                $this->response = $this->response->withStatus(match ($result) {
+                    'completed' => 200,
+                    'processing' => 202,
+                    'unconfirmed' => 409,
+                    default => 503,
+                });
+                if (in_array($result, ['completed', 'processing'], true)) {
+                    $this->response = $this->response->withExpiredCookie(MemberSessions::cookie('', $this->secure));
+                }
+
+                return $this->render('withdrawal_result');
             }
             $reauth->confirm(
                 $token,
