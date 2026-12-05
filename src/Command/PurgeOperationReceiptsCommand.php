@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace App\Command;
 
+use App\Service\Deletion\MemberAdmission;
+use App\Service\Deletion\WithdrawalMaintenance;
 use App\Service\Practice\OperationContext;
 use Cake\Command\Command;
 use Cake\Console\Arguments;
@@ -29,6 +31,18 @@ final class PurgeOperationReceiptsCommand extends Command
                 $io->err('Operation receipt purge requires MySQL.');
 
                 return self::CODE_ERROR;
+            }
+            if (MemberAdmission::required()) {
+                $apply = (bool)$args->getOption('apply');
+                if ($apply && getenv('OPERATION_RECEIPT_PURGE') !== '1') {
+                    return self::CODE_ERROR;
+                }
+                (new OperationContext($db))->configuration();
+                $count = (new WithdrawalMaintenance())->purge($db, false, $apply);
+                $mode = $apply ? 'Removed' : 'Eligible';
+                $io->out("$mode operation receipts: $count");
+
+                return self::CODE_SUCCESS;
             }
             if (!$args->getOption('apply')) {
                 $eligible = (int)$db->execute('SELECT COUNT(*) FROM operation_receipts WHERE ' . self::ELIGIBLE)

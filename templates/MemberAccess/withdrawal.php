@@ -24,6 +24,16 @@
     <?php if ($withdrawalEnabled) : ?>
         <?php if ($withdrawalProof) : ?>
             <p role="status">Google で本人確認ができました。退会はまだ確定していません。</p>
+            <?= $this->Form->create(null, ['url' => '/account/withdrawal/confirm']) ?>
+            <?= $this->Form->hidden('account_context', ['value' => $memberLogoutContext]) ?>
+            <?= $this->Form->hidden('withdrawal_operation', ['value' => $withdrawalProof['operation']]) ?>
+            <?= $this->Form->hidden('withdrawal_context', ['value' => $withdrawalProof['context']]) ?>
+            <label>
+                <input type="checkbox" name="confirmed" value="1" required>
+                削除内容を確認し、退会を希望します。
+            </label>
+            <?= $this->Form->button('退会を確定する', ['class' => 'btn btn-danger']) ?>
+            <?= $this->Form->end() ?>
         <?php endif; ?>
         <?= $this->Form->create(null, ['url' => '/account/withdrawal/reauth']) ?>
         <?= $this->Form->hidden('account_context', ['value' => $memberLogoutContext]) ?>

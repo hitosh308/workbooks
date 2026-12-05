@@ -2,6 +2,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 umask 077
+if [[ "${GAP011_FINALIZE:-0}" == 1 ]]; then
+    export GAP011_DELETE=1 WITHDRAWAL_FINALIZATION=isolated
+fi
+if [[ "${GAP011_DELETE:-0}" == 1 ]]; then
+    export GAP011_ADMISSION=1
+fi
 
 php -r 'exit(extension_loaded("pdo_mysql") ? 0 : 1);'
 python3 -c 'import playwright'
@@ -10,18 +16,24 @@ sandbox=$(mktemp -d /tmp/dev008-ci.XXXXXXXX)
 container="workbooks-${sandbox##*/}"
 server=
 withdrawal_witness=
+admission_witness=
 cleanup() {
     if [[ -n "$server" ]]; then
         kill -- "-$server" 2>/dev/null || true
     fi
     docker rm -f "$container" >/dev/null 2>&1 || true
     rm -rf "$sandbox"
+    if [[ -n "$admission_witness" ]]; then
+        rm -rf "$admission_witness"
+    fi
     if [[ -n "$withdrawal_witness" ]]; then
         rm -rf "$withdrawal_witness"
     fi
 }
 trap cleanup EXIT
 mkdir -m 777 "$sandbox/socket"
+export MEMBER_LOGIN_SESSION_BASE="$sandbox"
+mkdir -m 700 "$MEMBER_LOGIN_SESSION_BASE/member-login"
 
 export APP_ENV=dev004-isolated DEBUG=false
 export DEV004_MYSQL_SOCKET="$sandbox/socket/mysql.sock"
@@ -89,14 +101,14 @@ fi
 if [[ -n "${REV02_OPENAPI:-}" ]]; then
     server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/rev02-fault.php")
 fi
-if [[ -n "${REV02_OPENAPI:-}" || "${GAP002_MOCK:-0}" == 1 ]]; then
+if [[ -n "${REV02_OPENAPI:-}" || "${GAP002_MOCK:-0}" == 1 || "${GAP011_ADMISSION:-0}" == 1 ]]; then
     export QUESTION_MEDIA_ROOT="$sandbox/media" QUESTION_YOUTUBE_ENABLED=1
     mkdir -p "$QUESTION_MEDIA_ROOT/images"
     cp webroot/img/questions/dev007-diagram.png "$QUESTION_MEDIA_ROOT/images/prompt.png"
     cp webroot/img/questions/dev007-pair.png "$QUESTION_MEDIA_ROOT/images/explanation.png"
 fi
 
-if [[ "${DEV009_AUTH:-0}" == 1 ]]; then
+if [[ "${DEV009_AUTH:-0}" == 1 || "${GAP011_ADMISSION:-0}" == 1 ]]; then
     # Put the latest witness on a separate mount outside the restored state.
     withdrawal_witness=$(mktemp -d /dev/shm/dev008-withdrawal-witness.XXXXXXXX)
     export WITHDRAWAL_TEST_STATE="$sandbox/withdrawal" WITHDRAWAL_TEST_WITNESS="$withdrawal_witness"
@@ -112,7 +124,7 @@ port=${DEV008_HTTP_PORT:-8769}
 origin="http://127.0.0.1:$port"
 if [[ "${REV02_MEMBER:-0}" == 1 || "${DEV009_AUTH:-0}" == 1 || "${DEV012_REVIEW:-0}" == 1 ||
     "${DEV013_MYPAGE:-0}" == 1 || "${DEV014_SETTINGS:-0}" == 1 || "${GAP007_OPERATIONS:-0}" == 1 ||
-    "${GAP002_MOCK:-0}" == 1 || "${GAP003_REVIEW:-0}" == 1 || "${GAP004_STATISTICS:-0}" == 1 ]]; then
+    "${GAP002_MOCK:-0}" == 1 || "${GAP003_REVIEW:-0}" == 1 || "${GAP004_STATISTICS:-0}" == 1 || "${GAP011_ADMISSION:-0}" == 1 ]]; then
     export MEMBER_GOOGLE_CLIENT_ID=rev02-fixture.apps.googleusercontent.com
     export MEMBER_GOOGLE_CLIENT_SECRET=fixture-only
     export MEMBER_GOOGLE_CALLBACK_URL="$origin/account/login/callback"
@@ -138,6 +150,27 @@ if [[ "${GAP002_MOCK:-0}" == 1 || "${GAP003_REVIEW:-0}" == 1 ]]; then
     export GAP002_MOCK GAP003_REVIEW
     server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/history-fault.php")
 fi
+if [[ "${GAP011_ADMISSION:-0}" == 1 ]]; then
+    export DEV009_OIDC_FIXTURE_KEY="$sandbox/admission-google.pem"
+    openssl genpkey -quiet -algorithm RSA -out "$DEV009_OIDC_FIXTURE_KEY" -pkeyopt rsa_keygen_bits:2048
+    server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/dev009-google.php")
+    admission_witness=$(mktemp -d /dev/shm/dev008-admission.XXXXXXXX)
+    export WITHDRAWAL_ADMISSION=isolated
+    export WITHDRAWAL_ADMISSION_ROOT="$sandbox/admission"
+    export WITHDRAWAL_ADMISSION_OBJECTS="$sandbox/ledger"
+    export WITHDRAWAL_ADMISSION_WITNESS="$admission_witness"
+    export WITHDRAWAL_RECEIPT_ENVIRONMENT=isolated-fixture
+    export WITHDRAWAL_RECEIPT_BOUNDARY WITHDRAWAL_RECEIPT_KEY
+    WITHDRAWAL_RECEIPT_BOUNDARY=$(php -r 'echo bin2hex(random_bytes(16));')
+    WITHDRAWAL_RECEIPT_KEY=$(php -r 'echo bin2hex(random_bytes(32));')
+    export WITHDRAWAL_ADMISSION_KEY
+    WITHDRAWAL_ADMISSION_KEY=$(printf '61%.0s' {1..32})
+    mkdir "$WITHDRAWAL_ADMISSION_ROOT" "$WITHDRAWAL_ADMISSION_OBJECTS"
+    printf ready >"$WITHDRAWAL_ADMISSION_ROOT/publication"
+    touch "$WITHDRAWAL_ADMISSION_ROOT/gate.lock" "$WITHDRAWAL_ADMISSION_ROOT/auth-flow.lock"
+    printf '%s\n' '{"action":"init"}' | php tests/Support/Deletion/transition.php \
+        "$WITHDRAWAL_ADMISSION_OBJECTS" "$WITHDRAWAL_ADMISSION_WITNESS" >/dev/null
+fi
 PHP_CLI_SERVER_WORKERS=4 setsid php "${server_options[@]}" -S "127.0.0.1:$port" -t webroot > >(sed -u -E 's#(/account/login/callback)\?[^ ]*#\1?[redacted]#g' >"$sandbox/server.log") 2>&1 &
 server=$!
 for ((attempt = 0; attempt < 60; attempt++)); do
@@ -148,6 +181,16 @@ for ((attempt = 0; attempt < 60; attempt++)); do
     sleep 1
 done
 [[ "$attempt" -lt 60 ]]
+if [[ "${GAP011_DELETE:-0}" == 1 ]]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/withdrawal_deletion.py "$origin" "$container" \
+        "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox/members.json"
+    exit
+fi
+if [[ "${GAP011_ADMISSION:-0}" == 1 ]]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/withdrawal_admission.py "$origin" "$container" \
+        "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox/members.json"
+    exit
+fi
 if [[ "${GAP004_STATISTICS:-0}" == 1 ]]; then
     PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/statistics.py "$origin" "$container" \
         "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox/members.json" \

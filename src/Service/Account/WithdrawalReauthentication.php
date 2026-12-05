@@ -4,9 +4,13 @@ declare(strict_types=1);
 namespace App\Service\Account;
 
 use App\Poc\GoogleOidc;
+use App\Service\Deletion\IsolatedRestoreFence;
+use App\Service\Deletion\MemberAdmission;
+use App\Service\Deletion\MemberDeletion;
 use App\Service\Practice\OperationContext;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
+use Cake\Http\Exception\ConflictException;
 use Cake\Http\Exception\ForbiddenException;
 use Cake\Http\Exception\ServiceUnavailableException;
 use Cake\Http\Exception\TooManyRequestsException;
@@ -63,6 +67,106 @@ final class WithdrawalReauthentication
         [, $operationEpoch] = (new OperationContext($db))->configuration();
 
         return new self($db, $members, new WithdrawalRecordStore($state, $witness), $authEpoch . ':' . $operationEpoch);
+    }
+
+    /** Opt in only within the already isolated admission environment. */
+    public static function finalizationEnabled(Connection $db): bool
+    {
+        return getenv('WITHDRAWAL_FINALIZATION') === 'isolated'
+            && getenv('WITHDRAWAL_ADMISSION') === 'isolated'
+            && MemberAdmission::isolatedDatabase($db);
+    }
+
+    /** Reuse the verified short-lived store in the isolated recovery worker. */
+    public function deletionService(): MemberDeletion
+    {
+        return new MemberDeletion($this->db, $this->store);
+    }
+
+    /** Physically erase every short-lived reauthentication proof under the closed restore fence. */
+    public function eraseAllForRestore(string $session, IsolatedRestoreFence $fence, int $generation): bool
+    {
+        return $this->store->eraseAllForRestore($session, $fence, $generation);
+    }
+
+    /** Recheck the authenticated short-lived state without changing it. */
+    public function restoreIsEmpty(IsolatedRestoreFence $fence, int $generation): bool
+    {
+        MemberAdmission::requireClosedRestore($fence, $generation);
+
+        return $this->store->read()['records'] === [];
+    }
+
+    /** Verify and consume the proof, then hand the locked generation to a separate deletion TX. */
+    public function finalize(mixed $token, string $browser, mixed $operation, mixed $context): string
+    {
+        $scope = MemberAdmission::current();
+        if ($scope === null || !self::finalizationEnabled($this->db)) {
+            throw new ServiceUnavailableException();
+        }
+        $deletion = $this->deletionService();
+        $generation = null;
+        $accepted = null;
+        $result = $scope->withdrawalFinalization(function () use (
+            $scope,
+            $token,
+            $browser,
+            $operation,
+            $context,
+            $deletion,
+            &$generation,
+            &$accepted,
+        ): string {
+            $this->members->protectWithdrawal($token);
+            $error = null;
+            try {
+                $this->confirm($token, $browser, $operation, $context, static function (array $proof) use (
+                    $scope,
+                    &$generation,
+                    &$accepted,
+                ): void {
+                    $generation = $proof['generation'];
+                    $accepted = $proof['operation'];
+                    $scope->confirmWithdrawal($proof);
+                });
+            } catch (Throwable $failure) {
+                if ($accepted === null) {
+                    throw $failure;
+                }
+                $error = $failure;
+            }
+            if ($generation === null || $accepted === null) {
+                return 'unknown';
+            }
+            try {
+                $state = $scope->withdrawalState($generation, $accepted);
+            } catch (Throwable) {
+                return 'unknown';
+            }
+            if ($state !== 'AUTHORIZED') {
+                return $state === 'PREPARED' ? 'unconfirmed' : 'unknown';
+            }
+            if ($error === null) {
+                try {
+                    $deletion->deleteLocked($generation, $accepted);
+                } catch (Throwable) {
+                    // The independent authorization remains effective.
+                }
+            }
+
+            return 'processing';
+        });
+        if ($result === 'processing' && $generation !== null && $accepted !== null) {
+            try {
+                if ($deletion->complete($generation, $accepted)) {
+                    return 'completed';
+                }
+            } catch (Throwable) {
+                // A verified authorization still warrants the processing response.
+            }
+        }
+
+        return $result;
     }
 
     /** Start or cancel the current session's challenge. */
@@ -214,32 +318,152 @@ final class WithdrawalReauthentication
             }
             $record['status'] = 'verified';
             $record['authenticated'] = $authenticated;
+            $record['contextIssued'] = $now;
             $record['expires'] = $authenticated + GoogleOidc::LIFETIME;
             $record['subjectProof'] = hash_hmac(
                 'sha256',
                 self::PURPOSE . ':' . $transaction['subject'],
                 Security::getSalt(),
             );
+            $record['context'] = (new OperationContext($this->db))->issueWithdrawal($this->contextClaims(
+                $binding,
+                $record['operation'],
+                $record['challenge'],
+                $authenticated,
+                $now,
+                $record['expires'],
+            ));
             $records[$key] = $record;
             $this->save($snapshot['version'], $records);
         });
     }
 
-    /** Read proof without extending it or creating a new operation. */
-    public function hasProof(mixed $token, string $browser): bool
+    /** @return array{operation: string, context: string}|null Verified confirmation fields. */
+    public function confirmation(mixed $token, string $browser): ?array
     {
-        return $this->withMember($token, $browser, function (array $binding): bool {
+        return $this->withMember($token, $browser, function (array $binding): ?array {
             $record = $this->store->read()['records']['session:' . $binding['session']] ?? [];
 
-            return ($record['binding'] ?? null) === $binding && ($record['purpose'] ?? null) === self::PURPOSE
-                && ($record['status'] ?? null) === 'verified'
-                && is_int($record['authenticated'] ?? null) && is_int($record['expires'] ?? null)
-                && WithdrawalFreshness::confirmation(
-                    $record['authenticated'],
-                    $record['expires'],
-                    OperationContext::now($this->db),
-                );
+            return $this->validProof($binding, $record)
+                ? ['operation' => $record['operation'], 'context' => $record['context']]
+                : null;
         });
+    }
+
+    /**
+     * Validate explicit confirmation under the member lock. A configured continuation alone may consume proof.
+     *
+     * @param mixed $token Member session cookie.
+     * @param string $browser Current browser binding.
+     * @param mixed $operation Submitted withdrawal UUID.
+     * @param mixed $context Submitted signature.
+     * @param (\Closure(array{operation:string,generation:string,authenticated:int,expires:int,purpose:string,member:int}): void)|null $afterConsumption Verified withdrawal handoff under the member lock.
+     */
+    public function confirm(
+        mixed $token,
+        string $browser,
+        mixed $operation,
+        mixed $context,
+        ?Closure $afterConsumption = null,
+    ): void {
+        $this->withMember($token, $browser, function (array $binding) use (
+            $operation,
+            $context,
+            $afterConsumption,
+        ): void {
+            $snapshot = $this->store->read();
+            $records = $snapshot['records'];
+            $key = 'session:' . $binding['session'];
+            $record = $records[$key] ?? [];
+            if (
+                !is_string($operation) || !is_string($context) || ($record['operation'] ?? null) !== $operation
+                || ($record['context'] ?? null) !== $context || !$this->validProof($binding, $record)
+            ) {
+                throw new ForbiddenException('本人確認をやり直してください。');
+            }
+            if ($afterConsumption === null) {
+                throw new ServiceUnavailableException('現在、退会を確定できません。');
+            }
+
+            // Retain the consumed record separately so cancellation or a new start cannot erase it.
+            unset($records[$key]);
+            $records['consumed:' . $operation] = [
+                'binding' => $binding, 'status' => 'consumed',
+                'operation' => $operation, 'expires' => $record['expires'],
+            ];
+            $checkDeadline = function () use ($record): void {
+                if (!$this->validDeadline($record['authenticated'], $record['contextIssued'], $record['expires'])) {
+                    throw new ConflictException('本人確認の期限が切れました。');
+                }
+            };
+            if (!$this->store->compareAndSwap($snapshot['version'], $records, $checkDeadline)) {
+                throw new ServiceUnavailableException();
+            }
+            $afterConsumption([
+                'operation' => $operation,
+                'generation' => $binding['generation'],
+                'authenticated' => $record['authenticated'],
+                'expires' => $record['expires'],
+                'purpose' => self::PURPOSE,
+                'member' => $binding['member'],
+            ]);
+        }, requireCommit: $afterConsumption !== null);
+    }
+
+    /**
+     * @param array{member:int,generation:string,session:int,browser:string,epoch:string} $binding Current identity.
+     * @param array<string, mixed> $record Stored proof.
+     * @phpstan-assert-if-true array{operation:string,context:string, expires:int, authenticated:int, contextIssued:int} $record
+     */
+    private function validProof(array $binding, array $record): bool
+    {
+        return ($record['binding'] ?? null) === $binding && ($record['purpose'] ?? null) === self::PURPOSE
+            && ($record['status'] ?? null) === 'verified' && is_string($record['operation'] ?? null)
+            && is_string($record['challenge'] ?? null) && is_string($record['context'] ?? null)
+            && is_string($record['subjectProof'] ?? null)
+            && hash_equals($record['subjectProof'], hash_hmac(
+                'sha256',
+                self::PURPOSE . ':' . $this->subject($binding['member']),
+                Security::getSalt(),
+            ))
+            && is_int($record['authenticated'] ?? null) && is_int($record['contextIssued'] ?? null)
+            && is_int($record['expires'] ?? null)
+            && $this->validDeadline($record['authenticated'], $record['contextIssued'], $record['expires'])
+            && (new OperationContext($this->db))->matchesWithdrawal($record['context'], $this->contextClaims(
+                $binding,
+                $record['operation'],
+                $record['challenge'],
+                $record['authenticated'],
+                $record['contextIssued'],
+                $record['expires'],
+            ));
+    }
+
+    /** Check the issuance and expiry against the current authoritative clock. */
+    private function validDeadline(int $authenticated, int $issued, int $expires): bool
+    {
+        $now = OperationContext::now($this->db);
+
+        return $authenticated <= $issued && $issued <= $now && $expires <= $authenticated + GoogleOidc::LIFETIME
+            && WithdrawalFreshness::confirmation($authenticated, $expires, $now);
+    }
+
+    /**
+     * @param array{member:int,generation:string,session:int,browser:string,epoch:string} $binding Current identity.
+     * @return list<string|int> Canonical claims.
+     */
+    private function contextClaims(
+        array $binding,
+        string $operation,
+        string $challenge,
+        int $authenticated,
+        int $issued,
+        int $expires,
+    ): array {
+        return [
+            self::PURPOSE, $operation, $challenge, $binding['member'], $binding['generation'], $binding['session'],
+            $binding['browser'], $binding['epoch'], $authenticated, $issued, $expires,
+        ];
     }
 
     /** Read the registered Google subject under the current member lock. */
@@ -258,24 +482,52 @@ final class WithdrawalReauthentication
      * @param mixed $token Current member cookie.
      * @param string $browser Browser binding.
      * @param \Closure(array{member:int,generation:string,session:int,browser:string,epoch:string}): T $operation Action.
+     * @param bool $requireCommit Require a confirmed authentication commit before DB deletion.
      * @return T
      */
-    private function withMember(mixed $token, string $browser, Closure $operation): mixed
+    private function withMember(mixed $token, string $browser, Closure $operation, bool $requireCommit = false): mixed
     {
         try {
-            return $this->db->transactional(function () use ($token, $browser, $operation): mixed {
-                $identity = $this->members->authenticate($token, lock: true);
-                $member = $identity->requireMember();
-                if ($browser === '' || $identity->sessionId === null || $identity->incarnationUuid === null) {
-                    throw new ForbiddenException();
+            $work = function () use ($token, $browser, $operation, $requireCommit): mixed {
+                $this->members->protectWithdrawal($token);
+
+                $transaction = function () use ($token, $browser, $operation): mixed {
+                    $identity = $this->members->authenticate($token, lock: true);
+                    $member = $identity->requireMember();
+                    if ($browser === '' || $identity->sessionId === null || $identity->incarnationUuid === null) {
+                        throw new ForbiddenException();
+                    }
+
+                    return $operation([
+                        'member' => $member, 'generation' => $identity->incarnationUuid,
+                        'session' => $identity->sessionId,
+                        'browser' => $browser, 'epoch' => $this->epoch,
+                    ]);
+                };
+                if (!$requireCommit) {
+                    return $this->db->transactional($transaction);
                 }
 
-                return $operation([
-                    'member' => $member, 'generation' => $identity->incarnationUuid, 'session' => $identity->sessionId,
-                    'browser' => $browser, 'epoch' => $this->epoch,
-                ]);
-            });
-        } catch (ForbiddenException | TooManyRequestsException | MemberAuthException $error) {
+                $this->db->begin();
+                try {
+                    $result = $transaction();
+                    if (!$this->db->commit()) {
+                        $this->db->getWriteDriver()->disconnect();
+                        throw new ServiceUnavailableException();
+                    }
+
+                    return $result;
+                } catch (Throwable $failure) {
+                    if ($this->db->inTransaction()) {
+                        $this->db->rollback(true);
+                    }
+                    throw $failure;
+                }
+            };
+            $scope = MemberAdmission::current();
+
+            return $scope === null ? $work() : $scope->phase($work);
+        } catch (ForbiddenException | ConflictException | TooManyRequestsException | MemberAuthException $error) {
             throw $error;
         } catch (Throwable) {
             throw new ServiceUnavailableException();

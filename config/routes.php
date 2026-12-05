@@ -121,7 +121,7 @@ return function (RouteBuilder $routes): void {
         $builder->get('/account/settings', 'MemberAccess::settings');
         $builder->get('/account/withdrawal', 'MemberAccess::withdrawal');
         $builder->post('/account/withdrawal/reauth', 'MemberAccess::withdrawalReauth');
-        $builder->post('/account/withdrawal/confirm', 'MemberAccess::withdrawalUnavailable');
+        $builder->post('/account/withdrawal/confirm', 'MemberAccess::withdrawalConfirm');
 
         $builder->get('/mypage', 'Practice::mypage');
         $builder->get('/mypage/history', 'Practice::history');

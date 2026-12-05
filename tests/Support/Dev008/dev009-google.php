@@ -8,6 +8,16 @@ use Firebase\JWT\JWT;
 use Psr\Http\Message\RequestInterface;
 
 require __DIR__ . '/history-fault.php';
+require __DIR__ . '/admission-fault.php';
+if (
+    PHP_SAPI === 'cli-server' && getenv('APP_ENV') === 'dev004-isolated'
+    && getenv('WITHDRAWAL_FINALIZATION') === 'isolated'
+    && ($_SERVER['REQUEST_URI'] ?? '') === '/account/withdrawal/confirm'
+    && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST'
+    && isset($_SERVER['HTTP_X_WITHDRAWAL_TEST_FAULT'])
+) {
+    require __DIR__ . '/withdrawal-finalization-fault.php';
+}
 
 // The isolated CLI web server loads this fixture explicitly. Production never loads it.
 $keyFile = getenv('DEV009_OIDC_FIXTURE_KEY');
@@ -81,6 +91,30 @@ Client::addMockResponse(
             if (!rename($path, $path . '.fault')) {
                 throw new RuntimeException('Withdrawal fault injection failed.');
             }
+        }
+
+        if ($mode === 'admission-exchange-pause' && getenv('WITHDRAWAL_ADMISSION') === 'isolated') {
+            $id = $fixture['barrier'] ?? null;
+            $base = getenv('MEMBER_LOGIN_SESSION_BASE');
+            if (!is_string($id) || preg_match('/\A[0-9a-f]{32}\z/', $id) !== 1 || !is_string($base)) {
+                throw new RuntimeException('Invalid isolated exchange barrier.');
+            }
+            $barrier = $base . '/exchange-' . $id;
+            $ready = fopen($barrier . '.ready', 'wb');
+            if ($ready === false) {
+                throw new RuntimeException('Isolated exchange barrier unavailable.');
+            }
+            fwrite($ready, (string)getmypid());
+            fclose($ready);
+            $deadline = hrtime(true) + 25_000_000_000;
+            do {
+                clearstatcache(true, $barrier . '.release');
+                if (is_file($barrier . '.release')) {
+                    return true;
+                }
+                usleep(10000);
+            } while (hrtime(true) < $deadline);
+            throw new RuntimeException('Isolated exchange barrier timed out.');
         }
 
         return true;

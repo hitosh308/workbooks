@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Practice;
 
+use App\Service\Deletion\IsolatedRestoreEpoch;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Http\Exception\BadRequestException;
@@ -81,6 +82,48 @@ final class OperationContext
             'operation_context' => $body . '.' . hash_hmac('sha256', 'operation:' . $body, $key),
             'expires_at' => gmdate('Y-m-d\TH:i:s\Z', $expires),
         ];
+    }
+
+    /**
+     * Sign a withdrawal context once, while publishing the verified proof.
+     *
+     * @param list<string|int> $claims Existing operation, identity, challenge, and time bindings.
+     * @return string Internal withdrawal context.
+     */
+    public function issueWithdrawal(array $claims): string
+    {
+        [$kid, $epoch] = $this->configuration();
+        $body = self::withdrawalBody($kid, $epoch, $claims);
+
+        return $kid . '.' . hash_hmac('sha256', $body, $this->keys[$kid]);
+    }
+
+    /**
+     * Verify the internal withdrawal signature against the current bindings.
+     *
+     * @param mixed $token Submitted context.
+     * @param list<string|int> $claims Expected proof and identity bindings.
+     * @return bool Whether the token uses an accepted key and matches the claims.
+     */
+    public function matchesWithdrawal(mixed $token, array $claims): bool
+    {
+        [, $epoch] = $this->configuration();
+        if (
+            !is_string($token) || strlen($token) > 97
+            || !preg_match('/\A([A-Za-z][A-Za-z0-9_-]{0,31})\.([0-9a-f]{64})\z/', $token, $parts)
+        ) {
+            return false;
+        }
+        $key = $this->keys[$parts[1]] ?? null;
+
+        return $key !== null
+            && hash_equals(hash_hmac('sha256', self::withdrawalBody($parts[1], $epoch, $claims), $key), $parts[2]);
+    }
+
+    /** @param list<string|int> $claims Canonical withdrawal bindings. */
+    private static function withdrawalBody(string $kid, string $epoch, array $claims): string
+    {
+        return 'withdrawal:' . json_encode([self::FORMAT, $kid, $epoch, $claims], JSON_THROW_ON_ERROR);
     }
 
     /**
@@ -166,6 +209,11 @@ final class OperationContext
             !is_string($active) || !is_string($epoch) || !preg_match('/\A[A-Za-z0-9_-]{16,128}\z/', $epoch)
             || !is_string($raw) || strlen($raw) > 4096
         ) {
+            throw $failure;
+        }
+        try {
+            $epoch = IsolatedRestoreEpoch::effective($epoch);
+        } catch (Throwable) {
             throw $failure;
         }
         try {

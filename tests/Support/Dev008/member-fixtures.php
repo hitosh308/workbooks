@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 use App\Service\Account\MemberSessions;
+use App\Service\Deletion\MemberAdmission;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Datasource\ConnectionManager;
@@ -26,6 +27,35 @@ if (in_array($command, ['operation-owner', 'operation-other'], true)) {
         throw new RuntimeException('The operation fixture could not sign in.');
     }
     echo json_encode(['token' => $token], JSON_THROW_ON_ERROR);
+    exit(0);
+}
+
+if ($command === 'admission-matrix' && PHP_SAPI === 'cli' && getenv('WITHDRAWAL_ADMISSION') === 'isolated') {
+    $count = (int)($argv[2] ?? 0);
+    if ($count < 1 || $count > 124) {
+        throw new RuntimeException('Invalid isolated matrix size.');
+    }
+    $actors = [];
+    for ($index = 0; $index < $count; $index++) {
+        $email = 'admission-matrix-' . $index . '@example.invalid';
+        $actors[] = MemberAdmission::run($db, static fn(): array => MemberAdmission::oauthFinalization(
+            static function () use ($db, $email): array {
+                $members = new MemberSessions($db);
+                $cookie = $members->signIn(
+                    ['subject' => $email, 'email' => $email],
+                    array_column($members->policies(), 'id'),
+                    oauth: ['generation' => null, 'browserGeneration' => null,
+                        'flow' => MemberAdmission::oauthFlowGeneration()],
+                );
+                if ($cookie === null) {
+                    throw new RuntimeException('Could not provision a synthetic actor.');
+                }
+
+                return ['email' => $email, 'cookie' => $cookie];
+            },
+        ));
+    }
+    echo json_encode($actors, JSON_THROW_ON_ERROR);
     exit(0);
 }
 

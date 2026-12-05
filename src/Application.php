@@ -19,6 +19,7 @@ namespace App;
 use App\Middleware\HostHeaderMiddleware;
 use App\Middleware\Poc02AccessMiddleware;
 use App\Middleware\PracticeResponseMiddleware;
+use App\Middleware\RestoreDrainMiddleware;
 use App\Poc\GoogleOidc;
 use App\Poc03\Sandbox;
 use Cake\Core\Configure;
@@ -91,6 +92,9 @@ class Application extends BaseApplication
             // In production, ensures App.fullBaseUrl is configured and validates
             // the incoming Host header against it.
             ->add(new HostHeaderMiddleware())
+
+            // Drain all application requests before the restore fence is granted.
+            ->add(new RestoreDrainMiddleware())
 
             // Handle plugin/theme assets like CakePHP normally does.
             ->add(new AssetMiddleware([
