@@ -48,6 +48,7 @@ final class RecoverWithdrawalsCommand extends Command
                 is_string($filter) ? $filter : null,
                 $apply,
                 is_string($after) ? $after : null,
+                (bool)$args->getOption('cleanup-receipts'),
             );
             foreach ($results as $row) {
                 $io->out(json_encode($row, JSON_THROW_ON_ERROR));
@@ -67,6 +68,7 @@ final class RecoverWithdrawalsCommand extends Command
     {
         return parent::buildOptionParser($parser)
             ->addOption('apply', ['boolean' => true, 'help' => 'Retry verified isolated withdrawals.'])
+            ->addOption('cleanup-receipts', ['boolean' => true, 'help' => 'Inspect or clean completed receipts.'])
             ->addOption('target', ['help' => 'Operation or registration generation UUID.'])
             ->addOption('after', ['help' => 'Continue after this registration generation UUID.'])
             ->addOption('limit', ['default' => '25', 'help' => 'Maximum records to process, from 1 to 100.']);

@@ -43,9 +43,10 @@ final class PracticePhysicalDesignTest extends TestCase
         $writer = new Connection($config);
         $otherDb = new Connection($config);
         $migrations = new Migrations();
-        $options = ['connection' => self::NAME];
-        $legacy = $options + ['target' => self::BASELINE];
-        $stepOne = $options + ['target' => self::STEP_ONE];
+        $connection = ['connection' => self::NAME];
+        $options = $connection + ['target' => '20261203000002'];
+        $legacy = $connection + ['target' => self::BASELINE];
+        $stepOne = $connection + ['target' => self::STEP_ONE];
 
         try {
             self::assertStringStartsWith('8.4.', (string)$db->execute('SELECT VERSION()')->fetchColumn(0));
@@ -158,6 +159,16 @@ final class PracticePhysicalDesignTest extends TestCase
                 self::assertStringContainsString('requires empty migration and test tables', $exception->getMessage());
             }
             $this->assertTotals($db, [32, 283]);
+            $before = $this->answerContents($db);
+            $receipts = $db->execute('SELECT * FROM operation_receipts')->fetchAll('assoc');
+            self::assertTrue($migrations->migrate($connection));
+            $this->assertTotals($db, [33, 288]);
+            self::assertSame($before, $this->answerContents($db));
+            self::assertSame($receipts, $db->execute('SELECT * FROM operation_receipts')->fetchAll('assoc'));
+            self::assertSame(0, (int)$db->execute(
+                'SELECT COUNT(*) FROM withdrawal_deletion_receipts',
+            )->fetchColumn(0));
+            $this->verifyWithdrawalReceiptConstraints($db, $migrations, $connection);
         } finally {
             if ($writer->inTransaction()) {
                 $writer->rollback();
@@ -175,6 +186,50 @@ final class PracticePhysicalDesignTest extends TestCase
     }
 
     /** Check original constraints and the new relations independently of one another. */
+
+    /** @param array<string,string> $connection Isolated migration options. */
+    private function verifyWithdrawalReceiptConstraints(Connection $db, Migrations $migrations, array $connection): void
+    {
+        $table = 'withdrawal_deletion_receipts';
+        $record = [
+            'operation_uuid' => Text::uuid(), 'incarnation_uuid' => Text::uuid(),
+            'verified_at' => self::NOW, 'verification_version' => 1,
+            'verification_mac' => str_repeat('x', 32),
+        ];
+        $db->insert($table, $record);
+        $this->rejectSql(fn() => $db->insert($table, array_replace(
+            $record,
+            ['operation_uuid' => 'invalid', 'incarnation_uuid' => Text::uuid()],
+        )), 3819, 'chk_wdr_operation_uuid');
+        $this->rejectSql(fn() => $db->insert($table, array_replace(
+            $record,
+            ['operation_uuid' => Text::uuid(), 'incarnation_uuid' => 'invalid'],
+        )), 3819, 'chk_wdr_incarnation_uuid');
+        $this->rejectSql(fn() => $db->insert($table, array_replace(
+            $record,
+            ['incarnation_uuid' => Text::uuid()],
+        )), 1062, 'Duplicate entry');
+        $this->rejectSql(fn() => $db->insert($table, array_replace(
+            $record,
+            ['operation_uuid' => Text::uuid()],
+        )), 1062, 'Duplicate entry');
+        $this->rejectSql(fn() => $db->insert($table, array_replace(
+            $record,
+            ['operation_uuid' => Text::uuid(), 'incarnation_uuid' => Text::uuid(), 'verification_version' => 2],
+        )), 3819, 'chk_wdr_verification_version');
+        $db->execute('DELETE FROM cake_migrations WHERE version = 20261205000001');
+        self::assertTrue($migrations->migrate($connection));
+        self::assertSame($record['verification_mac'], $db->execute(
+            'SELECT verification_mac FROM withdrawal_deletion_receipts',
+        )->fetchColumn(0));
+        try {
+            $migrations->rollback($connection + ['target' => '20261203000002']);
+            self::fail('The receipt migration must require forward recovery.');
+        } catch (RuntimeException $exception) {
+            self::assertStringContainsString('requires forward recovery', $exception->getMessage());
+        }
+    }
+
     private function verifyConstraints(
         Connection $db,
         array $slot,

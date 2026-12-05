@@ -159,6 +159,10 @@ if [[ "${GAP011_ADMISSION:-0}" == 1 ]]; then
     export WITHDRAWAL_ADMISSION_ROOT="$sandbox/admission"
     export WITHDRAWAL_ADMISSION_OBJECTS="$sandbox/ledger"
     export WITHDRAWAL_ADMISSION_WITNESS="$admission_witness"
+    export WITHDRAWAL_RECEIPT_ENVIRONMENT=isolated-fixture
+    export WITHDRAWAL_RECEIPT_BOUNDARY WITHDRAWAL_RECEIPT_KEY
+    WITHDRAWAL_RECEIPT_BOUNDARY=$(php -r 'echo bin2hex(random_bytes(16));')
+    WITHDRAWAL_RECEIPT_KEY=$(php -r 'echo bin2hex(random_bytes(32));')
     export WITHDRAWAL_ADMISSION_KEY
     WITHDRAWAL_ADMISSION_KEY=$(printf '61%.0s' {1..32})
     mkdir "$WITHDRAWAL_ADMISSION_ROOT" "$WITHDRAWAL_ADMISSION_OBJECTS"

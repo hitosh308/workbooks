@@ -350,8 +350,58 @@ final class MemberAdmission
         return $this->withdrawalState($generation, $operation) === 'COMPLETED';
     }
 
+    /** Physically remove one verified receipt after independent completion. */
+    public function cleanCompletedReceipt(string $generation, string $operation): bool
+    {
+        if ($this->flowExclusive !== true || $this->db->inTransaction()) {
+            throw self::unavailable();
+        }
+        $this->hold($generation);
+        $record = $this->ledger->lookup($generation);
+        if ($record === null || $record->state !== 'COMPLETED' || $record->operation !== $operation) {
+            throw new WithdrawalTransitionRejected('Completion required before receipt cleanup');
+        }
+        $receipts = WithdrawalDeletionReceipts::isolated($this->db);
+        $this->db->begin();
+        try {
+            $mac = $receipts->verifiedRow($this->db, $record);
+            if (
+                $mac !== null && $this->db->execute(
+                    'DELETE FROM withdrawal_deletion_receipts
+                WHERE operation_uuid = ? AND incarnation_uuid = ? AND verification_mac = UNHEX(?)',
+                    [$operation, $generation, $mac],
+                )->rowCount() !== 1
+            ) {
+                throw self::unavailable();
+            }
+        } catch (Throwable $error) {
+            $this->db->rollback(true);
+            throw $error;
+        }
+        try {
+            if ($this->db->commit()) {
+                return true;
+            }
+        } catch (Throwable) {
+            // Reconcile on a separate connection after releasing the failed connection.
+        }
+        $this->db->getWriteDriver()->disconnect();
+        $config = $this->db->config();
+        $config['driver'] = Mysql::class;
+        $config['persistent'] = false;
+        $fresh = new Connection($config);
+        $fresh->begin();
+        try {
+            return $this->withdrawalState($generation, $operation) === 'COMPLETED'
+                && $receipts->verifiedRow($fresh, $record) === null;
+        } finally {
+            $fresh->rollback(true);
+            $fresh->getWriteDriver()->disconnect();
+        }
+    }
+
     /** Admit only the authorized deletion operation under the protected generation. */
-    public function requireAuthorizedDeletion(string $generation, string $operation): void
+    public function requireAuthorizedDeletion(string $generation, string $operation): DeletionRecord
     {
         DeletionRecord::validateUuid($operation);
         if (!isset($this->held['generation-' . $generation])) {
@@ -361,6 +411,8 @@ final class MemberAdmission
         if ($record === null || $record->state !== 'AUTHORIZED' || $record->operation !== $operation) {
             throw new WithdrawalTransitionRejected('Deletion operation is not authorized');
         }
+
+        return $record;
     }
 
     /** Once a row transaction starts, require its generation to already be protected. */

@@ -30,7 +30,7 @@ def run(origin, container, executable, fixtures):
         return sql(container, statement).strip()
 
     assert query("SELECT COUNT(DISTINCT table_name), COUNT(*) FROM information_schema.columns "
-                 "WHERE table_schema=DATABASE() AND table_name NOT IN ('cake_migrations','cake_seeds')") == "32\t283"
+                 "WHERE table_schema=DATABASE() AND table_name NOT IN ('cake_migrations','cake_seeds')") == "33\t288"
     member, generation = query(
         "SELECT id, incarnation_uuid FROM members WHERE email='changed@example.invalid'"
     ).split("\t")
@@ -327,13 +327,13 @@ def run(origin, container, executable, fixtures):
             maintenance_env = dict(env, WITHDRAWAL_MAINTENANCE="isolated", WITHDRAWAL_RECOVERY="isolated",
                                    OPERATION_RECEIPT_PURGE="1")
 
-            def cli(mode, *args, clock=0, check=True):
-                return subprocess.run(worker + [str(clock), mode, *args], env=maintenance_env,
+            def cli(mode, *args, clock=0, check=True, extra_env=None):
+                return subprocess.run(worker + [str(clock), mode, *args], env=maintenance_env | (extra_env or {}),
                                       check=check, capture_output=True, text=True, timeout=15)
 
-            def recover(target_gen, *args, clock=0):
-                result = cli("recover", "--target", target_gen, *args, clock=clock)
-                return json.loads(result.stdout)
+            def recover(target_gen, *args, clock=0, extra_env=None):
+                result = cli("recover", "--target", target_gen, *args, clock=clock, extra_env=extra_env)
+                return json.loads(result.stdout) if result.stdout else None
 
             def stop_worker(args, extra_env):
                 running = subprocess.Popen(worker + args, env=maintenance_env | extra_env,
@@ -541,6 +541,9 @@ def run(origin, container, executable, fixtures):
                 ("prepared", 409, "prepared", True), ("pending", 503, "pending", True),
                 ("authorized", 202, "authorized", True), ("disconnect", 202, "authorized", True),
                 ("lost-commit", 200, "completed", False), ("completed", 200, "completed", False),
+                ("receipt-insert", 202, "authorized", True),
+                ("receipt-cleanup", 200, "completed", False),
+                ("receipt-cleanup-commit", 200, "completed", False),
                 ("session-unlink", 202, "authorized", False), ("session-lock", 202, "authorized", False),
                 ("witness-missing", 503, "absent", True), ("root-tampered", 503, "absent", True),
                 ("double-submit", 200, "completed", False), ("different-operation", 200, "completed", False),
@@ -731,22 +734,76 @@ def run(origin, container, executable, fixtures):
                     stop_worker(["0", "recover", "--target", target_gen, "--apply"],
                                 {"GAP011_DELETE_FAULT": "pause-commit"})
                     assert query(f"SELECT COUNT(*) FROM members WHERE id={target}") == "0"
-                    result = recover(target_gen, "--apply")
-                    assert result["action"] == "completion-evidence-required" and result["state"] == "AUTHORIZED"
+                    receipt_condition = f"WHERE incarnation_uuid='{target_gen}'"
+                    verified_at, mac = query(f"SELECT verified_at, HEX(verification_mac) "
+                                             f"FROM withdrawal_deletion_receipts {receipt_condition}").split("\t")
                     assert cli("history", "--apply", check=False).returncode != 0
-                    print("STEP4-C commit restart PASS: insufficient evidence and TB26 frozen", flush=True)
+                    assert recover(target_gen, "--cleanup-receipts", "--apply")["action"] == "receipt-held"
+                    query(f"DELETE FROM withdrawal_deletion_receipts {receipt_condition}")
+                    assert recover(target_gen, "--apply")["state"] == "AUTHORIZED"
+                    assert query(f"SELECT COUNT(*) FROM withdrawal_deletion_receipts {receipt_condition}") == "0"
+                    query(f"""INSERT INTO withdrawal_deletion_receipts VALUES
+                        ('{op}', '{target_gen}', '{verified_at}', 1, UNHEX('{mac}'))""")
+                    for update, restore in (
+                        ("verification_mac=UNHEX(REPEAT('00',32))", f"verification_mac=UNHEX('{mac}')"),
+                        (f"operation_uuid='{uuid4()}'", f"operation_uuid='{op}'"),
+                    ):
+                        query(f"UPDATE withdrawal_deletion_receipts SET {update} {receipt_condition}")
+                        assert recover(target_gen, "--apply")["state"] == "AUTHORIZED"
+                        query(f"UPDATE withdrawal_deletion_receipts SET {restore} {receipt_condition}")
+                    unrelated = uuid4()
+                    query(f"UPDATE withdrawal_deletion_receipts SET incarnation_uuid='{unrelated}' {receipt_condition}")
+                    assert recover(target_gen, "--apply")["state"] == "AUTHORIZED"
+                    query(f"UPDATE withdrawal_deletion_receipts SET incarnation_uuid='{target_gen}' "
+                          f"WHERE operation_uuid='{op}'")
+                    for config in (
+                        {"WITHDRAWAL_RECEIPT_KEY": ""},
+                        {"WITHDRAWAL_RECEIPT_KEY": "b4" * 32},
+                        {"WITHDRAWAL_RECEIPT_BOUNDARY": "e3" * 16},
+                        {"WITHDRAWAL_RECEIPT_ENVIRONMENT": "another-fixture"},
+                    ):
+                        assert recover(target_gen, "--apply", extra_env=config)["state"] == "AUTHORIZED"
+                    result = recover(target_gen, "--apply", extra_env={
+                        "WITHDRAWAL_RECEIPT_KEY": "b4" * 32,
+                        "WITHDRAWAL_RECEIPT_PREVIOUS_KEY": env["WITHDRAWAL_RECEIPT_KEY"],
+                    })
+                    assert result["action"] == "completed" and result["state"] == "COMPLETED", result
+                    assert query(f"SELECT COUNT(*) FROM withdrawal_deletion_receipts "
+                                 f"WHERE incarnation_uuid='{target_gen}'") == "0"
+                    print("WDR-02 commit restart PASS: authenticated TB47 recovery", flush=True)
                 if fault in {"after-proof", "after-oauth", "before-completion", "after-completion"}:
                     stop_worker(["0", "recover", "--target", target_gen, "--apply"],
                                 {"GAP011_RESTART_FAULT": fault})
                     assert query(f"SELECT COUNT(*) FROM members WHERE id={target}") == "0"
                     result = recover(target_gen, "--apply")
+                    assert result["state"] == "COMPLETED", result
                     if fault == "after-completion":
-                        assert result["state"] == "COMPLETED" and result["action"] == "none", result
+                        assert query(f"SELECT COUNT(*) FROM withdrawal_deletion_receipts "
+                                     f"WHERE incarnation_uuid='{target_gen}'") == "1"
+                        assert recover(target_gen, "--cleanup-receipts")["action"] == "inspect-completed-receipt"
+                        assert recover(target_gen, "--cleanup-receipts", "--apply")["action"] == "receipt-absent"
                     else:
-                        assert result["state"] == "AUTHORIZED", result
-                        assert result["action"] == "completion-evidence-required", result
+                        assert result["action"] == "completed", result
+                    assert query(f"SELECT COUNT(*) FROM withdrawal_deletion_receipts "
+                                 f"WHERE incarnation_uuid='{target_gen}'") == "0"
                     assert ledger("flow")["generation"] == before_flow + 1
                     print(f"STEP4-C SIGKILL {fault} PASS: {result['state']}", flush=True)
+                if fault in {"receipt-insert", "receipt-cleanup", "receipt-cleanup-commit"}:
+                    receipt_count = f"SELECT COUNT(*) FROM withdrawal_deletion_receipts WHERE incarnation_uuid='{target_gen}'"
+                    assert query(receipt_count) == ("1" if fault == "receipt-cleanup" else "0")
+                    if fault == "receipt-cleanup":
+                        with ThreadPoolExecutor(max_workers=2) as pool:
+                            cleaned = list(pool.map(lambda _: recover(target_gen, "--cleanup-receipts", "--apply"),
+                                                    range(2)))
+                        assert all(row is None or row["action"] == "receipt-absent" for row in cleaned), cleaned
+                        assert any(row is not None for row in cleaned), cleaned
+                        assert query(receipt_count) == "0"
+                    if fault == "receipt-insert":
+                        assert recover(target_gen, "--apply")["state"] == "COMPLETED"
+                if fault == "session-lock":
+                    assert recover(target_gen, "--cleanup-receipts", "--apply")["action"] == "receipt-held"
+                    assert query(f"SELECT COUNT(*) FROM withdrawal_deletion_receipts "
+                                 f"WHERE incarnation_uuid='{target_gen}'") == "1"
                 client.context.close()
                 print(f"STEP4-B3 {fault} PASS: {status}, {expected_state}", flush=True)
             assert query(shared) == shared_before and control_data() == controls

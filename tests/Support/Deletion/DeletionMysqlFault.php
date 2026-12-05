@@ -10,12 +10,22 @@ use RuntimeException;
 final class DeletionMysqlFault extends Mysql
 {
     private bool $deleting = false;
+    private bool $cleaningReceipt = false;
 
     /** Stop the actual isolated MySQL connection after an early child delete. */
     public function execute(string $sql, array $params = [], array $types = []): StatementInterface
     {
-        $statement = parent::execute($sql, $params, $types);
         $fault = $_SERVER['HTTP_X_WITHDRAWAL_TEST_FAULT'] ?? getenv('GAP011_DELETE_FAULT');
+        if ($fault === 'receipt-insert' && str_starts_with($sql, 'INSERT INTO withdrawal_deletion_receipts')) {
+            $sql = str_replace('?, 1, UNHEX', '?, 2, UNHEX', $sql);
+        }
+        if (str_starts_with($sql, 'DELETE FROM withdrawal_deletion_receipts')) {
+            if ($fault === 'receipt-cleanup') {
+                throw new RuntimeException('Injected receipt cleanup failure');
+            }
+            $this->cleaningReceipt = true;
+        }
+        $statement = parent::execute($sql, $params, $types);
         if (
             PHP_SAPI === 'cli' && $fault === 'pause-maintenance'
             && (str_starts_with($sql, 'DELETE FROM operation_receipts WHERE id =')
@@ -65,6 +75,12 @@ final class DeletionMysqlFault extends Mysql
         if (PHP_SAPI === 'cli' && $committed && $deleting && $fault === 'pause-commit') {
             echo "ready\n";
             fgets(STDIN);
+        }
+        $cleaningReceipt = $this->cleaningReceipt;
+        $this->cleaningReceipt = false;
+        if ($committed && $cleaningReceipt && $fault === 'receipt-cleanup-commit') {
+            $this->disconnect();
+            throw new RuntimeException('Injected lost receipt cleanup acknowledgement');
         }
         if ($committed && $deleting && $fault === 'lost-commit') {
             $this->disconnect();

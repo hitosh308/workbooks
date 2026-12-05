@@ -6,7 +6,7 @@ use Cake\Datasource\ConnectionManager;
 use Cake\Event\EventManager;
 
 $fault = $_SERVER['HTTP_X_WITHDRAWAL_TEST_FAULT'] ?? '';
-if (in_array($fault, ['disconnect', 'lost-commit'], true)) {
+if (in_array($fault, ['disconnect', 'lost-commit', 'receipt-insert', 'receipt-cleanup', 'receipt-cleanup-commit'], true)) {
     require_once dirname(__DIR__, 3) . '/vendor/autoload.php';
     EventManager::instance()->on('Server.buildMiddleware', static function (): void {
         $config = ConnectionManager::getConfigOrFail('default');

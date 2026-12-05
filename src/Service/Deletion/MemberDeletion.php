@@ -63,10 +63,9 @@ final class MemberDeletion
         }
         $scope = MemberAdmission::current() ?? throw new WithdrawalTransitionRejected('Deletion permit required');
         $scope->hold($generation);
-        $scope->requireAuthorizedDeletion($generation, $operation);
+        $record = $scope->requireAuthorizedDeletion($generation, $operation);
         $this->verifySchema($this->db);
-        $observedRemoval = false;
-        $database = $this->deleteDatabase($generation, $observedRemoval);
+        $database = $this->deleteDatabase($record, WithdrawalDeletionReceipts::isolated($this->db));
         $proofs = 'unverified';
         if ($database === 'verified') {
             $scope->requireAuthorizedDeletion($generation, $operation);
@@ -76,7 +75,7 @@ final class MemberDeletion
                 $proofs = 'unknown';
             }
         }
-        if ($observedRemoval && $proofs === 'verified') {
+        if ($proofs === 'verified') {
             $this->verified = [$generation, $operation];
         }
 
@@ -101,7 +100,41 @@ final class MemberDeletion
         $this->loginVerified = true;
         try {
             return $scope->withdrawalFinalization(
-                fn(): bool => $scope->recordCompletion($this, $generation, $operation),
+                function () use ($scope, $generation, $operation): bool {
+                    $scope->hold($generation);
+                    if ($scope->withdrawalState($generation, $operation) === 'COMPLETED') {
+                        return true;
+                    }
+                    $record = $scope->requireAuthorizedDeletion($generation, $operation);
+                    $this->db->begin();
+                    try {
+                        $this->verifySchema($this->db);
+                        $this->verifyRemoval($this->db, $generation, []);
+                        if (WithdrawalDeletionReceipts::isolated($this->db)->verifiedRow($this->db, $record) === null) {
+                            $this->db->rollback();
+
+                            return false;
+                        }
+                        if (!$this->db->commit()) {
+                            return false;
+                        }
+                    } catch (Throwable $error) {
+                        if ($this->db->inTransaction()) {
+                            $this->db->rollback(true);
+                        }
+                        throw $error;
+                    }
+                    if (!$scope->recordCompletion($this, $generation, $operation)) {
+                        return false;
+                    }
+                    try {
+                        $scope->cleanCompletedReceipt($generation, $operation);
+                    } catch (Throwable) {
+                        // The confirmed completion remains authoritative; the operator can retry cleanup.
+                    }
+
+                    return true;
+                },
             );
         } finally {
             $this->loginVerified = false;
@@ -127,9 +160,9 @@ final class MemberDeletion
     }
 
     /** Delete in one transaction and reconcile ambiguous commit on a distinct connection. */
-    private function deleteDatabase(string $generation, bool &$observedRemoval): string
+    private function deleteDatabase(DeletionRecord $record, WithdrawalDeletionReceipts $receipts): string
     {
-        $expectedMigrations = [];
+        $generation = $record->incarnation;
         $db = $this->db;
         for ($attempt = 0; $attempt < 2; $attempt++) {
             $commitAttempted = false;
@@ -147,9 +180,19 @@ final class MemberDeletion
                     $db->execute('SELECT id FROM member_sessions WHERE member_id = ? ORDER BY id FOR UPDATE', [$id])
                         ->fetchAll('num');
                     $expectedMigrations = $this->removeRows($db, $id, $generation);
-                    $observedRemoval = true;
+                    $this->verifyRemoval($db, $generation, $expectedMigrations);
+                    if ($receipts->verifiedRow($db, $record) !== null) {
+                        throw new WithdrawalTransitionRejected('Receipt contradicts live member');
+                    }
+                    $receipts->insert($db, $record);
+                } else {
+                    $this->verifyRemoval($db, $generation, []);
+                    if ($receipts->verifiedRow($db, $record) === null) {
+                        $db->rollback();
+
+                        return 'unconfirmed';
+                    }
                 }
-                $this->verifyRemoval($db, $generation, $expectedMigrations);
                 $commitAttempted = true;
                 if ($db->commit()) {
                     return 'verified';
@@ -342,6 +385,14 @@ final class MemberDeletion
             || (int)$db->execute('SELECT @@foreign_key_checks')->fetchColumn(0) !== 1
         ) {
             throw new RuntimeException('Deletion FK checks unavailable');
+        }
+        $engine = $db->execute(
+            'SELECT ENGINE FROM information_schema.TABLES
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?',
+            ['withdrawal_deletion_receipts'],
+        )->fetchColumn(0);
+        if ($engine !== 'InnoDB') {
+            throw new RuntimeException('Transactional withdrawal receipt storage unavailable');
         }
         $edges = $db->execute(
             "SELECT DISTINCT TABLE_NAME, REFERENCED_TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS
