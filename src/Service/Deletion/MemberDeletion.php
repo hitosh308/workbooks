@@ -116,11 +116,15 @@ final class MemberDeletion
                             return false;
                         }
                         if (!$this->db->commit()) {
+                            $this->db->getWriteDriver()->disconnect();
+
                             return false;
                         }
                     } catch (Throwable $error) {
                         if ($this->db->inTransaction()) {
                             $this->db->rollback(true);
+                        } else {
+                            $this->db->getWriteDriver()->disconnect();
                         }
                         throw $error;
                     }

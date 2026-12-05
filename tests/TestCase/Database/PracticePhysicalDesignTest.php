@@ -44,7 +44,7 @@ final class PracticePhysicalDesignTest extends TestCase
         $otherDb = new Connection($config);
         $migrations = new Migrations();
         $connection = ['connection' => self::NAME];
-        $options = $connection + ['target' => '20261203000002'];
+        $options = $connection + ['target' => 20261203000002];
         $legacy = $connection + ['target' => self::BASELINE];
         $stepOne = $connection + ['target' => self::STEP_ONE];
 
@@ -218,12 +218,15 @@ final class PracticePhysicalDesignTest extends TestCase
             ['operation_uuid' => Text::uuid(), 'incarnation_uuid' => Text::uuid(), 'verification_version' => 2],
         )), 3819, 'chk_wdr_verification_version');
         $db->execute('DELETE FROM cake_migrations WHERE version = 20261205000001');
+        $db->execute('ALTER TABLE withdrawal_deletion_receipts ALTER CHECK chk_wdr_verified_at NOT ENFORCED');
+        $this->stops($migrations, $connection, 'definition requires review');
+        $db->execute('ALTER TABLE withdrawal_deletion_receipts ALTER CHECK chk_wdr_verified_at ENFORCED');
         self::assertTrue($migrations->migrate($connection));
         self::assertSame($record['verification_mac'], $db->execute(
             'SELECT verification_mac FROM withdrawal_deletion_receipts',
         )->fetchColumn(0));
         try {
-            $migrations->rollback($connection + ['target' => '20261203000002']);
+            $migrations->rollback($connection + ['target' => 20261203000002]);
             self::fail('The receipt migration must require forward recovery.');
         } catch (RuntimeException $exception) {
             self::assertStringContainsString('requires forward recovery', $exception->getMessage());

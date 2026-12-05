@@ -174,7 +174,11 @@ final class WithdrawalRecovery
 
             return [$scope->withdrawalState($generation, $operation), $action];
         } catch (Throwable) {
-            return ['unknown', 'verify-before-retrying'];
+            try {
+                return [$scope->withdrawalState($generation, $operation), 'verify-before-retrying'];
+            } catch (Throwable) {
+                return ['unknown', 'verify-before-retrying'];
+            }
         }
     }
 }

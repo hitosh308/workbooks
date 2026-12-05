@@ -93,7 +93,7 @@ final class MemberAuthenticationTest extends TestCase
         $db->execute('ALTER TABLE members ADD incarnation_uuid CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL');
         $uuid = '2b1c5191-eeb2-4505-8cf4-41f7e2a91d65';
         $db->execute('UPDATE members SET incarnation_uuid=? WHERE id=101', [$uuid]);
-        self::assertTrue($migrations->migrate($options));
+        self::assertTrue($migrations->migrate($options + ['target' => 20261203000002]));
         $uuids = $db->execute('SELECT incarnation_uuid FROM members ORDER BY id')->fetchAll('num');
         self::assertSame($uuid, $uuids[0][0]);
         self::assertNotEquals($uuid, $uuids[1][0]);
@@ -118,14 +118,14 @@ final class MemberAuthenticationTest extends TestCase
         // Unexpected legacy data must stop before altering the schema.
         $db->execute("UPDATE members SET status='unexpected' WHERE id=101");
         try {
-            $migrations->migrate($options);
+            $migrations->migrate($options + ['target' => 20261203000002]);
             self::fail('Expected migration to stop.');
         } catch (RuntimeException $exception) {
             self::assertStringContainsString('Authentication migration stopped', $exception->getMessage());
         }
         self::assertSame('unexpected', $db->execute('SELECT status FROM members WHERE id=101')->fetchColumn(0));
         $db->execute("UPDATE members SET status='ACTIVE' WHERE id=101");
-        self::assertTrue($migrations->migrate($options));
+        self::assertTrue($migrations->migrate($options + ['target' => 20261203000002]));
         self::assertSame($unchanged, $this->persistentRows($db));
         self::assertNotSame($uuid, $db->execute('SELECT incarnation_uuid FROM members WHERE id=101')->fetchColumn(0));
     }
@@ -133,7 +133,7 @@ final class MemberAuthenticationTest extends TestCase
     public function testIdentityTokensConsentAndDeadlines(): void
     {
         $db = $this->database();
-        self::assertTrue((new Migrations())->migrate(['connection' => self::CONNECTION]));
+        self::assertTrue((new Migrations())->migrate(['connection' => self::CONNECTION, 'target' => 20261203000002]));
         $privacy = $this->policy('PRIVACY', 'v1', false);
         $terms = $this->policy('TERMS', 'v1', false);
         $service = new MemberSessions($db);
@@ -221,7 +221,7 @@ final class MemberAuthenticationTest extends TestCase
     public function testPolicyTimelineAndRegistrationRollback(): void
     {
         $db = $this->database();
-        self::assertTrue((new Migrations())->migrate(['connection' => self::CONNECTION]));
+        self::assertTrue((new Migrations())->migrate(['connection' => self::CONNECTION, 'target' => 20261203000002]));
         $service = new MemberSessions($db);
         $privacy = $this->policy('PRIVACY', 'v1', false);
         $this->rejectAuth(MemberAuthStatus::CorruptState, fn() => $service->signIn(self::PROFILE, [$privacy]));
