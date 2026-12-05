@@ -17,7 +17,7 @@ use Throwable;
 // phpcs:disable Generic.PHP.NoSilencedErrors
 final class MemberAdmission
 {
-    private const RESTORE_CLOSED = 'restore-closed';
+    public const RESTORE_CLOSED = 'restore-closed';
     private const RESTORE_LEDGER = 'restore-ledger';
 
     private static ?self $active = null;
@@ -201,6 +201,7 @@ final class MemberAdmission
                     throw self::unavailable();
                 }
                 $fence->requireCurrent($generation);
+                IsolatedRestoreEpoch::begin($witness, substr($session, 0, 32));
                 $ledger = self::managementLedger($db);
                 $anchor = $witness . '/' . self::RESTORE_LEDGER;
                 $latest = $ledger->latest();
@@ -266,13 +267,75 @@ final class MemberAdmission
         $bytes = @file_get_contents($witness . '/' . self::RESTORE_LEDGER);
         $marker = @file_get_contents($witness . '/' . self::RESTORE_CLOSED, false, null, 0, 98);
         if (
-            $bytes === false || $marker === false || !preg_match('/\A[0-9a-f]{32}:[0-9a-f]{64}\z/', $marker)
-            || !hash_equals(substr($marker, 33), hash('sha256', $bytes))
-            || DeletionLedger::commit(json_decode($bytes, true, 8, JSON_THROW_ON_ERROR))->fields() !== $latest->fields()
+            $bytes === false || $marker === false
+            || !preg_match('/\A([0-9a-f]{32}):([0-9a-f]{64})\z/', $marker, $matches)
             || $ledger->latest()->fields() !== $latest->fields()
         ) {
             throw self::unavailable();
         }
+        $anchor = DeletionLedger::commit(json_decode($bytes, true, 8, JSON_THROW_ON_ERROR));
+        if ($anchor->fields() === $latest->fields() && hash_equals($matches[2], hash('sha256', $bytes))) {
+            return;
+        }
+        if (!self::restoreCompletionOnly($ledger, $anchor, $latest)) {
+            throw self::unavailable();
+        }
+        $latestBytes = json_encode($latest->fields(), JSON_THROW_ON_ERROR);
+        $latestDigest = hash('sha256', $latestBytes);
+        if (
+            !hash_equals($matches[2], hash('sha256', $bytes))
+            && !hash_equals($matches[2], $latestDigest)
+        ) {
+            throw self::unavailable();
+        }
+        // The ledger CAS may have committed immediately before SIGKILL. Publish the new
+        // marker first so either side of the pair can be safely reconciled on retry.
+        AtomicFile::replace($witness . '/' . self::RESTORE_CLOSED, $matches[1] . ':' . $latestDigest);
+        AtomicFile::replace($witness . '/' . self::RESTORE_LEDGER, $latestBytes);
+        if (
+            @file_get_contents($witness . '/' . self::RESTORE_LEDGER) !== $latestBytes
+            || @file_get_contents($witness . '/' . self::RESTORE_CLOSED) !== $matches[1] . ':' . $latestDigest
+        ) {
+            throw self::unavailable();
+        }
+    }
+
+    /** Allow only monotonic AUTHORIZED-to-COMPLETED ledger changes made under the closed restore gate. */
+    private static function restoreCompletionOnly(
+        DeletionLedger $ledger,
+        LedgerCommit $anchor,
+        LedgerCommit $latest,
+    ): bool {
+        if ($latest->generation <= $anchor->generation) {
+            return false;
+        }
+        try {
+            $ledger->requireSettled($latest);
+            $before = $ledger->scan($anchor);
+            $after = $ledger->scan($latest);
+        } catch (Throwable) {
+            return false;
+        }
+        if (array_keys($before) !== array_keys($after)) {
+            return false;
+        }
+        $changes = 0;
+        foreach ($before as $generation => $record) {
+            $next = $after[$generation];
+            if ($record->fields() === $next->fields()) {
+                continue;
+            }
+            if (
+                $record->state !== 'AUTHORIZED' || $next->state !== 'COMPLETED'
+                || $record->operation !== $next->operation || $record->authorizedAt !== $next->authorizedAt
+                || $record->incarnation !== $next->incarnation || $next->updatedAt < $record->updatedAt
+            ) {
+                return false;
+            }
+            $changes++;
+        }
+
+        return $changes > 0 && $changes === $latest->generation - $anchor->generation;
     }
 
     /** Keep restore-only database authorization inside the drained gate scope. */
@@ -339,7 +402,7 @@ final class MemberAdmission
         if (!is_string($key) || !preg_match('/\A[0-9a-f]{64}\z/', $key)) {
             throw self::unavailable();
         }
-        $storage = new IsolatedLedgerStorage($objects, $witness, $db);
+        $storage = new IsolatedLedgerStorage($objects, $witness, self::$closedRestore === null ? $db : null);
 
         return new DeletionLedger($storage, 'fixture', 'withdrawals', 1, [1 => (string)hex2bin($key)]);
     }

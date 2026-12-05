@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 use App\Service\Account\MemberAuthException;
+use App\Service\Account\MemberSessions;
 use App\Service\Deletion\DeletionLedger;
 use App\Service\Deletion\DeletionRecord;
 use App\Service\Deletion\IsolatedBackupCatalog;
@@ -11,6 +12,8 @@ use App\Service\Deletion\IsolatedRestoreFence;
 use App\Service\Deletion\MemberAdmission;
 use App\Service\Deletion\WithdrawalDeletionReceipts;
 use App\Service\Deletion\WithdrawalTransitionRejected;
+use App\Service\Practice\GuestStore;
+use App\Service\Practice\OperationContext;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Datasource\ConnectionManager;
@@ -107,6 +110,24 @@ function provision(array $roots, string $case): array
     file_put_contents($witness . '/latest', json_encode($genesis->fields(), JSON_THROW_ON_ERROR));
 
     return [$root, $witness];
+}
+
+/** Copy a synthetic isolated fixture while preserving private file permissions. */
+function copyTree(string $source, string $target): void
+{
+    if (is_link($source)) {
+        throw new RuntimeException('Fixture link is not expected');
+    }
+    if (is_dir($source)) {
+        check(mkdir($target, 0700), 'Create copied fixture directory');
+        foreach (array_diff(scandir($source) ?: [], ['.', '..']) as $entry) {
+            copyTree($source . '/' . $entry, $target . '/' . $entry);
+        }
+
+        return;
+    }
+    check(copy($source, $target), 'Copy isolated fixture file');
+    chmod($target, fileperms($source) & 0777);
 }
 
 function entries(string $root, string $witness, Connection $db): array
@@ -521,6 +542,12 @@ $db->execute(
     "INSERT INTO certifications (code,name,status,created,modified)
     VALUES ('restore-control','Synthetic shared certification','ACTIVE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
 );
+$db->execute(
+    "INSERT INTO member_sessions
+    (member_id,token_hash,authenticated_at,last_accessed_at,expires_at,revoked_at,created,modified)
+    VALUES (9101,UNHEX(REPEAT('dd',32)),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),
+      UTC_TIMESTAMP(6) + INTERVAL 1 DAY,NULL,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
+);
 $expiry = gmdate('Y-m-d\TH:i:s\Z', time() + 12 * 3600);
 $db->execute(
     "INSERT INTO history_migrations
@@ -584,6 +611,7 @@ putenv('OPERATION_CONTEXT_EPOCH=' . str_repeat('b', 32));
 putenv('OPERATION_CONTEXT_KEYS=' . json_encode(['k1' => str_repeat('c', 64)], JSON_THROW_ON_ERROR));
 putenv('WITHDRAWAL_FINALIZATION=isolated');
 putenv('WITHDRAWAL_RECOVERY=isolated');
+putenv('LEARNING_SESSION_EPOCH=' . str_repeat('d', 32));
 $recovery = ['--target', $live, '--apply'];
 $replacement = 'f4aaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
 foreach (['b', 'c', 'd', 'e'] as $phase) {
@@ -613,6 +641,223 @@ foreach (['b', 'c', 'd', 'e'] as $phase) {
     operate(['acquire', 'media-' . $phase]);
     $phaseBoundary = entries($root, $witness, $db)['media-' . $phase]['boundary'];
     operate(['stage-restore', 'work-' . $phase, 'media-' . $phase, '--boundary', $phaseBoundary]);
+
+    if ($phase === 'b' || $phase === 'c') {
+        // Fork the fully acquired fixture before the next source-side recovery advances its ledger.
+        $branchDirectory = $fixtureRoots[0] . '/restore-' . ($phase === 'b' ? 'live-b' : 'live-c');
+        $branchRoot = $branchDirectory . '/root';
+        $branchObjects = $branchDirectory . '/objects';
+        $branchWitness = $fixtureRoots[1] . '/restore-' . ($phase === 'b' ? 'live-b' : 'live-c');
+        check(mkdir($branchDirectory, 0700), 'Create isolated restore branch');
+        copyTree($root, $branchRoot);
+        copyTree(dirname($root) . '/objects', $branchObjects);
+        copyTree($witness, $branchWitness);
+        putenv('WITHDRAWAL_ADMISSION_ROOT=' . $branchRoot);
+        putenv('WITHDRAWAL_ADMISSION_OBJECTS=' . $branchObjects);
+        putenv('WITHDRAWAL_ADMISSION_WITNESS=' . $branchWitness);
+        putenv('MEMBER_LOGIN_SESSION_BASE=' . dirname($branchRoot));
+        check(mkdir(dirname($branchRoot) . '/member-login', 0700), 'Create branch login session namespace');
+
+        if ($phase === 'b') {
+            // B replays a live member and must erase every old authentication surface first.
+            file_put_contents(dirname($branchRoot) . '/member-login/sess_old-consent', 'old-oauth-and-consent');
+            $guestDirectory = TMP . 'sessions' . DIRECTORY_SEPARATOR . 'guest-practice';
+            $guestDirectoryCreated = false;
+            if (!is_dir($guestDirectory)) {
+                check(mkdir($guestDirectory, 0700, true), 'Create isolated guest session directory');
+                $guestDirectoryCreated = true;
+            }
+            check((scandir($guestDirectory) ?: []) === ['.', '..'], 'Guest test namespace is empty');
+            $guestId = str_repeat('e', 64);
+            $guestPending = str_repeat('f', 32);
+            file_put_contents($guestDirectory . '/sess_' . $guestId, 'old-guest-session');
+            file_put_contents($guestDirectory . '/pending-' . $guestPending, 'old-pending-session');
+
+            $oldToken = str_repeat('1', 64);
+            $tokenHash = new ReflectionMethod(MemberSessions::class, 'tokenHash');
+            $oldTokenHash = $tokenHash->invoke(null, $oldToken);
+            $context = new OperationContext($db);
+            $oldOperationEpoch = $context->configuration()[1];
+            $sign = new ReflectionMethod(GuestStore::class, 'sign');
+            $identity = new ReflectionMethod(GuestStore::class, 'identity');
+            $guestIdentity = str_repeat('2', 64) . '.' . sprintf('%010d', time() + 300);
+            $guestCookie = $guestIdentity . '.' . $sign->invoke(null, 'identity', $guestIdentity);
+            check($identity->invoke(null, $guestCookie) === $guestCookie, 'Old guest cookie is initially valid');
+
+            $proofState = '{"version":1,"records":{"old-proof":{"purpose":"withdrawal-reauth"}}}';
+            file_put_contents($proofDirectory . '/records', $proofState);
+            file_put_contents($proofWitness . '/latest', hash('sha256', $proofState));
+            operate(['close-restore']);
+            $newOperationEpoch = $context->configuration()[1];
+            $newTokenHash = $tokenHash->invoke(null, $oldToken);
+            check($newOperationEpoch !== $oldOperationEpoch, 'Restore invalidated old operation context');
+            check($newTokenHash !== $oldTokenHash, 'Restore invalidated old member token namespace');
+            check($identity->invoke(null, $guestCookie) === null, 'Restore invalidated old guest cookie');
+
+            $branchTarget = selectRestoreTarget($argv[3], 'live-b');
+            $branchApply = ['apply-restore', 'restored-live-b', 'work-b'];
+            operate($branchApply, -9, 0, 'kill-proof-clear');
+            check(
+                str_starts_with((string)file_get_contents($proofWitness . '/latest'), 'restore-clear:'),
+                'SIGKILL left the idempotent proof-clear marker',
+            );
+            operate($branchApply);
+            check(
+                entries($branchRoot, $branchWitness, $db)['restored-live-b']['result'] === 'replayed',
+                'Normal B media is accepted after proof-clear retry',
+            );
+            check(
+                (int)$branchTarget->query('SELECT COUNT(*) FROM member_sessions')->fetchColumn() === 0,
+                'Restored old member sessions were physically erased',
+            );
+            check(
+                !is_file(dirname($branchRoot) . '/member-login/sess_old-consent'),
+                'Old OAuth and pending-consent session file was erased',
+            );
+            check(
+                !is_file($guestDirectory . '/sess_' . $guestId)
+                && !is_file($guestDirectory . '/pending-' . $guestPending),
+                'Old Guest session and pending file were erased',
+            );
+            if ($guestDirectoryCreated) {
+                check(rmdir($guestDirectory), 'Remove empty guest test namespace');
+            }
+            $clearedProofs = json_decode((string)file_get_contents($proofDirectory . '/records'), true);
+            check(($clearedProofs['records'] ?? null) === [], 'Short-lived reauthentication proof was erased');
+            check(file_get_contents($branchRoot . '/publication') === 'CLOSED', 'B restore remains CLOSED');
+            check(unlink($branchWitness . '/restore-closed'), 'Open simulation removes the CLOSED marker');
+            file_put_contents($branchRoot . '/publication', IsolatedReceiptKeys::PUBLICATION);
+            check(
+                $tokenHash->invoke(null, $oldToken) === $newTokenHash,
+                'External member epoch stays active after the future publication boundary',
+            );
+            check(
+                $context->configuration()[1] === $newOperationEpoch,
+                'External operation epoch stays active after the future publication boundary',
+            );
+        } else {
+            // C is captured after the deletion transaction while the independent ledger is AUTHORIZED.
+            $mismatchDirectory = $fixtureRoots[0] . '/restore-live-c-mismatch';
+            $mismatchRoot = $mismatchDirectory . '/root';
+            $mismatchObjects = $mismatchDirectory . '/objects';
+            $mismatchWitness = $fixtureRoots[1] . '/restore-live-c-mismatch';
+            check(mkdir($mismatchDirectory, 0700), 'Create mismatched-evidence branch');
+            copyTree($root, $mismatchRoot);
+            copyTree(dirname($root) . '/objects', $mismatchObjects);
+            copyTree($witness, $mismatchWitness);
+            $mismatchCatalogPath = $mismatchRoot . '/restore/catalog';
+            $mismatchCatalog = json_decode((string)file_get_contents($mismatchCatalogPath), true, flags: JSON_THROW_ON_ERROR);
+            $oldSqlExpiry = str_replace(['T', 'Z'], [' ', '.000000'], $expiry);
+            $newSqlExpiry = str_replace(['T', 'Z'], [' ', '.000000'], gmdate('Y-m-d\\TH:i:s\\Z', time() + 13 * 3600));
+            foreach (['media-c', 'work-c'] as $assetId) {
+                $sqlPath = $mismatchRoot . '/restore/media/' . $assetId . '.sql';
+                $sql = (string)file_get_contents($sqlPath);
+                check(str_contains($sql, $oldSqlExpiry), 'C dump contains the minimized original TB26 expiry');
+                $sql = str_replace($oldSqlExpiry, $newSqlExpiry, $sql);
+                file_put_contents($sqlPath, $sql);
+                $mismatchCatalog[$assetId]['digest'] = hash_file('sha256', $sqlPath);
+            }
+            $mismatchCatalogBytes = json_encode($mismatchCatalog, JSON_THROW_ON_ERROR);
+            file_put_contents($mismatchCatalogPath, $mismatchCatalogBytes);
+            file_put_contents(
+                $mismatchWitness . '/backup-catalog.sha256',
+                hash('sha256', $mismatchCatalogBytes),
+            );
+            putenv('WITHDRAWAL_ADMISSION_ROOT=' . $mismatchRoot);
+            putenv('WITHDRAWAL_ADMISSION_OBJECTS=' . $mismatchObjects);
+            putenv('WITHDRAWAL_ADMISSION_WITNESS=' . $mismatchWitness);
+            putenv('MEMBER_LOGIN_SESSION_BASE=' . $mismatchDirectory);
+            check(mkdir($mismatchDirectory . '/member-login', 0700), 'Create mismatch login namespace');
+            operate(['close-restore']);
+            $mismatchTarget = selectRestoreTarget($argv[3], 'live-c-mismatch');
+            operate(['apply-restore', 'restored-live-c-mismatch', 'work-c'], 1);
+            check(
+                entries($mismatchRoot, $mismatchWitness, $db)['restored-live-c-mismatch']['result']
+                    === 'evidence-insufficient',
+                'TB26 acquisition and restored current rows mismatch is rejected',
+            );
+            check(
+                (int)$mismatchTarget->query('SELECT COUNT(*) FROM withdrawal_deletion_receipts')->fetchColumn() === 1,
+                'Mismatch refusal keeps the old TB47 in place',
+            );
+            check(
+                MemberAdmission::managementLedger($db)->lookup($live)?->state === 'AUTHORIZED',
+                'Mismatch refusal does not complete the independent ledger',
+            );
+            check(file_get_contents($mismatchRoot . '/publication') === 'CLOSED', 'Mismatch refusal remains CLOSED');
+
+            $legacyDirectory = $fixtureRoots[0] . '/restore-live-c-no-tb26';
+            $legacyRoot = $legacyDirectory . '/root';
+            $legacyObjects = $legacyDirectory . '/objects';
+            $legacyWitness = $fixtureRoots[1] . '/restore-live-c-no-tb26';
+            check(mkdir($legacyDirectory, 0700), 'Create legacy-evidence branch');
+            copyTree($root, $legacyRoot);
+            copyTree(dirname($root) . '/objects', $legacyObjects);
+            copyTree($witness, $legacyWitness);
+            $legacyCatalogPath = $legacyRoot . '/restore/catalog';
+            $legacyCatalog = json_decode((string)file_get_contents($legacyCatalogPath), true, flags: JSON_THROW_ON_ERROR);
+            foreach (['media-c', 'work-c'] as $assetId) {
+                unset($legacyCatalog[$assetId]['acquisition']['tb26']);
+            }
+            $legacyCatalogBytes = json_encode($legacyCatalog, JSON_THROW_ON_ERROR);
+            file_put_contents($legacyCatalogPath, $legacyCatalogBytes);
+            file_put_contents($legacyWitness . '/backup-catalog.sha256', hash('sha256', $legacyCatalogBytes));
+            putenv('WITHDRAWAL_ADMISSION_ROOT=' . $legacyRoot);
+            putenv('WITHDRAWAL_ADMISSION_OBJECTS=' . $legacyObjects);
+            putenv('WITHDRAWAL_ADMISSION_WITNESS=' . $legacyWitness);
+            putenv('MEMBER_LOGIN_SESSION_BASE=' . $legacyDirectory);
+            check(mkdir($legacyDirectory . '/member-login', 0700), 'Create legacy login namespace');
+            operate(['close-restore']);
+            $legacyTarget = selectRestoreTarget($argv[3], 'live-c-no-tb26');
+            operate(['apply-restore', 'restored-live-c-no-tb26', 'work-c'], 1);
+            check(
+                entries($legacyRoot, $legacyWitness, $db)['restored-live-c-no-tb26']['result']
+                    === 'evidence-insufficient',
+                'C media without an acquired TB26 digest is rejected',
+            );
+            check(
+                (int)$legacyTarget->query('SELECT COUNT(*) FROM withdrawal_deletion_receipts')->fetchColumn() === 1,
+                'Legacy-evidence refusal keeps the old TB47 in place',
+            );
+            check(file_get_contents($legacyRoot . '/publication') === 'CLOSED', 'Legacy-evidence refusal remains CLOSED');
+
+            putenv('WITHDRAWAL_ADMISSION_ROOT=' . $branchRoot);
+            putenv('WITHDRAWAL_ADMISSION_OBJECTS=' . $branchObjects);
+            putenv('WITHDRAWAL_ADMISSION_WITNESS=' . $branchWitness);
+            putenv('MEMBER_LOGIN_SESSION_BASE=' . dirname($branchRoot));
+            $branchTarget = selectRestoreTarget($argv[3], 'live-c');
+            operate(['close-restore']);
+            $branchApply = ['apply-restore', 'restored-live-c', 'work-c'];
+            operate($branchApply, -9, 0, 'kill-completion');
+            check(
+                MemberAdmission::managementLedger($db)->lookup($live)?->state === 'COMPLETED',
+                'C restore CAS completed before the interrupted catalog result',
+            );
+            operate($branchApply);
+            check(
+                entries($branchRoot, $branchWitness, $db)['restored-live-c']['result'] === 'replayed',
+                'Normal C media is accepted after completion-CAS retry',
+            );
+            check(
+                (int)$branchTarget->query('SELECT COUNT(*) FROM withdrawal_deletion_receipts')->fetchColumn() === 0,
+                'C old TB47 was safely cleaned under the restore fence',
+            );
+            $cMigration = $branchTarget->query(
+                "SELECT member_id,migrated_counts,HEX(snapshot_hash),expires_at FROM history_migrations
+                 WHERE migration_uuid = 'fcaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'",
+            )->fetch(PDO::FETCH_NUM);
+            check(
+                $cMigration === [null, '{}', str_repeat('0', 64), str_replace(['T', 'Z'], [' ', '.000000'], $expiry)],
+                'C TB26 retains the original absolute Guest expiry and minimized fields',
+            );
+            check(file_get_contents($branchRoot . '/publication') === 'CLOSED', 'C restore remains CLOSED');
+        }
+
+        putenv('WITHDRAWAL_ADMISSION_ROOT=' . $root);
+        putenv('WITHDRAWAL_ADMISSION_OBJECTS=' . dirname($root) . '/objects');
+        putenv('WITHDRAWAL_ADMISSION_WITNESS=' . $witness);
+        putenv('MEMBER_LOGIN_SESSION_BASE=' . dirname($root));
+    }
 }
 
 $target = selectRestoreTarget($argv[3], 'a');
@@ -697,9 +942,9 @@ operate(['rotate-key'], 1);
 foreach (['b', 'c', 'd', 'e'] as $phase) {
     $target = selectRestoreTarget($argv[3], $phase);
     $id = 'restored-' . $phase;
-    operate(['apply-restore', $id, 'work-' . $phase], $phase === 'b' ? 0 : 1);
+    operate(['apply-restore', $id, 'work-' . $phase]);
     $result = entries($root, $witness, $db)[$id]['result'];
-    check($result === ($phase === 'b' ? 'replayed' : 'evidence-insufficient'), 'Restore outcome ' . $phase);
+    check($result === 'replayed', 'Normal restore media is accepted at phase ' . $phase);
     $remaining = $target->prepare('SELECT COUNT(*) FROM members WHERE incarnation_uuid IN (?,?)');
     $remaining->execute([$live, $second]);
     check((int)$remaining->fetchColumn() === 0, 'Both effective generations absent at phase ' . $phase);
@@ -713,7 +958,7 @@ foreach (['b', 'c', 'd', 'e'] as $phase) {
         $target->query('SELECT incarnation_uuid FROM members WHERE id = 9102')->fetchColumn() === $control,
         'PREPARED control held at phase ' . $phase,
     );
-    $receiptCount = in_array($phase, ['c', 'd'], true) ? 1 : 0;
+    $receiptCount = 0;
     check(
         (int)$target->query('SELECT COUNT(*) FROM withdrawal_deletion_receipts')->fetchColumn() === $receiptCount,
         'Old TB47 physical state at phase ' . $phase,
@@ -759,5 +1004,5 @@ check(!isset(entries($root, $witness, $db)['restored']), 'Unresolved pending pre
 check(file_get_contents($witness . '/latest') === $pendingLatest, 'Restore must not change pending witness');
 check(file_get_contents($root . '/publication') === 'CLOSED', 'Pending refusal preserved CLOSED');
 
-echo "STEP5-B A/B applied and replayed, C/D/E applied and held for insufficient evidence\n";
+echo "STEP5-B A/B replayed; normal C/D/E accepted with TB47 cleanup and restore authentication invalidation\n";
 echo "STEP5-A isolated MySQL backup media, receipt keys and STEP5-B restore staging PASS\n";

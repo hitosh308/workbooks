@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Account;
 
+use App\Service\Deletion\IsolatedRestoreEpoch;
 use App\Service\Deletion\MemberAdmission;
 use Cake\Database\Connection;
 use Cake\Database\Exception\MissingConnectionException;
@@ -626,9 +627,10 @@ final class MemberSessions
     {
         // An external restore epoch invalidates tokens even if their rows were restored.
         $epoch = getenv('LEARNING_SESSION_EPOCH');
+        $epoch = IsolatedRestoreEpoch::effective(is_string($epoch) ? $epoch : '');
 
         return is_string($token) && preg_match('/\A(?:[0-9a-f]{64}|v1\.[0-9a-f]{64}\.[0-9a-f]{64})\z/', $token)
-            ? hash('sha256', is_string($epoch) && $epoch !== '' ? 'restored:' . $epoch . ':' . $token : $token) : null;
+            ? hash('sha256', $epoch !== '' ? 'restored:' . $epoch . ':' . $token : $token) : null;
     }
 
     /** Bind new sessions to the original registration without putting the UUID in the cookie. */

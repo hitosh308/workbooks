@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace App\Service\Account;
 
 use App\Poc07\AtomicFile;
+use App\Service\Deletion\IsolatedRestoreFence;
+use App\Service\Deletion\MemberAdmission;
 use Closure;
 use RuntimeException;
 
@@ -84,6 +86,93 @@ final class WithdrawalRecordStore
         return true;
     }
 
+    /** Clear every short-lived proof with an idempotent witness-first recovery marker. */
+    public function eraseAllForRestore(
+        string $session,
+        IsolatedRestoreFence $fence,
+        int $generation,
+    ): bool {
+        if (!preg_match('/\A[0-9a-f]{32}\z/', $session)) {
+            throw new RuntimeException('Restore proof erasure unavailable');
+        }
+        MemberAdmission::requireClosedRestore($fence, $generation);
+
+        return $this->withLock(true, function () use ($session, $fence, $generation): bool {
+            $statePath = $this->directory . '/records';
+            $witnessPath = $this->witnessDirectory . '/latest';
+            $state = @file_get_contents($statePath);
+            $latest = @file_get_contents($witnessPath);
+            if ($state === false || $latest === false) {
+                throw new RuntimeException('Restore proof erasure unavailable');
+            }
+            $snapshot = self::decode($state);
+            if (preg_match('/\A[0-9a-f]{64}\z/', $latest) && hash_equals($latest, hash('sha256', $state))) {
+                if ($snapshot['records'] === []) {
+                    return true;
+                }
+                if ($snapshot['version'] === PHP_INT_MAX) {
+                    throw new RuntimeException('Restore proof version exhausted');
+                }
+                $nextVersion = $snapshot['version'] + 1;
+            } elseif (
+                preg_match('/\Arestore-clear:([0-9a-f]{32}):([1-9][0-9]*):([0-9a-f]{64})\z/', $latest, $marker)
+            ) {
+                if ($marker[1] !== $session) {
+                    throw new RuntimeException('Restore proof erasure session mismatch');
+                }
+                $nextVersion = (int)$marker[2];
+                if (
+                    $nextVersion > PHP_INT_MAX || $nextVersion < 1
+                    || ($snapshot['records'] !== [] && $nextVersion !== $snapshot['version'] + 1)
+                    || ($snapshot['records'] === [] && $nextVersion !== $snapshot['version'])
+                ) {
+                    throw new RuntimeException('Restore proof erasure state invalid');
+                }
+                $next = json_encode(['version' => $nextVersion, 'records' => []], JSON_THROW_ON_ERROR);
+                if (!hash_equals($marker[3], hash('sha256', $next))) {
+                    throw new RuntimeException('Restore proof erasure state invalid');
+                }
+                if ($state !== $next) {
+                    MemberAdmission::requireClosedRestore($fence, $generation);
+                    AtomicFile::replace($statePath, $next);
+                }
+                MemberAdmission::requireClosedRestore($fence, $generation);
+                AtomicFile::replace($witnessPath, $marker[3]);
+                if ($this->snapshot()['records'] !== []) {
+                    throw new RuntimeException('Restore proof erasure unconfirmed');
+                }
+
+                return true;
+            } elseif (preg_match('/\A[0-9a-f]{64}\z/', $latest) && $snapshot['records'] === []) {
+                // A prior attempt may have published the empty state before its matching witness.
+                MemberAdmission::requireClosedRestore($fence, $generation);
+                AtomicFile::replace($witnessPath, hash('sha256', $state));
+                if ($this->snapshot()['records'] !== []) {
+                    throw new RuntimeException('Restore proof erasure unconfirmed');
+                }
+
+                return true;
+            } else {
+                throw new RuntimeException('Restore proof erasure state invalid');
+            }
+
+            $next = json_encode(['version' => $nextVersion, 'records' => []], JSON_THROW_ON_ERROR);
+            $digest = hash('sha256', $next);
+            $marker = 'restore-clear:' . $session . ':' . $nextVersion . ':' . $digest;
+            MemberAdmission::requireClosedRestore($fence, $generation);
+            AtomicFile::replace($witnessPath, $marker);
+            MemberAdmission::requireClosedRestore($fence, $generation);
+            AtomicFile::replace($statePath, $next);
+            MemberAdmission::requireClosedRestore($fence, $generation);
+            AtomicFile::replace($witnessPath, $digest);
+            if ($this->snapshot()['records'] !== []) {
+                throw new RuntimeException('Restore proof erasure unconfirmed');
+            }
+
+            return true;
+        });
+    }
+
     /**
      * @template T
      * @param bool $exclusive Whether to take the exclusive write lock.
@@ -119,6 +208,20 @@ final class WithdrawalRecordStore
         if (
             !is_array($snapshot) || !is_int($snapshot['version'] ?? null)
             || $snapshot['version'] < 0 || !is_array($snapshot['records'] ?? null)
+        ) {
+            throw new RuntimeException('Withdrawal state invalid');
+        }
+
+        return $snapshot;
+    }
+
+    /** @return array{version:int,records:array<string,array<string,mixed>>} */
+    private static function decode(string $bytes): array
+    {
+        $snapshot = json_decode($bytes, true);
+        if (
+            !is_array($snapshot) || !is_int($snapshot['version'] ?? null) || $snapshot['version'] < 0
+            || !is_array($snapshot['records'] ?? null)
         ) {
             throw new RuntimeException('Withdrawal state invalid');
         }

@@ -352,6 +352,41 @@ final class DeletionLedger
         return $this->commitUpdate($current, $index, $intents, null);
     }
 
+    /** Complete an AUTHORIZED operation only while the durable isolated restore gate is closed. */
+    public function completeForRestore(
+        string $generation,
+        string $operation,
+        Connection $db,
+        IsolatedRestoreFence $fence,
+        int $fenceGeneration,
+        LedgerCommit $expected,
+    ): bool {
+        if (!$this->storage instanceof IsolatedLedgerStorage || !MemberAdmission::isolatedDatabase($db)) {
+            throw self::rejected();
+        }
+        MemberAdmission::requireClosedRestore($fence, $fenceGeneration);
+        $current = $this->storage->latest();
+        if ($current->fields() !== $expected->fields()) {
+            return false;
+        }
+        [, , $index, $intents] = $this->readRoot($current);
+        $record = $this->scanFrom($current, $current)[$generation] ?? null;
+        if ($record === null || $record->operation !== $operation || $record->authorizedAt === null) {
+            throw self::rejected();
+        }
+        if ($record->state === 'COMPLETED') {
+            return true;
+        }
+        $now = OperationContext::now($db);
+        if ($record->state !== 'AUTHORIZED' || $now < $record->updatedAt) {
+            throw self::rejected();
+        }
+        $completed = new DeletionRecord($operation, $generation, 'COMPLETED', $record->authorizedAt, $now);
+        $index[$generation] = $this->save('record', $completed->fields());
+
+        return $this->commitUpdate($current, $index, $intents, null);
+    }
+
     /** Create the freshness guard that runs after the candidate is durable and local lock waits finish. */
     private function freshness(Connection $db, int $authenticated, int $expires, int $checked): Closure
     {

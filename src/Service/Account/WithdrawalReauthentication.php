@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Account;
 
 use App\Poc\GoogleOidc;
+use App\Service\Deletion\IsolatedRestoreFence;
 use App\Service\Deletion\MemberAdmission;
 use App\Service\Deletion\MemberDeletion;
 use App\Service\Practice\OperationContext;
@@ -80,6 +81,12 @@ final class WithdrawalReauthentication
     public function deletionService(): MemberDeletion
     {
         return new MemberDeletion($this->db, $this->store);
+    }
+
+    /** Physically erase every short-lived reauthentication proof under the closed restore fence. */
+    public function eraseAllForRestore(string $session, IsolatedRestoreFence $fence, int $generation): bool
+    {
+        return $this->store->eraseAllForRestore($session, $fence, $generation);
     }
 
     /** Verify and consume the proof, then hand the locked generation to a separate deletion TX. */

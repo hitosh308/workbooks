@@ -125,6 +125,54 @@ final class LoginSessionFiles
         }
     }
 
+    /** Physically remove every member OAuth, pending-consent and authentication session. */
+    public static function purgeAllForRestore(): string
+    {
+        try {
+            self::directory();
+
+            return self::locked(LOCK_EX, static function (): string {
+                $directory = self::directory();
+                $entries = @scandir($directory);
+                if ($entries === false) {
+                    return 'unknown';
+                }
+                $failed = false;
+                $invalid = false;
+                foreach ($entries as $entry) {
+                    if ($entry === '.' || $entry === '..') {
+                        continue;
+                    }
+                    if (!preg_match('/\Asess_[a-zA-Z0-9,-]{1,256}\z/', $entry)) {
+                        $invalid = true;
+                        continue;
+                    }
+                    $path = $directory . '/' . $entry;
+                    $stat = @lstat($path);
+                    if ($stat === false || ($stat['mode'] & 0170077) !== 0100000 || $stat['nlink'] !== 1) {
+                        $invalid = true;
+                        continue;
+                    }
+                    if (!@unlink($path)) {
+                        $failed = true;
+                        continue;
+                    }
+                    clearstatcache(true, $path);
+                    if (@lstat($path) !== false) {
+                        $invalid = true;
+                    }
+                }
+                AtomicFile::syncDirectory($directory);
+
+                return $invalid ? 'unknown' : ($failed ? 'failed' : 'erased');
+            });
+        } catch (MemberAuthException) {
+            return 'pending';
+        } catch (Throwable) {
+            return 'unknown';
+        }
+    }
+
     /** Read a native session without instantiating any classes or emitting contents. */
     private static function eligible(string $path, int $now, ?string $generation, ?int $flow): bool
     {

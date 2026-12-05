@@ -10,6 +10,7 @@ use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use DateTimeImmutable;
 use DateTimeZone;
+use HashContext;
 use RuntimeException;
 use Throwable;
 
@@ -236,13 +237,15 @@ final class MemberDeletion
      * Replay database removal for extant generations from the fixed latest independent ledger.
      *
      * @param array<string, \App\Service\Deletion\DeletionRecord> $records Acquisition snapshot.
-     * @return array{removed:int,missing:int}
+     * @param array<string, string> $acceptedMissing Missing-generation operations accepted from acquired evidence.
+     * @return array{removed:int,missing:int,accepted:array<string,string>}
      */
     public static function replayRestore(
         IsolatedRestoreTarget $target,
         Connection $source,
         LedgerCommit $latest,
         array $records,
+        array $acceptedMissing = [],
     ): array {
         $ledger = MemberAdmission::managementLedger($source);
         $ledger->requireSettled($latest);
@@ -253,6 +256,7 @@ final class MemberDeletion
         try {
             $removed = 0;
             $missing = 0;
+            $accepted = [];
             foreach ($active as $record) {
                 if ($record->state === 'PREPARED') {
                     continue;
@@ -263,6 +267,10 @@ final class MemberDeletion
                     [$generation],
                 )->fetchColumn(0);
                 if ($id === false) {
+                    if (isset($acceptedMissing[$generation]) && $acceptedMissing[$generation] === $record->operation) {
+                        $accepted[$generation] = $record->operation;
+                        continue;
+                    }
                     $missing++;
                     continue;
                 }
@@ -287,13 +295,90 @@ final class MemberDeletion
                 throw new WithdrawalTransitionRejected('Restore deletion commit could not be confirmed');
             }
 
-            return ['removed' => $removed, 'missing' => $missing];
+            return ['removed' => $removed, 'missing' => $missing, 'accepted' => $accepted];
         } catch (Throwable $error) {
             if ($db->inTransaction()) {
                 $db->rollback(true);
             }
             throw $error;
         }
+    }
+
+    /** Hash normalized TB26 rows without retaining their contents in the acquisition catalog. */
+    public static function migrationDigest(Connection $db): string
+    {
+        $columns = [
+            'id', 'migration_uuid', 'source_snapshot_uuid', 'member_id', 'snapshot_hash', 'source_guest_hash',
+            'migrated_counts', 'completed_at', 'expires_at', 'created',
+        ];
+        $statement = $db->execute(
+            'SELECT ' . implode(', ', $columns) . ' FROM history_migrations ORDER BY id',
+        );
+        $digest = hash_init('sha256');
+        foreach ($columns as $column) {
+            self::hashField($digest, 'C', $column);
+        }
+        while (($row = $statement->fetch('num')) !== false) {
+            hash_update($digest, 'R');
+            foreach ($row as $value) {
+                if ($value === null) {
+                    hash_update($digest, 'N');
+                } else {
+                    self::hashField($digest, 'V', (string)$value);
+                }
+            }
+        }
+
+        return hash_final($digest);
+    }
+
+    /** Validate detached TB26 minimization and erase only rows whose preserved Guest expiry has arrived. */
+    public static function verifyRestoreMigrations(Connection $db): void
+    {
+        $now = $db->execute('SELECT UTC_TIMESTAMP(6)')->fetchColumn(0);
+        if (!MemberSessions::validDate($now)) {
+            throw new RuntimeException('Restore migration clock unavailable');
+        }
+        $db->begin();
+        try {
+            $rows = $db->execute(
+                'SELECT id, migrated_counts, completed_at, expires_at, HEX(snapshot_hash) AS digest
+                 FROM history_migrations WHERE member_id IS NULL ORDER BY id FOR UPDATE',
+            )->fetchAll('assoc');
+            foreach ($rows as $row) {
+                if (
+                    (int)$row['id'] < 1 || $row['migrated_counts'] !== '{}'
+                    || $row['digest'] !== str_repeat('0', 64)
+                    || !MemberSessions::validDate($row['completed_at'])
+                    || !MemberSessions::validDate($row['expires_at'])
+                    || $row['expires_at'] <= $row['completed_at']
+                ) {
+                    throw new RuntimeException('Restore migration state unverifiable');
+                }
+                if (
+                    $row['expires_at'] <= $now && $db->execute(
+                        'DELETE FROM history_migrations WHERE id = ? AND member_id IS NULL',
+                        [(int)$row['id']],
+                    )->rowCount() !== 1
+                ) {
+                    throw new RuntimeException('Expired restore migration removal unconfirmed');
+                }
+            }
+            if (!$db->commit()) {
+                throw new RuntimeException('Restore migration verification unconfirmed');
+            }
+        } catch (Throwable $error) {
+            if ($db->inTransaction()) {
+                $db->rollback(true);
+            }
+            throw $error;
+        }
+    }
+
+    /** Add length framing so null, empty, and binary TB26 values remain distinct. */
+    private static function hashField(HashContext $digest, string $tag, string $value): void
+    {
+        hash_update($digest, $tag . pack('N', strlen($value)) . $value);
     }
 
     /** @return array<int,?string> Exact minimized TB26 expiry values or confirmed expiry deletion. */

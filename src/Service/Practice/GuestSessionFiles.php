@@ -3,6 +3,9 @@ declare(strict_types=1);
 
 namespace App\Service\Practice;
 
+use App\Poc07\AtomicFile;
+use App\Service\Deletion\IsolatedRestoreFence;
+use App\Service\Deletion\MemberAdmission;
 use Closure;
 use RuntimeException;
 use SessionHandlerInterface;
@@ -196,6 +199,62 @@ final class GuestSessionFiles implements SessionHandlerInterface
 
         return $removed;
     }
+
+    // The namespace is private and expected I/O failures fail closed.
+    // phpcs:disable Generic.PHP.NoSilencedErrors
+
+    /** Erase the dedicated guest namespace after all admitted requests have drained. */
+    public static function purgeRestoreDirectory(
+        string $directory,
+        IsolatedRestoreFence $fence,
+        int $generation,
+    ): string {
+        MemberAdmission::requireClosedRestore($fence, $generation);
+        clearstatcache(true, $directory);
+        if (@lstat($directory) === false) {
+            return 'absent';
+        }
+        $mode = @fileperms($directory);
+        if (realpath($directory) !== $directory || !is_dir($directory) || $mode === false || ($mode & 0077) !== 0) {
+            throw new RuntimeException('Guest restore session directory unavailable');
+        }
+        $entries = @scandir($directory);
+        if ($entries === false) {
+            throw new RuntimeException('Guest restore session inventory unavailable');
+        }
+        foreach ($entries as $entry) {
+            if ($entry === '.' || $entry === '..') {
+                continue;
+            }
+            $path = $directory . '/' . $entry;
+            $stat = @lstat($path);
+            if (preg_match('/\Alock_[0-9a-f]{2}\z/', $entry)) {
+                if ($stat === false || ($stat['mode'] & 0170077) !== 0100000 || $stat['nlink'] !== 1) {
+                    throw new RuntimeException('Guest restore session lock invalid');
+                }
+                continue;
+            }
+            if (!preg_match('/\A(?:sess_[0-9a-f]{64}|pending-[0-9a-f]{32})\z/', $entry)) {
+                throw new RuntimeException('Guest restore session inventory invalid');
+            }
+            if ($stat === false || ($stat['mode'] & 0170077) !== 0100000 || $stat['nlink'] !== 1) {
+                throw new RuntimeException('Guest restore session file invalid');
+            }
+            if (!@unlink($path)) {
+                throw new RuntimeException('Guest restore session erasure failed');
+            }
+            clearstatcache(true, $path);
+            if (@lstat($path) !== false) {
+                throw new RuntimeException('Guest restore session erasure unconfirmed');
+            }
+            MemberAdmission::requireClosedRestore($fence, $generation);
+        }
+        AtomicFile::syncDirectory($directory);
+
+        return 'erased';
+    }
+
+    // phpcs:enable Generic.PHP.NoSilencedErrors
 
     /**
      * Use at most 256 stable lock files and never replace their inodes.

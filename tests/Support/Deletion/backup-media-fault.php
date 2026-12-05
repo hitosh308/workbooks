@@ -89,6 +89,17 @@ function rename(string $source, string $target): bool
 
         return $renamed;
     }
+    if (
+        $target === getenv('WITHDRAWAL_TEST_WITNESS') . '/latest'
+        && getenv('STEP5_TEST_FAULT') === 'kill-proof-clear'
+    ) {
+        $renamed = nativeRename($source, $target);
+        if ($renamed) {
+            posix_kill(getmypid(), 9);
+        }
+
+        return $renamed;
+    }
     if (basename($target) === 'receipt-keys' && getenv('STEP5_TEST_FAULT') === 'pause-rotation') {
         fwrite(STDOUT, "rotation\n");
         fgets(STDIN);

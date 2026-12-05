@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Practice;
 
+use App\Service\Deletion\IsolatedRestoreEpoch;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Http\Exception\BadRequestException;
@@ -208,6 +209,11 @@ final class OperationContext
             !is_string($active) || !is_string($epoch) || !preg_match('/\A[A-Za-z0-9_-]{16,128}\z/', $epoch)
             || !is_string($raw) || strlen($raw) > 4096
         ) {
+            throw $failure;
+        }
+        try {
+            $epoch = IsolatedRestoreEpoch::effective($epoch);
+        } catch (Throwable) {
             throw $failure;
         }
         try {

@@ -1,12 +1,12 @@
 # Codex引継ぎ — GAP-005・GAP-011
 
-STEP5は **PARTIAL**。STEP5-A・WDR-05は隔離検証 **PASS**。STEP5-Bは **PARTIAL**。別の非公開MySQLへのSQL適用、復元DBの目録登録、現存退会世代のDB再削除を実装した。C〜Eは取得証跡を照合し、消去済み世代の根拠不足でCLOSEDを維持する。
+STEP5-A・WDR-05は隔離検証 **PASS**。STEP5-BはC〜E受理、TB26現物照合、復元境界の認証状態消去を実装し、変更後MySQL CI確認待ち。WDR-08全体は公開再開フェンスの検証まで **PARTIAL**。最新の判定・再開位置はこのファイル末尾を参照。
 
 ## ブランチと基準
 
 - リポジトリは `hitosh308/workbooks`。作業ブランチは `fix/gap-005-011-withdrawal`。
 - [ドラフトPR #38](https://github.com/hitosh308/workbooks/pull/38) を継続使用。ベースは `main`。
-- 作業前HEADは `bf4d80ad8fec395bfb9c40d2c27e701819115815`。[基準CIは4/4成功](https://github.com/hitosh308/workbooks/actions/runs/47480178610)。
+- 今回作業の基準HEADは `a854783485a8198f249f5cbcbf088cd79a87fda9`。[基準CIは4/4成功](https://github.com/hitosh308/workbooks/actions/runs/47482781706)。変更後の結果とは区別する。
 - 再開時にPR #38のHEADと `git log -1 --format=%H -- docs/handoff.md` を照合し、[同じSHAのCI](https://github.com/hitosh308/workbooks/actions?query=branch%3Afix%2Fgap-005-011-withdrawal) を確認する。
 - STEP4-Cの実装・検証基準は `e7ddeace8b83f347fffcd47c3b91445c67a21f86`。[基準CIは4/4成功](https://github.com/hitosh308/workbooks/actions/runs/47474667792)。
 - 引継ぎ作成時のリモートmainは `e32945fca123b81c6f6dce8012f85d2c953fa9e6`。再開時にHEAD・PR・main・CIを再確認する。
@@ -54,12 +54,12 @@ STEP5は **PARTIAL**。STEP5-A・WDR-05は隔離検証 **PASS**。STEP5-Bは **P
 - `apply-restore DB資産ID 作業ID` は同じゲートと復元フェンスを保持。 `WITHDRAWAL_RESTORE_SOCKET`、 `WITHDRAWAL_RESTORE_SERVER_UUID`、 `WITHDRAWAL_RESTORE_PASSWORD` は非公開・ジョブ停止済みの別MySQLを事前配置して設定。具体的な権限と起動設定は[隔離ランナー](../tests/Support/Dev004/run-mysql.sh)。
 - 目録の `applying` はSQL途中、 `sql-verified` はSQLと現物照合済み、 `replayed` は現存退会世代のDB再削除済み、 `evidence-insufficient` は消去済み世代の受理停止。再試行は同一のDB資産IDと作業IDで実行する。復元中の資産を消去せず、通常公開を保留する。
 - 隔離MySQL 8.4.13と独立PHPワーカーでA〜E、SQLと再削除途中のSIGKILLと再試行、台帳異常、pending、鍵更新とTB26保守の競合を確認した。既存隔離DBは5件・471アサーション、復元フェンスは6件・14アサーション。
-- A/Bでは現存するAUTHORIZED・COMPLETED世代を再削除。C/D/Eでは取得時と最新の台帳、旧TB47または清掃後の不存在、スキーマ・FK現物を照合する。元Guest期限や短命状態の根拠不足を補完しない。
+- A/Bでは現存するAUTHORIZED・COMPLETED世代を再削除。C/D/Eでは取得時・最新の固定台帳、TB47またはその清掃状態、取得境界のTB26ダイジェストと復元現物を照合する。元Guest期限の推定や旧TB47・取得証跡の後付けはしない。
 
 ## 残件と次回の再開位置
 
-1. **STEP5-B／WDR-08・IAC24〜37** — `IsolatedBackupMedia::applyRestore` の `evidence-insufficient` 判定から再開。取得時の信頼できる対象別確認根拠が利用できる媒体について、C〜Eの元Guest絶対期限、TB26・TB23・依存行、復元境界の短命状態の照合と受理を接続する。旧TB47は由来照合専用。完了確定と清掃は周辺状態の確認後。
-2. 復元後の旧認証・ゲスト・操作文脈の失効、全HTTP入口・ジョブ・通知の閉鎖、VPS再起動と公開再開フェンスの検証が残る。STEP5-Cは着手保留。
+1. **STEP5-B** — C/D/Eの受理条件、TB26現物照合、完了CAS、旧TB47整理、復元境界の短命状態消去を実装済み。変更後の隔離MySQL CIが未確定なら実行中として扱い、結果を確認してSTEP5-B完了を確定する。
+2. **STEP5-C** — 必要範囲の旧会員・Guest Session、OAuth/保留同意、短命再認証証跡、操作文脈の失効・物理消去を先行実装した。残るHTTP入口・ジョブ・通知の閉鎖、VPS再起動、正式OPEN、運営者承認、公開先切替の検証へ着手可能。
 3. STEP5-Dで台帳廃棄と媒体の復元不能確認を整合させ、履歴圧縮・廃棄後もJ01の認証フロー世代を単調増加させる。外部媒体、実ストレージ、運用鍵、権限分離、監視はDEV-021以降。DEV-022は実環境受入。78件の正式受入、本番公開、mainへのマージは保留。
 
 ## 隔離環境と試験コマンド
@@ -69,6 +69,15 @@ STEP5は **PARTIAL**。STEP5-A・WDR-05は隔離検証 **PASS**。STEP5-Bは **P
 - 試験ランナーが隔離DB名 `dev004_sandbox`、Unixソケット、UTC、架空データ、専用台帳・独立証跡と鍵を準備する。Chromiumのパスは必要時に `DEV008_CHROMIUM` で指定する。
 - 運営CLIの隔離設定は `WITHDRAWAL_ADMISSION=isolated`、書込み時は `WITHDRAWAL_RECOVERY=isolated`。TB26・TB44の隔離保守は `WITHDRAWAL_MAINTENANCE=isolated`、TB44の適用には `OPERATION_RECEIPT_PURGE=1` も必要。
 - TB47のDB外設定は `WITHDRAWAL_RECEIPT_ENVIRONMENT`、`WITHDRAWAL_RECEIPT_BOUNDARY`、`WITHDRAWAL_RECEIPT_KEY`、必要時のみ `WITHDRAWAL_RECEIPT_PREVIOUS_KEY`。名前と配置は[ランナー](../tests/Support/Dev008/run.sh)と[設計記録](gap-005-011.md#step4-c-追加実装)を参照。
+
+## 最新更新 — STEP5-B 最終残件（2026-12-05）
+
+- 基準コミットは `a854783485a8198f249f5cbcbf088cd79a87fda9`。作業ブランチ `fix/gap-005-011-withdrawal`、既存ドラフトPR #38を継続する。新規PR・mainへのマージはしない。
+- Cは取得時AUTHORIZEDと有効な旧TB47、取得証跡、TB26現物を照合し、周辺状態消去後に独立台帳CASでCOMPLETEDへ進める。Dは取得時・最新COMPLETEDと実在する旧TB47を照合し、CLOSEDの復元フェンス下で整理する。Eは取得時・最新COMPLETED、TB26/FK/依存現物を照合し、同じ数値IDの別世代を保護する。
+- 取得時TB26 SHA-256は復元現物の同一性確認専用。C/Dの元Guest期限の正しさは削除TX内の旧TB47に依拠し、Eは取得時と最新のCOMPLETEDを利用する。ダイジェストだけから期限を推定しない。取得TB26不一致または取得証跡なしは受理拒否。
+- CLOSED境界でmember_sessions、会員ログインSession内のOAuth・保留同意、Guest Session/pending、短命再認証証跡を物理消去する。会員/Guest署名と操作文脈にDB外の復元エポックを適用し、閉鎖証跡に結び付かないエポックはfail-closed。消去中SIGKILLとCの完了CAS直後SIGKILLから同一作業を再試行する。正式OPEN・運営者承認・公開先切替は未実施。
+- PHP 8.4のPHPUnit 287件・1771 assertions成功、57件は専用MySQL環境未設定でskip。PHPCSとPHPStanは成功。ローカルの実MySQL媒体試験はMySQL 8.4.13イメージ展開時のDocker空き領域不足で開始できなかった。変更後MySQL CIの確認を待つ。基準時点のCIは4/4成功で、変更後CIとは区別する。
+- 現時点のSTEP5-Bは実装完了・変更後MySQL CI確認待ち。CI成功後に完了可否を確定する。STEP5-Cの残工程には着手可能。WDR-08全体PASS、IAC24〜37の全件判定、78件の正式受入、本番公開、mainへのマージは保留。
 
 ```bash
 composer validate --strict
