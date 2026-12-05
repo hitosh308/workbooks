@@ -1,0 +1,61 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Command;
+
+use App\Service\Deletion\IsolatedBackupMedia;
+use Cake\Command\Command;
+use Cake\Console\Arguments;
+use Cake\Console\ConsoleIo;
+use Cake\Console\ConsoleOptionParser;
+use Cake\Database\Connection;
+use Cake\Datasource\ConnectionManager;
+use Throwable;
+
+final class IsolatedBackupsCommand extends Command
+{
+    /** Dispatch an explicit operation against deployment-provisioned isolated state. */
+    public function execute(Arguments $args, ConsoleIo $io): int
+    {
+        $operation = $args->getArgument('operation');
+        $id = $args->getArgument('id');
+        $source = $args->getArgument('source');
+        $arguments = match ($operation) {
+            'acquire', 'erase' => $id !== null && $source === null,
+            'copy' => $id !== null && $source !== null,
+            'rotate-key', 'discard-previous-key' => $id === null && $source === null,
+            default => false,
+        };
+        try {
+            $db = ConnectionManager::get('default');
+            if (!$arguments || !$db instanceof Connection) {
+                return self::CODE_ERROR;
+            }
+            $media = new IsolatedBackupMedia($db);
+            match ($operation) {
+                'acquire' => $media->acquire((string)$id),
+                'copy' => $media->copy((string)$source, (string)$id),
+                'erase' => $media->erase((string)$id),
+                default => $media->updateKeys($operation === 'rotate-key'),
+            };
+
+            return self::CODE_SUCCESS;
+        } catch (Throwable) {
+            $io->err('Isolated backup or key operation unavailable. Check the fence and independent evidence.');
+
+            return self::CODE_ERROR;
+        }
+    }
+
+    /** @inheritDoc */
+    protected function buildOptionParser(ConsoleOptionParser $parser): ConsoleOptionParser
+    {
+        return parent::buildOptionParser($parser)
+            ->addArgument('operation', [
+                'required' => true,
+                'choices' => ['acquire', 'copy', 'erase', 'rotate-key', 'discard-previous-key'],
+            ])
+            ->addArgument('id', ['help' => 'Media identifier (destination for copy).'])
+            ->addArgument('source', ['help' => 'Source media identifier for copy.']);
+    }
+}

@@ -10,9 +10,13 @@ fi
 run_dir=$(mktemp -d /tmp/dev004-ci.XXXXXXXX)
 mkdir "$run_dir/socket"
 container=
+backup_ram=
 cleanup() {
     if [[ -n "$container" ]]; then
         docker rm -f "$container" >/dev/null
+    fi
+    if [[ -n "$backup_ram" ]]; then
+        rm -rf "$backup_ram"
     fi
     rm -rf "$run_dir"
 }
@@ -40,4 +44,26 @@ fi
 
 docker exec "$container" chmod 0777 /dev004
 export APP_ENV=dev004-isolated DEV004_MYSQL_SOCKET="$run_dir/socket/mysql.sock"
-php vendor/bin/phpunit tests/TestCase/Database --fail-on-skipped
+if [[ "${STEP5_MEDIA_ONLY:-0}" != 1 ]]; then
+    php vendor/bin/phpunit tests/TestCase/Database --fail-on-skipped
+fi
+
+# Reuse the disposable server and its matching MySQL client for STEP5-A.
+backup_ram=$(mktemp -d /dev/shm/dev004-step5.XXXXXXXX)
+mkdir "$run_dir/backup-bin" "$run_dir/backup-fixtures"
+cat >"$run_dir/backup-bin/mysqldump" <<DUMP
+#!/usr/bin/env bash
+set -euo pipefail
+args=()
+for arg in "\$@"; do
+    case "\$arg" in
+        --socket=*) args+=(--socket=/dev004/mysql.sock) ;;
+        *) args+=("\$arg") ;;
+    esac
+done
+exec docker --host "${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}')}" exec --env MYSQL_PWD "$container" mysqldump "\${args[@]}"
+DUMP
+chmod 700 "$run_dir/backup-bin/mysqldump"
+export PATH="$run_dir/backup-bin:$PATH"
+export DATABASE_URL="mysql://dev004_sandbox:${DEV004_MYSQL_PASSWORD}@localhost/dev004_sandbox?unix_socket=${DEV004_MYSQL_SOCKET}&timezone=UTC"
+php tests/Support/Deletion/backup-media-mysql.php "$run_dir/backup-fixtures" "$backup_ram"

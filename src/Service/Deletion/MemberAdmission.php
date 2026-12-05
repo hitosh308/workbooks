@@ -19,6 +19,7 @@ final class MemberAdmission
     private static ?self $active = null;
     private ?bool $flowExclusive = null;
     private bool $publishing = false;
+    private bool $managedReceipts = false;
 
     /**
      * @var array<string,resource>
@@ -90,9 +91,17 @@ final class MemberAdmission
             throw self::unavailable();
         }
         try {
-            if (@file_get_contents($directory . '/publication') !== 'ready') {
+            $publication = @file_get_contents($directory . '/publication');
+            if (
+                !in_array($publication, ['ready', IsolatedReceiptKeys::PUBLICATION], true)
+                || ($publication === 'ready' && (
+                    @lstat($directory . '/receipt-keys') !== false
+                    || @lstat($witness . '/receipt-keys.sha256') !== false
+                ))
+            ) {
                 throw self::unavailable();
             }
+            $scope->managedReceipts = $publication === IsolatedReceiptKeys::PUBLICATION;
             self::$active = $scope;
 
             return $work();
@@ -110,6 +119,58 @@ final class MemberAdmission
         }
 
         return self::$active;
+    }
+
+    /** Read managed receipt state only under the existing shared publication permit. */
+    public function receiptKeys(): ?IsolatedReceiptKeys
+    {
+        return $this->managedReceipts
+            ? new IsolatedReceiptKeys($this->directory, self::privateDirectory('WITHDRAWAL_ADMISSION_WITNESS'))
+            : null;
+    }
+
+    /**
+     * Exclude admitted writers (including their database commits) before taking the media fence.
+     *
+     * @template T
+     * @param \Cake\Database\Connection $db Isolated writer.
+     * @param \Closure(string, string):T $work Managed administration operation.
+     * @return T
+     */
+    public static function manageReceipts(Connection $db, Closure $work): mixed
+    {
+        if (
+            PHP_SAPI !== 'cli' || !self::isolatedDatabase($db) || $db->inTransaction()
+            || getenv('WITHDRAWAL_ADMISSION') !== 'isolated' || self::$active !== null
+        ) {
+            throw self::unavailable();
+        }
+        $directory = self::privateDirectory('WITHDRAWAL_ADMISSION_ROOT');
+        $witness = self::privateDirectory('WITHDRAWAL_ADMISSION_WITNESS');
+        $rootStat = @stat($directory);
+        $witnessStat = @stat($witness);
+        if (
+            $rootStat === false || $witnessStat === false || $rootStat['dev'] === $witnessStat['dev']
+            || !function_exists('posix_geteuid') || $rootStat['uid'] !== posix_geteuid()
+        ) {
+            throw self::unavailable();
+        }
+        $gate = @fopen($directory . '/gate.lock', 'rbe');
+        if ($gate === false) {
+            throw self::unavailable();
+        }
+        try {
+            if (
+                !@flock($gate, LOCK_EX | LOCK_NB)
+                || @file_get_contents($directory . '/publication') !== IsolatedReceiptKeys::PUBLICATION
+            ) {
+                throw self::unavailable();
+            }
+
+            return $work($directory, $witness);
+        } finally {
+            fclose($gate);
+        }
     }
 
     /** Read the public, non-identifying OAuth start generation from independently committed evidence. */

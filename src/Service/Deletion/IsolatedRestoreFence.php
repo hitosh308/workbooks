@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Deletion;
 
 use App\Poc07\AtomicFile;
+use Cake\Database\Connection;
 use Closure;
 
 // Expected filesystem failures stop the operation without disclosing paths.
@@ -14,11 +15,12 @@ final class IsolatedRestoreFence
     private int|false $owner = false;
 
     /** Require a separately provisioned private directory outside the restored database. */
-    public function __construct(private readonly string $directory)
+    public function __construct(private readonly string $directory, ?Connection $db = null)
     {
         $mode = @fileperms($directory);
+        $isolated = getenv('APP_ENV') === 'gap011-isolated' || ($db !== null && MemberAdmission::isolatedDatabase($db));
         if (
-            PHP_SAPI !== 'cli' || getenv('APP_ENV') !== 'gap011-isolated'
+            PHP_SAPI !== 'cli' || !$isolated
             || !is_dir($directory) || is_link($directory) || $mode === false || ($mode & 0077) !== 0
         ) {
             throw self::unavailable();
@@ -39,7 +41,7 @@ final class IsolatedRestoreFence
      */
     public function run(Closure $operation): mixed
     {
-        $lock = @fopen($this->directory . '/lock', 'rb');
+        $lock = @fopen($this->directory . '/lock', 'rbe');
         if ($lock === false) {
             throw self::unavailable();
         }

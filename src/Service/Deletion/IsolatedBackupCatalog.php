@@ -96,6 +96,7 @@ final class IsolatedBackupCatalog
         int $endedAt,
         ?string $boundary,
         ?array $keyGenerations,
+        ?string $digest = null,
     ): void {
         $entries = $this->read($generation);
         $entry = $entries[$id] ?? null;
@@ -115,6 +116,36 @@ final class IsolatedBackupCatalog
         $entry['retainUntil'] = $endedAt + self::RETENTION_SECONDS;
         $entry['boundary'] = $boundary;
         $entry['keyGenerations'] = $keyGenerations;
+        if ($digest !== null) {
+            if (!preg_match('/\A[0-9a-f]{64}\z/', $digest) || $boundary === null || $keyGenerations === null) {
+                throw self::unavailable();
+            }
+            $entry['digest'] = $digest;
+            $entry['recoverability'] = 'available';
+        }
+        $entries[$id] = $entry;
+        $this->publish($generation, $entries);
+    }
+
+    /** Persist a fence-bound tombstone after erasure and readback of the managed file. */
+    public function recordErasure(int $generation, string $id, string $digest, int $erasedAt): void
+    {
+        $entries = $this->read($generation);
+        $entry = $entries[$id] ?? null;
+        if (
+            !is_array($entry) || ($entry['recoverability'] ?? null) !== 'available'
+            || ($entry['digest'] ?? null) !== $digest || !is_int($entry['retainUntil'] ?? null)
+            || $erasedAt < $entry['retainUntil'] || $erasedAt > time()
+        ) {
+            throw self::unavailable();
+        }
+        $entry['recoverability'] = 'erased';
+        $entry['erasure'] = [
+            'method' => 'truncate-unlink',
+            'fence' => $generation,
+            'at' => $erasedAt,
+            'digest' => $digest,
+        ];
         $entries[$id] = $entry;
         $this->publish($generation, $entries);
     }

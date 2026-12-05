@@ -15,12 +15,21 @@ final class WithdrawalDeletionReceipts
         private readonly string $environment,
         private readonly string $boundary,
         private readonly array $keys,
+        private readonly ?int $generation = null,
     ) {
     }
 
     /** Use deployment-provisioned isolated configuration outside the restored database. */
     public static function isolated(Connection $db): self
     {
+        $managed = MemberAdmission::current()?->receiptKeys();
+        if ($managed !== null) {
+            if (!MemberAdmission::isolatedDatabase($db)) {
+                throw self::invalid();
+            }
+
+            return $managed->forWorker();
+        }
         $environment = getenv('WITHDRAWAL_RECEIPT_ENVIRONMENT');
         $boundary = getenv('WITHDRAWAL_RECEIPT_BOUNDARY');
         $current = getenv('WITHDRAWAL_RECEIPT_KEY');
@@ -42,9 +51,86 @@ final class WithdrawalDeletionReceipts
         return new self($environment, $boundary, $keys);
     }
 
+    /**
+     * Use the admitted worker configuration.
+     *
+     * @param array{environment:string,boundary:string,generation:int,current:string,previous:?string} $state Key ring.
+     */
+    public static function managedWorker(array $state): self
+    {
+        return new self($state['environment'], $state['boundary'], self::orderedKeys($state), $state['generation']);
+    }
+
+    /**
+     * Identify the necessary key generations without treating old rows as current deletion evidence.
+     *
+     * @param array{environment:string,boundary:string,generation:int,current:string,previous:?string} $state Key ring.
+     * @return list<int>
+     */
+    public static function requiredGenerations(Connection $db, array $state): array
+    {
+        if (!MemberAdmission::isolatedDatabase($db) || !$db->inTransaction()) {
+            throw self::invalid();
+        }
+        $receipts = self::managedWorker($state);
+        $rows = $db->execute(
+            'SELECT operation_uuid, incarnation_uuid, verified_at, verification_version, HEX(verification_mac) AS mac
+            FROM withdrawal_deletion_receipts FOR UPDATE',
+        );
+        $now = $receipts->now($db);
+        $required = [];
+        while (($row = $rows->fetch('assoc')) !== false) {
+            $verifiedAt = $row['verified_at'];
+            if (
+                !is_string($row['operation_uuid']) || !is_string($row['incarnation_uuid'])
+                || !in_array($row['verification_version'], [1, '1'], true)
+                || !MemberSessions::validDate($verifiedAt) || $verifiedAt > $now
+                || !is_string($row['mac']) || !preg_match('/\A[0-9A-F]{64}\z/', $row['mac'])
+            ) {
+                throw self::invalid();
+            }
+            $record = new DeletionRecord($row['operation_uuid'], $row['incarnation_uuid'], 'AUTHORIZED', 1, 1);
+            foreach ($receipts->keys as $offset => $key) {
+                if (hash_equals($receipts->mac($record, $verifiedAt, $key), strtolower($row['mac']))) {
+                    $required[$state['generation'] - $offset] = true;
+                    continue 2;
+                }
+            }
+            throw self::invalid();
+        }
+
+        return array_keys($required);
+    }
+
+    /**
+     * @param array{current:string,previous:?string} $state Key ring.
+     * @return non-empty-list<string>
+     */
+    private static function orderedKeys(array $state): array
+    {
+        return $state['previous'] === null ? [$state['current']] : [$state['current'], $state['previous']];
+    }
+
+    /** A cached signer cannot outlive the permit or use a superseded key ring. */
+    private function requireWorker(): void
+    {
+        $managed = MemberAdmission::current()?->receiptKeys();
+        if ($managed === null && $this->generation === null) {
+            return;
+        }
+        $current = $managed?->forWorker();
+        if (
+            $current === null || $current->generation !== $this->generation || $current->keys !== $this->keys
+            || $current->environment !== $this->environment || $current->boundary !== $this->boundary
+        ) {
+            throw self::invalid();
+        }
+    }
+
     /** Lock and authenticate both uniqueness axes before treating a record as evidence. */
     public function verifiedRow(Connection $db, DeletionRecord $record): ?string
     {
+        $this->requireWorker();
         $rows = $db->execute(
             'SELECT operation_uuid, incarnation_uuid, verified_at, verification_version, HEX(verification_mac) AS mac
             FROM withdrawal_deletion_receipts WHERE operation_uuid = ? OR incarnation_uuid = ? FOR UPDATE',
@@ -75,6 +161,7 @@ final class WithdrawalDeletionReceipts
     /** Insert only within the deletion transaction, after the caller verifies deletion. */
     public function insert(Connection $db, DeletionRecord $record): void
     {
+        $this->requireWorker();
         if (!$db->inTransaction() || $record->state !== 'AUTHORIZED') {
             throw self::invalid();
         }
