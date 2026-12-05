@@ -98,14 +98,14 @@ fi
 if [[ -n "${REV02_OPENAPI:-}" ]]; then
     server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/rev02-fault.php")
 fi
-if [[ -n "${REV02_OPENAPI:-}" || "${GAP002_MOCK:-0}" == 1 ]]; then
+if [[ -n "${REV02_OPENAPI:-}" || "${GAP002_MOCK:-0}" == 1 || "${GAP011_ADMISSION:-0}" == 1 ]]; then
     export QUESTION_MEDIA_ROOT="$sandbox/media" QUESTION_YOUTUBE_ENABLED=1
     mkdir -p "$QUESTION_MEDIA_ROOT/images"
     cp webroot/img/questions/dev007-diagram.png "$QUESTION_MEDIA_ROOT/images/prompt.png"
     cp webroot/img/questions/dev007-pair.png "$QUESTION_MEDIA_ROOT/images/explanation.png"
 fi
 
-if [[ "${DEV009_AUTH:-0}" == 1 ]]; then
+if [[ "${DEV009_AUTH:-0}" == 1 || "${GAP011_ADMISSION:-0}" == 1 ]]; then
     # Put the latest witness on a separate mount outside the restored state.
     withdrawal_witness=$(mktemp -d /dev/shm/dev008-withdrawal-witness.XXXXXXXX)
     export WITHDRAWAL_TEST_STATE="$sandbox/withdrawal" WITHDRAWAL_TEST_WITNESS="$withdrawal_witness"
