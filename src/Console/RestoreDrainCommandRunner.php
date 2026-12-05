@@ -22,7 +22,7 @@ final class RestoreDrainCommandRunner extends CommandRunner
      */
     protected function runCommand(CommandInterface $command, array $argv, ConsoleIo $io): ?int
     {
-        if (!MemberAdmission::required() || $command instanceof IsolatedBackupsCommand) {
+        if (!MemberAdmission::drainRequired() || $command instanceof IsolatedBackupsCommand) {
             return parent::runCommand($command, $argv, $io);
         }
         $entered = false;

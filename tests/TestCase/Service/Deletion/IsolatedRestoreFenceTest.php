@@ -90,17 +90,19 @@ final class IsolatedRestoreFenceTest extends TestCase
     public function testGuestInspectionDistinguishesAbsentFromUnverifiableNamespace(): void
     {
         $names = ['APP_ENV', 'DEV004_MYSQL_SOCKET', 'WITHDRAWAL_ADMISSION', 'WITHDRAWAL_ADMISSION_ROOT',
-            'WITHDRAWAL_ADMISSION_WITNESS'];
+            'WITHDRAWAL_ADMISSION_WITNESS', 'WITHDRAWAL_ADMISSION_OBJECTS', 'WITHDRAWAL_ADMISSION_KEY'];
         $old = [];
         foreach ($names as $name) {
             $old[$name] = getenv($name);
         }
         $root = $this->directory . '/root';
         $witness = '/dev/shm/guest-restore-' . bin2hex(random_bytes(12));
+        $objects = $this->directory . '/objects';
         $guest = $this->directory . '/guest';
         mkdir($root, 0700);
         mkdir($root . '/restore', 0700);
         mkdir($witness, 0700);
+        mkdir($objects, 0700);
         mkdir($guest, 0700);
         touch($root . '/gate.lock');
         touch($root . '/restore/lock');
@@ -115,12 +117,17 @@ final class IsolatedRestoreFenceTest extends TestCase
         putenv('WITHDRAWAL_ADMISSION=isolated');
         putenv('WITHDRAWAL_ADMISSION_ROOT=' . $root);
         putenv('WITHDRAWAL_ADMISSION_WITNESS=' . $witness);
+        putenv('WITHDRAWAL_ADMISSION_OBJECTS=' . $objects);
+        putenv('WITHDRAWAL_ADMISSION_KEY=' . str_repeat('a', 64));
         try {
             $db = new Connection([
                 'driver' => Mysql::class,
                 'database' => 'dev004_sandbox',
                 'unix_socket' => $socketPath,
             ]);
+            touch($witness . '/lock');
+            $genesis = MemberAdmission::managementLedger($db)->genesis();
+            file_put_contents($witness . '/latest', json_encode($genesis->fields(), JSON_THROW_ON_ERROR));
             symlink($guest . '/missing', $guest . '/broken');
             mkdir($guest . '/active', 0700);
             file_put_contents($guest . '/active/sess_' . str_repeat('a', 64), 'fixture');
@@ -149,6 +156,12 @@ final class IsolatedRestoreFenceTest extends TestCase
             rmdir($root . '/restore');
             unlink($root . '/publication');
             rmdir($root);
+            foreach (glob($objects . '/*') ?: [] as $object) {
+                unlink($object);
+            }
+            rmdir($objects);
+            unlink($witness . '/lock');
+            unlink($witness . '/latest');
             unlink($witness . '/restore-closed');
             rmdir($witness);
             foreach ($old as $name => $value) {

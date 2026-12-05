@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace App\Service\Deletion;
 
+use HashContext;
+use function hash_update as nativeHashUpdate;
 use function str_ends_with as nativeEndsWith;
 use function str_repeat as nativeRepeat;
 use function stream_copy_to_stream as nativeCopy;
@@ -13,6 +15,16 @@ use function unlink as nativeUnlink;
 function time(): int
 {
     return nativeTime() + (int)getenv('STEP5_TEST_CLOCK_OFFSET');
+}
+
+/** Kill inspection while it holds the target's READ locks. */
+function hash_update(HashContext $context, string $bytes): bool
+{
+    if (str_starts_with($bytes, 'restore-inspection:') && getenv('STEP5_TEST_FAULT') === 'kill-inspection') {
+        posix_kill(getmypid(), 9);
+    }
+
+    return nativeHashUpdate($context, $bytes);
 }
 
 /** Stop the PHP writer after the real dump has started writing to the managed file. */

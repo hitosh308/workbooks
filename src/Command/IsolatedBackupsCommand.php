@@ -22,8 +22,10 @@ final class IsolatedBackupsCommand extends Command
         $id = $args->getArgument('id');
         $source = $args->getArgument('source');
         $boundary = $args->getOption('boundary');
+        $approval = $args->getOption('approve');
+        $fence = $args->getOption('fence');
         $arguments = match ($operation) {
-            'acquire', 'erase', 'inspect-restore' => $id !== null && $source === null,
+            'acquire', 'erase', 'inspect-restore', 'open-restore' => $id !== null && $source === null,
             'copy', 'stage-restore', 'apply-restore' => $id !== null && $source !== null,
             'rotate-key', 'discard-previous-key', 'close-restore' => $id === null && $source === null,
             default => false,
@@ -33,6 +35,9 @@ final class IsolatedBackupsCommand extends Command
             if (
                 !$arguments || !$db instanceof Connection
                 || ($operation === 'stage-restore') !== is_string($boundary)
+                || ($operation === 'open-restore'
+                    ? (!is_string($approval) || !is_string($fence) || (string)(int)$fence !== $fence)
+                    : ($approval !== null || $fence !== null))
             ) {
                 return self::CODE_ERROR;
             }
@@ -43,12 +48,15 @@ final class IsolatedBackupsCommand extends Command
                 'stage-restore' => $media->stageRestore((string)$source, (string)$id, (string)$boundary),
                 'apply-restore' => $media->applyRestore((string)$id, (string)$source),
                 'inspect-restore' => $media->inspectRestore((string)$id),
+                'open-restore' => $media->openRestore((string)$id, (int)$fence, (string)$approval),
                 'erase' => $media->erase((string)$id),
                 'close-restore' => MemberAdmission::closeForRestore($db),
                 default => $media->updateKeys($operation === 'rotate-key'),
             };
             if ($operation === 'inspect-restore') {
                 $io->out(json_encode($result, JSON_THROW_ON_ERROR));
+            } elseif ($operation === 'open-restore') {
+                $io->out('OPEN confirmed in the independent witness.');
             }
 
             return self::CODE_SUCCESS;
@@ -67,11 +75,13 @@ final class IsolatedBackupsCommand extends Command
                 'required' => true,
                 'choices' => [
                     'acquire', 'copy', 'stage-restore', 'apply-restore', 'inspect-restore', 'erase',
-                    'rotate-key', 'discard-previous-key', 'close-restore',
+                    'rotate-key', 'discard-previous-key', 'close-restore', 'open-restore',
                 ],
             ])
             ->addArgument('id', ['help' => 'Media identifier or restore database asset identifier.'])
             ->addArgument('source', ['help' => 'Source media identifier or staged restore work identifier.'])
-            ->addOption('boundary', ['help' => 'Expected acquisition boundary for restore staging.']);
+            ->addOption('boundary', ['help' => 'Expected acquisition boundary for restore staging.'])
+            ->addOption('approve', ['help' => 'Explicitly approve the digest displayed by inspect-restore.'])
+            ->addOption('fence', ['help' => 'Fence generation displayed by inspect-restore.']);
     }
 }

@@ -646,7 +646,10 @@ final class MemberSessions
      */
     public static function browserContext(mixed $token): string
     {
-        return hash_hmac('sha256', 'member-account:' . (is_string($token) ? $token : ''), Security::getSalt());
+        $epoch = IsolatedRestoreEpoch::effective('');
+        $context = $epoch === '' ? 'member-account:' : 'member-account-restore:' . $epoch . ':';
+
+        return hash_hmac('sha256', $context . (is_string($token) ? $token : ''), Security::getSalt());
     }
 
     /** Record only a bounded status. The logger adds a detection timestamp. */

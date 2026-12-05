@@ -121,6 +121,35 @@ final class IsolatedRestoreTarget
         return $this->server . '/dev004_sandbox/' . hash('sha256', $this->socket);
     }
 
+    /** Check both application drivers before dispatch, including a separately configured read driver. */
+    public static function matches(Connection $db, string $location): bool
+    {
+        if (!MemberAdmission::isolatedDatabase($db)) {
+            return false;
+        }
+        $socket = $db->config()['unix_socket'];
+        if (!is_string($socket) || realpath($socket) !== $socket) {
+            return false;
+        }
+        foreach ([$db->getWriteDriver(), $db->getReadDriver()] as $driver) {
+            if ($driver->config()['unix_socket'] !== $socket) {
+                return false;
+            }
+            $identity = $driver->execute(
+                'SELECT @@server_uuid, DATABASE(), @@skip_networking, @@event_scheduler',
+            )->fetch('num');
+            if (
+                $identity === false || !is_string($identity[0]) || $identity[1] !== 'dev004_sandbox'
+                || (int)$identity[2] !== 1 || !in_array($identity[3], ['OFF', 'DISABLED'], true)
+                || $identity[0] . '/dev004_sandbox/' . hash('sha256', $socket) !== $location
+            ) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     /** End the session and release its server-side lease. */
     public function close(): void
     {

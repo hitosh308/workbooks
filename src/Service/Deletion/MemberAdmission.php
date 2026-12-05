@@ -25,6 +25,7 @@ final class MemberAdmission
     private ?bool $flowExclusive = null;
     private bool $publishing = false;
     private bool $managedReceipts = false;
+    private ?RestorePublication $restorePublication = null;
 
     /**
      * @var array<string,resource>
@@ -44,7 +45,14 @@ final class MemberAdmission
     /** Identify environments where member operations require a provisioned admission boundary. */
     public static function required(): bool
     {
-        return getenv('APP_ENV') === 'production' || getenv('WITHDRAWAL_ADMISSION') !== false;
+        return getenv('APP_ENV') === 'production' || self::drainRequired();
+    }
+
+    /** The restore orchestrator is installed only in the configured isolated environment. */
+    public static function drainRequired(): bool
+    {
+        return getenv('WITHDRAWAL_ADMISSION') !== false || getenv('WITHDRAWAL_RESTORE_APPROVAL') !== false
+            || (getenv('APP_ENV') === 'dev004-isolated' && getenv('WITHDRAWAL_ADMISSION_ROOT') !== false);
     }
 
     /** Verify the socket-only synthetic test environment instead of trusting APP_ENV alone. */
@@ -53,10 +61,24 @@ final class MemberAdmission
         $config = $db->config();
         $socket = $config['unix_socket'] ?? null;
 
-        return getenv('APP_ENV') === 'dev004-isolated' && $db->getDriver() instanceof Mysql
-            && ($config['database'] ?? null) === 'dev004_sandbox'
-            && is_string($socket) && $socket !== '' && $socket === getenv('DEV004_MYSQL_SOCKET')
-            && @filetype($socket) === 'socket';
+        if (
+            getenv('APP_ENV') !== 'dev004-isolated' || ($config['database'] ?? null) !== 'dev004_sandbox'
+            || !is_string($socket) || $socket === '' || $socket !== getenv('DEV004_MYSQL_SOCKET')
+            || @filetype($socket) !== 'socket'
+        ) {
+            return false;
+        }
+        foreach ([$db->getReadDriver(), $db->getWriteDriver()] as $driver) {
+            $active = $driver->config();
+            if (
+                !$driver instanceof Mysql || ($active['unix_socket'] ?? null) !== $socket
+                || ($active['database'] ?? null) !== 'dev004_sandbox'
+            ) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -70,7 +92,7 @@ final class MemberAdmission
      */
     public static function drainBoundary(Connection $db, Closure $work): mixed
     {
-        if (!self::required()) {
+        if (!self::drainRequired()) {
             return $work();
         }
         try {
@@ -82,7 +104,6 @@ final class MemberAdmission
             if ($directory === $witness) {
                 throw self::unavailable();
             }
-            self::requireNoClosure($witness);
             $gate = @fopen($directory . '/gate.lock', 'rb');
             if ($gate === false) {
                 throw self::unavailable();
@@ -104,8 +125,7 @@ final class MemberAdmission
             throw self::unavailable();
         }
         try {
-            self::requireNoClosure($witness);
-            self::requireReadyPublication($directory, $witness);
+            self::publication($db, $directory, $witness);
 
             return $work();
         } finally {
@@ -145,14 +165,12 @@ final class MemberAdmission
             $storage = new IsolatedLedgerStorage($objects, $witness, $db);
             $ledger = new DeletionLedger($storage, 'fixture', 'withdrawals', 1, [1 => (string)hex2bin($key)]);
             $scope = new self($directory, new WithdrawalTransitions($ledger, $db), $ledger, $storage, $db);
-            self::requireNoClosure($witness);
             $scope->lock('gate', exclusive: false, existing: true);
         } catch (Throwable) {
             throw self::unavailable();
         }
         try {
-            self::requireNoClosure($witness);
-            $publication = self::requireReadyPublication($directory, $witness);
+            [$publication, $scope->restorePublication] = self::publication($db, $directory, $witness, $ledger);
             $scope->managedReceipts = $publication === IsolatedReceiptKeys::PUBLICATION;
             self::$active = $scope;
 
@@ -177,7 +195,11 @@ final class MemberAdmission
     public function receiptKeys(): ?IsolatedReceiptKeys
     {
         return $this->managedReceipts
-            ? new IsolatedReceiptKeys($this->directory, self::privateDirectory('WITHDRAWAL_ADMISSION_WITNESS'))
+            ? new IsolatedReceiptKeys(
+                $this->directory,
+                self::privateDirectory('WITHDRAWAL_ADMISSION_WITNESS'),
+                $this->restorePublication?->epoch,
+            )
             : null;
     }
 
@@ -290,6 +312,10 @@ final class MemberAdmission
                 throw self::unavailable();
             }
             $session = self::closedSession($directory, $witness);
+            // Replaying or inspecting a finished session must not advance its live fence.
+            if (self::managementLedger($db)->restorePublication() !== null) {
+                throw self::unavailable();
+            }
             $fence = new IsolatedRestoreFence($directory . '/restore', $db);
             $operation = static function (int $generation) use ($directory, $witness, $session, $fence, $work): void {
                 if (self::closedSession($directory, $witness) !== $session) {
@@ -478,10 +504,88 @@ final class MemberAdmission
         return $publication;
     }
 
+    /** @return array{string,?\App\Service\Deletion\RestorePublication} Admission under the shared drain lock. */
+    private static function publication(
+        Connection $db,
+        string $directory,
+        string $witness,
+        ?DeletionLedger $ledger = null,
+    ): array {
+        $approval = getenv('WITHDRAWAL_RESTORE_APPROVAL');
+        if ($approval === false) {
+            self::requireNoClosure($witness);
+
+            return [self::requireReadyPublication($directory, $witness), null];
+        }
+        $record = ($ledger ?? self::configuredLedger($db, $witness))->restorePublication();
+        if ($record === null || !hash_equals($record->approval(), $approval)) {
+            throw self::unavailable();
+        }
+        self::verifyRestorePublication($directory, $witness, $record);
+        if (!IsolatedRestoreTarget::matches($db, $record->target)) {
+            throw self::unavailable();
+        }
+        (new IsolatedReceiptKeys($directory, $witness, $record->epoch))->forWorker();
+
+        return [IsolatedReceiptKeys::PUBLICATION, $record];
+    }
+
+    /** Verify the durable preconditions without acquiring the independent ledger lock again. */
+    public static function verifyRestorePublication(
+        string $directory,
+        string $witness,
+        RestorePublication $record,
+    ): void {
+        $anchor = @file_get_contents($witness . '/' . self::RESTORE_LEDGER);
+        if (
+            $anchor === false || DeletionLedger::commit(json_decode($anchor, true, 8, JSON_THROW_ON_ERROR))->fields()
+                !== $record->ledger
+            || @file_get_contents($witness . '/' . self::RESTORE_CLOSED)
+                !== $record->session . ':' . hash('sha256', $anchor)
+            || self::closedSession($directory, $witness) !== $record->session
+            || @fileowner($directory) !== $record->operator
+            || @file_get_contents($directory . '/restore/generation') !== (string)$record->fence
+            || @file_get_contents($witness . '/backup-catalog.sha256') !== $record->catalog
+            || @file_get_contents($witness . '/receipt-keys.sha256') !== $record->receiptKeys
+            || !hash_equals($record->epoch, IsolatedRestoreEpoch::effective(''))
+        ) {
+            throw self::unavailable();
+        }
+    }
+
+    /**
+     * Reconcile an interrupted approval using a fresh authenticated read of the same witness.
+     *
+     * @phpstan-impure
+     */
+    public static function restoreOpenConfirmed(Connection $db, string $asset, string $approval, int $prior): bool
+    {
+        [$directory, $witness] = self::managementRoots($db);
+        $record = self::configuredLedger($db, $witness)->restorePublication();
+        if ($record === null) {
+            return false;
+        }
+        if (
+            $record->asset !== $asset || $record->fence !== $prior + 1 || !hash_equals($record->approval(), $approval)
+        ) {
+            throw self::unavailable();
+        }
+        self::verifyRestorePublication($directory, $witness, $record);
+
+        return true;
+    }
+
     /** Open the admitted ledger for management checks and fenced restore completion. */
     public static function managementLedger(Connection $db): DeletionLedger
     {
         [, $witness] = self::managementRoots($db);
+
+        return self::configuredLedger($db, $witness);
+    }
+
+    /** Create a ledger using the isolated configuration, without assuming a CLI process. */
+    private static function configuredLedger(Connection $db, string $witness): DeletionLedger
+    {
         $objects = self::privateDirectory('WITHDRAWAL_ADMISSION_OBJECTS');
         $key = getenv('WITHDRAWAL_ADMISSION_KEY');
         if (!is_string($key) || !preg_match('/\A[0-9a-f]{64}\z/', $key)) {

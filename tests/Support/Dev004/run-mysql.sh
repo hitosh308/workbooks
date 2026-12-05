@@ -126,8 +126,9 @@ chmod 700 "$run_dir/start-restore-target"
 media_app="$run_dir/media-app"
 mkdir -p "$media_app/bin" "$media_app/tmp/cache/models" "$media_app/tmp/cache/persistent" "$media_app/logs"
 cp -a config "$media_app/config"
-cp bin/cake.php "$media_app/bin/cake.php"
-for directory in vendor src tests; do
+cp bin/cake.php bin/isolated-http.php "$media_app/bin/"
+cp -a webroot "$media_app/webroot"
+for directory in vendor src tests templates resources plugins; do
     ln -s "$PWD/$directory" "$media_app/$directory"
 done
 (

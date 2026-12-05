@@ -124,11 +124,34 @@ final class IsolatedBackupMedia
 
     /**
      * Inspect a restored target without issuing an authorization or opening the gate.
-     * The fingerprint is an observation, not yet a publication precondition.
+     * Expose the exact approval digest the operator must explicitly apply.
      *
      * @return array<string,mixed> Non-identifying isolated inspection summary.
      */
     public function inspectRestore(string $id): array
+    {
+        return $this->verifyRestore($id);
+    }
+
+    /** Revalidate the reviewed target while locked and commit, or reconcile, the operator decision. */
+    public function openRestore(string $id, int $previous, string $approval): void
+    {
+        if ($previous < 1 || $previous === PHP_INT_MAX || !preg_match('/\A[0-9a-f]{64}\z/', $approval)) {
+            throw self::unavailable();
+        }
+        if (!MemberAdmission::restoreOpenConfirmed($this->db, $id, $approval, $previous)) {
+            try {
+                $this->verifyRestore($id, $previous, $approval);
+            } catch (Throwable $error) {
+                if (!MemberAdmission::restoreOpenConfirmed($this->db, $id, $approval, $previous)) {
+                    throw $error;
+                }
+            }
+        }
+    }
+
+    /** @return array<string,mixed> Inspection result or committed decision. */
+    private function verifyRestore(string $id, ?int $previous = null, ?string $approval = null): array
     {
         $summary = null;
         MemberAdmission::manageClosedRestore($this->db, function (
@@ -139,6 +162,7 @@ final class IsolatedBackupMedia
             int $generation,
         ) use (
             $id,
+            $approval,
             &$summary,
         ): void {
             $catalog = new IsolatedBackupCatalog(
@@ -164,6 +188,10 @@ final class IsolatedBackupMedia
                 throw self::unavailable();
             }
             $keys = (new IsolatedReceiptKeys($root, $witness))->read();
+            $receiptDigest = @file_get_contents($witness . '/receipt-keys.sha256');
+            if (!is_string($receiptDigest) || !preg_match('/\A[0-9a-f]{64}\z/', $receiptDigest)) {
+                throw self::unavailable();
+            }
             $available = [$keys['generation']];
             if ($keys['previous'] !== null) {
                 $available[] = $keys['generation'] - 1;
@@ -209,6 +237,7 @@ final class IsolatedBackupMedia
                     $locks[] = "`$table` AS `c_$table` READ";
                     $locks[] = "`$table` AS `p_$table` READ";
                 }
+                $db->execute('SET SESSION lock_wait_timeout = 2');
                 $db->execute('LOCK TABLES ' . implode(', ', $locks));
                 try {
                     $schema = $this->schemaDigest($tables, $target);
@@ -229,9 +258,50 @@ final class IsolatedBackupMedia
                     ) {
                         throw self::unavailable();
                     }
+                    if ($generation === PHP_INT_MAX && $approval === null) {
+                        throw self::unavailable();
+                    }
+                    $operator = @fileowner($root);
+                    if ($operator === false) {
+                        throw self::unavailable();
+                    }
+                    $record = new RestorePublication(
+                        $keys['environment'],
+                        $session,
+                        $id,
+                        $target->location(),
+                        $latest->fields(),
+                        $approval === null ? $generation + 1 : $generation,
+                        $epoch,
+                        $catalogDigest,
+                        $schema,
+                        $fingerprint,
+                        $receiptDigest,
+                        $operator,
+                    );
+                    if ($approval !== null) {
+                        if (!hash_equals($record->approval(), $approval)) {
+                            throw self::unavailable();
+                        }
+                        $committed = $ledger->openForRestore(
+                            $latest,
+                            $record,
+                            $fence,
+                            $generation,
+                            static function () use ($root, $witness, $record, $catalog, $generation, $target): void {
+                                MemberAdmission::verifyRestorePublication($root, $witness, $record);
+                                $catalog->read($generation);
+                                (new IsolatedReceiptKeys($root, $witness))->read();
+                                $target->connection();
+                            },
+                        );
+                        if (!$committed) {
+                            throw self::unavailable();
+                        }
+                    }
                     $summary = [
-                        'status' => 'preliminary-only',
-                        'openAuthorized' => false,
+                        'status' => $approval === null ? 'review-required' : 'OPEN',
+                        'openAuthorized' => $approval !== null,
                         'environment' => $keys['environment'],
                         'session' => $session,
                         'asset' => $id,
@@ -242,6 +312,7 @@ final class IsolatedBackupMedia
                         'catalogDigest' => $catalogDigest,
                         'schemaDigest' => $schema,
                         'databaseDigest' => $fingerprint,
+                        'approval' => $record->approval(),
                     ];
                 } finally {
                     $db->execute('UNLOCK TABLES');
@@ -249,7 +320,7 @@ final class IsolatedBackupMedia
             } finally {
                 $target->close();
             }
-        });
+        }, $previous);
 
         return $summary ?? throw self::unavailable();
     }

@@ -85,12 +85,17 @@ final class IsolatedLedgerStorage implements LedgerStorage
         return $this->swap($expected, $replacement, $beforeCommit);
     }
 
-    /** Publish a restore completion only while the isolated, drained restore fence is held. */
+    /**
+     * Publish only while the isolated, drained restore fence is held.
+     *
+     * @param (\Closure():void)|null $verify Recheck external inputs under the witness lock.
+     */
     public function compareAndSwapForRestore(
         LedgerCommit $expected,
         LedgerCommit $replacement,
         IsolatedRestoreFence $fence,
         int $generation,
+        ?Closure $verify = null,
     ): bool {
         if ($this->db === null || !MemberAdmission::isolatedDatabase($this->db)) {
             throw self::unavailable();
@@ -100,7 +105,12 @@ final class IsolatedLedgerStorage implements LedgerStorage
         return $this->swap(
             $expected,
             $replacement,
-            static fn() => MemberAdmission::requireClosedRestore($fence, $generation),
+            static function () use ($fence, $generation, $verify): void {
+                MemberAdmission::requireClosedRestore($fence, $generation);
+                if ($verify !== null) {
+                    $verify();
+                }
+            },
         );
     }
 

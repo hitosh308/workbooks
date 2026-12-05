@@ -122,6 +122,37 @@ final class DeletionLedger
         }
     }
 
+    /** Read the signed publication record from the authenticated, current witness. */
+    public function restorePublication(): ?RestorePublication
+    {
+        return $this->readRoot($this->latest())[4];
+    }
+
+    /** Commit the operator's publication decision without editing any withdrawal record. */
+    public function openForRestore(
+        LedgerCommit $expected,
+        RestorePublication $publication,
+        IsolatedRestoreFence $fence,
+        int $generation,
+        Closure $verify,
+    ): bool {
+        if (
+            !$this->storage instanceof IsolatedLedgerStorage || $expected->generation === PHP_INT_MAX
+            || $publication->fence !== $generation || $publication->ledger !== $expected->fields()
+        ) {
+            throw self::rejected();
+        }
+        MemberAdmission::requireClosedRestore($fence, $generation);
+        $this->requireSettled($expected);
+        [, , $index, $intents, $previous] = $this->readRoot($expected);
+        if ($previous !== null) {
+            throw self::rejected();
+        }
+        $next = $this->saveRoot($expected->generation + 1, $expected, $index, $intents, $publication);
+
+        return $this->storage->compareAndSwapForRestore($expected, $next, $fence, $generation, $verify);
+    }
+
     /**
      * @return \Generator<int,array{\App\Service\Deletion\LedgerCommit,array<string,\App\Service\Deletion\DeletionRecord>,array<string,string>}>
      */
@@ -416,7 +447,7 @@ final class DeletionLedger
         }
         ksort($index, SORT_STRING);
         ksort($intents, SORT_STRING);
-        $next = $this->saveRoot($current->generation + 1, $current, $index, $intents);
+        $next = $this->saveRoot($current->generation + 1, $current, $index, $intents, $this->readRoot($current)[4]);
         $this->readRoot($next);
         $check = $guard === null ? null : static function () use ($guard): void {
             try {
@@ -448,14 +479,23 @@ final class DeletionLedger
      * @param array<string,string> $index Verified record references.
      * @param array<string,array{string,int,int,?int,?int}> $intents Signed intent metadata.
      */
-    private function saveRoot(int $generation, ?LedgerCommit $parent, array $index, array $intents = []): LedgerCommit
-    {
-        $root = $this->save('root', [$generation, $parent?->fields(), $index, $intents]);
+    private function saveRoot(
+        int $generation,
+        ?LedgerCommit $parent,
+        array $index,
+        array $intents = [],
+        ?RestorePublication $publication = null,
+    ): LedgerCommit {
+        $fields = [$generation, $parent?->fields(), $index, $intents];
+        if ($publication !== null) {
+            $fields[] = $publication->fields();
+        }
+        $root = $this->save('root', $fields);
 
         return new LedgerCommit($this->environment, $this->ledger, $generation, $root, $this->activeKey);
     }
 
-    /** @return array{?\App\Service\Deletion\LedgerCommit,array<string,\App\Service\Deletion\DeletionRecord>,array<string,string>,array<string,array{string,int,int,?int,?int}>} */
+    /** @return array{?\App\Service\Deletion\LedgerCommit,array<string,\App\Service\Deletion\DeletionRecord>,array<string,string>,array<string,array{string,int,int,?int,?int}>,?\App\Service\Deletion\RestorePublication} */
     private function readRoot(LedgerCommit $commit): array
     {
         if ($commit->environment !== $this->environment || $commit->ledger !== $this->ledger) {
@@ -463,9 +503,9 @@ final class DeletionLedger
         }
         [$key, $root] = $this->read('root', $commit->root);
         if (
-            $key !== $commit->keyGeneration || !in_array(count($root), [3, 4], true)
+            $key !== $commit->keyGeneration || !in_array(count($root), [3, 4, 5], true)
             || $root[0] !== $commit->generation || !is_array($root[2])
-            || (count($root) === 4 && !is_array($root[3]))
+            || (count($root) >= 4 && !is_array($root[3]))
         ) {
             throw self::invalid();
         }
@@ -516,7 +556,16 @@ final class DeletionLedger
             $intents[$incarnation] = $intent;
         }
 
-        return [$parent, $records, $index, $intents];
+        $publication = count($root) === 5 ? RestorePublication::read($root[4]) : null;
+        if (
+            $publication !== null
+            && ($publication->ledger[2] >= $commit->generation || $publication->ledger[0] !== $this->environment
+                || $publication->ledger[1] !== $this->ledger)
+        ) {
+            throw self::invalid();
+        }
+
+        return [$parent, $records, $index, $intents, $publication];
     }
 
     /** Signal a proven precondition failure. */

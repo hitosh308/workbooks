@@ -15,6 +15,7 @@ final class IsolatedReceiptKeys
     public function __construct(
         private readonly string $directory,
         private readonly string $witness,
+        private readonly ?string $restoreBoundary = null,
     ) {
     }
 
@@ -51,6 +52,7 @@ final class IsolatedReceiptKeys
     public function forWorker(): WithdrawalDeletionReceipts
     {
         $state = $this->read();
+        $state['boundary'] = $this->restoreBoundary ?? $state['boundary'];
         if (
             getenv('WITHDRAWAL_RECEIPT_GENERATION') !== (string)$state['generation']
             || getenv('WITHDRAWAL_RECEIPT_ENVIRONMENT') !== $state['environment']

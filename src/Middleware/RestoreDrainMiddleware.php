@@ -9,6 +9,7 @@ use Cake\Datasource\ConnectionManager;
 use Cake\Http\Response;
 use Cake\Http\ServerRequest;
 use Cake\Utility\Text;
+use Closure;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\MiddlewareInterface;
@@ -21,8 +22,18 @@ final class RestoreDrainMiddleware implements MiddlewareInterface
     /** Hold the existing publication permit around all requests handled by CakePHP. */
     public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
     {
-        if (!MemberAdmission::required()) {
-            return $handler->handle($request);
+        return $this->protect($request, fn(): ResponseInterface => $handler->handle($request));
+    }
+
+    /**
+     * Apply the same drain boundary to middleware and the HTTP entry point.
+     *
+     * @param \Closure():\Psr\Http\Message\ResponseInterface $work Entire protected response operation.
+     */
+    public function protect(ServerRequestInterface $request, Closure $work): ResponseInterface
+    {
+        if (!MemberAdmission::drainRequired()) {
+            return $work();
         }
         $entered = false;
         try {
@@ -31,10 +42,10 @@ final class RestoreDrainMiddleware implements MiddlewareInterface
                 throw new RuntimeException('Admission database unavailable');
             }
 
-            return MemberAdmission::drainBoundary($db, static function () use ($request, $handler, &$entered) {
+            return MemberAdmission::drainBoundary($db, static function () use ($work, &$entered): ResponseInterface {
                 $entered = true;
 
-                return $handler->handle($request);
+                return $work();
             });
         } catch (Throwable $error) {
             if ($entered) {

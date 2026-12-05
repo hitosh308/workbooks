@@ -18,9 +18,11 @@ use App\Service\Practice\OperationContext;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Datasource\ConnectionManager;
+use Cake\Http\Exception\ForbiddenException;
 use Cake\Http\Exception\ServiceUnavailableException;
 use Cake\Http\Response;
 use Cake\Http\ServerRequest;
+use Cake\Utility\Text;
 use Migrations\Migrations;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
@@ -695,6 +697,58 @@ $db->execute(
     ['fcaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'f9aaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
         json_encode(['guest_absolute_expires_at' => $expiry, 'member_incarnation_uuid' => $live], JSON_THROW_ON_ERROR)],
 );
+$seeds = ['DevelopmentMastersSeed', 'DevelopmentCatalogSeed', 'DevelopmentPracticeSeed', 'DevelopmentQuestionMetadataSeed'];
+foreach ($seeds as $seed) {
+    check($migrations->seed(['seed' => $seed]), 'Seed synthetic learning data for restored HTTP');
+}
+$policyDirectory = dirname($root) . '/policies';
+check(mkdir($policyDirectory, 0700), 'Create external synthetic policy directory');
+foreach (['restore-terms', 'restore-privacy'] as $document) {
+    $path = $policyDirectory . '/' . hash('sha256', $document) . '.txt';
+    check(file_put_contents($path, $document) === strlen($document), 'Write synthetic policy document');
+}
+putenv('MEMBER_POLICY_ROOT=' . $policyDirectory);
+$db->execute(
+    "INSERT INTO policy_versions (policy_type,version_no,effective_from,requires_reconsent,content_hash,created,modified)
+     VALUES ('TERMS','restore-1',UTC_TIMESTAMP(6),1,UNHEX(SHA2('restore-terms',256)),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)),
+        ('PRIVACY','restore-1',UTC_TIMESTAMP(6),1,UNHEX(SHA2('restore-privacy',256)),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
+);
+touch($root . '/auth-flow.lock');
+$controlProfile = ['subject' => 'synthetic-restore-control', 'email' => 'control@example.invalid'];
+$signIn = static function (Connection $connection, array $profile): ?string {
+    return MemberAdmission::run($connection, static fn() => MemberAdmission::oauthFinalization(
+        static function () use ($connection, $profile): ?string {
+            $members = new MemberSessions($connection);
+
+            return $members->signIn($profile, array_column($members->policies(), 'id'));
+        },
+    ));
+};
+$oldControlCookie = $signIn($db, $controlProfile);
+check(is_string($oldControlCookie), 'Issue a genuine member cookie before any restore');
+$oldControlHash = $db->execute('SELECT HEX(token_hash) FROM member_sessions WHERE member_id = 9102')->fetchColumn(0);
+check(is_string($oldControlHash), 'Capture the valid synthetic token hash before restoration');
+$oldBrowserContext = MemberSessions::browserContext(null);
+$guestBody = str_repeat('c', 64) . '.' . (time() + 3600);
+$guestSign = new ReflectionMethod(GuestStore::class, 'sign');
+$oldGuest = $guestBody . '.' . $guestSign->invoke(null, 'identity', $guestBody);
+check(GuestStore::boundActor($oldGuest) !== null, 'Old Guest identity was valid before restoration');
+putenv('OPERATION_CONTEXT_ACTIVE_KEY=k1');
+putenv('OPERATION_CONTEXT_EPOCH=' . str_repeat('b', 32));
+putenv('OPERATION_CONTEXT_KEYS=' . json_encode(['k1' => str_repeat('c', 64)], JSON_THROW_ON_ERROR));
+$contextActor = ['member', '9102', $control];
+$contextTarget = ['sample-ai', '2026', 'SINGLE_QUESTION', 'practice-example-1', null, null];
+$oldOperation = (new OperationContext($db))->issue($contextActor, 'start', $contextTarget);
+$oldSnapshot = Text::uuid();
+$oldMigration = (new OperationContext($db))->issue(
+    $contextActor,
+    'history-migration',
+    [$oldSnapshot, MemberSessions::actorContext($oldControlCookie)],
+);
+$oldWithdrawalId = Text::uuid();
+$oldWithdrawalClaims = [$control, 'synthetic-session', $oldWithdrawalId, time()];
+$oldWithdrawal = (new OperationContext($db))->issueWithdrawal($oldWithdrawalClaims);
+check((new OperationContext($db))->matchesWithdrawal($oldWithdrawal, $oldWithdrawalClaims), 'Original proof is valid');
 operate(['acquire', 'base']);
 $boundary = entries($root, $witness, $db)['base']['boundary'];
 operate(['stage-restore', 'staged', 'base', '--boundary', $boundary]);
@@ -1184,7 +1238,7 @@ check(
 check(file_get_contents($witness . '/latest') === $latest, 'Restore does not rewrite latest independent witness');
 $inspection = json_decode(finish(start(['inspect-restore', 'restored'], '', 0), 0), true, flags: JSON_THROW_ON_ERROR);
 check(
-    is_array($inspection) && $inspection['status'] === 'preliminary-only' && $inspection['openAuthorized'] === false
+    is_array($inspection) && $inspection['status'] === 'review-required' && $inspection['openAuthorized'] === false
     && $inspection['asset'] === 'restored' && $inspection['target'] === $asset['location']
     && $inspection['ledger'] === json_decode((string)$latest, true, flags: JSON_THROW_ON_ERROR)
     && preg_match('/\A[0-9a-f]{64}\z/', $inspection['databaseDigest']) === 1,
@@ -1237,6 +1291,203 @@ foreach (['b', 'c', 'd', 'e'] as $phase) {
     check(file_get_contents($witness . '/latest') === $latest, 'Latest ledger unchanged at phase ' . $phase);
     check(file_get_contents($root . '/publication') === 'CLOSED', 'CLOSED held at phase ' . $phase);
 }
+$diagnosticCase = 'restore-open';
+$id = 'restored-e';
+$epochPath = $witness . '/restore-auth-epoch';
+$inspect = static fn(): array => json_decode(
+    finish(start(['inspect-restore', $id], '', 0), 0),
+    true,
+    flags: JSON_THROW_ON_ERROR,
+);
+$approve = static fn(array $review): array => [
+    'open-restore', $id, '--approve', $review['approval'], '--fence', (string)$review['fence'],
+];
+operate(['inspect-restore', $id], -9, 0, 'kill-inspection');
+check(file_get_contents($witness . '/latest') === $latest, 'Killed inspection never commits OPEN');
+$review = $inspect();
+operate(['open-restore', $id], 1);
+check(file_get_contents($witness . '/latest') === $latest, 'Inspection and missing approval never commit OPEN');
+$target->exec("UPDATE certifications SET name = 'Changed after approval' WHERE code = 'restore-control'");
+operate($approve($review), 1);
+$target->exec("UPDATE certifications SET name = 'Synthetic shared certification' WHERE code = 'restore-control'");
+operate($approve($review), 1);
+$review = $inspect();
+$epoch = file_get_contents($epochPath);
+check(is_string($epoch), 'Read current epoch');
+file_put_contents($epochPath, substr($epoch, 0, 33) . str_repeat('f', 32));
+operate($approve($review), 1);
+file_put_contents($epochPath, $epoch);
+$review = $inspect();
+$prior = $inspect();
+operate($approve($review), 1);
+file_put_contents($witness . '/latest', $before);
+try {
+    operate($approve($prior), 1);
+    check(file_get_contents($witness . '/latest') === $before, 'Old ledger cannot commit a reviewed OPEN');
+} finally {
+    file_put_contents($witness . '/latest', $latest);
+}
+$review = $inspect();
+$server = getenv('WITHDRAWAL_RESTORE_SERVER_UUID');
+putenv('WITHDRAWAL_RESTORE_SERVER_UUID=00000000-0000-0000-0000-000000000000');
+operate($approve($review), 1);
+putenv('WITHDRAWAL_RESTORE_SERVER_UUID=' . $server);
+$review = $inspect();
+$originalReceiptKeys = file_get_contents($root . '/receipt-keys');
+$sourceSocket = (string)getenv('DEV004_MYSQL_SOCKET');
+$restoreSocket = (string)getenv('WITHDRAWAL_RESTORE_SOCKET');
+$reader = new Connection([
+    'driver' => Mysql::class,
+    'database' => 'dev004_sandbox',
+    'unix_socket' => $restoreSocket,
+    'username' => 'restore_sandbox',
+    'password' => (string)getenv('WITHDRAWAL_RESTORE_PASSWORD'),
+    'timezone' => 'UTC',
+]);
+$attempt = static function (Connection $candidate): bool {
+    $entered = false;
+    try {
+        MemberAdmission::drainBoundary($candidate, static function () use (&$entered): void {
+            $entered = true;
+        });
+    } catch (Throwable) {
+        return false;
+    }
+
+    return $entered;
+};
+$configureWorker = static function (array $review) use ($restoreSocket): void {
+    putenv('DEV004_MYSQL_SOCKET=' . $restoreSocket);
+    putenv('WITHDRAWAL_RESTORE_APPROVAL=' . $review['approval']);
+    putenv('WITHDRAWAL_RECEIPT_BOUNDARY=' . $review['epochDigest']);
+};
+$configureSource = static function () use ($sourceSocket): void {
+    putenv('DEV004_MYSQL_SOCKET=' . $sourceSocket);
+    putenv('WITHDRAWAL_RESTORE_APPROVAL');
+    putenv('WITHDRAWAL_RECEIPT_BOUNDARY=' . str_repeat('a', 32));
+};
+$configureWorker($review);
+check(!$attempt($reader), 'Background worker cannot use inspected state before CAS');
+$configureSource();
+operate($approve($review), -9, 0, 'kill-before-completion');
+check(file_get_contents($witness . '/latest') === $latest, 'SIGKILL before witness CAS leaves CLOSED');
+$review = $inspect();
+operate($approve($review), -9, 0, 'kill-completion');
+check(file_get_contents($witness . '/latest') !== $latest, 'OPEN CAS survived loss of command response');
+operate($approve($review));
+check(file_get_contents($root . '/receipt-keys') === $originalReceiptKeys, 'OPEN preserves the old backup key ring');
+operate(['inspect-restore', $id], 1);
+operate(['apply-restore', $id, 'work-e'], 1);
+check(!$attempt($db), 'Old source configuration remains closed');
+$configureWorker($review);
+try {
+    check($attempt($reader), 'Approved application connection accepted');
+    putenv('DEV004_MYSQL_SOCKET=' . $sourceSocket);
+    check(!$attempt($db), 'Approved token cannot select the previous MySQL');
+    $configureWorker($review);
+    $split = new Connection(['driver' => Mysql::class, 'read' => ['unix_socket' => $sourceSocket]] + $reader->config());
+    check(!$attempt($split), 'An old read endpoint cannot accompany the approved writer');
+    putenv('WITHDRAWAL_RECEIPT_BOUNDARY=' . str_repeat('a', 32));
+    check(!$attempt($reader), 'Stale worker boundary rejected');
+    $configureWorker($review);
+    $openBytes = file_get_contents($witness . '/latest');
+    check(is_string($openBytes), 'Read committed OPEN witness');
+    foreach (['restore-closed', 'restore-auth-epoch', 'latest'] as $file) {
+        $path = $witness . '/' . $file;
+        $bytes = file_get_contents($path);
+        check(is_string($bytes) && unlink($path), 'Remove isolated witness fixture');
+        try {
+            check(!$attempt($reader), 'Missing restore evidence blocks new requests');
+        } finally {
+            file_put_contents($path, $bytes);
+        }
+    }
+    file_put_contents($witness . '/latest', $latest);
+    try {
+        check(!$attempt($reader), 'Old signed ledger cannot publish OPEN');
+    } finally {
+        file_put_contents($witness . '/latest', $openBytes);
+    }
+    $lock = fopen($witness . '/lock', 'rb');
+    check(is_resource($lock) && flock($lock, LOCK_EX), 'Suspend independent witness on OPEN');
+    try {
+        check(!$attempt($reader), 'An earlier OPEN permit is not cached on timeout');
+    } finally {
+        fclose($lock);
+    }
+    check($attempt($reader), 'Restored witness permits the verified target again');
+    check(MemberAdmission::run($reader, static fn() => count(MemberAdmission::current()?->withdrawalRecords() ?? []))
+        > 0, 'Normal member admission inherits the latest ledger on the restored MySQL');
+    $rejected = false;
+    try {
+        MemberAdmission::run($reader, static fn() => MemberAdmission::current()?->authorize($live, $reader));
+    } catch (MemberAuthException $error) {
+        $rejected = $error->getCode() === 403;
+    }
+    check($rejected, 'A withdrawn generation is still barred after OPEN');
+    check(GuestStore::boundActor($oldGuest) === null, 'The old Guest cookie does not bind an actor after OPEN');
+    check(MemberSessions::browserContext(null) !== $oldBrowserContext, 'Old OAuth and consent use a stale browser context');
+    $rejected = false;
+    try {
+        (new OperationContext($reader))->authorize(
+            $oldOperation['operation_context'],
+            $oldOperation['operation_id'],
+            $contextActor,
+            'start',
+            $contextTarget,
+        );
+    } catch (ForbiddenException) {
+        $rejected = true;
+    }
+    check($rejected, 'Old operation context is rejected after OPEN for the same registration generation');
+    check(
+        !(new OperationContext($reader))->matchesWithdrawal($oldWithdrawal, $oldWithdrawalClaims),
+        'The same reauthentication proof claims no longer validate after OPEN',
+    );
+    $newControlCookie = $signIn($reader, $controlProfile);
+    check(is_string($newControlCookie), 'A new control member session can be issued after OPEN');
+    $replacementProfile = $target->query('SELECT google_sub, email FROM members WHERE id = 9101')->fetch(PDO::FETCH_NUM);
+    check(is_array($replacementProfile), 'Same numeric ID has the restored replacement member');
+    $newReplacementCookie = $signIn($reader, ['subject' => $replacementProfile[0], 'email' => $replacementProfile[1]]);
+    check(is_string($newReplacementCookie), 'The replacement member can sign in after OPEN');
+    $reader->execute(
+        'INSERT INTO member_sessions
+        (member_id,token_hash,authenticated_at,last_accessed_at,expires_at,created,modified)
+        VALUES (9102,UNHEX(?),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)+INTERVAL 30 DAY,
+            UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))',
+        [$oldControlHash],
+    );
+    $targetUrl = 'mysql://restore_sandbox:' . getenv('WITHDRAWAL_RESTORE_PASSWORD')
+        . '@localhost/dev004_sandbox?unix_socket=' . $restoreSocket . '&timezone=UTC';
+    $sourceUrl = (string)getenv('DATABASE_URL');
+    putenv('DATABASE_URL=' . $targetUrl);
+    try {
+        finish(start([], '', 0, 'version'), 0);
+        require __DIR__ . '/restore-open-http.php';
+        $previousWitness = file_get_contents($witness . '/latest');
+        checkRestoredHttp(
+            $oldControlCookie,
+            $newControlCookie,
+            $newReplacementCookie,
+            $oldGuest,
+            $oldBrowserContext,
+            $oldOperation,
+            $controlProfile,
+            [$oldWithdrawalId, $oldWithdrawal],
+            $oldMigration + ['snapshot_id' => $oldSnapshot],
+        );
+        check(file_get_contents($witness . '/latest') === $previousWitness, 'Stale HTTP requests did not change the ledger');
+        check(
+            (int)$reader->execute("SELECT COUNT(*) FROM learning_sessions WHERE member_id = 9102
+                AND mode = 'SINGLE_QUESTION'")->fetchColumn(0) === 1,
+            'Learning operation persisted on the approved restore target',
+        );
+    } finally {
+        putenv('DATABASE_URL=' . $sourceUrl);
+    }
+} finally {
+    $configureSource();
+}
 [$root, $witness] = provision($fixtureRoots, 'restore-pending');
 operate(['acquire', 'base']);
 $boundary = entries($root, $witness, $db)['base']['boundary'];
@@ -1271,4 +1522,4 @@ check(file_get_contents($root . '/publication') === 'CLOSED', 'Pending refusal p
 
 echo "STEP5-B A/B replayed; normal C/D/E accepted with TB47 cleanup and restore authentication invalidation\n";
 echo "STEP5-A isolated MySQL backup media, receipt keys and STEP5-B restore staging PASS\n";
-echo "STEP5-C preliminary drain and inspection checks PASS; OPEN remains unimplemented\n";
+echo "STEP5-C isolated drain, explicit OPEN CAS and target selection checks PASS\n";
