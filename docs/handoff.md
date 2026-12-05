@@ -1,12 +1,13 @@
 # Codex引継ぎ — GAP-005・GAP-011
 
-STEP4-C追加実装は **PARTIAL**。隔離環境のTB47・自動復旧は実装済み。次はSTEP5の隔離実装とWDR-05残件の接続から再開する。
+STEP5は **PARTIAL**。STEP5-Aの隔離資産目録と復元管理排他の基礎を追加。実媒体の接続とWDR-05の鍵更新境界から再開する。STEP4-C追加実装もPARTIAL。
 
 ## ブランチと基準
 
 - リポジトリは `hitosh308/workbooks`。作業ブランチは `fix/gap-005-011-withdrawal`。
 - [ドラフトPR #38](https://github.com/hitosh308/workbooks/pull/38) を継続使用。ベースは `main`。
-- 引継ぎの実装・検証基準は `e7ddeace8b83f347fffcd47c3b91445c67a21f86`。[基準CIは4/4成功](https://github.com/hitosh308/workbooks/actions/runs/47474667792)。
+- 最新コードは `b3917895ae0d00e9c3573cdaa31b2d7678792204`。最新CIは[作業ブランチのActions](https://github.com/hitosh308/workbooks/actions?query=branch%3Afix%2Fgap-005-011-withdrawal)で、この引継ぎを含む先端SHAと照合する。
+- STEP4-Cの実装・検証基準は `e7ddeace8b83f347fffcd47c3b91445c67a21f86`。[基準CIは4/4成功](https://github.com/hitosh308/workbooks/actions/runs/47474667792)。
 - 引継ぎ作成時のリモートmainは `e32945fca123b81c6f6dce8012f85d2c953fa9e6`。再開時にHEAD・PR・main・CIを再確認する。
 
 ## 承認済み仕様と正本
@@ -36,9 +37,16 @@ STEP4-C追加実装は **PARTIAL**。隔離環境のTB47・自動復旧は実装
 - IAC20・21・22は各62/62経路PASS。正式退会E2E、無効時503・証跡非消費、認証・学習回帰も基準CIで成功。
 - ケース別結果は[実装・試験記録](gap-005-011.md#追加実装の隔離検証記録)を参照。
 
+## STEP5-Aで追加した基礎
+
+- [復元管理排他](../src/Service/Deletion/IsolatedRestoreFence.php) は既設のDB外ロックを保持し、操作開始前に世代を永続化する。[独立資産目録](../src/Service/Deletion/IsolatedBackupCatalog.php) は媒体情報を記録し、独立したダイジェスト証跡と照合する。
+- 専用PHPUnit 6件・14アサーション。旧・競合フェンスの拒否、別PHPワーカーのSIGKILL、世代欠損、30日期限と派生元の記録、目録改ざんの拒否を確認した。WDR-05はPARTIAL。WDR-08、IAC24〜37は未実施。
+- 専用試験は `vendor/bin/phpunit tests/TestCase/Service/Deletion/IsolatedRestoreFenceTest.php`。`APP_ENV=gap011-isolated` のCLI専用。試験が権限0700のDB外ディレクトリ、既設 `lock`、初回のみ `generation` の `0`、空の `{}` 目録と別ファイルのSHA-256ダイジェストを準備する。通常運用からの初期化経路はない。
+- 目録更新と証跡更新の間に中断すると読取停止。証跡の巻戻りと同時改ざんを排除する実配備はDEV-021。媒体コマンドに接続するまではテスト対象の隔離部品として使用する。
+
 ## 未解消事項とSTEP5の再開位置
 
-1. **WDR-05残件** — 独立資産目録で、未完了確認行と復元可能なバックアップ・派生コピーに必要な旧鍵を追跡する。安全性を証明できない通常鍵更新・廃棄を止める配備境界を実証する。
+1. **WDR-05残件** — まず実媒体の開始・終了をフェンス保持中の目録操作に接続し、復元不能証跡を記録・検証する。次にTB47現存行と全復元可能媒体の必要鍵を照合する。通常鍵更新・廃棄を拒否する境界と競合を検証する。署名鍵は既存のTB47専用HMACを再利用する。
 2. **WDR-08／IAC24〜37** — [J05](gap-011.md#j05-保持と安全な消去)・[J06](gap-011.md#j06-隔離復元と公開再開) を起点に、復元管理排他・独立フェンス・隔離DBへの実復元から進める。
 3. 固定した最新台帳からAUTHORIZED・COMPLETED世代を再適用し、全旧認証・ゲスト・操作文脈を失効。TB47の旧境界行は現在の完了証拠に使わず、再検証まで閉鎖を維持する。
 4. 台帳廃棄と媒体の復元不能確認を整合させる。履歴の圧縮・廃棄後もJ01の認証フロー世代を単調増加させる。
