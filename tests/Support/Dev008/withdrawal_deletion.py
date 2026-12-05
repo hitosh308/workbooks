@@ -374,6 +374,50 @@ def run(origin, container, executable, fixtures):
             controls = control_data()  # Maintenance may retire expired control receipts.
             print("STEP4-C maintenance PASS: dry-run, original guest expiry and receipt grace boundaries", flush=True)
 
+            # The expiry worker holds its DB row and generation before a live withdrawal arrives.
+            race_receipt = str(uuid4())
+            query(f"""INSERT INTO operation_receipts
+                (operation_uuid,member_id,operation_type,request_hash,result_reference,expires_at,created,modified)
+                VALUES ('{race_receipt}',{new_member},'START',UNHEX(REPEAT('11',32)),JSON_OBJECT(),
+                FROM_UNIXTIME({maintenance_time - 300}),FROM_UNIXTIME({maintenance_time - 300 - 30 * 86400}),
+                FROM_UNIXTIME({maintenance_time - 300 - 30 * 86400}))""")
+            _, race_payload = withdrawal_form(origin, container, anonymous, subject, "changed@example.invalid")
+            sync_id = uuid4().hex
+            trace = Path(env["MEMBER_LOGIN_SESSION_BASE"], f"render-{sync_id}.entered")
+            cookies = "; ".join(f"{c['name']}={c['value']}" for c in anonymous.context.cookies())
+            race_request = Request(confirm_path, urlencode(race_payload).encode(), {
+                "Content-Type": "application/x-www-form-urlencoded", "Cookie": cookies,
+                "X-Admission-Test-Render": sync_id, "X-Admission-Test-Stage": "entry",
+            })
+
+            def send_withdrawal():
+                with build_opener(PreserveRedirect()).open(race_request, timeout=12) as response:
+                    return response.status
+
+            paused = subprocess.Popen(worker + [str(maintenance_time), "receipts", "--apply"],
+                                      env=dict(maintenance_env, GAP011_DELETE_FAULT="pause-maintenance"),
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                try:
+                    assert select.select([paused.stdout], [], [], 10)[0]
+                    assert paused.stdout.readline().strip() == "ready"
+                    pending_withdrawal = pool.submit(send_withdrawal)
+                    deadline = monotonic() + 1
+                    while not trace.exists():
+                        assert not pending_withdrawal.done() and monotonic() < deadline
+                        sleep(0.01)
+                    assert ledger("inspect", generation=new_generation)["access"] == "absent"
+                    assert not pending_withdrawal.done()
+                    paused.communicate("release\n", timeout=10)
+                    assert paused.returncode == 0
+                    assert pending_withdrawal.result(timeout=12) == 200
+                    assert ledger("inspect", generation=new_generation)["access"] == "completed"
+                finally:
+                    if paused.poll() is None:
+                        paused.kill()
+                        paused.communicate(timeout=5)
+            print("STEP4-C maintenance-first PASS: live withdrawal waited through receipt commit", flush=True)
+
             fault_cases = [
                 ("prepared", 409, "prepared", True), ("pending", 503, "pending", True),
                 ("authorized", 202, "authorized", True), ("disconnect", 202, "authorized", True),
@@ -411,6 +455,13 @@ def run(origin, container, executable, fixtures):
                     assert expired.status == 403
                     assert ledger("inspect", generation=target_gen)["access"] == "absent"
 
+                if fault == "authorized":
+                    blocked_receipt = str(uuid4())
+                    query(f"""INSERT INTO operation_receipts
+                        (operation_uuid,member_id,operation_type,request_hash,result_reference,expires_at,created,modified)
+                        VALUES ('{blocked_receipt}',{target},'START',UNHEX(REPEAT('11',32)),JSON_OBJECT(),
+                        FROM_UNIXTIME({maintenance_time - 300}),FROM_UNIXTIME({maintenance_time - 300 - 30 * 86400}),
+                        FROM_UNIXTIME({maintenance_time - 300 - 30 * 86400}))""")
                 before_fault = query(checksums)
                 before_flow = ledger("flow")["generation"]
                 held = None
@@ -517,6 +568,9 @@ def run(origin, container, executable, fixtures):
                     assert recover(target_gen, "--apply", clock=now + 600)["action"] == "fenced"
                     assert ledger("inspect", generation=target_gen)["access"] == "absent"
                 if fault == "authorized":
+                    cli("receipts", "--apply", clock=maintenance_time)
+                    assert query(f"SELECT COUNT(*) FROM operation_receipts "
+                                 f"WHERE operation_uuid='{blocked_receipt}'") == "1"
                     assert recover(target_gen)["action"] == "retry-available"
                     assert query(checksums) == before_fault
                     stop_worker(["0", "recover", "--target", target_gen, "--apply"],
