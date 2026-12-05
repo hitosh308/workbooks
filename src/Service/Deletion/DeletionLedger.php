@@ -314,10 +314,10 @@ final class DeletionLedger
     /** Publish completion for the deletion execution guarded by the admission permit. */
     public function complete(string $generation, string $operation, Connection $db): bool
     {
-        $scope = MemberAdmission::current() ?? throw self::rejected();
-        if (!$this->storage instanceof IsolatedLedgerStorage) {
+        if (!$this->storage instanceof IsolatedLedgerStorage || !MemberAdmission::isolatedDatabase($db)) {
             throw self::rejected();
         }
+        $scope = MemberAdmission::current() ?? throw self::rejected();
         $scope->requireLedgerPublication($this->storage);
         $current = $this->storage->latest();
         [, , $index, $intents] = $this->readRoot($current);

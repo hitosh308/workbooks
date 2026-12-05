@@ -10,7 +10,7 @@ declare(strict_types=1);
 };
 $this->assign('title', $title);
 ?>
-<main class="container py-4">
+<div class="ui-reading">
     <h1><?= h($title) ?></h1>
     <p><?= h($message) ?></p>
     <?php if ($result === 'unconfirmed') : ?>
@@ -18,4 +18,4 @@ $this->assign('title', $title);
     <?php else : ?>
         <p><?= $this->Html->link('トップページへ戻る', '/') ?></p>
     <?php endif; ?>
-</main>
+</div>
