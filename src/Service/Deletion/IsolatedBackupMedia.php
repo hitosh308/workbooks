@@ -209,15 +209,7 @@ final class IsolatedBackupMedia
                 $fence,
                 $generation,
             );
-            $reauth = WithdrawalReauthentication::isolated($this->db, new MemberSessions($this->db));
-            $guest = TMP . 'sessions' . DIRECTORY_SEPARATOR . 'guest-practice';
-            if (
-                $reauth === null || !$reauth->restoreIsEmpty($fence, $generation)
-                || !LoginSessionFiles::restoreIsEmpty($fence, $generation)
-                || !GuestSessionFiles::restoreIsEmpty($guest, $fence, $generation)
-            ) {
-                throw self::unavailable();
-            }
+            $this->requireEmptyRestoreAuthentication($fence, $generation);
             $epoch = IsolatedRestoreEpoch::effective('');
             $target = IsolatedRestoreTarget::open($this->db, $fence, $generation);
             try {
@@ -424,11 +416,8 @@ final class IsolatedBackupMedia
             ) {
                 throw self::unavailable();
             }
-            $keys = $this->acquisitionKeys(
-                (new IsolatedReceiptKeys($root, $witness))->read(),
-                $work['boundary'],
-                $work['keyGenerations'],
-            );
+            $ring = (new IsolatedReceiptKeys($root, $witness))->read();
+            $keys = $this->acquisitionKeys($ring, $work['boundary'], $work['keyGenerations']);
             $ledger = MemberAdmission::managementLedger($this->db);
             $latest = $ledger->latest();
             MemberAdmission::requireRestoreLedger($ledger, $witness, $latest);
@@ -458,6 +447,8 @@ final class IsolatedBackupMedia
                 if ($sql === false || !hash_equals($work['digest'], hash('sha256', $sql))) {
                     throw self::unavailable();
                 }
+                // Retry from the verified SQL under the same closed session. A new receipt
+                // requires a real deletion again, and a completed operation never issues one.
                 $this->applySql($target, $sql);
                 $actual = WithdrawalDeletionReceipts::restoreEvidence($target, $keys, $acquired);
                 if (
@@ -481,46 +472,81 @@ final class IsolatedBackupMedia
                 if (!$this->completedMembersAbsent($db, $retired)) {
                     throw self::unavailable();
                 }
-                $catalog->recordRestoreResult($generation, $id, 'sql-verified');
                 $hasTb26Proof = is_string($proof['tb26'] ?? null)
                     && preg_match('/\A[0-9a-f]{64}\z/', $proof['tb26']) === 1;
                 if ($hasTb26Proof && !hash_equals($proof['tb26'], MemberDeletion::migrationDigest($db))) {
                     $catalog->recordRestoreResult($generation, $id, 'evidence-insufficient');
                     throw self::unavailable();
                 }
+                $deletionInProgress = $ledger->authenticationFlow()['deletionInProgress'];
                 try {
-                    MemberDeletion::verifyRestoreMigrations($db, !$ledger->authenticationFlow()['deletionInProgress']);
+                    MemberDeletion::verifyRestoreMigrations($db, !$deletionInProgress);
                 } catch (Throwable $error) {
                     $catalog->recordRestoreResult($generation, $id, 'evidence-insufficient');
                     throw $error;
                 }
                 $acceptedMissing = $hasTb26Proof ? $this->acceptedMissing($db, $latest, $acquired) : [];
-                $this->invalidateRestoreAuthentication($target, $session, $fence, $generation);
-                $replay = MemberDeletion::replayRestore($target, $this->db, $latest, $acquired, $acceptedMissing);
+                $receipts = $hasTb26Proof && $deletionInProgress
+                    ? WithdrawalDeletionReceipts::forRestoreReplay($target, $ring)
+                    : null;
+                // An interrupted private target may retain its committed receipt while another target is opened.
+                $catalog->recordRestoreResult(
+                    $generation,
+                    $id,
+                    'sql-verified',
+                    $receipts === null ? null : $ring['generation'],
+                );
+                $replay = MemberDeletion::replayRestore(
+                    $target,
+                    $this->db,
+                    $latest,
+                    $acquired,
+                    $acceptedMissing,
+                    $receipts,
+                );
                 if ($replay['missing'] > 0) {
                     $catalog->recordRestoreResult($generation, $id, 'evidence-insufficient');
                     throw self::unavailable();
                 }
+                $this->invalidateRestoreAuthentication($target, $session, $fence, $generation);
+                $this->requireEmptyRestoreAuthentication($fence, $generation);
+                $this->verifyRestoredReferences($db);
+                MemberDeletion::verifyRestoreMigrations($db, false);
                 $this->completeAcceptedRestores(
                     $ledger,
                     $witness,
                     $target,
                     $acquired,
                     $replay['accepted'],
+                    $replay['receipted'],
+                    $receipts,
                     $fence,
                     $generation,
                 );
                 MemberDeletion::verifyRestoreMigrations($db, !$ledger->authenticationFlow()['deletionInProgress']);
-                $this->verifyRestoredReferences($db);
-                if ((int)$db->execute('SELECT COUNT(*) FROM member_sessions')->fetchColumn(0) !== 0) {
+                $ledger->requireSettled($ledger->latest());
+                if ((int)$db->execute('SELECT COUNT(*) FROM withdrawal_deletion_receipts')->fetchColumn(0) !== 0) {
                     throw self::unavailable();
                 }
-                $ledger->requireSettled($ledger->latest());
                 $catalog->recordRestoreResult($generation, $id, 'replayed');
             } finally {
                 $target->close();
             }
         });
+    }
+
+    /** Independently read back the empty authentication stores before completion or OPEN. */
+    private function requireEmptyRestoreAuthentication(IsolatedRestoreFence $fence, int $generation): void
+    {
+        $reauth = WithdrawalReauthentication::isolated($this->db, new MemberSessions($this->db));
+        $guest = TMP . 'sessions' . DIRECTORY_SEPARATOR . 'guest-practice';
+        if (
+            $reauth === null || !$reauth->restoreIsEmpty($fence, $generation)
+            || !LoginSessionFiles::restoreIsEmpty($fence, $generation)
+            || !GuestSessionFiles::restoreIsEmpty($guest, $fence, $generation)
+        ) {
+            throw self::unavailable();
+        }
     }
 
     /** @param array<string,\App\Service\Deletion\DeletionRecord> $records Fixed ledger snapshot. */
@@ -631,10 +657,11 @@ final class IsolatedBackupMedia
     }
 
     /**
-     * Complete C from its verified old TB47, then clean C/D receipts under the restore fence.
+     * Complete A/B from replay evidence and C from verified acquisition provenance.
      *
      * @param array<string, \App\Service\Deletion\DeletionRecord> $acquired
      * @param array<string, string> $accepted
+     * @param array<string, string> $receipted
      */
     private function completeAcceptedRestores(
         DeletionLedger $ledger,
@@ -642,12 +669,17 @@ final class IsolatedBackupMedia
         IsolatedRestoreTarget $target,
         array $acquired,
         array $accepted,
+        array $receipted,
+        ?WithdrawalDeletionReceipts $receipts,
         IsolatedRestoreFence $fence,
         int $fenceGeneration,
     ): void {
-        foreach ($accepted as $generation => $operation) {
+        foreach ($accepted + $receipted as $generation => $operation) {
+            $fromReplay = isset($receipted[$generation]);
             $prior = $acquired[$generation] ?? null;
-            if ($prior === null || $prior->operation !== $operation || $prior->authorizedAt === null) {
+            if (
+                !$fromReplay && ($prior === null || $prior->operation !== $operation || $prior->authorizedAt === null)
+            ) {
                 throw self::unavailable();
             }
             $snapshot = $ledger->latest();
@@ -656,7 +688,7 @@ final class IsolatedBackupMedia
             $record = $ledger->scan($snapshot)[$generation] ?? null;
             if (
                 $record === null || $record->operation !== $operation
-                || $record->authorizedAt !== $prior->authorizedAt
+                || (!$fromReplay && $record->authorizedAt !== $prior?->authorizedAt)
                 || !in_array($record->state, ['AUTHORIZED', 'COMPLETED'], true)
             ) {
                 throw self::unavailable();
@@ -669,12 +701,18 @@ final class IsolatedBackupMedia
             )->fetchAll('assoc');
             $hasReceipt = count($rows) === 1
                 && $rows[0]['operation_uuid'] === $operation && $rows[0]['incarnation_uuid'] === $generation;
-            if ($prior->state === 'AUTHORIZED' && !$hasReceipt) {
+            if (($fromReplay || $prior?->state === 'AUTHORIZED') && !$hasReceipt) {
                 throw self::unavailable();
+            }
+            if ($fromReplay) {
+                if ($receipts === null || $record->state !== 'AUTHORIZED') {
+                    throw self::unavailable();
+                }
+                MemberDeletion::verifyReplayReceipt($target, $record, $receipts);
             }
             if ($record->state === 'AUTHORIZED') {
                 if (
-                    $prior->state !== 'AUTHORIZED'
+                    (!$fromReplay && $prior?->state !== 'AUTHORIZED')
                     || !$ledger->completeForRestore(
                         $generation,
                         $operation,
@@ -691,13 +729,11 @@ final class IsolatedBackupMedia
                 MemberAdmission::requireRestoreLedger($ledger, $witness, $snapshot);
                 $record = $ledger->scan($snapshot)[$generation] ?? null;
             }
-            if ($record === null || $record->state !== 'COMPLETED') {
+            if ($record === null || $record->operation !== $operation || $record->state !== 'COMPLETED') {
                 throw self::unavailable();
             }
             if ($hasReceipt) {
                 $this->eraseRestoredReceipt($target, $operation, $generation, $fence, $fenceGeneration);
-            } elseif ($prior->state === 'AUTHORIZED') {
-                throw self::unavailable();
             }
         }
         $latest = $ledger->latest();
@@ -1151,7 +1187,8 @@ final class IsolatedBackupMedia
             if (
                 $parent === null || $parent['kind'] !== 'restore' || $entry['parents'] !== [$source]
                 || !isset($parent['acquisition'])
-                || ($entry['keyGenerations'] ?? null) !== $parent['keyGenerations']
+                || !is_array($entry['keyGenerations'] ?? null) || !array_is_list($entry['keyGenerations'])
+                || array_diff($parent['keyGenerations'], $entry['keyGenerations']) !== []
                 || !is_string($entry['location'] ?? null)
                 || !preg_match('#\A[0-9a-f-]{36}/dev004_sandbox/[0-9a-f]{64}\z#', $entry['location'])
                 || !is_int($entry['startedAt'] ?? null) || $entry['startedAt'] < 1
@@ -1161,11 +1198,16 @@ final class IsolatedBackupMedia
             ) {
                 throw self::unavailable();
             }
+            foreach ($entry['keyGenerations'] as $keyGeneration) {
+                if (!is_int($keyGeneration) || $keyGeneration < 1) {
+                    throw self::unavailable();
+                }
+            }
             DeletionLedger::commit($entry['ledger'] ?? null);
             $databases[$id] = [
                 'ledger' => $entry['ledger'],
                 'acquisition' => $parent['acquisition'],
-                'keyGenerations' => $parent['keyGenerations'],
+                'keyGenerations' => $entry['keyGenerations'],
             ];
         }
 

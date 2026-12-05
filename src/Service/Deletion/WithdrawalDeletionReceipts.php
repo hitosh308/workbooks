@@ -16,6 +16,7 @@ final class WithdrawalDeletionReceipts
         private readonly string $boundary,
         private readonly array $keys,
         private readonly ?int $generation = null,
+        private readonly ?IsolatedRestoreTarget $restoreTarget = null,
     ) {
     }
 
@@ -59,6 +60,24 @@ final class WithdrawalDeletionReceipts
     public static function managedWorker(array $state): self
     {
         return new self($state['environment'], $state['boundary'], self::orderedKeys($state), $state['generation']);
+    }
+
+    /**
+     * Use the new restore epoch with the authenticated current key ring and leased target.
+     *
+     * @param array{environment:string,boundary:string,generation:int,current:string,previous:?string} $state Key ring.
+     */
+    public static function forRestoreReplay(IsolatedRestoreTarget $target, array $state): self
+    {
+        $target->connection();
+
+        return new self(
+            $state['environment'],
+            IsolatedRestoreEpoch::effective(''),
+            self::orderedKeys($state),
+            $state['generation'],
+            $target,
+        );
     }
 
     /**
@@ -166,9 +185,19 @@ final class WithdrawalDeletionReceipts
         return $state['previous'] === null ? [$state['current']] : [$state['current'], $state['previous']];
     }
 
-    /** A cached signer cannot outlive the permit or use a superseded key ring. */
-    private function requireWorker(): void
+    /** A cached signer cannot outlive its permit or use a different boundary. */
+    private function requireWriter(Connection $db): void
     {
+        if ($this->restoreTarget !== null) {
+            if (
+                $db !== $this->restoreTarget->connection() || !$db->inTransaction()
+                || $this->boundary !== IsolatedRestoreEpoch::effective('')
+            ) {
+                throw self::invalid();
+            }
+
+            return;
+        }
         $managed = MemberAdmission::current()?->receiptKeys();
         if ($managed === null && $this->generation === null) {
             return;
@@ -185,7 +214,7 @@ final class WithdrawalDeletionReceipts
     /** Lock and authenticate both uniqueness axes before treating a record as evidence. */
     public function verifiedRow(Connection $db, DeletionRecord $record): ?string
     {
-        $this->requireWorker();
+        $this->requireWriter($db);
         $rows = $db->execute(
             'SELECT operation_uuid, incarnation_uuid, verified_at, verification_version, HEX(verification_mac) AS mac
             FROM withdrawal_deletion_receipts WHERE operation_uuid = ? OR incarnation_uuid = ? FOR UPDATE',
@@ -216,7 +245,7 @@ final class WithdrawalDeletionReceipts
     /** Insert only within the deletion transaction, after the caller verifies deletion. */
     public function insert(Connection $db, DeletionRecord $record): void
     {
-        $this->requireWorker();
+        $this->requireWriter($db);
         if (!$db->inTransaction() || $record->state !== 'AUTHORIZED') {
             throw self::invalid();
         }

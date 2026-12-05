@@ -68,7 +68,7 @@ function str_ends_with(string $haystack, string $needle): bool
     return nativeEndsWith($haystack, $needle);
 }
 
-/** Kill after deletion reaches the TB26 readback inside the replay transaction. */
+/** Pause after deletion reaches the TB26 readback inside the replay transaction. */
 function str_repeat(string $string, int $times): string
 {
     if ($string === '0' && $times === 64 && getenv('STEP5_TEST_FAULT') === 'pause-replay') {
@@ -77,6 +77,39 @@ function str_repeat(string $string, int $times): string
     }
 
     return nativeRepeat($string, $times);
+}
+
+namespace App\Service\Account;
+
+use function fopen as nativeOpen;
+use function scandir as nativeScan;
+
+/** Stop after replay commits, before the first OAuth/consent purge. */
+function fopen(string $path, string $mode): mixed
+{
+    if (
+        $mode === 'rb' && basename($path) === 'member-login'
+        && getenv('STEP5_TEST_FAULT') === 'kill-after-replay'
+    ) {
+        posix_kill(getmypid(), 9);
+    }
+
+    return nativeOpen($path, $mode);
+}
+
+/** Pause the completion readback after the purge has already run. */
+function scandir(string $path): array|false
+{
+    static $loginScans = 0;
+    if (
+        basename($path) === 'member-login' && getenv('STEP5_TEST_FAULT') === 'pause-receipt-check'
+        && ++$loginScans === 2
+    ) {
+        fwrite(STDOUT, "receipt-check\n");
+        fgets(STDIN);
+    }
+
+    return nativeScan($path);
 }
 
 namespace App\Poc07;

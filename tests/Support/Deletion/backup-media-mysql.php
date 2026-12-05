@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 use App\Middleware\RestoreDrainMiddleware;
 use App\Service\Account\MemberAuthException;
+use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
 use App\Service\Deletion\DeletionLedger;
 use App\Service\Deletion\DeletionRecord;
@@ -730,6 +731,108 @@ $signIn = static function (Connection $connection, array $profile): ?string {
 };
 $oldControlCookie = $signIn($db, $controlProfile);
 check(is_string($oldControlCookie), 'Issue a genuine member cookie before any restore');
+$dependencies = [
+    'answers' => 'member_id',
+    'bookmarks' => 'member_id',
+    'learning_preferences' => 'member_id',
+    'member_consents' => 'member_id',
+    'operation_receipts' => 'member_id',
+    'member_sessions' => 'member_id',
+    'learning_sessions' => 'member_id',
+    'learning_session_items' => 'learning_session_id',
+    'test_draft_answers' => 'learning_session_item_id',
+    'test_results' => 'learning_session_id',
+    'test_domain_results' => 'test_result_id',
+];
+$originalDependencies = [];
+foreach ([9101, 9102] as $memberId) {
+    $learning = Text::uuid();
+    $result = Text::uuid();
+    $question = $db->execute(
+        'SELECT id,exam_version_id,question_id,question_version_id FROM exam_questions ORDER BY id LIMIT 1',
+    )->fetch('assoc');
+    $db->execute(
+        "INSERT INTO learning_sessions (id,member_id,exam_version_id,mode,settings,status,started_at,created,modified)
+        VALUES (?,?,?,'MOCK_TEST',JSON_OBJECT(),'COMPLETED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
+        [$learning, $memberId, $question['exam_version_id']],
+    );
+    $db->execute(
+        "INSERT INTO learning_session_items
+        (learning_session_id,exam_question_id,question_version_id,position,choice_order,status,created,modified)
+        VALUES (?,?,?,1,JSON_ARRAY(),'UNANSWERED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
+        [$learning, $question['id'], $question['question_version_id']],
+    );
+    $item = $db->execute('SELECT id FROM learning_session_items WHERE learning_session_id = ?', [$learning])
+        ->fetchColumn(0);
+    $db->execute(
+        'INSERT INTO answers
+        (id,learning_session_item_id,member_id,learning_session_id,exam_version_id,question_id,question_version_id,
+        selected_choices,is_correct,answered_at,created)
+        VALUES (?,?,?,?,?,?,?,JSON_ARRAY(),0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))',
+        [Text::uuid(), $item, $memberId, $learning,
+            $question['exam_version_id'], $question['question_id'], $question['question_version_id']],
+    );
+    $db->execute(
+        'INSERT INTO bookmarks (member_id,question_id,created,modified) VALUES (?,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))',
+        [$memberId, $question['question_id']],
+    );
+    $db->execute(
+        'INSERT INTO learning_preferences (member_id,exam_version_id,settings,created,modified)
+        VALUES (?,?,JSON_OBJECT(),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))',
+        [$memberId, $question['exam_version_id']],
+    );
+    $db->execute(
+        'INSERT IGNORE INTO member_consents (member_id,policy_version_id,consented_at,created)
+        SELECT ?,id,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6) FROM policy_versions',
+        [$memberId],
+    );
+    if ($memberId === 9102) {
+        $db->execute(
+            "INSERT INTO operation_receipts
+            (operation_uuid,member_id,operation_type,request_hash,result_reference,expires_at,created,modified)
+            VALUES (?,?,'START',UNHEX(REPEAT('11',32)),JSON_OBJECT(),
+            UTC_TIMESTAMP(6)+INTERVAL 30 DAY,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
+            [Text::uuid(), $memberId],
+        );
+    }
+    $db->execute(
+        'INSERT INTO test_draft_answers (learning_session_item_id,selected_choices,created,modified)
+        VALUES (?,JSON_ARRAY(),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))',
+        [$item],
+    );
+    $db->execute(
+        'INSERT INTO test_results VALUES (?,?,1,1,0,0,0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))',
+        [$result, $learning],
+    );
+    $db->execute(
+        'INSERT INTO test_domain_results
+        (test_result_id,exam_domain_id,question_count,answered_count,correct_count,unanswered_count,excluded_count,created)
+        SELECT ?,id,1,1,0,0,0,UTC_TIMESTAMP(6) FROM exam_domains WHERE exam_version_id = ? ORDER BY id LIMIT 1',
+        [$result, $question['exam_version_id']],
+    );
+    $parents = [
+        'member_id' => $memberId, 'learning_session_id' => $learning,
+        'learning_session_item_id' => $item, 'test_result_id' => $result,
+    ];
+    foreach ($dependencies as $table => $parent) {
+        $rows = $db->execute("SELECT * FROM $table WHERE $parent = ? ORDER BY id", [$parents[$parent]])
+            ->fetchAll('assoc');
+        check($rows !== [], 'The fixture contains ' . $table . ' for ' . $memberId);
+        $originalDependencies[$memberId][$table] = $rows;
+    }
+}
+$verifyDependencies = static function (PDO $target) use ($originalDependencies): void {
+    foreach ($originalDependencies as $memberId => $tables) {
+        foreach ($tables as $table => $rows) {
+            $read = $target->prepare("SELECT * FROM $table WHERE id = ?");
+            foreach ($rows as $row) {
+                $read->execute([$row['id']]);
+                $expected = $memberId === 9101 || $table === 'member_sessions' ? false : $row;
+                check($read->fetch(PDO::FETCH_ASSOC) === $expected, 'Restore dependency comparison for ' . $table);
+            }
+        }
+    }
+};
 $oldControlHash = $db->execute('SELECT HEX(token_hash) FROM member_sessions WHERE member_id = 9102')->fetchColumn(0);
 check(is_string($oldControlHash), 'Capture the valid synthetic token hash before restoration');
 $oldBrowserContext = MemberSessions::browserContext(null);
@@ -855,7 +958,7 @@ foreach (['b', 'c', 'd', 'e'] as $phase) {
         check(mkdir(dirname($branchRoot) . '/member-login', 0700), 'Create branch login session namespace');
 
         if ($phase === 'b') {
-            // B replays a live member and must erase every old authentication surface first.
+            // B replays a live member and clears every old authentication surface before completion.
             file_put_contents(dirname($branchRoot) . '/member-login/sess_old-consent', 'old-oauth-and-consent');
             $guestDirectory = TMP . 'sessions' . DIRECTORY_SEPARATOR . 'guest-practice';
             $guestDirectoryCreated = false;
@@ -960,6 +1063,14 @@ foreach (['b', 'c', 'd', 'e'] as $phase) {
 
             $branchTarget = selectRestoreTarget($argv[3], 'live-b');
             $branchApply = ['apply-restore', 'restored-live-b', 'work-b'];
+            operate($branchApply, -9, 0, 'kill-after-replay');
+            check(
+                (int)$branchTarget->query('SELECT COUNT(*) FROM withdrawal_deletion_receipts')->fetchColumn() === 2
+                && MemberAdmission::managementLedger($db)->lookup($live)?->state === 'AUTHORIZED'
+                && entries($branchRoot, $branchWitness, $db)['restored-live-b']['keyGenerations'] === [1]
+                && is_file(dirname($branchRoot) . '/member-login/sess_old-consent'),
+                'B stopped after the deletion and new TB47 committed, with completion and login purge still pending',
+            );
             $emptyProof = '{"version":1,"records":[]}';
             check(file_put_contents($proofDirectory . '/records', $emptyProof) === strlen($emptyProof), 'Alter proof fixture');
             operate($branchApply, 1);
@@ -1000,7 +1111,58 @@ foreach (['b', 'c', 'd', 'e'] as $phase) {
                 file_put_contents($branchCatalogPath, $catalogBytes);
                 file_put_contents($branchCatalogWitness, hash('sha256', $catalogBytes));
             }
+            foreach (['old-receipt', 'different-epoch'] as $invalidEvidence) {
+                $worker = start($branchApply, 'pause-receipt-check', 0);
+                check(fgets($worker[1][1]) === "receipt-check\n", 'B reached the receipt readback');
+                try {
+                    if ($invalidEvidence === 'old-receipt') {
+                        $ledger = MemberAdmission::managementLedger($db);
+                        $ring = (new IsolatedReceiptKeys($branchRoot, $branchWitness))->read();
+                        $oldSigner = WithdrawalDeletionReceipts::managedWorker($ring);
+                        $mac = new ReflectionMethod(WithdrawalDeletionReceipts::class, 'mac');
+                        $replace = $branchTarget->prepare(
+                            'UPDATE withdrawal_deletion_receipts SET verification_mac = UNHEX(?) WHERE operation_uuid = ?',
+                        );
+                        foreach ($branchTarget->query('SELECT * FROM withdrawal_deletion_receipts')->fetchAll() as $row) {
+                            $signed = $mac->invoke(
+                                $oldSigner,
+                                $ledger->lookup($row['incarnation_uuid']),
+                                $row['verified_at'],
+                                $ring['current'],
+                            );
+                            $replace->execute([$signed, $row['operation_uuid']]);
+                        }
+                    } else {
+                        file_put_contents($epochPath, substr($epochBytes, 0, 33) . str_repeat('a', 32));
+                    }
+                    finish($worker, 1);
+                } finally {
+                    file_put_contents($epochPath, $epochBytes);
+                }
+                check(
+                    MemberAdmission::managementLedger($db)->lookup($live)?->state === 'AUTHORIZED',
+                    'B rejects ' . $invalidEvidence . ' before completion',
+                );
+            }
+            operate($branchApply, -9, 0, 'kill-before-completion');
+            check(
+                MemberAdmission::managementLedger($db)->lookup($live)?->state === 'AUTHORIZED'
+                && (int)$branchTarget->query('SELECT COUNT(*) FROM withdrawal_deletion_receipts')->fetchColumn() === 2,
+                'B interrupted before completion CAS retains both committed receipts',
+            );
+            operate($branchApply, -9, 0, 'kill-completion');
+            $ledger = MemberAdmission::managementLedger($db);
+            $confirmed = $ledger->lookup($live)?->state === 'COMPLETED' ? $live : $second;
+            $committed = $ledger->lookup($confirmed)?->fields();
+            check(($committed[2] ?? null) === 'COMPLETED', 'B CAS committed before SIGKILL');
             operate($branchApply);
+            check(
+                $ledger->lookup($live)?->state === 'COMPLETED' && $ledger->lookup($second)?->state === 'COMPLETED'
+                && $ledger->lookup($confirmed)?->fields() === $committed
+                && (int)$branchTarget->query('SELECT COUNT(*) FROM withdrawal_deletion_receipts')->fetchColumn() === 0,
+                'B retry completes remaining targets, preserves the confirmed CAS and cleans TB47',
+            );
+            $verifyDependencies($branchTarget);
             check(
                 entries($branchRoot, $branchWitness, $db)['restored-live-b']['result'] === 'replayed',
                 'Normal B media is accepted after proof-clear retry',
@@ -1339,6 +1501,10 @@ check(
     'Killed replay rolled back the removal transaction',
 );
 check(
+    (int)$target->query('SELECT COUNT(*) FROM withdrawal_deletion_receipts')->fetchColumn() === 0,
+    'Killed replay left no committed receipt',
+);
+check(
     entries($root, $witness, $db)['restored']['result'] === 'sql-verified',
     'Interrupted replay must not be recorded as replayed',
 );
@@ -1370,7 +1536,15 @@ check(
     (int)$db->execute('SELECT COUNT(*) FROM members WHERE id = 9101')->fetchColumn(0) === 1,
     'Source server unchanged',
 );
-check(file_get_contents($witness . '/latest') === $latest, 'Restore does not rewrite latest independent witness');
+$ledger = MemberAdmission::managementLedger($db);
+check(
+    $ledger->lookup($live)?->state === 'COMPLETED' && $ledger->lookup($second)?->state === 'COMPLETED'
+    && $ledger->lookup($control)?->state === 'PREPARED'
+    && (int)$target->query('SELECT COUNT(*) FROM withdrawal_deletion_receipts')->fetchColumn() === 0,
+    'A completed both re-deletions, cleaned TB47 and preserved PREPARED',
+);
+$verifyDependencies($target);
+$latest = file_get_contents($witness . '/latest');
 $inspection = json_decode(finish(start(['inspect-restore', 'restored'], '', 0), 0), true, flags: JSON_THROW_ON_ERROR);
 check(
     is_array($inspection) && $inspection['status'] === 'review-required' && $inspection['openAuthorized'] === false
@@ -1618,7 +1792,21 @@ try {
             'Learning operation persisted on the approved restore target',
         );
         $diagnosticCase = 'step5d-live-retention';
-        finish(start(['--apply'], '', 0, 'purge_history_migrations'), 1);
+        $expired = Text::uuid();
+        $reader->execute(
+            "INSERT INTO history_migrations
+            (migration_uuid,source_snapshot_uuid,member_id,snapshot_hash,source_guest_hash,
+             migrated_counts,completed_at,expires_at,created)
+            VALUES (?, ?, NULL, UNHEX(REPEAT('00',32)), UNHEX(REPEAT('98',32)), JSON_OBJECT(),
+             UTC_TIMESTAMP(6) - INTERVAL 2 DAY, UTC_TIMESTAMP(6) - INTERVAL 1 DAY, UTC_TIMESTAMP(6))",
+            [$expired, Text::uuid()],
+        );
+        finish(start(['--apply'], '', 0, 'purge_history_migrations'), 0);
+        check(
+            $reader->execute('SELECT 1 FROM history_migrations WHERE migration_uuid = ?', [$expired])->fetchColumn(0)
+                === false,
+            'TB26 maintenance removes eligible rows again after OPEN',
+        );
         operate(['rotate-key']);
         check(!$attempt($reader), 'Worker on old key generation is rejected after live rotation');
         putenv('WITHDRAWAL_RECEIPT_GENERATION=2');
@@ -1663,7 +1851,7 @@ try {
         operate(['compact-ledger'], 0, $elapsed);
         $managed = MemberAdmission::managementLedger($reader);
         check($managed->lookup($live)?->state === 'COMPLETED', 'Tracked uncertain restore DB holds completed withdrawal');
-        check($managed->lookup($second)?->state === 'AUTHORIZED', 'A/B replay cannot infer completion');
+        check($managed->lookup($second)?->state === 'COMPLETED', 'Uncertain restore DB holds both completions');
     } finally {
         putenv('DATABASE_URL=' . $sourceUrl);
     }
@@ -1774,7 +1962,83 @@ check(!isset(entries($root, $witness, $db)['restored']), 'Unresolved pending pre
 check(file_get_contents($witness . '/latest') === $pendingLatest, 'Restore must not change pending witness');
 check(file_get_contents($root . '/publication') === 'CLOSED', 'Pending refusal preserved CLOSED');
 
-echo "STEP5-B A/B replayed; normal C/D/E accepted with TB47 cleanup and restore authentication invalidation\n";
+[$root, $witness] = provision($fixtureRoots, 'restore-legacy-b');
+mkdir(dirname($root) . '/member-login', 0700);
+touch($root . '/auth-flow.lock');
+putenv('MEMBER_LOGIN_SESSION_BASE=' . dirname($root));
+putenv('APP_ENV=gap011-isolated');
+try {
+    $ledger = new DeletionLedger(
+        new IsolatedLedgerStorage((string)getenv('WITHDRAWAL_ADMISSION_OBJECTS'), $witness),
+        'fixture',
+        'withdrawals',
+        1,
+        [1 => (string)hex2bin((string)getenv('WITHDRAWAL_ADMISSION_KEY'))],
+    );
+    $now = time();
+    check($ledger->prepare($ledger->latest(), $second, $secondOperation, $now - 5, $now + 60, $db), 'Prepare legacy B');
+    check($ledger->advance($ledger->latest(), $second, $secondOperation, 'pending', null, $db), 'Begin legacy B');
+    $pending = $ledger->inspect($second);
+    check(
+        $ledger->advance($pending['commit'], $second, $secondOperation, 'authorize', $pending['pending'], $db),
+        'Authorize legacy B target',
+    );
+} finally {
+    putenv('APP_ENV=dev004-isolated');
+}
+operate(['acquire', 'legacy-b']);
+$boundary = entries($root, $witness, $db)['legacy-b']['boundary'];
+operate(['stage-restore', 'legacy-work', 'legacy-b', '--boundary', $boundary]);
+$catalogPath = $root . '/restore/catalog';
+$catalog = json_decode(file_get_contents($catalogPath), true, flags: JSON_THROW_ON_ERROR);
+unset($catalog['legacy-b']['acquisition']['tb26'], $catalog['legacy-work']['acquisition']['tb26']);
+$catalogBytes = json_encode($catalog, JSON_THROW_ON_ERROR);
+file_put_contents($catalogPath, $catalogBytes);
+file_put_contents($witness . '/backup-catalog.sha256', hash('sha256', $catalogBytes));
+$legacyTarget = selectRestoreTarget($argv[3], 'legacy-b');
+$legacySocket = (string)getenv('WITHDRAWAL_RESTORE_SOCKET');
+operate(['close-restore']);
+operate(['apply-restore', 'legacy-db', 'legacy-work']);
+check(
+    (int)$legacyTarget->query('SELECT COUNT(*) FROM members WHERE id = 9103')->fetchColumn() === 0
+    && (int)$legacyTarget->query('SELECT COUNT(*) FROM withdrawal_deletion_receipts')->fetchColumn() === 0
+    && MemberAdmission::managementLedger($db)->lookup($second)?->state === 'AUTHORIZED',
+    'Legacy B without acquired TB26 proof preserves AUTHORIZED after the member disappears',
+);
+$legacyReview = json_decode(finish(start(['inspect-restore', 'legacy-db'], '', 0), 0), true, flags: JSON_THROW_ON_ERROR);
+operate(['open-restore', 'legacy-db', '--approve', $legacyReview['approval'], '--fence', (string)$legacyReview['fence']]);
+$configureWorker($legacyReview);
+putenv('DEV004_MYSQL_SOCKET=' . $legacySocket);
+putenv('DATABASE_URL=mysql://restore_sandbox:' . getenv('WITHDRAWAL_RESTORE_PASSWORD')
+    . '@localhost/dev004_sandbox?unix_socket=' . $legacySocket . '&timezone=UTC');
+$legacyConnection = new Connection(array_replace($reader->config(), ['unix_socket' => $legacySocket]));
+try {
+    finish(start(['--apply'], '', 0, 'purge_history_migrations'), 1);
+    $registrationBlocked = false;
+    try {
+        MemberAdmission::run($legacyConnection, static fn() => MemberAdmission::oauthFinalization(
+            static fn() => (new MemberSessions($legacyConnection))->signIn(
+                ['subject' => 'synthetic-blocked-member', 'email' => 'blocked@example.invalid'],
+                oauth: [
+                    'generation' => null, 'browserGeneration' => null, 'flow' => MemberAdmission::oauthFlowGeneration(),
+                ],
+            ),
+        ));
+    } catch (MemberAuthException $error) {
+        $registrationBlocked = $error->status === MemberAuthStatus::StorageUnavailable;
+    }
+    check(
+        $registrationBlocked
+        && (int)$legacyTarget->query("SELECT COUNT(*) FROM members WHERE google_sub = 'synthetic-blocked-member'")
+            ->fetchColumn() === 0,
+        'Outstanding AUTHORIZED blocks registration after OPEN',
+    );
+} finally {
+    putenv('DATABASE_URL=' . $sourceUrl);
+    $configureSource();
+}
+
+echo "STEP5-B A/B completed; normal C/D/E accepted with TB47 cleanup and restore authentication invalidation\n";
 echo "STEP5-A isolated MySQL backup media, receipt keys and STEP5-B restore staging PASS\n";
 echo "STEP5-C isolated drain, explicit OPEN CAS and target selection checks PASS\n";
 echo "STEP5-D isolated retention, compaction and repeated OPEN checks PASS\n";

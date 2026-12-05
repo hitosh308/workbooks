@@ -90,7 +90,12 @@ function checkRestoredHttp(
         check($inputs !== false, 'Locate restored form inputs');
         $result = [];
         foreach ($inputs as $field) {
-            $result[$field->getAttribute('name')] = $field->getAttribute('value');
+            $name = $field->getAttribute('name');
+            if (str_ends_with($name, '[]')) {
+                $result[substr($name, 0, -2)][] = $field->getAttribute('value');
+            } else {
+                $result[$name] = $field->getAttribute('value');
+            }
         }
 
         return $result;
@@ -197,20 +202,37 @@ function checkRestoredHttp(
             '_csrfToken' => $fresh['_csrfToken'], 'confirmation' => $confirmation, 'consent' => '1',
         ]);
         check($pending[0] === 409 && $cookie($pending[2], MemberSessions::COOKIE) === null, 'Old consent cannot sign in');
-        $started = $fetch('/account/login/start', $csrf, $fresh);
-        $redirect = $header($started[2], 'Location');
-        $loginCookie = $cookie($started[2], LoginSessionFiles::COOKIE);
-        check($started[0] === 303 && is_string($redirect) && is_string($loginCookie), 'Start fresh fixture OAuth');
-        parse_str((string)parse_url($redirect, PHP_URL_QUERY), $params);
-        $code = base64_encode(json_encode([
-            'mode' => 'success', 'sub' => $profile['subject'], 'email' => $profile['email'],
-            'nonce' => $params['nonce'], 'challenge' => $params['code_challenge'],
-        ], JSON_THROW_ON_ERROR));
-        $callback = '/account/login/callback?' . http_build_query(['state' => $params['state'], 'code' => $code]);
-        $freshLogin = $fetch($callback, $loginCookie);
+        $oauth = static function (array $profile) use ($fetch, $csrf, $fresh, $header, $cookie): array {
+            $started = $fetch('/account/login/start', $csrf, $fresh);
+            $redirect = $header($started[2], 'Location');
+            $loginCookie = $cookie($started[2], LoginSessionFiles::COOKIE);
+            check($started[0] === 303 && is_string($redirect) && is_string($loginCookie), 'Start fresh fixture OAuth');
+            parse_str((string)parse_url($redirect, PHP_URL_QUERY), $params);
+            $code = base64_encode(json_encode([
+                'mode' => 'success', 'sub' => $profile['subject'], 'email' => $profile['email'],
+                'nonce' => $params['nonce'], 'challenge' => $params['code_challenge'],
+            ], JSON_THROW_ON_ERROR));
+            $callback = '/account/login/callback?' . http_build_query(['state' => $params['state'], 'code' => $code]);
+
+            return $fetch($callback, $loginCookie);
+        };
+        $freshLogin = $oauth($profile);
         $member = $cookie($freshLogin[2], MemberSessions::COOKIE);
         check($freshLogin[0] === 303 && is_string($member), 'Fresh fixture OAuth issues a new member Cookie');
         check($fetch('/account/settings', $member)[0] === 200, 'A fresh OAuth login can use the restored account');
+        $registration = $oauth(['subject' => 'synthetic-new-restored-member', 'email' => 'new-restored@example.invalid']);
+        $loginCookie = $cookie($registration[2], LoginSessionFiles::COOKIE);
+        check($registration[0] === 303 && is_string($loginCookie), 'New member OAuth reaches consent');
+        $cookies = $csrf . '; ' . $loginCookie;
+        [$status, $body] = $fetch('/account/login', $cookies);
+        check($status === 200, 'New member can review the policies');
+        $consent = $formFields($body, '/account/login/consent');
+        $registered = $fetch('/account/login/consent', $cookies, $consent + ['consent' => '1']);
+        $member = $cookie($registered[2], MemberSessions::COOKIE);
+        check(
+            $registered[0] === 303 && is_string($member) && $fetch('/account/settings', $member)[0] === 200,
+            'New member registration and consent succeed after OPEN',
+        );
     } finally {
         proc_terminate($http);
         proc_close($http);

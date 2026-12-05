@@ -193,7 +193,7 @@ final class IsolatedBackupCatalog
         }
         $entries[$id] = $identity + [
             'ledger' => $latest->fields(),
-            'keyGenerations' => $entries[$parent]['keyGenerations'],
+            'keyGenerations' => $previous['keyGenerations'] ?? $entries[$parent]['keyGenerations'],
             'startedAt' => $previous['startedAt'] ?? time(),
             'retainUntil' => max($previous['retainUntil'] ?? 0, time() + self::RETENTION_SECONDS),
             'attemptFence' => $generation,
@@ -204,7 +204,7 @@ final class IsolatedBackupCatalog
     }
 
     /** Record the verified SQL result separately from withdrawal replay acceptance. */
-    public function recordRestoreResult(int $generation, string $id, string $result): void
+    public function recordRestoreResult(int $generation, string $id, string $result, ?int $replayKey = null): void
     {
         $entries = $this->read($generation);
         if (
@@ -215,6 +215,18 @@ final class IsolatedBackupCatalog
             throw self::unavailable();
         }
         $entries[$id]['result'] = $result;
+        if ($replayKey !== null) {
+            $keys = $entries[$id]['keyGenerations'];
+            if (!in_array($replayKey, $keys, true)) {
+                $keys[] = $replayKey;
+                sort($keys);
+                $entries[$id]['keyGenerations'] = $keys;
+            }
+        }
+        if ($result === 'replayed') {
+            $parent = $entries[$id]['parents'][0];
+            $entries[$id]['keyGenerations'] = $entries[$parent]['keyGenerations'];
+        }
         $entries[$id]['checkedAt'] = time();
         $entries[$id]['retainUntil'] = time() + self::RETENTION_SECONDS;
         $this->publish($generation, $entries);

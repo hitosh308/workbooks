@@ -238,25 +238,28 @@ final class MemberDeletion
      *
      * @param array<string, \App\Service\Deletion\DeletionRecord> $records Acquisition snapshot.
      * @param array<string, string> $acceptedMissing Missing-generation operations accepted from acquired evidence.
-     * @return array{removed:int,missing:int,accepted:array<string,string>}
+     * @return array{removed:int,missing:int,accepted:array<string,string>,receipted:array<string,string>}
      */
     public static function replayRestore(
         IsolatedRestoreTarget $target,
         Connection $source,
         LedgerCommit $latest,
         array $records,
-        array $acceptedMissing = [],
+        array $acceptedMissing,
+        ?WithdrawalDeletionReceipts $receipts,
     ): array {
         $ledger = MemberAdmission::managementLedger($source);
         $ledger->requireSettled($latest);
         $active = $ledger->scan($latest);
         $db = $target->connection();
+        self::verifyRestoreSchema($target);
 
         $db->begin();
         try {
             $removed = 0;
             $missing = 0;
             $accepted = [];
+            $receipted = [];
             foreach ($active as $record) {
                 if ($record->state === 'PREPARED') {
                     continue;
@@ -286,6 +289,10 @@ final class MemberDeletion
                 }
                 $migrations = self::removeRows($db, (int)$id, $generation);
                 self::verifyRemoval($db, $generation, $migrations);
+                if ($record->state === 'AUTHORIZED' && $receipts !== null) {
+                    $receipts->insert($db, $record);
+                    $receipted[$generation] = $record->operation;
+                }
                 $removed++;
             }
             $target->connection();
@@ -295,7 +302,28 @@ final class MemberDeletion
                 throw new WithdrawalTransitionRejected('Restore deletion commit could not be confirmed');
             }
 
-            return ['removed' => $removed, 'missing' => $missing, 'accepted' => $accepted];
+            return ['removed' => $removed, 'missing' => $missing, 'accepted' => $accepted, 'receipted' => $receipted];
+        } catch (Throwable $error) {
+            if ($db->inTransaction()) {
+                $db->rollback(true);
+            }
+            throw $error;
+        }
+    }
+
+    /** Read back committed replay evidence under the same restore lease and boundary. */
+    public static function verifyReplayReceipt(
+        IsolatedRestoreTarget $target,
+        DeletionRecord $record,
+        WithdrawalDeletionReceipts $receipts,
+    ): void {
+        $db = $target->connection();
+        $db->begin();
+        try {
+            self::verifyRemoval($db, $record->incarnation, []);
+            if ($receipts->verifiedRow($db, $record) === null || !$db->commit()) {
+                throw new WithdrawalTransitionRejected('Restore deletion evidence could not be confirmed');
+            }
         } catch (Throwable $error) {
             if ($db->inTransaction()) {
                 $db->rollback(true);
