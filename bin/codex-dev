@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")/.."
+
+fail() { echo "codex-dev: $*" >&2; exit 1; }
+action=${1:-setup}
+case "$action" in
+    setup|check) ;;
+    exec) shift; [[ $# -gt 0 ]] || fail 'exec requires a command.' ;;
+    *) fail 'Usage: bin/codex-dev {setup|check|exec COMMAND ...}' ;;
+esac
+
+runtime=${WORKBOOKS_RUNTIME:-/workspace/.workbooks-opt001}
+[[ "$runtime" == /* ]] || fail 'WORKBOOKS_RUNTIME must be an absolute path.'
+export WORKBOOKS_MYSQL_ROOT="$runtime/mysql-8.4.13"
+export DEV008_CHROMIUM=${DEV008_CHROMIUM:-/usr/bin/chromium}
+export PATH="$runtime/python/bin:$runtime/php/bin:$runtime/bin:$PATH"
+
+if [[ "$action" == exec ]]; then
+    exec "$@"
+fi
+
+for tool in bash curl df fc-list flock openssl python3 setsid sha256sum tar unzip; do
+    command -v "$tool" >/dev/null || fail "Missing $tool. Use the Codex Cloud Debian base with development tools."
+done
+[[ -x "$DEV008_CHROMIUM" ]] || fail "Chromium missing at $DEV008_CHROMIUM. Use the Cloud browser-enabled base or set DEV008_CHROMIUM."
+"$DEV008_CHROMIUM" --version || fail "Chromium could not run at $DEV008_CHROMIUM."
+[[ -n "$(fc-list :lang=ja)" ]] || fail 'Missing Japanese fonts (CI uses fonts-noto-cjk).'
+
+free_space() {
+    local path=$1 minimum=$2 available
+    available=$(df -Pk "$path" | awk 'NR==2 {print $4}')
+    [[ "$available" -ge "$minimum" ]] || fail "$path has ${available:-0} KiB free. Need $minimum KiB."
+}
+free_space /tmp 524288
+free_space "$PWD" 262144
+
+if [[ "$action" == setup ]]; then
+    mkdir -p "$runtime"
+    exec 9>"$runtime/setup.lock"
+    flock 9
+else
+    [[ -d "$runtime" ]] || fail 'Setup is missing. Run bin/codex-dev setup first.'
+fi
+
+stage=
+probe=
+cleanup() {
+    stop_native_mysql
+    [[ -z "$probe" ]] || rm -rf -- "$probe"
+    [[ -z "$stage" ]] || rm -rf -- "$stage"
+}
+source tests/Support/native-mysql.sh
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'echo "codex-dev: $action failed at line $LINENO. See the command output above." >&2' ERR
+
+extensions=(curl intl mbstring dom simplexml xml xmlwriter pdo_sqlite pdo_mysql pcntl posix)
+check_php() {
+    command -v php >/dev/null || { echo 'PHP CLI is missing.' >&2; return 1; }
+    php -r '
+        if (PHP_MAJOR_VERSION !== 8 || PHP_MINOR_VERSION !== 4 || ini_get("zend.assertions") !== "1") {
+            fwrite(STDERR, "Expected PHP 8.4 with zend.assertions=1; found " . PHP_VERSION . PHP_EOL);
+            exit(1);
+        }
+        $missing = array_filter(array_slice($argv, 1), static fn ($name) => !extension_loaded($name));
+        if ($missing) {
+            fwrite(STDERR, "Missing PHP extensions: " . implode(", ", $missing) . PHP_EOL);
+            exit(1);
+        }
+    ' -- "${extensions[@]}"
+}
+
+if [[ "$action" == setup ]]; then
+    free_space "$runtime" 262144
+    stage=$(mktemp -d "$runtime/.setup.XXXXXXXX")
+    export TMPDIR="$stage"
+
+    if ! check_php; then
+        [[ ! -e "$runtime/php" ]] || fail "Cached PHP failed checks in $runtime/php. Select a fresh WORKBOOKS_RUNTIME."
+        [[ "$(uname -m)" == x86_64 && $(. /etc/os-release; printf %s "$VERSION_CODENAME") == trixie ]] ||
+            fail 'Install PHP 8.4 with the CI extensions first. Automatic PHP provisioning targets Debian 13 x86-64.'
+        command -v dpkg-deb >/dev/null || fail 'Missing dpkg-deb.'
+        mkdir -p "$stage"/{apt/lists/partial,apt/archives/partial,deb,php/bin,php/conf.d}
+        cat >"$stage/apt/sources.list" <<'APT'
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie main
+deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian-security trixie-security main
+APT
+        # The download uses private APT state. System hooks may clean global caches.
+        cat >"$stage/apt/no-hooks.conf" <<'APT'
+#clear APT::Update::Pre-Invoke;
+#clear APT::Update::Post-Invoke;
+#clear APT::Update::Post-Invoke-Success;
+APT
+        apt_options=(-c "$stage/apt/no-hooks.conf" -o "Dir::Etc::sourcelist=$stage/apt/sources.list" -o Dir::Etc::sourceparts=-
+            -o "Dir::State::lists=$stage/apt/lists" -o "Dir::Cache::archives=$stage/apt/archives")
+        apt-get "${apt_options[@]}" update -qq
+        (
+            cd "$stage/deb"
+            apt-get "${apt_options[@]}" download php8.4-{cli,common,curl,intl,mbstring,mysql,sqlite3,xml} libargon2-1
+        )
+        for package in "$stage"/deb/*.deb; do
+            dpkg-deb --extract "$package" "$stage/php"
+        done
+        cat >"$stage/php/bin/php" <<'PHP_WRAPPER'
+#!/usr/bin/env bash
+set -euo pipefail
+prefix=$(cd "$(dirname "$0")/.." && pwd)
+export PHPRC="$prefix/php.ini"
+export PHP_INI_SCAN_DIR="$prefix/conf.d"
+export WORKBOOKS_PHP_EXTENSION_DIR="$prefix/usr/lib/php/20240924"
+export LD_LIBRARY_PATH="$prefix/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$prefix/usr/bin/php8.4" "$@"
+PHP_WRAPPER
+        printf 'extension_dir="${WORKBOOKS_PHP_EXTENSION_DIR}"\ndate.timezone=UTC\nzend.assertions=1\n' >"$stage/php/php.ini"
+        # Load PDO and mysqlnd before the driver modules.
+        for extension in pdo mysqlnd pdo_mysql pdo_sqlite sqlite3 ctype curl dom fileinfo iconv intl \
+            mbstring phar posix simplexml tokenizer xml xmlreader xmlwriter; do
+            printf 'extension=%s\n' "$extension"
+        done >"$stage/php/conf.d/20-workbooks.ini"
+        chmod 700 "$stage/php/bin/php"
+        PATH="$stage/php/bin:$PATH" check_php || fail 'Extracted PHP failed to load. See extensions or shared libraries above.'
+        mv -T "$stage/php" "$runtime/php"
+        hash -r
+    fi
+
+    if ! command -v composer >/dev/null || ! composer --version --no-ansi | grep -q '^Composer version 2\.'; then
+        mkdir -p "$runtime/bin"
+        curl -fsSL --retry 2 -o "$stage/composer" \
+            https://github.com/composer/composer/releases/download/2.11.3/composer.phar
+        printf '%s  %s\n' 04f8b003da4e3a2459056591fbfebd02b4dc3e5adeb158616b90cf55a65113ec "$stage/composer" | sha256sum -c
+        install -m 700 "$stage/composer" "$runtime/bin/composer"
+    fi
+
+    if [[ ! -d "$WORKBOOKS_MYSQL_ROOT" ]]; then
+        [[ "$(uname -m)" == x86_64 ]] || fail 'Pinned MySQL 8.4.13 layer requires Linux x86-64.'
+        free_space "$runtime" 524288
+        # Server/client layer from linux/amd64 docker.io/library/mysql:8.4.13
+        # Image manifest sha256:8ab06871f85315a16804c7d32308089e969b40760267cac32ba7f7c5e62de090
+        layer=692f38af7bd8986b1a032be83ccb618fcc828014ddb0631a1be16ec2a39405a9
+        token=$(curl -fsS --retry 2 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/mysql:pull' |
+            python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+        curl -fsSL --retry 2 -H "Authorization: Bearer $token" -o "$stage/mysql.tgz" \
+            "https://registry-1.docker.io/v2/library/mysql/blobs/sha256:$layer"
+        unset token
+        printf '%s  %s\n' "$layer" "$stage/mysql.tgz" | sha256sum -c
+        mkdir "$stage/mysql"
+        tar --no-same-owner -xzf "$stage/mysql.tgz" -C "$stage/mysql" \
+            usr/sbin/mysqld usr/bin/mysql usr/bin/mysqldump usr/lib64/mysql \
+            usr/lib64/libaio.so.1 usr/lib64/libaio.so.1.0.1 usr/share/mysql-8.4
+        mv -T "$stage/mysql" "$WORKBOOKS_MYSQL_ROOT"
+    fi
+fi
+
+# Use the same Python package versions as .github/workflows/ci.yml.
+python_packages=(playwright==1.58.0 PyYAML==6.0.3 jsonschema==4.26.0)
+check_python() {
+    python3 - "${python_packages[@]}" <<'PY'
+from importlib.metadata import PackageNotFoundError, version
+import sys
+
+for requirement in sys.argv[1:]:
+    name, expected = requirement.split("==")
+    try:
+        actual = version(name)
+    except PackageNotFoundError:
+        actual = "missing"
+    if actual != expected:
+        sys.exit(f"Expected {requirement}; found {actual}.")
+PY
+}
+if [[ "$action" == setup ]] && ! check_python; then
+    if [[ ! -x "$runtime/python/bin/python3" ]] || ! python3 -m pip --version >/dev/null 2>&1; then
+        python3 -m venv "$runtime/python" || fail 'Unable to create Python virtual environment. Check python3-venv.'
+        hash -r
+    fi
+    python3 -m pip --isolated install --disable-pip-version-check --no-cache-dir "${python_packages[@]}"
+fi
+
+check_php || fail 'Run bin/codex-dev setup to prepare PHP.'
+php -r 'echo "PHP ", PHP_VERSION, PHP_EOL;'
+check_python || fail 'Run bin/codex-dev setup to prepare Python packages.'
+python3 --version
+
+# Composer auth/config is ephemeral. The runtime retains public archives and registry metadata.
+export COMPOSER_HOME
+if [[ -z "$stage" ]]; then
+    stage=$(mktemp -d /tmp/workbooks-check.XXXXXXXX)
+fi
+COMPOSER_HOME="$stage/composer-home"
+export COMPOSER_CACHE_DIR="$runtime/composer-cache"
+unset COMPOSER COMPOSER_AUTH COMPOSER_VENDOR_DIR COMPOSER_NO_DEV COMPOSER_IGNORE_PLATFORM_REQS COMPOSER_IGNORE_PLATFORM_REQ
+composer --version --no-ansi | grep '^Composer version 2\.' || fail 'Composer 2 is required.'
+composer validate --strict --no-interaction
+if [[ "$action" == setup ]]; then
+    # Prepare local paths below without generating a persistent salt or broadening permissions.
+    composer install --no-interaction --prefer-dist --no-progress --no-scripts
+    mkdir -p logs tmp/{cache/{models,persistent,views},sessions,tests}
+    if [[ ! -e config/app_local.php && ! -L config/app_local.php ]]; then
+        cp -n config/app_local.example.php config/app_local.php
+    fi
+fi
+composer check-platform-reqs --no-interaction
+php -r '
+    $packages = static function (array $items): array {
+        $locked = [];
+        foreach ($items as $item) {
+            $locked[$item["name"]] = [$item["version"], $item["source"]["reference"] ?? null, $item["dist"]["reference"] ?? null];
+        }
+        ksort($locked);
+        return $locked;
+    };
+    if (!is_readable("vendor/composer/installed.json") || !is_readable("vendor/autoload.php")) {
+        fwrite(STDERR, "Missing Composer vendor files; run bin/codex-dev setup." . PHP_EOL);
+        exit(1);
+    }
+    $lock = json_decode(file_get_contents("composer.lock"), true, flags: JSON_THROW_ON_ERROR);
+    $installed = json_decode(file_get_contents("vendor/composer/installed.json"), true, flags: JSON_THROW_ON_ERROR);
+    if ($packages([...$lock["packages"], ...$lock["packages-dev"]]) !== $packages($installed["packages"])) {
+        fwrite(STDERR, "Installed packages differ from composer.lock; run bin/codex-dev setup." . PHP_EOL);
+        exit(1);
+    }
+    require "vendor/autoload.php";
+'
+[[ -r config/app_local.php && -d webroot ]] || fail 'Missing config/app_local.php or webroot.'
+for directory in logs tmp/{cache/{models,persistent,views},sessions,tests}; do
+    [[ -d "$directory" && -w "$directory" ]] || fail "Missing or unwritable $directory. Run bin/codex-dev setup."
+done
+
+# Check the actual runtime, not just package metadata. Both probes use temporary state.
+python3 - <<'PY'
+import os
+from playwright.sync_api import sync_playwright
+
+with sync_playwright() as playwright:
+    with playwright.chromium.launch(executable_path=os.environ["DEV008_CHROMIUM"]) as browser:
+        assert browser.new_page().evaluate("1 + 1") == 2
+PY
+probe=$(mktemp -d /tmp/workbooks-db.XXXXXXXX)
+export DEV004_MYSQL_SOCKET="$probe/mysql.sock"
+export DEV004_MYSQL_PASSWORD
+DEV004_MYSQL_PASSWORD=$(php -r 'echo bin2hex(random_bytes(20));')
+start_native_mysql "$probe"
+php -r '
+    $db = new PDO(
+        "mysql:unix_socket=" . getenv("DEV004_MYSQL_SOCKET") . ";dbname=dev004_sandbox",
+        "dev004_sandbox",
+        getenv("DEV004_MYSQL_PASSWORD")
+    );
+    $version = $db->query("SELECT VERSION()")->fetchColumn();
+    echo "Socket-only MySQL ", $version, PHP_EOL;
+    exit($version === "8.4.13" ? 0 : 1);
+'
+echo "codex-dev: $action OK"

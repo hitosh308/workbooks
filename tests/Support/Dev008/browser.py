@@ -1,6 +1,7 @@
 """Exercise guest learning through Chromium and concurrent HTTP requests on an isolated MySQL catalog."""
 import argparse
 import fcntl
+import os
 from pathlib import Path
 import re
 import time
@@ -70,14 +71,33 @@ def api_request(ctx, origin, path, method="GET", payload=None, actor=None):
                              fail_on_status_code=False)
 
 
-def mysql(container):
+def mysql_command(container, program, options):
+    if not container:
+        config = os.environ["DEV008_NATIVE_MYSQL_CONFIG"]
+        socket = Path(os.environ["DEV004_MYSQL_SOCKET"])
+        if (os.environ.get("APP_ENV") != "dev004-isolated" or not socket.is_socket()
+                or Path(config).parent != socket.parent.parent):
+            raise RuntimeError("The native browser runner requires its own isolated MySQL socket.")
+        binary = Path(os.environ["WORKBOOKS_MYSQL_ROOT"]) / "usr/bin" / program
+        return [str(binary), f"--defaults-file={config}", "--no-login-paths", *options, "dev004_sandbox"]
     return [
         "docker", "exec", "-i", container, "sh", "-c",
         'test "$MYSQL_DATABASE" = dev004_sandbox && MYSQL_PWD="$MYSQL_PASSWORD" '
-        'mysql --default-character-set=utf8mb4 --batch --skip-column-names --unbuffered --protocol=socket '
-        '-S "$1" -u "$MYSQL_USER" "$MYSQL_DATABASE"',
-        "mysql", "/dev008/mysql.sock",
+        '"$@" -S /dev008/mysql.sock -u "$MYSQL_USER" "$MYSQL_DATABASE"',
+        program, program, *options,
     ]
+
+
+def mysql(container):
+    return mysql_command(container, "mysql", [
+        "--default-character-set=utf8mb4", "--batch", "--skip-column-names", "--unbuffered", "--protocol=socket",
+    ])
+
+
+def mysqldump(container):
+    return mysql_command(container, "mysqldump", [
+        "--single-transaction", "--hex-blob", "--no-tablespaces", "--set-gtid-purged=OFF", "--skip-add-locks",
+    ])
 
 
 def sql(container, statement):

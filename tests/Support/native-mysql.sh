@@ -1,0 +1,63 @@
+# Sourced by isolated runners. The caller owns the private run directory and EXIT trap.
+stop_native_mysql() {
+    if [[ -n "${native_mysql_pid:-}" ]]; then
+        kill "$native_mysql_pid" 2>/dev/null || true
+        wait "$native_mysql_pid" 2>/dev/null || true
+    fi
+}
+
+start_native_mysql() {
+    local run_dir=$1 mysql_root=$WORKBOOKS_MYSQL_ROOT version attempt
+    local server="$mysql_root/usr/sbin/mysqld"
+    local library_path="$mysql_root/usr/lib64"
+    local options=(--no-defaults "--basedir=$mysql_root/usr" "--datadir=$run_dir/data"
+        "--lc-messages-dir=$mysql_root/usr/share/mysql-8.4" "--plugin-dir=$mysql_root/usr/lib64/mysql/plugin"
+        "--socket=$DEV004_MYSQL_SOCKET" "--pid-file=$run_dir/mysql.pid" "--tmpdir=$run_dir"
+        --skip-networking --mysqlx=OFF --skip-log-bin --event-scheduler=OFF --default-time-zone=+00:00
+        --innodb-buffer-pool-size=32M --secure-file-priv=NULL)
+
+    if ! version=$(LD_LIBRARY_PATH="$library_path" "$server" --no-defaults --version) ||
+        [[ "$version" != *"Ver 8.4.13 for "* ]]; then
+        echo 'Native tests require the MySQL 8.4.13 server and libraries. Run bin/codex-dev setup.' >&2
+        return 1
+    fi
+    if ! LD_LIBRARY_PATH="$library_path" "$server" "${options[@]}" --initialize-insecure >"$run_dir/mysql-init.log" 2>&1; then
+        cat "$run_dir/mysql-init.log" >&2
+        return 1
+    fi
+
+    local root_password
+    root_password=$(php -r 'echo bin2hex(random_bytes(20));')
+    cat >"$run_dir/accounts.sql" <<SQL
+ALTER USER 'root'@'localhost' IDENTIFIED BY '$root_password';
+CREATE DATABASE dev004_sandbox;
+CREATE USER 'dev004_sandbox'@'localhost' IDENTIFIED BY '$DEV004_MYSQL_PASSWORD';
+GRANT ALL PRIVILEGES ON dev004_sandbox.* TO 'dev004_sandbox'@'localhost';
+SQL
+    native_mysql_client="$run_dir/client.cnf"
+    cat >"$native_mysql_client" <<CNF
+[client]
+user=dev004_sandbox
+password=$DEV004_MYSQL_PASSWORD
+protocol=socket
+socket=$DEV004_MYSQL_SOCKET
+default-character-set=utf8mb4
+CNF
+
+    LD_LIBRARY_PATH="$library_path" "$server" "${options[@]}" "--init-file=$run_dir/accounts.sql" \
+        >"$run_dir/mysql.log" 2>&1 &
+    native_mysql_pid=$!
+    for ((attempt = 0; attempt < 150; attempt++)); do
+        if "$mysql_root/usr/bin/mysql" --defaults-file="$native_mysql_client" --no-login-paths \
+            -NBe "SELECT @@skip_networking, @@GLOBAL.time_zone" dev004_sandbox 2>/dev/null | grep -Fxq $'1\t+00:00'; then
+            rm "$run_dir/accounts.sql"
+            return 0
+        fi
+        kill -0 "$native_mysql_pid" 2>/dev/null || break
+        sleep 0.2
+    done
+    echo 'The disposable MySQL 8.4.13 server did not start in socket-only UTC mode.' >&2
+    # The startup SQL contains temporary passwords. Print diagnostics without their values.
+    sed -E 's/[a-f0-9]{40}/[redacted]/g' "$run_dir/mysql.log" >&2
+    return 1
+}

@@ -7,6 +7,28 @@ if ! php -r 'exit(extension_loaded("pdo_mysql") ? 0 : 1);'; then
     echo 'DEV-004 tests require the pdo_mysql extension.' >&2
     exit 1
 fi
+# OPT-001 runs the physical database suite with a fresh native MySQL. The
+# default runner also exercises backup media and separate Docker restore targets.
+if [[ "${DEV004_DB_ONLY:-0}" == 1 ]]; then
+    : "${WORKBOOKS_MYSQL_ROOT:?Run bin/codex-dev setup and invoke this runner through bin/codex-dev exec}"
+    if [[ "${STEP5_MEDIA_ONLY:-0}" == 1 ]]; then
+        echo 'DEV004_DB_ONLY and STEP5_MEDIA_ONLY select different suites.' >&2
+        exit 1
+    fi
+    source tests/Support/native-mysql.sh
+    run_dir=$(mktemp -d /tmp/dev004-ci.XXXXXXXX)
+    mkdir "$run_dir/socket"
+    trap 'stop_native_mysql; rm -rf -- "$run_dir"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    export APP_ENV=dev004-isolated DEV004_MYSQL_SOCKET="$run_dir/socket/mysql.sock"
+    export DEV004_MYSQL_PASSWORD
+    DEV004_MYSQL_PASSWORD=$(php -r 'echo bin2hex(random_bytes(20));')
+    start_native_mysql "$run_dir"
+    php vendor/bin/phpunit tests/TestCase/Database --fail-on-skipped "$@"
+    exit
+fi
+
 run_dir=$(mktemp -d /tmp/dev004-ci.XXXXXXXX)
 mkdir "$run_dir/socket"
 chmod 0777 "$run_dir/socket"
