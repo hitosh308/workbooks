@@ -333,7 +333,7 @@ final class MemberDeletion
     }
 
     /** Validate detached TB26 minimization and erase only rows whose preserved Guest expiry has arrived. */
-    public static function verifyRestoreMigrations(Connection $db): void
+    public static function verifyRestoreMigrations(Connection $db, bool $purgeExpired): void
     {
         $now = $db->execute('SELECT UTC_TIMESTAMP(6)')->fetchColumn(0);
         if (!MemberSessions::validDate($now)) {
@@ -356,7 +356,7 @@ final class MemberDeletion
                     throw new RuntimeException('Restore migration state unverifiable');
                 }
                 if (
-                    $row['expires_at'] <= $now && $db->execute(
+                    $purgeExpired && $row['expires_at'] <= $now && $db->execute(
                         'DELETE FROM history_migrations WHERE id = ? AND member_id IS NULL',
                         [(int)$row['id']],
                     )->rowCount() !== 1

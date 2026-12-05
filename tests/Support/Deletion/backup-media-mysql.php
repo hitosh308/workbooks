@@ -7,6 +7,7 @@ use App\Service\Account\MemberSessions;
 use App\Service\Deletion\DeletionLedger;
 use App\Service\Deletion\DeletionRecord;
 use App\Service\Deletion\IsolatedBackupCatalog;
+use App\Service\Deletion\IsolatedBackupMedia;
 use App\Service\Deletion\IsolatedLedgerStorage;
 use App\Service\Deletion\IsolatedReceiptKeys;
 use App\Service\Deletion\IsolatedRestoreFence;
@@ -441,6 +442,7 @@ check($catalog['interrupted']['recoverability'] === 'unknown', 'Interrupted acqu
 check(filesize($root . '/restore/media/interrupted.sql') === 1024, 'SIGKILL left actual partial MySQL bytes');
 operate(['rotate-key'], 1);
 operate(['copy', 'another', 'interrupted'], 1);
+operate(['compact-ledger'], 1);
 
 [$root, $witness] = provision($fixtureRoots, 'erase-sigkill');
 operate(['acquire', 'base']);
@@ -455,6 +457,7 @@ $acquisition = start(['acquire', 'base'], 'pause-acquisition', 0);
 try {
     check(fgets($acquisition[1][1]) === "acquisition\n", 'Acquisition did not enter fenced copy');
     operate(['rotate-key'], 1);
+    operate(['compact-ledger'], 1);
     try {
         MemberAdmission::run($db, static fn() => throw new RuntimeException('Withdrawal permit entered acquisition'));
         throw new RuntimeException('Acquisition did not reject another publication permit');
@@ -485,6 +488,7 @@ $rotation = start(['rotate-key'], 'pause-rotation', 0);
 try {
     check(fgets($rotation[1][1]) === "rotation\n", 'Rotation did not enter publication');
     operate(['acquire', 'collision'], 1);
+    operate(['compact-ledger'], 1);
     operate(['stage-restore', 'restore-collision', 'base', '--boundary', $boundary], 1);
     check(!file_exists($root . '/restore/media/collision.sql'), 'Racing acquisition changed storage');
 } finally {
@@ -633,10 +637,10 @@ try {
     operate(['close-restore']);
 }
 
-function selectRestoreTarget(string $runDir, string $phase): PDO
+function selectRestoreTarget(string $runDir, string $phase, bool $keepSource = false): PDO
 {
     $process = proc_open(
-        ["$runDir/start-restore-target", $runDir, $phase],
+        ["$runDir/start-restore-target", $runDir, $phase, $keepSource ? 'keep-source' : ''],
         [STDIN, STDOUT, STDERR],
         $pipes,
     );
@@ -1159,6 +1163,136 @@ foreach (['b', 'c', 'd', 'e'] as $phase) {
     }
 }
 
+// Use an isolated copy of A–E before any restored DB becomes an additional unconfirmed medium.
+$diagnosticCase = 'step5d-compaction';
+$compaction = $fixtureRoots[0] . '/step5d-compaction';
+$compactRoot = $compaction . '/root';
+$compactObjects = $compaction . '/objects';
+$compactWitness = $fixtureRoots[1] . '/step5d-compaction';
+check(mkdir($compaction, 0700), 'Create compact fixture');
+copyTree($root, $compactRoot);
+copyTree(dirname($root) . '/objects', $compactObjects);
+copyTree($witness, $compactWitness);
+putenv('WITHDRAWAL_ADMISSION_ROOT=' . $compactRoot);
+putenv('WITHDRAWAL_ADMISSION_OBJECTS=' . $compactObjects);
+putenv('WITHDRAWAL_ADMISSION_WITNESS=' . $compactWitness);
+try {
+    $ledger = MemberAdmission::managementLedger($db);
+    $catalog = entries($compactRoot, $compactWitness, $db);
+    $acquiredB = DeletionLedger::commit($catalog['media-b']['acquisition']['ledger']);
+    $preCompact = $ledger->latest();
+    $generationLock = $compactRoot . '/generation-' . $live . '.lock';
+    touch($generationLock);
+    $flow = $ledger->authenticationFlow();
+    check($ledger->lookup($live)?->state === 'COMPLETED', 'Fixture has a completed retirement before compaction');
+    operate(['compact-ledger'], 0, $elapsed);
+    check($ledger->lookup($live)?->state === 'COMPLETED', 'Elapsed retention alone never retires the record');
+    check($ledger->scan($acquiredB)[$live]->state === 'AUTHORIZED', 'Fixed acquisition B survives logical compaction');
+    check($ledger->authenticationFlow() === $flow, 'Checkpoint preserves authentication flow generation');
+    $remaining = ['work-b', 'work-e'];
+    foreach (array_diff(array_keys($catalog), $remaining) as $id) {
+        operate(['erase', $id], 0, $elapsed);
+    }
+    operate(['compact-ledger'], 0, $elapsed);
+    check($ledger->lookup($live)?->state === 'COMPLETED', 'Derived B and E media hold the ledger after base deletion');
+    operate(['erase', 'work-b'], 0, $elapsed);
+    operate(['compact-ledger'], -9, $elapsed, 'kill-ledger-reclaim');
+    check($ledger->lookup($live) === null, 'Logical retirement committed before interrupted reclamation');
+    check($ledger->authenticationFlow() === $flow, 'Authentication generation survives interrupted reclamation');
+    $acquiredE = DeletionLedger::commit($catalog['work-e']['acquisition']['ledger']);
+    check($ledger->scan($acquiredE)[$live]->state === 'COMPLETED', 'Unrelated E retains its fixed acquisition proof');
+    $currentBytes = file_get_contents($compactWitness . '/latest');
+    file_put_contents($compactWitness . '/latest', json_encode($preCompact->fields(), JSON_THROW_ON_ERROR));
+    try {
+        $ledger->latest();
+        throw new LogicException('Old latest survived the independent generation floor');
+    } catch (RuntimeException) {
+        check(file_get_contents($compactWitness . '/minimum') === $currentBytes, 'Minimum live root remains independent');
+    } finally {
+        file_put_contents($compactWitness . '/latest', $currentBytes);
+    }
+    operate(['compact-ledger'], 0, $elapsed);
+    check($ledger->resolve($operation) === null, 'No live record identifies the discarded operation');
+    clearstatcache(true, $generationLock);
+    check(!is_file($generationLock), 'Drained generation lock does not keep the registration UUID');
+    operate(['erase', 'work-e'], 0, $elapsed);
+    operate(['compact-ledger'], 0, $elapsed);
+    check(!file_exists($compactObjects . '/' . $acquiredE->root), 'Unused E proof is reclaimed after media erasure');
+    check($ledger->lookup($second)?->state === 'AUTHORIZED', 'Uncompleted withdrawal remains held');
+    check(!file_exists($compactObjects . '/' . $acquiredB->root), 'Released acquisition root was physically reclaimed');
+    foreach (glob($compactObjects . '/*') ?: [] as $file) {
+        check(!str_contains(file_get_contents($file), $operation), 'No old ledger object retains retired operation');
+    }
+} finally {
+    putenv('WITHDRAWAL_ADMISSION_ROOT=' . $root);
+    putenv('WITHDRAWAL_ADMISSION_OBJECTS=' . dirname($root) . '/objects');
+    putenv('WITHDRAWAL_ADMISSION_WITNESS=' . $witness);
+}
+
+$mainAdmissionKey = (string)getenv('WITHDRAWAL_ADMISSION_KEY');
+[, $intentWitness] = provision($fixtureRoots, 'step5d-intent');
+$intentObjects = (string)getenv('WITHDRAWAL_ADMISSION_OBJECTS');
+$ledger = MemberAdmission::managementLedger($db);
+$flow = $ledger->authenticationFlow();
+try {
+    // Expire a consumed intent by advancing only this connection's authoritative MySQL clock.
+    $expiring = Text::uuid();
+    $expiringOperation = Text::uuid();
+    $missingProof = Text::uuid();
+    $now = OperationContext::now($db);
+    putenv('APP_ENV=gap011-isolated');
+    try {
+        $writer = new DeletionLedger(
+            new IsolatedLedgerStorage($intentObjects, $intentWitness),
+            'fixture',
+            'withdrawals',
+            1,
+            [1 => (string)hex2bin((string)getenv('WITHDRAWAL_ADMISSION_KEY'))],
+        );
+        check($writer->publish(
+            $writer->latest(),
+            new DeletionRecord(Text::uuid(), $missingProof, 'PREPARED', null, $now),
+        ), 'Write a PREPARED fixture without usable evidence');
+        check($writer->prepare($writer->latest(), $expiring, $expiringOperation, $now - 5, $now + 60, $db), 'Prepare');
+        check($writer->advance($writer->latest(), $expiring, $expiringOperation, 'pending', null, $db), 'Pending');
+        $delayed = $writer->inspect($expiring);
+    } finally {
+        putenv('APP_ENV=dev004-isolated');
+    }
+    operate(['compact-ledger']);
+    check($ledger->inspect($expiring)['pending'] !== null, 'Valid pending authorization is held');
+    $db->execute('SET timestamp = ' . ($now + 120));
+    try {
+        $result = (new IsolatedBackupMedia($db))->compactLedger();
+    } finally {
+        $db->execute('SET timestamp = 0');
+    }
+    check($result['prepared'] > 0 && $ledger->lookup($expiring) === null, 'Expired consumed intent was retired');
+    check($ledger->lookup($missingProof)?->state === 'PREPARED', 'Intent evidence missing, so PREPARED is held');
+    check(
+        !$writer->advance($delayed['commit'], $expiring, $expiringOperation, 'authorize', $delayed['pending'], $db),
+        'A delayed request cannot authorize from a retired intent root',
+    );
+    check($ledger->authenticationFlow() === $flow, 'D01 compaction leaves the flow monotonic');
+    $fresh = Text::uuid();
+    $freshOperation = Text::uuid();
+    $now = OperationContext::now($db);
+    check($writer->prepare($writer->latest(), $fresh, $freshOperation, $now - 5, $now + 60, $db), 'Prepare new intent');
+    check($writer->advance($writer->latest(), $fresh, $freshOperation, 'pending', null, $db), 'Fence new intent');
+    $pending = $writer->inspect($fresh);
+    check(
+        $writer->advance($pending['commit'], $fresh, $freshOperation, 'authorize', $pending['pending'], $db),
+        'Authorize new intent against compacted ledger',
+    );
+    check($ledger->authenticationFlow()['generation'] === $flow['generation'] + 1, 'New authorization advances flow');
+} finally {
+    putenv('WITHDRAWAL_ADMISSION_ROOT=' . $root);
+    putenv('WITHDRAWAL_ADMISSION_OBJECTS=' . dirname($root) . '/objects');
+    putenv('WITHDRAWAL_ADMISSION_WITNESS=' . $witness);
+    putenv('WITHDRAWAL_ADMISSION_KEY=' . $mainAdmissionKey);
+    putenv('MEMBER_LOGIN_SESSION_BASE=' . dirname($root));
+}
+
 $diagnosticCase = 'restore-apply-a';
 $target = selectRestoreTarget($argv[3], 'a');
 $apply = ['apply-restore', 'restored', 'staged'];
@@ -1193,6 +1327,7 @@ try {
     check(fgets($replay[1][1]) === "replay\n", 'Restore reached real deletion readback');
     operate($apply, 1);
     operate(['rotate-key'], 1);
+    operate(['compact-ledger'], 1);
     putenv('WITHDRAWAL_MAINTENANCE=isolated');
     finish(start(['--apply'], '', 0, 'purge_history_migrations'), 1);
 } finally {
@@ -1482,12 +1617,131 @@ try {
                 AND mode = 'SINGLE_QUESTION'")->fetchColumn(0) === 1,
             'Learning operation persisted on the approved restore target',
         );
+        $diagnosticCase = 'step5d-live-retention';
+        finish(start(['--apply'], '', 0, 'purge_history_migrations'), 1);
+        operate(['rotate-key']);
+        check(!$attempt($reader), 'Worker on old key generation is rejected after live rotation');
+        putenv('WITHDRAWAL_RECEIPT_GENERATION=2');
+        check($attempt($reader), 'Worker on current key generation keeps the same approved endpoint');
+        $ring = (new IsolatedReceiptKeys($root, $witness))->read();
+        MemberAdmission::run($reader, static function () use ($reader, $ring, $review): void {
+            $reader->begin();
+            try {
+                $now = OperationContext::now($reader);
+                $record = new DeletionRecord(Text::uuid(), Text::uuid(), 'AUTHORIZED', $now, $now);
+                WithdrawalDeletionReceipts::isolated($reader)->insert($reader, $record);
+                reject(
+                    static fn() => WithdrawalDeletionReceipts::requiredGenerations($reader, $ring),
+                    'New signature unexpectedly verifies against the original boundary',
+                );
+                $ring['boundary'] = $review['epochDigest'];
+                check(
+                    WithdrawalDeletionReceipts::requiredGenerations($reader, $ring) === [2],
+                    'New TB47 fixture signature uses the current epoch and key',
+                );
+            } finally {
+                $reader->rollback(true);
+            }
+        });
+        operate(['discard-previous-key'], 1);
+        operate(['rotate-key'], 1);
+        operate(['acquire', 'after-open']);
+        $catalog = json_decode(file_get_contents($root . '/restore/catalog'), true, flags: JSON_THROW_ON_ERROR);
+        check(
+            str_contains($catalog['after-open']['boundary'], ':' . $review['epochDigest'] . ':')
+            && $catalog['media-c']['keyGenerations'] === [1]
+            && $catalog['media-c']['boundary'] !== $catalog['after-open']['boundary'],
+            'New acquisition uses OPEN epoch while old C media retains its original key and boundary',
+        );
+        operate(['stage-restore', 'old-key-recheck', 'media-c', '--boundary', $catalog['media-c']['boundary']]);
+        $catalog = json_decode(file_get_contents($root . '/restore/catalog'), true, flags: JSON_THROW_ON_ERROR);
+        foreach ($catalog as $assetId => $asset) {
+            if ($asset['kind'] !== 'restore-database') {
+                operate(['erase', $assetId], 0, $elapsed);
+            }
+        }
+        operate(['compact-ledger'], 0, $elapsed);
+        $managed = MemberAdmission::managementLedger($reader);
+        check($managed->lookup($live)?->state === 'COMPLETED', 'Tracked uncertain restore DB holds completed withdrawal');
+        check($managed->lookup($second)?->state === 'AUTHORIZED', 'A/B replay cannot infer completion');
     } finally {
         putenv('DATABASE_URL=' . $sourceUrl);
     }
 } finally {
     $configureSource();
 }
+
+[$root, $witness] = provision($fixtureRoots, 'step5d-second-restore');
+mkdir(dirname($root) . '/member-login', 0700);
+putenv('MEMBER_LOGIN_SESSION_BASE=' . dirname($root));
+$epochProofWitness = $witness . '/proofs';
+$epochProofDirectory = dirname($root) . '/proofs';
+mkdir($epochProofWitness, 0700);
+mkdir($epochProofDirectory, 0700);
+touch($epochProofWitness . '/lock');
+file_put_contents($epochProofDirectory . '/records', $emptyProofs);
+file_put_contents($epochProofWitness . '/latest', hash('sha256', $emptyProofs));
+putenv('WITHDRAWAL_TEST_STATE=' . $epochProofDirectory);
+putenv('WITHDRAWAL_TEST_WITNESS=' . $epochProofWitness);
+operate(['acquire', 'first']);
+$boundary = entries($root, $witness, $db)['first']['boundary'];
+operate(['stage-restore', 'first-work', 'first', '--boundary', $boundary]);
+$firstTarget = selectRestoreTarget($argv[3], 'step5d-first');
+$firstSocket = (string)getenv('WITHDRAWAL_RESTORE_SOCKET');
+operate(['close-restore']);
+operate(['apply-restore', 'first-db', 'first-work']);
+$firstReview = json_decode(finish(start(['inspect-restore', 'first-db'], '', 0), 0), true, flags: JSON_THROW_ON_ERROR);
+operate(['open-restore', 'first-db', '--approve', $firstReview['approval'], '--fence', (string)$firstReview['fence']]);
+$firstConnection = new Connection(array_replace($reader->config(), ['unix_socket' => $firstSocket]));
+$useFirst = static function () use ($firstReview, $firstSocket): void {
+    putenv('DEV004_MYSQL_SOCKET=' . $firstSocket);
+    putenv('DATABASE_URL=mysql://restore_sandbox:' . getenv('WITHDRAWAL_RESTORE_PASSWORD')
+        . '@localhost/dev004_sandbox?unix_socket=' . $firstSocket . '&timezone=UTC');
+    putenv('WITHDRAWAL_RESTORE_APPROVAL=' . $firstReview['approval']);
+    putenv('WITHDRAWAL_RECEIPT_BOUNDARY=' . $firstReview['epochDigest']);
+};
+$useFirst();
+try {
+    check($attempt($firstConnection), 'First isolated OPEN admitted the approved connection');
+    operate(['rotate-key']);
+    putenv('WITHDRAWAL_RECEIPT_GENERATION=2');
+    operate(['acquire', 'second']);
+    $catalog = json_decode(file_get_contents($root . '/restore/catalog'), true, flags: JSON_THROW_ON_ERROR);
+    check(
+        str_contains($catalog['second']['boundary'], ':' . $firstReview['epochDigest'] . ':'),
+        'Second acquisition used the first restore epoch',
+    );
+    operate(['stage-restore', 'second-work', 'second', '--boundary', $catalog['second']['boundary']]);
+    operate(['compact-ledger']);
+    check($attempt($firstConnection), 'Compaction preserves the live approved endpoint');
+    $secondTarget = selectRestoreTarget($argv[3], 'step5d-second', true);
+    $secondSocket = (string)getenv('WITHDRAWAL_RESTORE_SOCKET');
+    $secondConnection = new Connection(array_replace($reader->config(), ['unix_socket' => $secondSocket]));
+    operate(['close-restore']);
+    check(!$attempt($firstConnection), 'Second closure invalidates the first approval before import');
+    operate(['apply-restore', 'second-db', 'second-work']);
+    $secondReview = json_decode(finish(start(['inspect-restore', 'second-db'], '', 0), 0), true, flags: JSON_THROW_ON_ERROR);
+    operate(['open-restore', 'second-db', '--approve', $secondReview['approval'], '--fence', (string)$secondReview['fence']]);
+    check(
+        $secondReview['session'] !== $firstReview['session'] && $secondReview['epochDigest'] !== $firstReview['epochDigest']
+        && $secondReview['fence'] > $firstReview['fence'],
+        'Second OPEN independently binds the new target, epoch and fence',
+    );
+    check(!$attempt($firstConnection), 'First approval cannot re-open the retired endpoint');
+    putenv('DEV004_MYSQL_SOCKET=' . $secondSocket);
+    putenv('WITHDRAWAL_RESTORE_APPROVAL=' . $secondReview['approval']);
+    putenv('WITHDRAWAL_RECEIPT_BOUNDARY=' . $secondReview['epochDigest']);
+    check($attempt($secondConnection), 'Second OPEN admits only the new approved target');
+    check(
+        $firstTarget->query('SELECT COUNT(*) FROM members')->fetchColumn()
+        === $secondTarget->query('SELECT COUNT(*) FROM members')->fetchColumn(),
+        'Control rows survive both real restores',
+    );
+} finally {
+    putenv('DATABASE_URL=' . $sourceUrl);
+    $configureSource();
+}
+
 [$root, $witness] = provision($fixtureRoots, 'restore-pending');
 operate(['acquire', 'base']);
 $boundary = entries($root, $witness, $db)['base']['boundary'];
@@ -1523,3 +1777,4 @@ check(file_get_contents($root . '/publication') === 'CLOSED', 'Pending refusal p
 echo "STEP5-B A/B replayed; normal C/D/E accepted with TB47 cleanup and restore authentication invalidation\n";
 echo "STEP5-A isolated MySQL backup media, receipt keys and STEP5-B restore staging PASS\n";
 echo "STEP5-C isolated drain, explicit OPEN CAS and target selection checks PASS\n";
+echo "STEP5-D isolated retention, compaction and repeated OPEN checks PASS\n";

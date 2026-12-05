@@ -13,9 +13,12 @@ chmod 0777 "$run_dir/socket"
 container=
 backup_ram=
 cleanup() {
-    if [[ -s "$run_dir/restore-container" ]]; then
-        docker rm -f "$(cat "$run_dir/restore-container")" >/dev/null
-    fi
+    local marker
+    for marker in "$run_dir"/restore-id-*; do
+        if [[ -s "$marker" ]]; then
+            docker rm -f "$(cat "$marker")" >/dev/null
+        fi
+    done
     if [[ -n "$container" ]]; then
         docker rm -f "$container" >/dev/null
     fi
@@ -72,13 +75,21 @@ cat >"$run_dir/backup-bin/mysqldump" <<DUMP
 #!/usr/bin/env bash
 set -euo pipefail
 args=()
+target="$container"
 for arg in "\$@"; do
     case "\$arg" in
-        --socket=*) args+=(--socket=/dev004/mysql.sock) ;;
+        --socket=$run_dir/socket/mysql.sock) args+=(--socket=/dev004/mysql.sock) ;;
+        --socket=$run_dir/restore-*/mysql.sock)
+            marker="\${arg#--socket=}"
+            marker="\${marker%/mysql.sock}"
+            target=\$(cat "$run_dir/restore-id-\${marker##*/restore-}")
+            args+=(--socket=/restore/mysql.sock)
+            ;;
+        --socket=*) exit 1 ;;
         *) args+=("\$arg") ;;
     esac
 done
-exec docker --host "${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}')}" exec --env MYSQL_PWD "$container" mysqldump "\${args[@]}"
+exec docker --host "${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}')}" exec --env MYSQL_PWD "\$target" mysqldump "\${args[@]}"
 DUMP
 chmod 700 "$run_dir/backup-bin/mysqldump"
 export PATH="$run_dir/backup-bin:$PATH"
@@ -92,9 +103,10 @@ cat >"$run_dir/start-restore-target" <<'RESTORE'
 set -euo pipefail
 run_dir=$1
 phase=$2
-if [[ -s "$run_dir/restore-container" ]]; then
-    docker rm -f "$(cat "$run_dir/restore-container")" >/dev/null
-    rm "$run_dir/restore-container"
+if [[ -s "$run_dir/restore-container" && "${3:-}" != keep-source ]]; then
+    previous=$(cat "$run_dir/restore-container")
+    docker rm -f "$(cat "$previous")" >/dev/null
+    rm "$previous" "$run_dir/restore-container"
 fi
 mkdir "$run_dir/restore-$phase"
 chmod 0777 "$run_dir/restore-$phase"
@@ -105,7 +117,9 @@ restore_container=$(docker run --rm -d --network none --tmpfs /var/lib/mysql:rw,
     --mount "type=bind,src=$run_dir/restore-user.sql,dst=/docker-entrypoint-initdb.d/restore-user.sql,readonly" \
     mysql:8.4.13 --skip-networking --mysqlx=OFF --event-scheduler=OFF --socket=/restore/mysql.sock \
     --innodb-buffer-pool-size=32M --performance-schema=OFF)
-printf '%s\n' "$restore_container" >"$run_dir/restore-container"
+marker="$run_dir/restore-id-$phase"
+printf '%s\n' "$restore_container" >"$marker"
+printf '%s\n' "$marker" >"$run_dir/restore-container"
 for ((attempt = 0; attempt < 90; attempt++)); do
     if docker exec "$restore_container" bash -ec '[[ $(cat /proc/1/comm) = mysqld ]] &&
         mysqladmin --no-defaults --socket=/restore/mysql.sock ping' >/dev/null 2>&1; then

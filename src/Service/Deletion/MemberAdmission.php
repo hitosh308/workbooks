@@ -19,9 +19,11 @@ final class MemberAdmission
 {
     public const RESTORE_CLOSED = 'restore-closed';
     private const RESTORE_LEDGER = 'restore-ledger';
+    private const RESTORE_LIVE = 'restore-live';
 
     private static ?self $active = null;
     private static ?IsolatedRestoreFence $closedRestore = null;
+    private static ?IsolatedRestoreFence $mediaMaintenance = null;
     private ?bool $flowExclusive = null;
     private bool $publishing = false;
     private bool $managedReceipts = false;
@@ -208,31 +210,82 @@ final class MemberAdmission
      *
      * @template T
      * @param \Cake\Database\Connection $db Isolated writer.
-     * @param \Closure(string, string):T $work Managed administration operation.
+     * @param \Closure(string,string,\App\Service\Deletion\IsolatedRestoreFence,int,?\App\Service\Deletion\RestorePublication):T $work Media operation.
      * @return T
      */
     public static function manageReceipts(Connection $db, Closure $work): mixed
     {
         [$directory, $witness] = self::managementRoots($db);
-        self::requireNoClosure($witness);
         $gate = @fopen($directory . '/gate.lock', 'rbe');
         if ($gate === false) {
             throw self::unavailable();
         }
         try {
-            if (
-                !@flock($gate, LOCK_EX | LOCK_NB)
-                || @file_get_contents($directory . '/publication') !== IsolatedReceiptKeys::PUBLICATION
-            ) {
+            if (!@flock($gate, LOCK_EX | LOCK_NB)) {
                 throw self::unavailable();
             }
+            [$state, $publication] = self::publication($db, $directory, $witness, management: true);
+            if ($state !== IsolatedReceiptKeys::PUBLICATION) {
+                throw self::unavailable();
+            }
+            $fence = new IsolatedRestoreFence($directory . '/restore', $db);
 
-            self::requireNoClosure($witness);
+            return $fence->run(static function (int $generation) use (
+                $directory,
+                $witness,
+                $fence,
+                $publication,
+                $work,
+            ) {
+                self::$mediaMaintenance = $fence;
+                try {
+                    if ($publication !== null) {
+                        self::recordLiveMedia($directory, $witness, $publication, $fence, $generation);
+                    }
+                    $result = $work($directory, $witness, $fence, $generation, $publication);
+                    if ($publication !== null) {
+                        self::recordLiveMedia($directory, $witness, $publication, $fence, $generation);
+                    }
 
-            return $work($directory, $witness);
+                    return $result;
+                } finally {
+                    self::$mediaMaintenance = null;
+                }
+            });
         } finally {
             fclose($gate);
         }
+    }
+
+    /** Require the same drained publication gate and current media fence for maintenance writes. */
+    public static function requireMediaMaintenance(IsolatedRestoreFence $fence, int $generation): void
+    {
+        if (self::$mediaMaintenance !== $fence) {
+            throw self::unavailable();
+        }
+        $fence->requireCurrent($generation);
+    }
+
+    /** Reclaim drained per-generation lock files so their names do not retain member UUIDs. */
+    public static function clearGenerationLocks(IsolatedRestoreFence $fence, int $generation): void
+    {
+        self::requireMediaMaintenance($fence, $generation);
+        $directory = self::privateDirectory('WITHDRAWAL_ADMISSION_ROOT');
+        $files = glob($directory . '/generation-*.lock');
+        if ($files === false) {
+            throw self::unavailable();
+        }
+        foreach ($files as $file) {
+            DeletionRecord::validateUuid(substr(basename($file), 11, -5));
+            $stat = @lstat($file);
+            if (
+                $stat === false || ($stat['mode'] & 0170000) !== 0100000 || $stat['size'] !== 0
+                || $stat['nlink'] !== 1 || !@unlink($file)
+            ) {
+                throw self::unavailable();
+            }
+        }
+        AtomicFile::syncDirectory($directory);
     }
 
     /** Publish CLOSED before draining existing shared publication permits. */
@@ -240,7 +293,17 @@ final class MemberAdmission
     {
         [$directory, $witness] = self::managementRoots($db);
         $fence = new IsolatedRestoreFence($directory . '/restore', $db);
-        $fence->run(static function (int $generation) use ($db, $directory, $witness, $fence): void {
+        $ledger = self::managementLedger($db);
+        $marker = @file_get_contents($witness . '/' . self::RESTORE_CLOSED, false, null, 0, 98);
+        $previous = null;
+        if (is_string($marker) && strlen($marker) === 97) {
+            $open = $ledger->restorePublication();
+            if ($open !== null && str_starts_with($marker, $open->session . ':')) {
+                self::publication($db, $directory, $witness, $ledger, management: true);
+                $previous = (int)@file_get_contents($directory . '/restore/generation');
+            }
+        }
+        $close = static function (int $generation) use ($db, $directory, $witness, $fence): void {
             $publication = $directory . '/publication';
             $marker = $witness . '/' . self::RESTORE_CLOSED;
             $gate = @fopen($directory . '/gate.lock', 'rbe');
@@ -251,7 +314,13 @@ final class MemberAdmission
                 $state = @file_get_contents($publication);
                 clearstatcache(true, $marker);
                 $session = @file_get_contents($marker, false, null, 0, 98);
-                if ($session === false) {
+                $ledger = self::managementLedger($db);
+                $open = is_string($session) && strlen($session) === 97 ? $ledger->restorePublication() : null;
+                if ($open !== null && is_string($session) && str_starts_with($session, $open->session . ':')) {
+                    self::publication($db, $directory, $witness, $ledger, management: true, fenceOffset: 1);
+                    $session = bin2hex(random_bytes(16));
+                    AtomicFile::replace($marker, $session);
+                } elseif ($session === false) {
                     self::requireNoClosure($witness);
                     if ($state !== IsolatedReceiptKeys::PUBLICATION) {
                         throw self::unavailable();
@@ -269,11 +338,11 @@ final class MemberAdmission
                 }
                 $fence->requireCurrent($generation);
                 IsolatedRestoreEpoch::begin($witness, substr($session, 0, 32));
-                $ledger = self::managementLedger($db);
                 $anchor = $witness . '/' . self::RESTORE_LEDGER;
                 $latest = $ledger->latest();
                 if (strlen($session) === 32) {
-                    if (@lstat($anchor) === false) {
+                    $priorOpen = $ledger->restorePublication();
+                    if (@lstat($anchor) === false || $priorOpen !== null) {
                         AtomicFile::replace($anchor, json_encode($latest->fields(), JSON_THROW_ON_ERROR));
                     }
                     $bytes = @file_get_contents($anchor);
@@ -290,7 +359,12 @@ final class MemberAdmission
             } finally {
                 fclose($gate);
             }
-        });
+        };
+        if ($previous === null) {
+            $fence->run($close);
+        } else {
+            $fence->runIfUnchanged($previous, $close);
+        }
     }
 
     /**
@@ -313,7 +387,7 @@ final class MemberAdmission
             }
             $session = self::closedSession($directory, $witness);
             // Replaying or inspecting a finished session must not advance its live fence.
-            if (self::managementLedger($db)->restorePublication() !== null) {
+            if (self::managementLedger($db)->restorePublication()?->session === $session) {
                 throw self::unavailable();
             }
             $fence = new IsolatedRestoreFence($directory . '/restore', $db);
@@ -482,6 +556,7 @@ final class MemberAdmission
         if (
             $files === false || in_array(self::RESTORE_CLOSED, $files, true)
             || in_array(self::RESTORE_LEDGER, $files, true) || in_array('restore-auth-epoch', $files, true)
+            || in_array(self::RESTORE_LIVE, $files, true)
         ) {
             throw self::unavailable();
         }
@@ -510,6 +585,8 @@ final class MemberAdmission
         string $directory,
         string $witness,
         ?DeletionLedger $ledger = null,
+        bool $management = false,
+        int $fenceOffset = 0,
     ): array {
         $approval = getenv('WITHDRAWAL_RESTORE_APPROVAL');
         if ($approval === false) {
@@ -521,11 +598,16 @@ final class MemberAdmission
         if ($record === null || !hash_equals($record->approval(), $approval)) {
             throw self::unavailable();
         }
-        self::verifyRestorePublication($directory, $witness, $record);
+        self::verifyRestorePublication($directory, $witness, $record, live: true, fenceOffset: $fenceOffset);
         if (!IsolatedRestoreTarget::matches($db, $record->target)) {
             throw self::unavailable();
         }
-        (new IsolatedReceiptKeys($directory, $witness, $record->epoch))->forWorker();
+        $keys = new IsolatedReceiptKeys($directory, $witness, $record->epoch);
+        if ($management) {
+            $keys->read();
+        } else {
+            $keys->forWorker();
+        }
 
         return [IsolatedReceiptKeys::PUBLICATION, $record];
     }
@@ -535,6 +617,8 @@ final class MemberAdmission
         string $directory,
         string $witness,
         RestorePublication $record,
+        bool $live = false,
+        int $fenceOffset = 0,
     ): void {
         $anchor = @file_get_contents($witness . '/' . self::RESTORE_LEDGER);
         if (
@@ -544,13 +628,59 @@ final class MemberAdmission
                 !== $record->session . ':' . hash('sha256', $anchor)
             || self::closedSession($directory, $witness) !== $record->session
             || @fileowner($directory) !== $record->operator
-            || @file_get_contents($directory . '/restore/generation') !== (string)$record->fence
-            || @file_get_contents($witness . '/backup-catalog.sha256') !== $record->catalog
-            || @file_get_contents($witness . '/receipt-keys.sha256') !== $record->receiptKeys
             || !hash_equals($record->epoch, IsolatedRestoreEpoch::effective(''))
         ) {
             throw self::unavailable();
         }
+        $actual = @file_get_contents($directory . '/restore/generation');
+        $catalog = @file_get_contents($witness . '/backup-catalog.sha256');
+        $catalogBytes = @file_get_contents($directory . '/restore/catalog');
+        if ($catalog === false || $catalogBytes === false || !hash_equals($catalog, hash('sha256', $catalogBytes))) {
+            throw self::unavailable();
+        }
+        $keys = @file_get_contents($witness . '/receipt-keys.sha256');
+        if (!is_string($actual) || (string)(int)$actual !== $actual || (int)$actual < $record->fence) {
+            throw self::unavailable();
+        }
+        $prior = (string)((int)$actual - $fenceOffset);
+        if ($prior === (string)$record->fence && $catalog === $record->catalog && $keys === $record->receiptKeys) {
+            return;
+        }
+        if (!$live || $prior === (string)$record->fence) {
+            throw self::unavailable();
+        }
+        $bytes = @file_get_contents($witness . '/' . self::RESTORE_LIVE);
+        if (
+            $bytes !== json_encode([$record->session, $prior, $catalog, $keys], JSON_THROW_ON_ERROR)
+            || !is_string($keys)
+        ) {
+            throw self::unavailable();
+        }
+    }
+
+    /** Advance the live evidence for a previously approved database under the media fence. */
+    private static function recordLiveMedia(
+        string $directory,
+        string $witness,
+        RestorePublication $record,
+        IsolatedRestoreFence $fence,
+        int $generation,
+    ): void {
+        self::requireMediaMaintenance($fence, $generation);
+        (new IsolatedReceiptKeys($directory, $witness))->read();
+        (new IsolatedBackupCatalog(
+            $fence,
+            $directory . '/restore/catalog',
+            $witness . '/backup-catalog.sha256',
+        ))->read($generation);
+        $state = [
+            $record->session,
+            (string)$generation,
+            @file_get_contents($witness . '/backup-catalog.sha256'),
+            @file_get_contents($witness . '/receipt-keys.sha256'),
+        ];
+        AtomicFile::replace($witness . '/' . self::RESTORE_LIVE, json_encode($state, JSON_THROW_ON_ERROR));
+        self::verifyRestorePublication($directory, $witness, $record, live: true);
     }
 
     /**
@@ -562,7 +692,7 @@ final class MemberAdmission
     {
         [$directory, $witness] = self::managementRoots($db);
         $record = self::configuredLedger($db, $witness)->restorePublication();
-        if ($record === null) {
+        if ($record === null || $record->session !== self::closedSession($directory, $witness)) {
             return false;
         }
         if (
@@ -570,7 +700,7 @@ final class MemberAdmission
         ) {
             throw self::unavailable();
         }
-        self::verifyRestorePublication($directory, $witness, $record);
+        self::verifyRestorePublication($directory, $witness, $record, live: true);
 
         return true;
     }

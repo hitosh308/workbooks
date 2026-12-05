@@ -114,6 +114,75 @@ final class IsolatedLedgerStorage implements LedgerStorage
         );
     }
 
+    /** Publish a checkpoint only from the drained isolated media management scope. */
+    public function compareAndSwapForMaintenance(
+        LedgerCommit $expected,
+        LedgerCommit $replacement,
+        IsolatedRestoreFence $fence,
+        int $generation,
+    ): bool {
+        MemberAdmission::requireMediaMaintenance($fence, $generation);
+
+        return $this->swap(
+            $expected,
+            $replacement,
+            static fn() => MemberAdmission::requireMediaMaintenance($fence, $generation),
+        );
+    }
+
+    /**
+     * Pin the minimum live generation before unlinking unreachable files.
+     *
+     * @param list<string> $retain Verified current and acquisition snapshot object addresses.
+     */
+    public function reclaim(
+        LedgerCommit $checkpoint,
+        array $retain,
+        IsolatedRestoreFence $fence,
+        int $generation,
+    ): int {
+        MemberAdmission::requireMediaMaintenance($fence, $generation);
+
+        return $this->locked(true, function () use ($checkpoint, $retain, $fence, $generation): int {
+            if ($this->readWitness()->fields() !== $checkpoint->fields()) {
+                throw self::unavailable();
+            }
+            foreach ($retain as $digest) {
+                if (!hash_equals($digest, hash('sha256', $this->object($digest)))) {
+                    throw self::unavailable();
+                }
+            }
+            $files = @scandir($this->objects);
+            if ($files === false) {
+                throw self::unavailable();
+            }
+            $erase = array_diff($files, ['.', '..'], $retain);
+            foreach ($erase as $file) {
+                if (
+                    !preg_match('/\A(?:[0-9a-f]{64}|stage-[0-9a-f]{32}|\.pending-[a-zA-Z0-9]+)\z/', $file)
+                    || @filetype($this->objects . '/' . $file) !== 'file'
+                ) {
+                    throw self::unavailable();
+                }
+            }
+            MemberAdmission::requireMediaMaintenance($fence, $generation);
+            AtomicFile::replace(
+                $this->witness . '/minimum',
+                json_encode($checkpoint->fields(), JSON_THROW_ON_ERROR),
+            );
+            $this->readWitness();
+            foreach ($erase as $file) {
+                MemberAdmission::requireMediaMaintenance($fence, $generation);
+                if (!@unlink($this->objects . '/' . $file)) {
+                    throw self::unavailable();
+                }
+            }
+            AtomicFile::syncDirectory($this->objects);
+
+            return count($erase);
+        });
+    }
+
     /** Hold the witness lock and repeat the caller's permit check just before publication. */
     private function swap(LedgerCommit $expected, LedgerCommit $replacement, ?Closure $beforeCommit): bool
     {
@@ -178,7 +247,25 @@ final class IsolatedLedgerStorage implements LedgerStorage
             throw self::unavailable();
         }
 
-        return DeletionLedger::commit(json_decode($bytes, true, 8, JSON_THROW_ON_ERROR));
+        $current = DeletionLedger::commit(json_decode($bytes, true, 8, JSON_THROW_ON_ERROR));
+        $floor = $this->witness . '/minimum';
+        clearstatcache(true, $floor);
+        if (@lstat($floor) !== false) {
+            $minimum = @file_get_contents($floor);
+            if ($minimum === false) {
+                throw self::unavailable();
+            }
+            $checkpoint = DeletionLedger::commit(json_decode($minimum, true, 8, JSON_THROW_ON_ERROR));
+            if (
+                $checkpoint->generation > $current->generation || $checkpoint->environment !== $current->environment
+                || $checkpoint->ledger !== $current->ledger || $checkpoint->keyGeneration > $current->keyGeneration
+                || ($checkpoint->generation === $current->generation && $checkpoint->fields() !== $current->fields())
+            ) {
+                throw self::unavailable();
+            }
+        }
+
+        return $current;
     }
 
     /** Constrain object addresses to a fixed directory. */

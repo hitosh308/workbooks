@@ -99,9 +99,12 @@ final class DeletionLedger
     private function scanFrom(LedgerCommit $current, LedgerCommit $fixed): array
     {
         $result = null;
-        foreach ($this->history($current) as [$commit, $records]) {
+        foreach ($this->history($current) as [$commit, $records, , $checkpoint]) {
             if ($commit->fields() === $fixed->fields()) {
                 $result = $records;
+            }
+            if (in_array($fixed->fields(), $checkpoint[1] ?? [], true)) {
+                $result = $this->readRoot($fixed)[1];
             }
         }
 
@@ -145,7 +148,7 @@ final class DeletionLedger
         MemberAdmission::requireClosedRestore($fence, $generation);
         $this->requireSettled($expected);
         [, , $index, $intents, $previous] = $this->readRoot($expected);
-        if ($previous !== null) {
+        if ($previous?->session === $publication->session) {
             throw self::rejected();
         }
         $next = $this->saveRoot($expected->generation + 1, $expected, $index, $intents, $publication);
@@ -154,13 +157,13 @@ final class DeletionLedger
     }
 
     /**
-     * @return \Generator<int,array{\App\Service\Deletion\LedgerCommit,array<string,\App\Service\Deletion\DeletionRecord>,array<string,string>}>
+     * @return \Generator<int,array{\App\Service\Deletion\LedgerCommit,array<string,\App\Service\Deletion\DeletionRecord>,array<string,string>,?array{int,list<list<mixed>>}}>
      */
     private function history(LedgerCommit $commit): Generator
     {
         do {
-            [$parent, $records, $index] = $this->readRoot($commit);
-            yield [$commit, $records, $index];
+            [$parent, $records, $index, , , $checkpoint] = $this->readRoot($commit);
+            yield [$commit, $records, $index, $checkpoint];
             $commit = $parent;
         } while ($commit !== null);
     }
@@ -263,17 +266,103 @@ final class DeletionLedger
         $authorized = [];
         $deletionInProgress = false;
         $latest = $this->storage->latest();
-        foreach ($this->history($latest) as [$commit, $records]) {
+        $discarded = 0;
+        foreach ($this->history($latest) as [$commit, $records, , $checkpoint]) {
+            $atCheckpoint = 0;
             foreach ($records as $record) {
                 if ($record->state !== 'PREPARED') {
                     $authorized[$record->operation] = true;
+                    $atCheckpoint++;
                     $deletionInProgress = $deletionInProgress
                         || ($commit === $latest && $record->state === 'AUTHORIZED');
                 }
             }
+            if ($checkpoint !== null) {
+                $discarded = $checkpoint[0] - $atCheckpoint;
+                if ($discarded < 0 || $discarded > PHP_INT_MAX - count($authorized)) {
+                    throw self::invalid();
+                }
+            }
         }
 
-        return ['generation' => count($authorized), 'deletionInProgress' => $deletionInProgress];
+        return ['generation' => $discarded + count($authorized), 'deletionInProgress' => $deletionInProgress];
+    }
+
+    /**
+     * Cut the live lineage while retaining only provisioned acquisition snapshots.
+     *
+     * @param list<\App\Service\Deletion\LedgerCommit> $acquisitions Roots still referenced by recoverable media.
+     * @param \Closure(\App\Service\Deletion\DeletionRecord):bool $canDiscard Completed operation proof.
+     * @return array{completed:int,prepared:int,heldCompleted:int,heldPrepared:int,files:int}
+     */
+    public function compactForMaintenance(
+        Connection $db,
+        IsolatedRestoreFence $fence,
+        int $generation,
+        array $acquisitions,
+        Closure $canDiscard,
+    ): array {
+        MemberAdmission::requireMediaMaintenance($fence, $generation);
+        if (!$this->storage instanceof IsolatedLedgerStorage) {
+            throw self::rejected();
+        }
+        $current = $this->latest();
+        [, $records, $index, $intents, $publication, $checkpoint] = $this->readRoot($current);
+        $pinned = [];
+        $keep = [];
+        foreach ($acquisitions as $snapshot) {
+            $this->scanFrom($current, $snapshot);
+            $pinned[$snapshot->root] = $snapshot->fields();
+            $keep[] = $snapshot->root;
+            array_push($keep, ...array_values($this->readRoot($snapshot)[2]));
+        }
+        ksort($pinned, SORT_STRING);
+        $pinned = array_values($pinned);
+        $now = OperationContext::now($db);
+        $completed = $prepared = $heldCompleted = $heldPrepared = 0;
+        foreach ($records as $uuid => $record) {
+            // Expiry invalidates the consumed proof and its context. The CAS below
+            // invalidates delayed delivery against the previous root and pending version.
+            if ($record->state === 'PREPARED' && isset($intents[$uuid]) && $now >= $intents[$uuid][2]) {
+                unset($index[$uuid], $intents[$uuid]);
+                $prepared++;
+            } elseif ($record->state === 'COMPLETED' && $canDiscard($record)) {
+                unset($index[$uuid]);
+                $completed++;
+            } elseif ($record->state === 'PREPARED') {
+                $heldPrepared++;
+            } elseif ($record->state === 'COMPLETED') {
+                $heldCompleted++;
+            }
+        }
+        if ($checkpoint === null || $checkpoint[1] !== $pinned || $completed + $prepared > 0) {
+            if ($current->generation === PHP_INT_MAX || $this->activeKey < $current->keyGeneration) {
+                throw self::invalid();
+            }
+            $next = $this->saveRoot(
+                $current->generation + 1,
+                null,
+                $index,
+                $intents,
+                $publication,
+                [$this->authenticationFlow()['generation'], $pinned],
+            );
+            $this->readRoot($next);
+            if (!$this->storage->compareAndSwapForMaintenance($current, $next, $fence, $generation)) {
+                throw self::rejected();
+            }
+            $current = $next;
+        }
+        array_push($keep, $current->root, ...array_values($index));
+        $files = $this->storage->reclaim($current, $keep, $fence, $generation);
+
+        return [
+            'completed' => $completed,
+            'prepared' => $prepared,
+            'heldCompleted' => $heldCompleted,
+            'heldPrepared' => $heldPrepared,
+            'files' => $files,
+        ];
     }
 
     /** Apply a guarded transition to the original witness and pending version. */
@@ -478,6 +567,7 @@ final class DeletionLedger
     /**
      * @param array<string,string> $index Verified record references.
      * @param array<string,array{string,int,int,?int,?int}> $intents Signed intent metadata.
+     * @param array{int,list<list<mixed>>}|null $checkpoint Authorization count and pinned acquisitions.
      */
     private function saveRoot(
         int $generation,
@@ -485,17 +575,21 @@ final class DeletionLedger
         array $index,
         array $intents = [],
         ?RestorePublication $publication = null,
+        ?array $checkpoint = null,
     ): LedgerCommit {
         $fields = [$generation, $parent?->fields(), $index, $intents];
-        if ($publication !== null) {
-            $fields[] = $publication->fields();
+        if ($publication !== null || $checkpoint !== null) {
+            $fields[] = $publication?->fields();
+        }
+        if ($checkpoint !== null) {
+            $fields[] = $checkpoint;
         }
         $root = $this->save('root', $fields);
 
         return new LedgerCommit($this->environment, $this->ledger, $generation, $root, $this->activeKey);
     }
 
-    /** @return array{?\App\Service\Deletion\LedgerCommit,array<string,\App\Service\Deletion\DeletionRecord>,array<string,string>,array<string,array{string,int,int,?int,?int}>,?\App\Service\Deletion\RestorePublication} */
+    /** @return array{?\App\Service\Deletion\LedgerCommit,array<string,\App\Service\Deletion\DeletionRecord>,array<string,string>,array<string,array{string,int,int,?int,?int}>,?\App\Service\Deletion\RestorePublication,?array{int,list<list<mixed>>}} */
     private function readRoot(LedgerCommit $commit): array
     {
         if ($commit->environment !== $this->environment || $commit->ledger !== $this->ledger) {
@@ -503,18 +597,21 @@ final class DeletionLedger
         }
         [$key, $root] = $this->read('root', $commit->root);
         if (
-            $key !== $commit->keyGeneration || !in_array(count($root), [3, 4, 5], true)
+            $key !== $commit->keyGeneration || !in_array(count($root), [3, 4, 5, 6], true)
             || $root[0] !== $commit->generation || !is_array($root[2])
             || (count($root) >= 4 && !is_array($root[3]))
         ) {
             throw self::invalid();
         }
         $parent = $root[1] === null ? null : self::commit($root[1]);
+        $checkpoint = count($root) === 6 ? $this->readCheckpoint($commit, $root[5]) : null;
         if (
-            $commit->generation === 0 ? ($parent !== null || $root[2] !== []) :
+            $checkpoint !== null ? ($parent !== null || $commit->generation === 0) : (
+                $commit->generation === 0 ? ($parent !== null || $root[2] !== []) :
                 ($parent === null || $parent->generation !== $commit->generation - 1
                  || $parent->environment !== $commit->environment || $parent->ledger !== $commit->ledger
                  || $parent->keyGeneration > $commit->keyGeneration)
+            )
         ) {
             throw self::invalid();
         }
@@ -556,7 +653,10 @@ final class DeletionLedger
             $intents[$incarnation] = $intent;
         }
 
-        $publication = count($root) === 5 ? RestorePublication::read($root[4]) : null;
+        $publication = isset($root[4]) ? RestorePublication::read($root[4]) : null;
+        if (count($root) === 5 && $publication === null) {
+            throw self::invalid();
+        }
         if (
             $publication !== null
             && ($publication->ledger[2] >= $commit->generation || $publication->ledger[0] !== $this->environment
@@ -565,7 +665,35 @@ final class DeletionLedger
             throw self::invalid();
         }
 
-        return [$parent, $records, $index, $intents, $publication];
+        return [$parent, $records, $index, $intents, $publication, $checkpoint];
+    }
+
+    /** @return array{int,list<list<mixed>>} */
+    private function readCheckpoint(LedgerCommit $commit, mixed $fields): array
+    {
+        if (
+            !is_array($fields) || array_keys($fields) !== [0, 1] || !is_int($fields[0])
+            || $fields[0] < 0 || $fields[0] >= $commit->generation
+            || !is_array($fields[1]) || !array_is_list($fields[1])
+        ) {
+            throw self::invalid();
+        }
+        $pins = [];
+        $previous = '';
+        foreach ($fields[1] as $pin) {
+            $snapshot = self::commit($pin);
+            if (
+                $snapshot->generation >= $commit->generation || $snapshot->environment !== $commit->environment
+                || $snapshot->ledger !== $commit->ledger || $snapshot->keyGeneration > $commit->keyGeneration
+                || strcmp($snapshot->root, $previous) <= 0
+            ) {
+                throw self::invalid();
+            }
+            $previous = $snapshot->root;
+            $pins[] = $snapshot->fields();
+        }
+
+        return [$fields[0], $pins];
     }
 
     /** Signal a proven precondition failure. */

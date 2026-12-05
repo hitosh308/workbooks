@@ -49,7 +49,9 @@ function stream_copy_to_stream($source, $target): int|false
 function unlink(string $path): bool
 {
     $success = nativeUnlink($path);
-    if ($success && getenv('STEP5_TEST_FAULT') === 'kill-erasure') {
+    $fault = getenv('STEP5_TEST_FAULT');
+    $reclaim = $fault === 'kill-ledger-reclaim' && preg_match('/\A[0-9a-f]{64}\z/', basename($path));
+    if ($success && ($fault === 'kill-erasure' || $reclaim)) {
         posix_kill(getmypid(), 9);
     }
 

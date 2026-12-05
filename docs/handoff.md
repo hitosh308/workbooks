@@ -2,16 +2,16 @@
 
 ## 現在の判定と再開位置
 
-- **STEP5-A・STEP5-Bは隔離検証PASS。STEP5-Cの公開再開は隔離ローカル検証PASS、WDR-08はPARTIAL。**
-- STEP5-Cで明示承認、独立台帳のOPEN CAS、承認済み接続先への切替とエポック継承を実装。条件別の確認範囲と残件は本書と実装記録を参照する。
-- STEP5-Dは今回対象外。後続着手の判定は変更後CIと残条件を確認して行う。78件の正式受入、本番接続・公開、mainへのマージは保留。
-- 次回は本書を含む最新コミットをHEADとして、[既存ドラフトPR #38](https://github.com/hitosh308/workbooks/pull/38) と[同一SHAのCI](https://github.com/hitosh308/workbooks/actions?query=branch%3Afix%2Fgap-005-011-withdrawal) を確認する。
-- STEP5-B基準 `de2d8dddf6a92ae713cfd480faa0722e4e227594` の[CI](https://github.com/hitosh308/workbooks/actions/runs/47496332808) は4/4成功。STEP5-C前半の `97b2bb7126cbf1b222ae0104b24526afd3d4ec1a` の[CI](https://github.com/hitosh308/workbooks/actions/runs/47501308963) は3/4成功。
-- ブランチは `fix/gap-005-011-withdrawal`、ベースは `main`。新規PR作成は禁止。
+- **STEP5-DはPARTIAL。WDR-08はPARTIAL。STEP6の正式受入着手は保留。**
+- STEP5-A〜Cの隔離結果と今回の確認範囲は[実装・条件別記録](gap-005-011.md)を参照。
+- ブランチは `fix/gap-005-011-withdrawal`、ベースは `main`。既存の[ドラフトPR #38](https://github.com/hitosh308/workbooks/pull/38)を継続する。
+- 基準HEADは `c86817edc8560b583941a37ff87c1f4bc01f027b`。[基準CI](https://github.com/hitosh308/workbooks/actions/runs/47520261127)は4/4成功。
+- 引継ぎ再開時は本書を含むHEADと[同一SHAのCI](https://github.com/hitosh308/workbooks/actions?query=branch%3Afix%2Fgap-005-011-withdrawal)を照合する。
+- 78件の正式受入、本番接続・公開、新規PR、mainへのマージは保留。
 
 ## 正本と制約
 
-- [AGENTS.md](../AGENTS.md)、[GAP-011 J06](gap-011.md#j06-隔離復元と公開再開)、[実装・条件別記録](gap-005-011.md) を最初に読む。
+- [AGENTS.md](../AGENTS.md)、[GAP-011 J05・D01](gap-011.md#j05-保持と安全な消去)、[J06](gap-011.md#j06-隔離復元と公開再開)、[実装・条件別記録](gap-005-011.md) を最初に読む。
 - STEP5B-J01案B、STEP4C-D01〜05は承認済み。旧TB47は取得時の由来証拠に限定し、後付け・無条件再署名をしない。
 - 未承認DDL・OpenAPI・個人情報の追加保持、認証・認可・排他やTB26保守条件の緩和は禁止。隔離MySQLと架空データのみを使う。
 - AUTHORIZEDが残る間はTB26保守停止を維持。旧境界の媒体と必要鍵は、検証・復元可能性が消えるまで保全する。
@@ -29,7 +29,7 @@
 - 復元先は別の非公開MySQL。管理処理は公開ゲート排他、単調増加する復元フェンス、対象DBの接続所有リースを保持する。
 - 詳細な履歴と媒体別根拠は[STEP5-A](gap-005-011.md#step5-a-実媒体tb47鍵更新)、[STEP5-B](gap-005-011.md#step5-b-隔離mysql適用と退会世代の再削除)、[CI障害修正](gap-005-011.md#step5-b-ci障害修正2026-12-05)を参照。
 
-## STEP5-Cの隔離手順
+## 隔離での復元・再取得
 
 1. PHPワーカーを更新し、ループバック専用で `php -S 127.0.0.1:PORT -t webroot bin/isolated-http.php` を使う。このルーターでは静的ファイルも共有ゲートを保持する。通常Cake CLIは同じゲートを使う。
 2. 従来どおりダンプ取得・作業コピー・`close-restore`・`apply-restore` を行う。運営CLIはソースDBの隔離設定、非公開MySQLの対象ソケット・サーバーUUID・認証情報を使う。
@@ -38,18 +38,25 @@
 5. アプリの `DATABASE_URL` と `DEV004_MYSQL_SOCKET` は承認済み復元先に切り替える。`WITHDRAWAL_RESTORE_APPROVAL` に照会の承認ダイジェスト、`WITHDRAWAL_RECEIPT_BOUNDARY` に `epochDigest` を設定する。環境と鍵世代は鍵状態に一致させる。OPEN確定前や接続先・設定が異なる場合は通常処理を拒否する。
 6. 独立台帳の署名付きOPENと最新ルートを毎回確認する。DB外のCLOSED印・ローカル公開ファイル・旧鍵状態の削除や書換えで公開状態を切り替えない。
 
-## 判定と再開位置
+7. OPEN後の管理CLIは承認済み現行DBの接続と承認・境界設定を使う。取得時の境界は派生先に継承する。鍵更新後、ワーカーの鍵世代を切り替える。
+8. 次回は現行DBからCLOSEDに移し、別の非公開MySQLを復元先として指定する。次の照会・承認で新しい復元セッションと認証エポックを確定する。
 
-- [WDR-08とIAC24〜37の個別判定](gap-005-011.md) に試験済みの範囲と残条件を記録した。IAC31〜33のうち保持と台帳廃棄の連動はSTEP5-Dで扱う。
-- OPEN後は会員・Guest・OAuth・保留同意・再認証・操作・移行の旧状態を拒否する。合成Googleのコールバック、新しい会員Session、対照会員と同一数値IDの別世代、学習の書込みを隔離HTTPで確認した。実プロバイダーはDEV-022の範囲。
-- OPEN後の新規受付は署名済みルート、復元フェンス、エポック、目録・鍵証跡、MySQLの読取・書込両経路で判定する。独立ストア全体の置換・同時巻戻り耐性はDEV-021/022で実証する。
-- 旧TB47は由来の確認専用。旧境界の設定と媒体・必要鍵を保持したまま、新規署名は復元エポックで分離する。公開後の再取得・鍵更新と次の復元セッションのライフサイクルは追加検証が必要。
-- 次は現在のHEADのCIを照合する。後続の再開位置はWDR-08／IAC24・26・27・29・34・35・37の残条件と、STEP5-D依存のIAC31〜33。A/B再削除後にAUTHORIZEDが残る場合はTB26保守を閉じたまま、承認済み根拠での完了条件を確認する。
-- 実配備ではPHP外の静的配信、稼働中の古いバイナリ、独立ジョブ、外部留保を確認する。管理者認証・通知機能の実装では同じ排出境界を適用する。未実装機能は未判定。
+## 台帳保持・圧縮と再開条件
+
+- `bin/cake isolated_backups compact-ledger` は通常の隔離管理入口から実行する。公開ゲート排他と復元管理フェンス下で全目録、SQL媒体、取得ルート、現行DB内の旧TB47を照合する。
+- 対象を復元し得る媒体または復元不能を確認できない復元DBが残る場合はCOMPLETEDを保持する。期限だけで廃棄しない。SQL媒体の30日後消去は従来どおり `erase 資産ID` と証跡の読戻しを使う。
+- SQL媒体では、取得時の同一COMPLETED、会員世代の不存在、TB47が空であることが同じ境界で確認できた場合、当該対象の保持を妨げない。媒体が残る間は固定取得ルートを保持し、失効後にその旧版も消去する。
+- 作業中断・未登録媒体・欠損・期限不明は保留。結果は論理除去数、保留件数、消去した旧ファイル数で返す。
+- 圧縮時は固定取得ルートとそのレコードを保護し、ライブ台帳の履歴を打ち切る。独立証跡の最低有効世代確定後に不要な旧版・候補を削除する。復元目的の固定読取と現在ルートへの再公開の判定は、それぞれ独立証跡で行う。
+- SIGKILL後は同じ `compact-ledger` で最新ルートと最低有効世代を照合する。未確定の媒体消去は期限・ファイル不存在だけで証跡へ昇格しない。
+- 再CLOSEDのフェンス更新から閉鎖証跡確定までに停止した場合は安全側に保留する。運用上の照合手順はDEV-021/022で確認する。
+- 期限到達かつ消費済み証跡のあるPREPAREDをCASで整理する。期限前、証跡不足、遅延要求の無効化を証明できない場合は保留する。認証フロー世代は圧縮前の累積値を保持する。管理ゲート排出後に登録世代ロックのファイル名も整理する。
+- A/B再削除後に承認済み完了根拠が不足する場合はAUTHORIZEDを維持する。TB26保守は停止を維持し、旧TB47の後付け発行をしない。
+- STEP6判断の残りは復元DB・外部媒体の復元不能証跡、実配備の排出・権限分離・巻戻り耐性、変更後CI。期限を理由に判定を繰り上げない。
 
 | 条件 | 隔離判定 | 残条件 |
 | --- | --- | --- |
-| WDR-08 | PARTIAL | 外部配備、媒体と鍵の運用検証 |
+| WDR-08 | PARTIAL | 復元DBの廃棄証跡、外部配備と運用検証 |
 | IAC24 | PARTIAL | 全依存行の個別対照 |
 | IAC25 | 隔離PASS | A〜Eと旧状態の拒否を確認 |
 | IAC26 | PARTIAL | 外部媒体全体の照合 |
@@ -57,10 +64,10 @@
 | IAC28 | 隔離PASS | 実外部ストアはDEV-021/022 |
 | IAC29 | PARTIAL | 独立ジョブ・保守の競合網羅 |
 | IAC30 | 隔離PASS | 実配備の停止と再試行はDEV-021/022 |
-| IAC31 | PARTIAL | 台帳廃棄と全媒体保持の連動、STEP5-D |
-| IAC32 | 未実施 | Bの復元可能期間と台帳保持、STEP5-D |
-| IAC33 | 未実施 | 台帳圧縮・廃棄、STEP5-D |
-| IAC34 | PARTIAL | 再取得・鍵更新と複数回の復元 |
+| IAC31 | PARTIAL | 隔離SQL媒体の保持と廃棄を確認。復元DB・外部媒体の復元不能証跡が残る |
+| IAC32 | 隔離PASS | Bの取得ルートと複製が残る間の台帳保持。外部媒体はDEV-021/022 |
+| IAC33 | 隔離PASS | チェックポイント、旧ルート拒否、SIGKILL後の再試行。外部旧版はDEV-021/022 |
+| IAC34 | 隔離PASS | OPEN後の再取得・鍵更新と2回の復元。外部鍵管理はDEV-021/022 |
 | IAC35 | PARTIAL | 実VPS再起動・再構築、DEV-021/022 |
 | IAC36 | 隔離PASS | 実外部ストアの確定不明はDEV-021/022 |
 | IAC37 | PARTIAL | 実配備の静的配信・古いワーカー・独立ジョブ |
@@ -71,10 +78,16 @@
 - 承認なし、DB・取得目録・最新台帳の不一致、誤った接続先、古いフェンスとエポックは安全側停止。署名付きOPENの直前と直後を分けてSIGKILL試験を行った。
 - プロセス再起動相当の別CLI・HTTPでOPENとエポックを継承。証跡のタイムアウト、旧台帳への置換、閉鎖証跡の欠損、公開ファイルの巻戻りを拒否。
 - HTTPでは旧会員Cookie、Guest、保留同意、OAuth、再認証、操作・移行を拒否し、合成Googleログインと学習の書込みを確認。
-- PHP 8.4、`pdo_mysql`、Docker空き容量を開始前に確認。既存 `mysql:8.4.13` を使用し、他の作業資産を削除しない。
-- `STEP5_MEDIA_ONLY=1 bash tests/Support/Dev004/run-mysql.sh` は既存イメージと隔離データを利用する。先行DB試験と媒体試験の分離、Guest Session専用領域を維持する。
-- 関連単体試験は `vendor/bin/phpunit tests/TestCase/Service/Deletion/IsolatedRestoreFenceTest.php`、`tests/TestCase/Service/Deletion/DeletionLedgerTest.php`、`tests/TestCase/ApplicationTest.php`。
-- 静的検査は `composer cs-check` と `composer analyse`。隔離POC-03は24件186アサーション成功。
-- 今回はDockerの展開容量不足のため、同じ既存イメージ由来のMySQL 8.4.13を一時Unixソケットで起動し、同じ媒体fixtureを完走した。CIのDockerランナーとは区別する。詳細は[今回の記録](gap-005-011.md)を参照。
-- 環境設定の名前と隔離準備は [DEV-004ランナー](../tests/Support/Dev004/run-mysql.sh) と [DEV-008ランナー](../tests/Support/Dev008/run.sh) を参照。鍵・Cookie・個人情報をログに出さない。
-- 実VPS再起動・再構築、独立ストレージの権限分離・実バックアップ媒体・外部監視はDEV-021/022へ引き継ぐ。隔離で行っていない実機試験をPASSにしない。
+- PHP 8.4.28は既存ランタイム、MySQL拡張は同版のDebianパッケージを一時領域に展開。試験に `pdo_mysql` を読み込ませる。
+- `STEP5_MEDIA_ONLY=1 bash tests/Support/Dev004/run-mysql.sh` が媒体試験の入口。先行DB試験と媒体試験のDB、Guest Session専用領域を分ける。
+- CloudのDocker VFS容量不足時は、同じ `mysql:8.4.13` から取り出した実行ファイルで、一時領域にネットワーク無効・別UUIDのMySQLを起動して同じPHP fixtureを使う。
+- 隔離媒体fixtureは `tests/Support/Deletion/backup-media-mysql.php`。取得・鍵更新・復元と圧縮の競合、保持、SIGKILL、最低世代、D01と複数回のOPENの結果は[今回の記録](gap-005-011.md)を参照。
+- 関連PHPUnitは `tests/TestCase/Service/Deletion` と `tests/TestCase/ApplicationTest.php`。先行DB試験は `tests/TestCase/Database`。静的検査はPHPCSとPHPStan。
+- 隔離設定は [DEV-004ランナー](../tests/Support/Dev004/run-mysql.sh) と [DEV-008ランナー](../tests/Support/Dev008/run.sh) を参照。鍵・Cookie・個人情報をログに出さない。
+
+## DEV-021/022の確認事項
+
+- DEV-021で、復元DB・外部スナップショット・差分・binlog・手動コピーの消去完了を独立目録へ確定する具体的な証跡を確認する。隔離の復元DBは `unknown` として追跡を続ける。
+- 物理消去と台帳更新の権限分離、外部ストアの旧版の保持期限・削除、作業中の不明応答、外部監視・失敗通知を確認する。
+- DEV-022で、実Google、実VPS再起動・再構築、独立ストア同時巻戻りや欠損、PHP外の静的配信・旧ワーカー・独立ジョブを確認する。
+- A/Bの完了条件を追加する場合は、現行の停止範囲を維持したまま、根拠と方式の承認を得る。現行の保持と保守停止の適用に追加判断は不要。

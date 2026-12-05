@@ -27,7 +27,7 @@ final class IsolatedBackupsCommand extends Command
         $arguments = match ($operation) {
             'acquire', 'erase', 'inspect-restore', 'open-restore' => $id !== null && $source === null,
             'copy', 'stage-restore', 'apply-restore' => $id !== null && $source !== null,
-            'rotate-key', 'discard-previous-key', 'close-restore' => $id === null && $source === null,
+            'rotate-key', 'discard-previous-key', 'close-restore', 'compact-ledger' => $id === null && $source === null,
             default => false,
         };
         try {
@@ -50,10 +50,11 @@ final class IsolatedBackupsCommand extends Command
                 'inspect-restore' => $media->inspectRestore((string)$id),
                 'open-restore' => $media->openRestore((string)$id, (int)$fence, (string)$approval),
                 'erase' => $media->erase((string)$id),
+                'compact-ledger' => $media->compactLedger(),
                 'close-restore' => MemberAdmission::closeForRestore($db),
                 default => $media->updateKeys($operation === 'rotate-key'),
             };
-            if ($operation === 'inspect-restore') {
+            if (in_array($operation, ['inspect-restore', 'compact-ledger'], true)) {
                 $io->out(json_encode($result, JSON_THROW_ON_ERROR));
             } elseif ($operation === 'open-restore') {
                 $io->out('OPEN confirmed in the independent witness.');
@@ -75,7 +76,7 @@ final class IsolatedBackupsCommand extends Command
                 'required' => true,
                 'choices' => [
                     'acquire', 'copy', 'stage-restore', 'apply-restore', 'inspect-restore', 'erase',
-                    'rotate-key', 'discard-previous-key', 'close-restore', 'open-restore',
+                    'rotate-key', 'discard-previous-key', 'close-restore', 'open-restore', 'compact-ledger',
                 ],
             ])
             ->addArgument('id', ['help' => 'Media identifier or restore database asset identifier.'])

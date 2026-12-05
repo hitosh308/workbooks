@@ -26,8 +26,9 @@ final class IsolatedBackupMedia
     /** Capture the isolated DB and register the real file before writing any dump bytes. */
     public function acquire(string $id): void
     {
-        $this->run(function ($fence, $catalog, $keys, $directory, $generation) use ($id): void {
+        $this->run(function ($fence, $catalog, $keys, $directory, $generation, $entries, $publication) use ($id): void {
             $state = $keys->read();
+            $state['boundary'] = $publication->epoch ?? $state['boundary'];
             $path = $this->path($directory, $id);
             $ledger = MemberAdmission::managementLedger($this->db);
             $tables = $this->tables();
@@ -38,7 +39,10 @@ final class IsolatedBackupMedia
             try {
                 $root = $ledger->latest();
                 $schema = $this->schemaDigest($tables);
-                $receipts = WithdrawalDeletionReceipts::acquisitionEvidence($this->db, $state, $ledger->scan($root));
+                $records = $ledger->scan($root);
+                $receipts = WithdrawalDeletionReceipts::acquisitionEvidence($this->db, $state, $records);
+                $postDeletionVerified = $receipts['digest'] === hash('sha256', '')
+                    && $this->completedMembersAbsent($this->db, $records);
                 $boundary = self::DUMP . $state['boundary'] . ':' . $generation;
                 $catalog->begin($generation, $id, 'dump', $id . '.sql', [], time());
                 $fence->requireCurrent($generation);
@@ -56,6 +60,7 @@ final class IsolatedBackupMedia
                     'ledger' => $root->fields(),
                     'schema' => $schema,
                     'receipts' => $receipts['digest'],
+                    'postDeletionVerified' => $postDeletionVerified,
                     'tb26' => MemberDeletion::migrationDigest($this->db),
                 ]);
             } finally {
@@ -192,16 +197,7 @@ final class IsolatedBackupMedia
             if (!is_string($receiptDigest) || !preg_match('/\A[0-9a-f]{64}\z/', $receiptDigest)) {
                 throw self::unavailable();
             }
-            $available = [$keys['generation']];
-            if ($keys['previous'] !== null) {
-                $available[] = $keys['generation'] - 1;
-            }
-            if (
-                !str_starts_with($work['boundary'], self::DUMP . $keys['boundary'] . ':')
-                || array_diff($work['keyGenerations'], $available) !== []
-            ) {
-                throw self::unavailable();
-            }
+            $this->acquisitionKeys($keys, $work['boundary'], $work['keyGenerations']);
             $ledger = MemberAdmission::managementLedger($this->db);
             $latest = $ledger->latest();
             $ledger->requireSettled($latest);
@@ -428,17 +424,11 @@ final class IsolatedBackupMedia
             ) {
                 throw self::unavailable();
             }
-            $keys = (new IsolatedReceiptKeys($root, $witness))->read();
-            $available = [$keys['generation']];
-            if ($keys['previous'] !== null) {
-                $available[] = $keys['generation'] - 1;
-            }
-            if (
-                !str_starts_with($work['boundary'], self::DUMP . $keys['boundary'] . ':')
-                || array_diff($work['keyGenerations'], $available) !== []
-            ) {
-                throw self::unavailable();
-            }
+            $keys = $this->acquisitionKeys(
+                (new IsolatedReceiptKeys($root, $witness))->read(),
+                $work['boundary'],
+                $work['keyGenerations'],
+            );
             $ledger = MemberAdmission::managementLedger($this->db);
             $latest = $ledger->latest();
             MemberAdmission::requireRestoreLedger($ledger, $witness, $latest);
@@ -478,6 +468,19 @@ final class IsolatedBackupMedia
                 }
                 $this->verifyRestoredReferences($db);
                 $ledger->requireSettled($latest);
+                $retired = array_diff_key($acquired, $ledger->scan($latest));
+                foreach ($retired as $record) {
+                    if (
+                        $record->state !== 'PREPARED' && ($record->state !== 'COMPLETED'
+                            || ($proof['postDeletionVerified'] ?? null) !== true
+                            || $actual['digest'] !== hash('sha256', ''))
+                    ) {
+                        throw self::unavailable();
+                    }
+                }
+                if (!$this->completedMembersAbsent($db, $retired)) {
+                    throw self::unavailable();
+                }
                 $catalog->recordRestoreResult($generation, $id, 'sql-verified');
                 $hasTb26Proof = is_string($proof['tb26'] ?? null)
                     && preg_match('/\A[0-9a-f]{64}\z/', $proof['tb26']) === 1;
@@ -486,7 +489,7 @@ final class IsolatedBackupMedia
                     throw self::unavailable();
                 }
                 try {
-                    MemberDeletion::verifyRestoreMigrations($db);
+                    MemberDeletion::verifyRestoreMigrations($db, !$ledger->authenticationFlow()['deletionInProgress']);
                 } catch (Throwable $error) {
                     $catalog->recordRestoreResult($generation, $id, 'evidence-insufficient');
                     throw $error;
@@ -507,21 +510,33 @@ final class IsolatedBackupMedia
                     $fence,
                     $generation,
                 );
-                MemberDeletion::verifyRestoreMigrations($db);
+                MemberDeletion::verifyRestoreMigrations($db, !$ledger->authenticationFlow()['deletionInProgress']);
                 $this->verifyRestoredReferences($db);
                 if ((int)$db->execute('SELECT COUNT(*) FROM member_sessions')->fetchColumn(0) !== 0) {
                     throw self::unavailable();
                 }
                 $ledger->requireSettled($ledger->latest());
-                if ($replay['removed'] > 0) {
-                    $catalog->recordRestoreResult($generation, $id, 'replayed');
-                } elseif ($replay['accepted'] !== []) {
-                    $catalog->recordRestoreResult($generation, $id, 'replayed');
-                }
+                $catalog->recordRestoreResult($generation, $id, 'replayed');
             } finally {
                 $target->close();
             }
         });
+    }
+
+    /** @param array<string,\App\Service\Deletion\DeletionRecord> $records Fixed ledger snapshot. */
+    private function completedMembersAbsent(Connection $db, array $records): bool
+    {
+        foreach ($records as $record) {
+            if (
+                $record->state === 'COMPLETED'
+                && $db->execute('SELECT 1 FROM members WHERE incarnation_uuid = ?', [$record->incarnation])
+                    ->fetchColumn(0) !== false
+            ) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -840,19 +855,10 @@ final class IsolatedBackupMedia
             }
             $kind = 'derived';
             if ($boundary !== null) {
-                $state = $keys->read();
-                $available = [$state['generation']];
-                if ($state['previous'] !== null) {
-                    $available[] = $state['generation'] - 1;
-                }
-                if (
-                    !isset($parent['acquisition'])
-                    || $parent['boundary'] !== $boundary
-                    || !str_starts_with($boundary, self::DUMP . $state['boundary'] . ':')
-                    || array_diff($parent['keyGenerations'], $available) !== []
-                ) {
+                if (!isset($parent['acquisition']) || $parent['boundary'] !== $boundary) {
                     throw self::unavailable();
                 }
+                $this->acquisitionKeys($keys->read(), $boundary, $parent['keyGenerations']);
                 MemberAdmission::managementLedger($this->db)->scan(DeletionLedger::commit(
                     $parent['acquisition']['ledger'],
                 ));
@@ -925,15 +931,28 @@ final class IsolatedBackupMedia
     /** Drop an unused previous key, or rotate and retain the current key as the sole previous key. */
     public function updateKeys(bool $rotate): void
     {
-        $this->run(function ($fence, $catalog, $keys, $directory, $generation, $entries) use ($rotate): void {
+        $this->run(function (
+            $fence,
+            $catalog,
+            $keys,
+            $directory,
+            $generation,
+            $entries,
+            $publication,
+        ) use ($rotate): void {
             $state = $keys->read();
+            $current = $state;
+            $current['boundary'] = $publication->epoch ?? $state['boundary'];
             $this->db->begin();
             try {
-                $required = WithdrawalDeletionReceipts::requiredGenerations($this->db, $state);
+                $required = WithdrawalDeletionReceipts::requiredGenerations($this->db, $current);
                 foreach ($entries as $entry) {
                     if ($entry['recoverability'] === 'available') {
                         $required = array_merge($required, $entry['keyGenerations']);
                     }
+                }
+                foreach ($this->restoreDatabases($catalog, $generation, $entries) as $asset) {
+                    $required = array_merge($required, $asset['keyGenerations']);
                 }
                 if (array_diff($required, [$state['generation']]) !== []) {
                     throw self::unavailable();
@@ -956,33 +975,201 @@ final class IsolatedBackupMedia
     }
 
     /**
+     * Compact using a fixed inventory and live DB proof under the media fence.
+     *
+     * @return array{completed:int,prepared:int,heldCompleted:int,heldPrepared:int,files:int}
+     */
+    public function compactLedger(): array
+    {
+        return $this->run(function ($fence, $catalog, $keys, $directory, $generation, $entries, $publication): array {
+            $acquisitions = [];
+            $clean = [];
+            $uncertainDatabase = false;
+            foreach ($entries as $entry) {
+                if ($entry['recoverability'] === 'available') {
+                    if (!isset($entry['acquisition'])) {
+                        throw self::unavailable();
+                    }
+                    $snapshot = DeletionLedger::commit($entry['acquisition']['ledger']);
+                    $acquisitions[] = $snapshot;
+                    $clean[$snapshot->root] = ($clean[$snapshot->root] ?? true)
+                        && ($entry['acquisition']['postDeletionVerified'] ?? null) === true
+                        && $entry['acquisition']['receipts'] === hash('sha256', '');
+                }
+            }
+            foreach ($this->restoreDatabases($catalog, $generation, $entries) as $asset) {
+                $acquisitions[] = DeletionLedger::commit($asset['ledger']);
+                $acquisitions[] = DeletionLedger::commit($asset['acquisition']['ledger']);
+                $uncertainDatabase = true;
+            }
+
+            $tables = $this->tables();
+            $locks = implode(', ', array_map(static fn(string $table): string => "`$table` READ", $tables));
+            $this->requireNoStoredPrograms($this->db);
+            $connection = $this->db->execute('SELECT CONNECTION_ID()')->fetchColumn(0);
+            $this->db->execute('LOCK TABLES ' . $locks);
+            try {
+                $ledger = MemberAdmission::managementLedger($this->db);
+                $cleanSnapshots = [];
+                foreach ($acquisitions as $snapshot) {
+                    if ($clean[$snapshot->root] ?? false) {
+                        $cleanSnapshots[$snapshot->root] ??= $ledger->scan($snapshot);
+                    }
+                }
+                $allSqlProven = !in_array(false, $clean, true);
+                $state = $keys->read();
+                $state['boundary'] = $publication->epoch ?? $state['boundary'];
+                WithdrawalDeletionReceipts::acquisitionEvidence($this->db, $state, $ledger->scan());
+                if ($connection !== $this->db->execute('SELECT CONNECTION_ID()')->fetchColumn(0)) {
+                    throw self::unavailable();
+                }
+
+                $result = $ledger->compactForMaintenance(
+                    $this->db,
+                    $fence,
+                    $generation,
+                    $acquisitions,
+                    function (DeletionRecord $record) use (
+                        $uncertainDatabase,
+                        $allSqlProven,
+                        $cleanSnapshots,
+                        $connection,
+                    ): bool {
+                        if ($connection !== $this->db->execute('SELECT CONNECTION_ID()')->fetchColumn(0)) {
+                            throw self::unavailable();
+                        }
+
+                        if ($uncertainDatabase || !$allSqlProven) {
+                            return false;
+                        }
+                        foreach ($cleanSnapshots as $snapshot) {
+                            if (($snapshot[$record->incarnation] ?? null)?->fields() !== $record->fields()) {
+                                return false;
+                            }
+                        }
+
+                        return $this->db->execute(
+                            'SELECT 1 FROM members WHERE incarnation_uuid = ?',
+                            [$record->incarnation],
+                        )->fetchColumn(0) === false && $this->db->execute(
+                            'SELECT 1 FROM withdrawal_deletion_receipts
+                             WHERE incarnation_uuid = ? OR operation_uuid = ?',
+                            [$record->incarnation, $record->operation],
+                        )->fetchColumn(0) === false;
+                    },
+                );
+                MemberAdmission::clearGenerationLocks($fence, $generation);
+
+                return $result;
+            } finally {
+                $this->db->execute('UNLOCK TABLES');
+            }
+        });
+    }
+
+    /**
+     * @template T
      * @param \Closure(\App\Service\Deletion\IsolatedRestoreFence, \App\Service\Deletion\IsolatedBackupCatalog,
      * \App\Service\Deletion\IsolatedReceiptKeys, string, int, array<string,
      * array{kind:string,parents:list<string>,startedAt:int,endedAt:int,retainUntil:int,boundary:string,
-     * keyGenerations:list<int>,digest:string,recoverability:string,erasure?:mixed,acquisition?:array<string,mixed>}>):void $work Protected operation.
+     * keyGenerations:list<int>,digest:string,recoverability:string,erasure?:mixed,acquisition?:array<string,mixed>}>,
+     * ?\App\Service\Deletion\RestorePublication):T $work Protected operation.
+     * @return T
      */
-    private function run(Closure $work): void
+    private function run(Closure $work): mixed
     {
-        MemberAdmission::manageReceipts($this->db, function (string $root, string $witness) use ($work): void {
-            $fence = new IsolatedRestoreFence($root . '/restore', $this->db);
+        return MemberAdmission::manageReceipts($this->db, function (
+            string $root,
+            string $witness,
+            IsolatedRestoreFence $fence,
+            int $generation,
+            ?RestorePublication $publication,
+        ) use ($work) {
             $catalog = new IsolatedBackupCatalog(
                 $fence,
                 $root . '/restore/catalog',
                 $witness . '/backup-catalog.sha256',
             );
             $media = $root . '/restore/media';
-            $fence->run(function (int $generation) use ($fence, $catalog, $root, $witness, $media, $work): void {
-                $mode = @fileperms($media);
-                if (
-                    !str_starts_with($media, '/dev/shm/') || realpath($media) !== $media
-                    || !is_dir($media) || $mode === false || ($mode & 0077) !== 0
-                ) {
-                    throw self::unavailable();
-                }
-                $entries = $this->inventory($catalog, $media, $generation);
-                $work($fence, $catalog, new IsolatedReceiptKeys($root, $witness), $media, $generation, $entries);
-            });
+            $mode = @fileperms($media);
+            if (
+                !str_starts_with($media, '/dev/shm/') || realpath($media) !== $media
+                || !is_dir($media) || $mode === false || ($mode & 0077) !== 0
+            ) {
+                throw self::unavailable();
+            }
+            $entries = $this->inventory($catalog, $media, $generation, true);
+
+            return $work(
+                $fence,
+                $catalog,
+                new IsolatedReceiptKeys($root, $witness),
+                $media,
+                $generation,
+                $entries,
+                $publication,
+            );
         });
+    }
+
+    /**
+     * @param array{environment:string,boundary:string,generation:int,current:string,previous:?string} $state Key ring.
+     * @param list<int> $required Keys witnessed by the acquisition.
+     * @return array{environment:string,boundary:string,generation:int,current:string,previous:?string}
+     */
+    private function acquisitionKeys(array $state, string $boundary, array $required): array
+    {
+        $available = [$state['generation']];
+        if ($state['previous'] !== null) {
+            $available[] = $state['generation'] - 1;
+        }
+        if (
+            !preg_match('/\Amysqldump-single-transaction:([0-9a-f]{32,128}):[1-9][0-9]*\z/', $boundary, $parts)
+            || array_diff($required, $available) !== []
+        ) {
+            throw self::unavailable();
+        }
+        $state['boundary'] = $parts[1];
+
+        return $state;
+    }
+
+    /**
+     * @param array<string,array{kind:string,parents:list<string>,startedAt:int,endedAt:int,retainUntil:int,boundary:string,
+     * keyGenerations:list<int>,digest:string,recoverability:string,erasure?:mixed,acquisition?:array<string,mixed>}> $media Verified SQL inventory.
+     * @return array<string,array{ledger:mixed,acquisition:array<string,mixed>,keyGenerations:list<int>}>
+     */
+    private function restoreDatabases(IsolatedBackupCatalog $catalog, int $generation, array $media): array
+    {
+        $databases = [];
+        foreach ($catalog->read($generation) as $id => $entry) {
+            if (($entry['kind'] ?? null) !== 'restore-database') {
+                continue;
+            }
+            $source = $entry['parents'][0] ?? null;
+            $parent = is_string($source) ? ($media[$source] ?? null) : null;
+            if (
+                $parent === null || $parent['kind'] !== 'restore' || $entry['parents'] !== [$source]
+                || !isset($parent['acquisition'])
+                || ($entry['keyGenerations'] ?? null) !== $parent['keyGenerations']
+                || !is_string($entry['location'] ?? null)
+                || !preg_match('#\A[0-9a-f-]{36}/dev004_sandbox/[0-9a-f]{64}\z#', $entry['location'])
+                || !is_int($entry['startedAt'] ?? null) || $entry['startedAt'] < 1
+                || !is_int($entry['retainUntil'] ?? null)
+                || $entry['retainUntil'] < $entry['startedAt'] + IsolatedBackupCatalog::RETENTION_SECONDS
+                || ($entry['recoverability'] ?? null) !== 'unknown'
+            ) {
+                throw self::unavailable();
+            }
+            DeletionLedger::commit($entry['ledger'] ?? null);
+            $databases[$id] = [
+                'ledger' => $entry['ledger'],
+                'acquisition' => $parent['acquisition'],
+                'keyGenerations' => $parent['keyGenerations'],
+            ];
+        }
+
+        return $databases;
     }
 
     /**
@@ -1081,6 +1268,12 @@ final class IsolatedBackupMedia
                 if (!is_string($digest) || !preg_match('/\A[0-9a-f]{64}\z/', $digest)) {
                     throw self::unavailable();
                 }
+            }
+            if (
+                array_key_exists('postDeletionVerified', $acquisition)
+                && !is_bool($acquisition['postDeletionVerified'])
+            ) {
+                throw self::unavailable();
             }
             if (
                 array_key_exists('tb26', $acquisition)
