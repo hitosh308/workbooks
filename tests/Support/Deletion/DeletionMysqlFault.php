@@ -16,10 +16,21 @@ final class DeletionMysqlFault extends Mysql
     {
         $statement = parent::execute($sql, $params, $types);
         $fault = $_SERVER['HTTP_X_WITHDRAWAL_TEST_FAULT'] ?? getenv('GAP011_DELETE_FAULT');
+        if (
+            PHP_SAPI === 'cli' && $fault === 'pause-maintenance'
+            && str_starts_with($sql, 'DELETE FROM operation_receipts WHERE id =')
+        ) {
+            echo "ready\n";
+            fgets(STDIN);
+        }
         if (!str_starts_with($sql, 'DELETE FROM answers')) {
             return $statement;
         }
         $this->deleting = true;
+        if (PHP_SAPI === 'cli' && $fault === 'pause-delete') {
+            echo "ready\n";
+            fgets(STDIN);
+        }
         if ($fault === 'disconnect') {
             $config = $this->config();
             if (
@@ -44,6 +55,10 @@ final class DeletionMysqlFault extends Mysql
         $fault = $_SERVER['HTTP_X_WITHDRAWAL_TEST_FAULT'] ?? getenv('GAP011_DELETE_FAULT');
         $deleting = $this->deleting;
         $this->deleting = false;
+        if (PHP_SAPI === 'cli' && $committed && $deleting && $fault === 'pause-commit') {
+            echo "ready\n";
+            fgets(STDIN);
+        }
         if ($committed && $deleting && $fault === 'lost-commit') {
             $this->disconnect();
             throw new RuntimeException('Injected lost deletion commit response');

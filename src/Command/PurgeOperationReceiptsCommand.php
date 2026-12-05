@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Command;
 
 use App\Service\Deletion\MemberAdmission;
+use App\Service\Deletion\WithdrawalMaintenance;
 use App\Service\Practice\OperationContext;
 use Cake\Command\Command;
 use Cake\Console\Arguments;
@@ -23,11 +24,6 @@ final class PurgeOperationReceiptsCommand extends Command
     /** Dry-run by default; an operator explicitly enables physical expiry deletion after cutover. */
     public function execute(Arguments $args, ConsoleIo $io): int
     {
-        if (MemberAdmission::required()) {
-            $io->err('Purge requires an admitted maintenance workflow.');
-
-            return self::CODE_ERROR;
-        }
         $removed = 0;
         try {
             $db = ConnectionManager::get('default');
@@ -35,6 +31,18 @@ final class PurgeOperationReceiptsCommand extends Command
                 $io->err('Operation receipt purge requires MySQL.');
 
                 return self::CODE_ERROR;
+            }
+            if (MemberAdmission::required()) {
+                $apply = (bool)$args->getOption('apply');
+                if ($apply && getenv('OPERATION_RECEIPT_PURGE') !== '1') {
+                    return self::CODE_ERROR;
+                }
+                (new OperationContext($db))->configuration();
+                $count = (new WithdrawalMaintenance())->purge($db, false, $apply);
+                $mode = $apply ? 'Removed' : 'Eligible';
+                $io->out("$mode operation receipts: $count");
+
+                return self::CODE_SUCCESS;
             }
             if (!$args->getOption('apply')) {
                 $eligible = (int)$db->execute('SELECT COUNT(*) FROM operation_receipts WHERE ' . self::ELIGIBLE)

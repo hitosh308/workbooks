@@ -76,6 +76,12 @@ final class WithdrawalReauthentication
             && MemberAdmission::isolatedDatabase($db);
     }
 
+    /** Reuse the verified short-lived store in the isolated recovery worker. */
+    public function deletionService(): MemberDeletion
+    {
+        return new MemberDeletion($this->db, $this->store);
+    }
+
     /** Verify and consume the proof, then hand the locked generation to a separate deletion TX. */
     public function finalize(mixed $token, string $browser, mixed $operation, mixed $context): string
     {
@@ -83,7 +89,7 @@ final class WithdrawalReauthentication
         if ($scope === null || !self::finalizationEnabled($this->db)) {
             throw new ServiceUnavailableException();
         }
-        $deletion = new MemberDeletion($this->db, $this->store);
+        $deletion = $this->deletionService();
         $generation = null;
         $accepted = null;
         $result = $scope->withdrawalFinalization(function () use (

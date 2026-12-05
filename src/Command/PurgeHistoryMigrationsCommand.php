@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Command;
 
 use App\Service\Deletion\MemberAdmission;
+use App\Service\Deletion\WithdrawalMaintenance;
 use Cake\Command\Command;
 use Cake\Console\Arguments;
 use Cake\Console\ConsoleIo;
@@ -22,11 +23,6 @@ final class PurgeHistoryMigrationsCommand extends Command
     /** Count expired rows by default and delete only after an explicit apply. */
     public function execute(Arguments $args, ConsoleIo $io): int
     {
-        if (MemberAdmission::required()) {
-            $io->err('Purge requires an admitted maintenance workflow.');
-
-            return self::CODE_ERROR;
-        }
         $removed = 0;
         try {
             $db = ConnectionManager::get('default');
@@ -34,6 +30,14 @@ final class PurgeHistoryMigrationsCommand extends Command
                 $io->err('History migration purge requires MySQL.');
 
                 return self::CODE_ERROR;
+            }
+            if (MemberAdmission::required()) {
+                $apply = (bool)$args->getOption('apply');
+                $count = (new WithdrawalMaintenance())->purge($db, true, $apply);
+                $mode = $apply ? 'Removed' : 'Eligible';
+                $io->out("$mode history migrations: $count");
+
+                return self::CODE_SUCCESS;
             }
             if (!$args->getOption('apply')) {
                 $eligible = (int)$db->execute('SELECT COUNT(*) FROM history_migrations WHERE ' . self::EXPIRED)

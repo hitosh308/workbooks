@@ -259,12 +259,62 @@ final class MemberAdmission
         $this->lock('generation-' . $generation);
     }
 
+    /** @return array<string, \App\Service\Deletion\DeletionRecord> */
+    public function withdrawalRecords(): array
+    {
+        return $this->ledger->scan();
+    }
+
+    /** Fence delayed authorization using the latest observed version of the same pending intent. */
+    public function retirePending(string $generation, string $operation): bool
+    {
+        if ($this->flowExclusive !== true || !isset($this->held['generation-' . $generation])) {
+            throw self::unavailable();
+        }
+        $snapshot = $this->ledger->inspect($generation);
+        if ($snapshot['record']?->operation !== $operation || $snapshot['pending'] === null) {
+            return false;
+        }
+        $this->publishing = true;
+        try {
+            return $this->ledger->advance(
+                $snapshot['commit'],
+                $generation,
+                $operation,
+                'retire',
+                $snapshot['pending'],
+                $this->db,
+            );
+        } catch (WithdrawalTransitionRejected) {
+            return false;
+        } catch (LedgerWriteUnknown) {
+            return $this->ledger->inspect($generation)['record'] === null;
+        } finally {
+            $this->publishing = false;
+        }
+    }
+
+    /** Read a current maintenance decision under the generation lock. */
+    public function permitsPurge(string $generation): bool
+    {
+        $this->hold($generation);
+        $state = $this->transitions->access($generation);
+        if ($state === 'unavailable') {
+            throw self::unavailable();
+        }
+
+        return in_array($state, ['absent', 'prepared'], true);
+    }
+
     /** Read the same operation from the latest authenticated ledger. */
     public function withdrawalState(string $generation, string $operation): string
     {
         $snapshot = $this->ledger->inspect($generation);
         $record = $snapshot['record'];
-        if ($record === null || $record->operation !== $operation) {
+        if ($record === null) {
+            return 'absent';
+        }
+        if ($record->operation !== $operation) {
             return 'unknown';
         }
 

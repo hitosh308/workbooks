@@ -238,24 +238,7 @@ final class MemberDeletion
             [$id],
         )->fetchAll('assoc');
         foreach ($rows as $row) {
-            $metadata = json_decode((string)$row['migrated_counts'], true, 16, JSON_THROW_ON_ERROR);
-            $raw = $metadata['guest_absolute_expires_at'] ?? null;
-            $expiry = is_string($raw) ? DateTimeImmutable::createFromFormat(
-                '!Y-m-d\TH:i:s\Z',
-                $raw,
-                new DateTimeZone('UTC'),
-            ) : false;
-            if (
-                $expiry === false || $expiry->format('Y-m-d\TH:i:s\Z') !== $raw
-                || ($metadata['member_incarnation_uuid'] ?? null) !== $generation
-                || !MemberSessions::validDate($row['completed_at']) || !MemberSessions::validDate($row['expires_at'])
-            ) {
-                throw new RuntimeException('Unverifiable original Guest expiry');
-            }
-            $date = $expiry->format('Y-m-d H:i:s.u');
-            if ($date <= $row['completed_at'] || $date > $row['expires_at']) {
-                throw new RuntimeException('Unverifiable original Guest expiry');
-            }
+            $date = self::originalGuestExpiry($row, $generation);
             $migration = (int)$row['id'];
             if ($date <= $now) {
                 $db->execute('DELETE FROM history_migrations WHERE id = ? AND member_id = ?', [$migration, $id]);
@@ -272,6 +255,31 @@ final class MemberDeletion
         }
 
         return $expected;
+    }
+
+    /** @param array<string,mixed> $row Attached migration to validate before deletion. */
+    public static function originalGuestExpiry(array $row, string $generation): string
+    {
+        $metadata = json_decode((string)$row['migrated_counts'], true, 16, JSON_THROW_ON_ERROR);
+        $raw = $metadata['guest_absolute_expires_at'] ?? null;
+        $expiry = is_string($raw) ? DateTimeImmutable::createFromFormat(
+            '!Y-m-d\TH:i:s\Z',
+            $raw,
+            new DateTimeZone('UTC'),
+        ) : false;
+        if (
+            $expiry === false || $expiry->format('Y-m-d\TH:i:s\Z') !== $raw
+            || ($metadata['member_incarnation_uuid'] ?? null) !== $generation
+            || !MemberSessions::validDate($row['completed_at']) || !MemberSessions::validDate($row['expires_at'])
+        ) {
+            throw new RuntimeException('Unverifiable original Guest expiry');
+        }
+        $date = $expiry->format('Y-m-d H:i:s.u');
+        if ($date <= $row['completed_at'] || $date > $row['expires_at']) {
+            throw new RuntimeException('Unverifiable original Guest expiry');
+        }
+
+        return $date;
     }
 
     /** @param array<int,?string> $migrations Verified original expiry or confirmed expiry deletion. */

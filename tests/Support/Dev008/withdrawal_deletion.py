@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import os
+import select
 import signal
 from pathlib import Path
 import subprocess
@@ -322,6 +323,57 @@ def run(origin, container, executable, fixtures):
             print("STEP4-B3 PASS: formal withdrawal, physical cleanup, ledger completion, and new registration",
                   flush=True)
 
+            worker = ["php", str(Path(__file__).with_name("withdrawal-worker.php"))]
+            maintenance_env = dict(env, WITHDRAWAL_MAINTENANCE="isolated", OPERATION_RECEIPT_PURGE="1")
+
+            def cli(mode, *args, clock=0, check=True):
+                return subprocess.run(worker + [str(clock), mode, *args], env=maintenance_env,
+                                      check=check, capture_output=True, text=True, timeout=15)
+
+            def recover(target_gen, *args, clock=0):
+                result = cli("recover", "--target", target_gen, *args, clock=clock)
+                return json.loads(result.stdout)
+
+            def stop_worker(args, extra_env):
+                running = subprocess.Popen(worker + args, env=maintenance_env | extra_env,
+                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           text=True)
+                try:
+                    assert select.select([running.stdout], [], [], 10)[0], "Worker did not reach its checkpoint"
+                    assert running.stdout.readline().strip() == "ready"
+                finally:
+                    if running.poll() is None:
+                        running.kill()
+                    _, stderr = running.communicate(timeout=8)
+                assert running.returncode == -signal.SIGKILL, stderr
+
+            maintenance_time = now + 31 * 86400
+            receipt_uuid = str(uuid4())
+            query(f"""INSERT INTO operation_receipts
+                (operation_uuid,member_id,operation_type,request_hash,result_reference,expires_at,created,modified)
+                VALUES ('{receipt_uuid}',{new_member},'START',UNHEX(REPEAT('11',32)),JSON_OBJECT(),
+                FROM_UNIXTIME({maintenance_time - 300}),FROM_UNIXTIME({maintenance_time - 300 - 30 * 86400}),
+                FROM_UNIXTIME({maintenance_time - 300 - 30 * 86400}))""")
+            receipt = f"SELECT COUNT(*) FROM operation_receipts WHERE operation_uuid='{receipt_uuid}'"
+            history = f"SELECT COUNT(*) FROM history_migrations WHERE migration_uuid='{migration}'"
+            assert cli("history", clock=int(absolute.timestamp())).stdout.strip() == "Eligible history migrations: 1"
+            assert query(history) == "1"
+            assert cli("history", "--apply", clock=int(absolute.timestamp()) - 1).stdout.strip().endswith(": 0")
+            assert query(history) == "1"
+            assert cli("history", "--apply", clock=int(absolute.timestamp())).stdout.strip().endswith(": 1")
+            assert query(history) == "0"
+            count = cli("receipts", clock=maintenance_time).stdout
+            assert count.startswith("Eligible operation receipts: ") and query(receipt) == "1"
+            cli("receipts", "--apply", clock=maintenance_time - 1)
+            assert query(receipt) == "1"
+            stop_worker([str(maintenance_time), "receipts", "--apply"],
+                        {"GAP011_DELETE_FAULT": "pause-maintenance"})
+            assert query(receipt) == "1", "Maintenance must roll back when the worker is killed"
+            cli("receipts", "--apply", clock=maintenance_time)
+            assert query(receipt) == "0"
+            controls = control_data()  # Maintenance may retire expired control receipts.
+            print("STEP4-C maintenance PASS: dry-run, original guest expiry and receipt grace boundaries", flush=True)
+
             fault_cases = [
                 ("prepared", 409, "prepared", True), ("pending", 503, "pending", True),
                 ("authorized", 202, "authorized", True), ("disconnect", 202, "authorized", True),
@@ -329,6 +381,8 @@ def run(origin, container, executable, fixtures):
                 ("session-unlink", 202, "authorized", False), ("session-lock", 202, "authorized", False),
                 ("witness-missing", 503, "absent", True), ("root-tampered", 503, "absent", True),
                 ("double-submit", 200, "completed", False), ("different-operation", 200, "completed", False),
+                *((fault, 202, "authorized", True) for fault in
+                  ("after-proof", "after-oauth", "before-completion", "after-completion")),
             ]
             actors = json.loads(subprocess.check_output([
                 "php", str(Path(__file__).with_name("member-fixtures.php")), "admission-matrix",
@@ -375,6 +429,9 @@ def run(origin, container, executable, fixtures):
                     if fault == "root-tampered":
                         root_bytes = root_object.read_bytes()
                         root_object.write_bytes(b"invalid")
+                    if fault in {"witness-missing", "root-tampered"}:
+                        for mode in ("history", "receipts", "recover"):
+                            assert cli(mode, "--apply", check=False).returncode != 0, mode
                     if fault in {"double-submit", "different-operation"}:
                         alternate, alternate_payload = client, payload
                         if fault == "different-operation":
@@ -416,7 +473,9 @@ def run(origin, container, executable, fixtures):
                         status = 200
                     else:
                         response = client.request.post(
-                            confirm_path, form=payload, headers={"X-Withdrawal-Test-Fault": fault}, max_redirects=0,
+                            confirm_path, form=payload, headers={"X-Withdrawal-Test-Fault": "authorized" if fault in {
+                                "after-proof", "after-oauth", "before-completion", "after-completion",
+                            } else fault}, max_redirects=0,
                         )
                         status = response.status
                         if status == 202:
@@ -449,6 +508,64 @@ def run(origin, container, executable, fixtures):
                     assert pending_file.is_file()
                     assert ledger("complete", generation=target_gen, operation=op) == "rejected"
                     assert ledger("inspect", generation=target_gen)["access"] == "authorized"
+                if fault == "prepared":
+                    assert recover(target_gen, "--apply")["state"] == "PREPARED"
+                    assert query(checksums) == before_fault
+                if fault == "pending":
+                    assert recover(target_gen, "--apply")["action"] == "pending-held"
+                    assert ledger("inspect", generation=target_gen)["access"] == "pending"
+                    assert recover(target_gen, "--apply", clock=now + 600)["action"] == "fenced"
+                    assert ledger("inspect", generation=target_gen)["access"] == "absent"
+                if fault == "authorized":
+                    assert recover(target_gen)["action"] == "retry-available"
+                    assert query(checksums) == before_fault
+                    stop_worker(["0", "recover", "--target", target_gen, "--apply"],
+                                {"GAP011_DELETE_FAULT": "pause-delete"})
+                    assert query(checksums) == before_fault
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        retries = list(pool.map(lambda _: recover(target_gen, "--apply"), range(2)))
+                    assert any(row["action"] == "completed" for row in retries), retries
+                    assert ledger("inspect", generation=target_gen)["access"] == "completed"
+                    assert ledger("flow")["generation"] == before_flow + 1
+                    returning = page()
+                    assert returning.goto(origin + "/account/login").ok
+                    login_fields = returning.locator('form[action="/account/login/start"]').evaluate(
+                        "form => Object.fromEntries(new FormData(form))"
+                    )
+                    assert returning.request.get(start_oauth(returning, login_fields, identity=email),
+                                                    max_redirects=0).status == 303
+                    assert returning.goto(origin + "/account/login").ok
+                    returning.get_by_role("button", name="同意して続ける").click()
+                    assert returning.goto(origin + "/account/settings").ok
+                    new_id, registered_gen = query(
+                        f"SELECT id, incarnation_uuid FROM members WHERE email='{email}'"
+                    ).split("\t")
+                    assert registered_gen != target_gen
+                    assert query(f"SELECT COUNT(*) FROM learning_sessions WHERE member_id={new_id}") == "0"
+                    assert recover(target_gen, "--apply")["state"] == "COMPLETED"
+                    assert query(f"SELECT COUNT(*) FROM members WHERE id={new_id}") == "1"
+                    returning.context.close()
+                    print("STEP4-C rollback/retry PASS: SIGKILL and two independent workers", flush=True)
+                if fault == "disconnect":
+                    stop_worker(["0", "recover", "--target", target_gen, "--apply"],
+                                {"GAP011_DELETE_FAULT": "pause-commit"})
+                    assert query(f"SELECT COUNT(*) FROM members WHERE id={target}") == "0"
+                    result = recover(target_gen, "--apply")
+                    assert result["action"] == "completion-evidence-required" and result["state"] == "AUTHORIZED"
+                    assert cli("history", "--apply", check=False).returncode != 0
+                    print("STEP4-C commit restart PASS: insufficient evidence and TB26 frozen", flush=True)
+                if fault in {"after-proof", "after-oauth", "before-completion", "after-completion"}:
+                    stop_worker(["0", "recover", "--target", target_gen, "--apply"],
+                                {"GAP011_RESTART_FAULT": fault})
+                    assert query(f"SELECT COUNT(*) FROM members WHERE id={target}") == "0"
+                    result = recover(target_gen, "--apply")
+                    if fault == "after-completion":
+                        assert result["state"] == "COMPLETED" and result["action"] == "none", result
+                    else:
+                        assert result["state"] == "AUTHORIZED", result
+                        assert result["action"] == "completion-evidence-required", result
+                    assert ledger("flow")["generation"] == before_flow + 1
+                    print(f"STEP4-C SIGKILL {fault} PASS: {result['state']}", flush=True)
                 client.context.close()
                 print(f"STEP4-B3 {fault} PASS: {status}, {expected_state}", flush=True)
             assert query(shared) == shared_before and control_data() == controls
