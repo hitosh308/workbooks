@@ -1140,39 +1140,40 @@ def run(origin, container, executable, fixtures):
             routes = [(case, path) for case, path in routes
                       if (int(case.split("-")[1]) - 1) // 16 + 1 == int(partition)]
         assert routes, "No IAC21 cases selected"
-        actor_count = 2 * sum(case != "B2-01" for case, _ in routes)
+        actor_count = 3 * len(routes) + 2 * sum(case != "B2-01" for case, _ in routes)
         actors = iter(json.loads(subprocess.check_output([
             "php", str(Path(__file__).with_name("member-fixtures.php")), "admission-matrix", str(actor_count),
         ], text=True, timeout=45))) if actor_count else iter(())
 
+        def prepare_oauth(case, profile, generation):
+            client = page()
+            email = profile["email"]
+            headers = {"X-Admission-Test-Stage": "entry"}
+            if case == "B2-09":
+                callback = urlparse(start_google(client, email, email))
+                return client, ("GET", callback.path + "?" + callback.query, None, headers)
+
+            # Re-consent is required for this account; the installed policy remains current.
+            sql(container, f"""DELETE c FROM member_consents c JOIN members m ON m.id=c.member_id
+                JOIN policy_versions p ON p.id=c.policy_version_id
+                WHERE m.incarnation_uuid='{generation}' AND p.version_no='fixture-2'""")
+            assert google_callback(client, email, email).status == 303
+            assert client.goto(origin + "/account/login").ok
+            form = client.locator('form[action="/account/login/consent"]')
+            encoded = form.evaluate("form => new URLSearchParams(new FormData(form)).toString()") + "&consent=1"
+            return client, ("POST", "/account/login/consent", encoded, headers | {
+                "Content-Type": "application/x-www-form-urlencoded",
+            })
+
+
         def oauth_race(case, first, second, first_fields, second_fields):
-            def prepare_oauth(profile, generation):
-                client = page()
-                email = profile["email"]
-                headers = {"X-Admission-Test-Stage": "entry"}
-                if case == "B2-09":
-                    callback = urlparse(start_google(client, email, email))
-                    return client, ("GET", callback.path + "?" + callback.query, None, headers)
-
-                # Re-consent is required for this account; the installed policy remains current.
-                sql(container, f"""DELETE c FROM member_consents c JOIN members m ON m.id=c.member_id
-                    JOIN policy_versions p ON p.id=c.policy_version_id
-                    WHERE m.incarnation_uuid='{generation}' AND p.version_no='fixture-2'""")
-                assert google_callback(client, email, email).status == 303
-                assert client.goto(origin + "/account/login").ok
-                form = client.locator('form[action="/account/login/consent"]')
-                encoded = form.evaluate("form => new URLSearchParams(new FormData(form)).toString()") + "&consent=1"
-                return client, ("POST", "/account/login/consent", encoded, headers | {
-                    "Content-Type": "application/x-www-form-urlencoded",
-                })
-
             def session_count(generation):
                 return int(sql(container, f"""SELECT COUNT(*) FROM member_sessions s JOIN members m
                     ON m.id=s.member_id WHERE m.incarnation_uuid='{generation}'""").strip())
 
             first_gen, second_gen = first_fields["generation"], second_fields["generation"]
-            client, inputs = prepare_oauth(first, first_gen)
-            blocked_client, blocked_inputs = prepare_oauth(second, second_gen)
+            client, inputs = prepare_oauth(case, first, first_gen)
+            blocked_client, blocked_inputs = prepare_oauth(case, second, second_gen)
             before_login = session_count(first_gen)
             row = subprocess.Popen(mysql(container), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
             with ThreadPoolExecutor(max_workers=1) as pool:
@@ -1225,6 +1226,8 @@ def run(origin, container, executable, fixtures):
                         held.kill()
                         held.communicate(timeout=8)
             assert session_count(second_gen) == before_blocked
+            client.context.close()
+            blocked_client.context.close()
 
         for case, path in routes:
             if case == "B2-01":
@@ -1239,6 +1242,8 @@ def run(origin, container, executable, fixtures):
 
             if case in ("B2-09", "B2-10"):
                 oauth_race(case, first, second, first_fields, second_fields)
+                first_client.context.close()
+                second_client.context.close()
                 print(f"IAC21 {case} PASS: OAuth finalization and business authorization in both orders")
                 continue
             first_inputs = prepare_case(case, first_client, path, subject if case == "B2-01" else first["email"])
@@ -1309,11 +1314,126 @@ def run(origin, container, executable, fixtures):
             assert ledger("inspect", generation=second_fields["generation"])["access"] == "authorized"
             if proof_before_case is not None:
                 assert Path(env["WITHDRAWAL_TEST_STATE"], "records").read_bytes() == proof_before_case
+            if case != "B2-01":
+                first_client.context.close()
+                second_client.context.close()
             print(f"IAC21 {case} PASS: member response and business authorization in both orders")
 
         assert business(ordered) is True
         assert business(ordered | {"operation": str(uuid4())}) == "rejected"
         assert control.request.get(origin + "/account/settings").ok
+
+        # Reuse the same valid requests after obtaining a healthy admission. Each
+        # OAuth fault receives a fresh transaction because callback claims it once.
+        healthy_witness = witness.read_bytes()
+        latest = json.loads(healthy_witness)
+        objects = Path(env["WITHDRAWAL_ADMISSION_OBJECTS"])
+        current_object = objects / latest[3]
+        healthy_object = current_object.read_bytes()
+        parked = objects / "iac22-parked"
+        bad_signature = json.dumps([json.loads(healthy_object)[0], "0" * 64],
+                                   separators=(",", ":")).encode()
+        unsigned_object = objects / sha256(bad_signature).hexdigest()
+        unsigned_object.write_bytes(bad_signature)
+
+        def request_without_test_barrier(client, inputs):
+            verb, path, payload, headers = inputs
+            headers = {key: value for key, value in headers.items() if not key.startswith("X-Admission-Test-")}
+            return client.request.fetch(origin + path, method=verb, data=payload, headers=headers, max_redirects=0)
+
+        def reject_fault(case, fault, client, inputs):
+            try:
+                if fault == "root-missing":
+                    current_object.rename(parked)
+                elif fault == "object-corrupt":
+                    current_object.write_bytes(b"invalid")
+                elif fault == "old-root":
+                    witness.write_text(json.dumps(latest[:3] + [snapshot["root"][3], latest[4]]))
+                elif fault == "unknown-key":
+                    witness.write_text(json.dumps(latest[:4] + [latest[4] + 1]))
+                elif fault == "invalid-hmac":
+                    witness.write_text(json.dumps(latest[:3] + [unsigned_object.name, latest[4]]))
+                elif fault == "invalid-config":
+                    root.chmod(0o755)
+                response = request_without_test_barrier(client, inputs)
+                assert response.status == 503, (case, fault, response.status, response.text()[:250])
+                if inputs[1].startswith("/api/"):
+                    assert response.json()["error"]["code"] == "SERVICE_UNAVAILABLE", (case, fault)
+            finally:
+                if parked.exists():
+                    parked.rename(current_object)
+                if fault == "object-corrupt":
+                    current_object.write_bytes(healthy_object)
+                if fault in {"old-root", "unknown-key", "invalid-hmac"}:
+                    witness.write_bytes(healthy_witness)
+                root.chmod(original_mode)
+
+        try:
+            for case, path in routes:
+                profile = next(actors)
+                client = page(profile["cookie"])
+                generation = binding(profile["email"])
+                inputs = None
+                if case not in {"B2-09", "B2-10"}:
+                    inputs = prepare_case(case, client, path, profile["email"])
+                before_fault = sql(container, checksum) if inputs is not None else None
+                for fault in ("root-missing", "object-corrupt", "old-root", "unknown-key",
+                              "invalid-hmac", "invalid-config"):
+                    if inputs is None:
+                        oauth_client, oauth_inputs = prepare_oauth(case, profile, generation)
+                        try:
+                            reject_fault(case, fault, oauth_client, oauth_inputs)
+                            assert not any(c["name"] == "cw_member" for c in oauth_client.context.cookies())
+                        finally:
+                            oauth_client.context.close()
+                    else:
+                        reject_fault(case, fault, client, inputs)
+                if before_fault is not None:
+                    assert sql(container, checksum) == before_fault, (case, "fault changed member data")
+                client.context.close()
+                print(f"IAC22 {case} PASS: six additional ledger faults with valid inputs", flush=True)
+        finally:
+            unsigned_object.unlink()
+
+        def lost_reply_inputs(case, path, profile):
+            generation = binding(profile["email"])
+            if case in {"B2-09", "B2-10"}:
+                client, inputs = prepare_oauth(case, profile, generation)
+            else:
+                client = page(profile["cookie"])
+                inputs = prepare_case(case, client, path, profile["email"])
+            return client, inputs, generation
+
+        for case, path in routes:
+            pending_profile, committed_profile = next(actors), next(actors)
+            pending_client, pending_inputs, pending_gen = lost_reply_inputs(case, path, pending_profile)
+            committed_client, committed_inputs, committed_gen = lost_reply_inputs(case, path, committed_profile)
+            pending_fields = business_fields(pending_gen)
+            pending_fields.pop("action")
+            pending_fields.pop("boundary")
+            pending_fields["now"] = pending_fields["authenticated"] + 1
+            head = ledger("inspect", generation=pending_gen)["root"]
+            assert ledger("prepare", root=head, **pending_fields) is True
+            prepared = ledger("inspect", generation=pending_fields["generation"])
+            assert ledger("pending", root=prepared["root"], unknown=True, **pending_fields) == "unknown"
+            pending = ledger("inspect", generation=pending_fields["generation"])
+            assert pending["access"] == "pending"
+            response = request_without_test_barrier(pending_client, pending_inputs)
+            assert response.status == 403, (case, "unknown pending", response.status)
+
+            committed_fields = business_fields(committed_gen)
+            held = start_writer(committed_fields, "committed")
+            held.kill()
+            output, _ = held.communicate(timeout=8)
+            assert held.returncode == -signal.SIGKILL and output == ""
+            response = request_without_test_barrier(committed_client, committed_inputs)
+            assert response.status == 403, (case, "unknown authorization", response.status)
+            resolved = ledger("inspect", generation=committed_fields["generation"])
+            assert resolved["access"] == "authorized" and resolved["record"][0] == committed_fields["operation"]
+            assert ledger("inspect", generation=pending_fields["generation"])["access"] == "pending"
+            pending_client.context.close()
+            committed_client.context.close()
+            print(f"IAC22 {case} PASS: lost pending and AUTHORIZED replies preserve blocking", flush=True)
 
         (root / "publication").write_text("closed")
         assert control.request.get(origin + "/account/settings").status == 503

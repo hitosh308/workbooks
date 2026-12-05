@@ -105,6 +105,10 @@ if (($request['boundary'] ?? null) === 'business') {
     } catch (LedgerWriteUnknown) {
         $outcome = 'unknown';
     }
+    if (($request['barrier'] ?? null) === 'committed' && $outcome === true) {
+        echo "committed\n";
+        fgets(STDIN);
+    }
     echo json_encode($outcome, JSON_THROW_ON_ERROR) . "\n";
     exit(0);
 }
