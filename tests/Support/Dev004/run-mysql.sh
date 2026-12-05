@@ -9,10 +9,18 @@ if ! php -r 'exit(extension_loaded("pdo_mysql") ? 0 : 1);'; then
 fi
 run_dir=$(mktemp -d /tmp/dev004-ci.XXXXXXXX)
 mkdir "$run_dir/socket"
+chmod 0777 "$run_dir/socket"
 container=
+backup_ram=
 cleanup() {
+    if [[ -s "$run_dir/restore-container" ]]; then
+        docker rm -f "$(cat "$run_dir/restore-container")" >/dev/null
+    fi
     if [[ -n "$container" ]]; then
         docker rm -f "$container" >/dev/null
+    fi
+    if [[ -n "$backup_ram" ]]; then
+        rm -rf "$backup_ram"
     fi
     rm -rf "$run_dir"
 }
@@ -20,24 +28,110 @@ trap cleanup EXIT
 
 export DEV004_MYSQL_PASSWORD
 DEV004_MYSQL_PASSWORD=$(php -r 'echo bin2hex(random_bytes(20));')
-container=$(docker run --rm -d --network none --tmpfs /var/lib/mysql:rw,size=512m \
-    --env MYSQL_RANDOM_ROOT_PASSWORD=yes --env MYSQL_DATABASE=dev004_sandbox \
-    --env MYSQL_USER=dev004_sandbox --env MYSQL_PASSWORD="$DEV004_MYSQL_PASSWORD" \
-    --mount "type=bind,src=$run_dir/socket,dst=/dev004" \
-    mysql:8.4.13 --skip-networking --mysqlx=OFF --socket=/dev004/mysql.sock)
+start_source_mysql() {
+    docker run --rm -d --network none --tmpfs /var/lib/mysql:rw,size=512m \
+        --env MYSQL_RANDOM_ROOT_PASSWORD=yes --env MYSQL_DATABASE=dev004_sandbox \
+        --env MYSQL_USER=dev004_sandbox --env MYSQL_PASSWORD="$DEV004_MYSQL_PASSWORD" \
+        --mount "type=bind,src=$run_dir/socket,dst=/dev004" \
+        mysql:8.4.13 --skip-networking --mysqlx=OFF --socket=/dev004/mysql.sock
+}
+wait_source_mysql() {
+    local attempt
+    for ((attempt = 0; attempt < 60; attempt++)); do
+        if docker exec "$container" bash -ec '[[ $(cat /proc/1/comm) = mysqld ]] &&
+            mysqladmin --no-defaults --socket=/dev004/mysql.sock ping' >/dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+    if ((attempt == 60)); then
+        echo 'The disposable DEV-004 MySQL server did not become ready.' >&2
+        exit 1
+    fi
+    docker exec "$container" chmod 0777 /dev004
+}
 
-for ((attempt = 0; attempt < 60; attempt++)); do
-    if docker exec "$container" bash -ec '[[ $(cat /proc/1/comm) = mysqld ]] &&
-        mysqladmin --no-defaults --socket=/dev004/mysql.sock ping' >/dev/null 2>&1; then
+container=$(start_source_mysql)
+wait_source_mysql
+export APP_ENV=dev004-isolated DEV004_MYSQL_SOCKET="$run_dir/socket/mysql.sock"
+if [[ "${STEP5_MEDIA_ONLY:-0}" != 1 ]]; then
+    php vendor/bin/phpunit tests/TestCase/Database --fail-on-skipped
+    # The completed DB tests leave legacy TB26 fixtures. Reuse the image with a fresh
+    # disposable server for media, so their data is never treated as restore evidence.
+    docker rm -f "$container" >/dev/null
+    container=
+    rm -f -- "$run_dir/socket/mysql.sock" "$run_dir/socket/mysql.sock.lock"
+    container=$(start_source_mysql)
+    wait_source_mysql
+fi
+
+# Reuse the disposable server and its matching MySQL client for STEP5-A.
+backup_ram=$(mktemp -d /dev/shm/dev004-step5.XXXXXXXX)
+mkdir "$run_dir/backup-bin" "$run_dir/backup-fixtures"
+cat >"$run_dir/backup-bin/mysqldump" <<DUMP
+#!/usr/bin/env bash
+set -euo pipefail
+args=()
+for arg in "\$@"; do
+    case "\$arg" in
+        --socket=*) args+=(--socket=/dev004/mysql.sock) ;;
+        *) args+=("\$arg") ;;
+    esac
+done
+exec docker --host "${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}')}" exec --env MYSQL_PWD "$container" mysqldump "\${args[@]}"
+DUMP
+chmod 700 "$run_dir/backup-bin/mysqldump"
+export PATH="$run_dir/backup-bin:$PATH"
+export DATABASE_URL="mysql://dev004_sandbox:${DEV004_MYSQL_PASSWORD}@localhost/dev004_sandbox?unix_socket=${DEV004_MYSQL_SOCKET}&timezone=UTC"
+export WITHDRAWAL_RESTORE_PASSWORD
+WITHDRAWAL_RESTORE_PASSWORD=$(php -r 'echo bin2hex(random_bytes(20));')
+printf '%s\n' "RENAME USER 'restore_sandbox'@'%' TO 'restore_sandbox'@'localhost';" >"$run_dir/restore-user.sql"
+chmod 0644 "$run_dir/restore-user.sql"
+cat >"$run_dir/start-restore-target" <<'RESTORE'
+#!/usr/bin/env bash
+set -euo pipefail
+run_dir=$1
+phase=$2
+if [[ -s "$run_dir/restore-container" ]]; then
+    docker rm -f "$(cat "$run_dir/restore-container")" >/dev/null
+    rm "$run_dir/restore-container"
+fi
+mkdir "$run_dir/restore-$phase"
+chmod 0777 "$run_dir/restore-$phase"
+restore_container=$(docker run --rm -d --network none --tmpfs /var/lib/mysql:rw,size=512m \
+    --env MYSQL_RANDOM_ROOT_PASSWORD=yes --env MYSQL_DATABASE=dev004_sandbox \
+    --env MYSQL_USER=restore_sandbox --env MYSQL_PASSWORD="$WITHDRAWAL_RESTORE_PASSWORD" \
+    --mount "type=bind,src=$run_dir/restore-$phase,dst=/restore" \
+    --mount "type=bind,src=$run_dir/restore-user.sql,dst=/docker-entrypoint-initdb.d/restore-user.sql,readonly" \
+    mysql:8.4.13 --skip-networking --mysqlx=OFF --event-scheduler=OFF --socket=/restore/mysql.sock \
+    --innodb-buffer-pool-size=32M --performance-schema=OFF)
+printf '%s\n' "$restore_container" >"$run_dir/restore-container"
+for ((attempt = 0; attempt < 90; attempt++)); do
+    if docker exec "$restore_container" bash -ec '[[ $(cat /proc/1/comm) = mysqld ]] &&
+        mysqladmin --no-defaults --socket=/restore/mysql.sock ping' >/dev/null 2>&1; then
         break
     fi
     sleep 1
 done
-if ((attempt == 60)); then
-    echo 'The disposable DEV-004 MySQL server did not become ready.' >&2
+if ((attempt == 90)); then
+    echo 'The disposable restore MySQL server did not become ready.' >&2
     exit 1
 fi
+docker exec "$restore_container" chmod 0777 /restore
+RESTORE
+chmod 700 "$run_dir/start-restore-target"
 
-docker exec "$container" chmod 0777 /dev004
-export APP_ENV=dev004-isolated DEV004_MYSQL_SOCKET="$run_dir/socket/mysql.sock"
-php vendor/bin/phpunit tests/TestCase/Database --fail-on-skipped
+# The media replay erases Guest sessions, so give it a private application TMP.
+# Keep the checkout's existing test sessions and reuse its source and dependencies.
+media_app="$run_dir/media-app"
+mkdir -p "$media_app/bin" "$media_app/tmp/cache/models" "$media_app/tmp/cache/persistent" "$media_app/logs"
+cp -a config "$media_app/config"
+cp bin/cake.php bin/isolated-http.php "$media_app/bin/"
+cp -a webroot "$media_app/webroot"
+for directory in vendor src tests templates resources plugins; do
+    ln -s "$PWD/$directory" "$media_app/$directory"
+done
+(
+    cd "$media_app"
+    php tests/Support/Deletion/backup-media-mysql.php "$run_dir/backup-fixtures" "$backup_ram" "$run_dir"
+)

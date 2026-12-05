@@ -12,6 +12,7 @@ import signal
 import socket
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from time import monotonic, sleep, time
 from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
@@ -20,6 +21,8 @@ from playwright.sync_api import expect, sync_playwright
 import yaml
 
 from browser import api_request, sql, uuid4
+from withdrawal_crashes import exercise_crashes, exercise_update_races, exercise_wait_deadline
+from withdrawal_transitions import exercise_transitions
 
 
 LOGIN = "/account/login"
@@ -202,13 +205,28 @@ def run(origin, container, executable, output):
                 records = json.loads(snapshot())["records"]
                 return [entry["status"] for entry in records.values() if "status" in entry]
 
+            confirm_form = page_a.locator('form[action="/account/withdrawal/confirm"]')
+            expect(confirm_form).to_have_count(0)
             first = begin()
+            probe = callback_url(first, "withdrawal-fresh")
+            for ambiguous in (probe + "&st%61te=invalid", probe + "&error=access_denied", probe + "&code%5B%5D=x"):
+                rejected = device_a.request.get(ambiguous, max_redirects=0)
+                assert rejected.status == 400
+                assert rejected.headers["cache-control"] == "private, no-store"
+                assert rejected.headers["referrer-policy"] == "no-referrer"
+            assert proof_status() == ["started"]
             initial = snapshot()
             wrong_state = first | {"state": "0" * 64}
             assert device_a.request.get(callback_url(wrong_state, "withdrawal-race"), max_redirects=0).status == 303
             assert snapshot() == initial
-            old_callback = callback_url(first, "withdrawal-old")
+            old_callback = callback_url(first, "withdrawal-fresh")
+            sleep(1.1)
+            assert device_a.request.get(old_callback, max_redirects=0).status == 303
+            page_a.goto(withdrawal)
+            older_confirmation = confirm_form.evaluate("form => Object.fromEntries(new FormData(form))")
             second = begin()
+            assert device_a.request.post(withdrawal + "/confirm", form=older_confirmation | {"confirmed": "1"},
+                                         max_redirects=0).status == 403
             assert device_a.request.get(old_callback, max_redirects=0).status == 303
             assert proof_status() == ["started"]
             assert device_a.request.post(withdrawal + "/reauth", form=fields | {"intent": "cancel"},
@@ -251,7 +269,14 @@ def run(origin, container, executable, output):
 
             before_race = json.loads(snapshot())["version"]
             with ThreadPoolExecutor(max_workers=2) as pool:
-                assert list(pool.map(lambda _: race(), range(2))) == [303, 303]
+                callbacks = [pool.submit(race) for _ in range(2)]
+                end = monotonic() + 5
+                while proof_status() == ["started"] and monotonic() < end:
+                    sleep(0.01)
+                assert proof_status() == ["exchanging"]
+                assert device_a.request.post(withdrawal + "/confirm", form=older_confirmation | {"confirmed": "1"},
+                                             max_redirects=0).status == 403
+                assert [callback.result(timeout=8) for callback in callbacks] == [303, 303]
             assert proof_status() == ["verified"]
             assert json.loads(snapshot())["version"] == before_race + 2
             verified = snapshot()
@@ -261,10 +286,75 @@ def run(origin, container, executable, output):
             assert device_a.request.get(callback, max_redirects=0).status == 303
             assert snapshot() == verified
             assert device_a.request.post(withdrawal + "/reauth", form=fields, max_redirects=0).status == 429
-            assert device_a.request.post(withdrawal + "/confirm", form=fields, max_redirects=0).status == 503
+            checkbox = confirm_form.get_by_role("checkbox")
+            expect(checkbox).not_to_be_checked()
+            submitted = confirm_form.evaluate("form => Object.fromEntries(new FormData(form))")
+            assert "confirmed" not in submitted
+            assert device_a.request.post(withdrawal + "/confirm", form=submitted, max_redirects=0).status == 400
+            confirmed = submitted | {"confirmed": "1"}
+            context_page = device_a.new_page()
+            try:
+                context_page.goto(origin + "/questions/practice-example-1")
+                learning_actor = context_page.locator('input[name="actor"]').first.input_value()
+                issued = device_a.request.post(origin + "/api/v1/operation-contexts", headers={
+                    "X-Actor-Context": learning_actor, "X-CSRF-Token": unquote(cookie(device_a, "csrfToken")),
+                }, data={"operation": "register", "target": {"question_code": "practice-example-1"}})
+                assert issued.status == 201, issued.status
+                learning_context = issued.json()["data"]["operation_context"]
+            finally:
+                context_page.close()
+            assert device_a.request.post(withdrawal + "/confirm", form=confirmed | {
+                "withdrawal_context": learning_context,
+            }, max_redirects=0).status == 403
+            outsider, outsider_page = learner()
+            try:
+                outsider_page.goto(origin + LOGIN)
+                outsider.add_cookies([{"name": "cw_member", "value": cookie(device_a, "cw_member"), "url": origin}])
+                wrong_browser = confirmed | {"_csrfToken": unquote(cookie(outsider, "csrfToken"))}
+                assert outsider.request.post(withdrawal + "/confirm", form=wrong_browser,
+                                             max_redirects=0).status == 403
+            finally:
+                outsider.close()
+            for invalid in ({"withdrawal_operation": uuid4()}, {"withdrawal_context": "tampered"},
+                            {"withdrawal_context": confirmed["withdrawal_context"] + "a"}):
+                assert device_a.request.post(withdrawal + "/confirm", form=confirmed | invalid,
+                                             max_redirects=0).status == 403
+            proof = next(item for item in json.loads(verified)["records"].values() if item.get("status") == "verified")
+            for offset, status in ((-1, 503), (0, 403)):
+                assert device_a.request.post(withdrawal + "/confirm", form=confirmed, headers={
+                    "X-History-Test-Fault": "operation-deadline", "X-History-Test-Time": str(proof["expires"] + offset),
+                }, max_redirects=0).status == status
+            original_cookie = next(item for item in device_a.cookies() if item["name"] == "cw_member")
+            old_epoch = device_a.request.post(withdrawal + "/confirm", form=confirmed, headers={
+                "X-History-Test-Fault": "restore-epoch",
+            }, max_redirects=0)
+            assert old_epoch.status in (401, 403), old_epoch.status
+            device_a.add_cookies([original_cookie])
+            assert device_a.request.post(withdrawal + "/confirm", form=confirmed, headers={
+                "X-History-Test-Fault": "withdrawal-auth-epoch",
+            }, max_redirects=0).status == 403
+            try:
+                query("UPDATE members SET google_sub='temporary-subject' WHERE google_sub='dev009-primary'")
+                assert device_a.request.post(withdrawal + "/confirm", form=confirmed,
+                                             max_redirects=0).status == 403
+            finally:
+                query("UPDATE members SET google_sub='dev009-primary' WHERE google_sub='temporary-subject'")
+            page_a.reload()
+            refreshed = confirm_form.evaluate("form => Object.fromEntries(new FormData(form))")
+            for field in ("withdrawal_operation", "withdrawal_context"):
+                assert refreshed[field] == submitted[field]
+            assert device_a.request.post(withdrawal + "/confirm", form=confirmed, max_redirects=0).status == 503
             assert snapshot() == verified
             assert query("SELECT (SELECT COUNT(*) FROM members), (SELECT COUNT(*) FROM member_sessions), "
                          "(SELECT COUNT(*) FROM member_consents), (SELECT COUNT(*) FROM learning_sessions)") == counts
+            old_generation = proof["binding"]["generation"]
+            try:
+                query(f"UPDATE members SET incarnation_uuid='{uuid4()}' WHERE google_sub='dev009-primary'")
+                assert device_a.request.post(withdrawal + "/confirm", form=confirmed,
+                                             max_redirects=0).status in (401, 403)
+            finally:
+                query(f"UPDATE members SET incarnation_uuid='{old_generation}' WHERE google_sub='dev009-primary'")
+                device_a.add_cookies([original_cookie])
             print("STEP2-A PASS: shared callback, signed proof, restart/cancel, stale/wrong subject, browser binding, "
                   "parallel exchange, replay, rate limit, read-only S030 and closed confirmation")
             page_a.goto(origin + CATALOG)
@@ -287,6 +377,8 @@ def run(origin, container, executable, output):
                 'form[action="/account/withdrawal/reauth"] input[name="account_context"]').input_value(),
                 "_csrfToken": unquote(cookie(device_b, "csrfToken"))}
             assert device_b.request.post(withdrawal + "/reauth", form=fields_b, max_redirects=0).status == 429
+            assert device_b.request.post(withdrawal + "/confirm", form=confirmed | fields_b,
+                                         max_redirects=0).status == 403
         print("B PASS: same sub, updated email, no redundant consent, and unsafe return URL rejected")
 
         public_question = origin + "/questions/practice-example-1"
@@ -308,9 +400,16 @@ def run(origin, container, executable, output):
             headers={"X-CSRF-Token": unquote(cookie(device_a, "csrfToken"))}, max_redirects=0,
         ).status == 403
         old_member = next(item for item in device_a.cookies() if item["name"] == "cw_member")
+        if os.getenv("WITHDRAWAL_TEST_STATE"):
+            assert device_a.request.post(withdrawal + "/reauth", form=fields | {"intent": "cancel"},
+                                         max_redirects=0).status == 303
+            assert device_a.request.post(withdrawal + "/confirm", form=confirmed, max_redirects=0).status == 403
         page_a.get_by_role("button", name="ログアウト").click()
         assert cookie(device_a, "cw_member") is None
         if os.getenv("WITHDRAWAL_TEST_STATE"):
+            device_a.add_cookies([old_member])
+            refused_post = device_a.request.post(withdrawal + "/confirm", form=confirmed, max_redirects=0)
+            assert refused_post.status == 401
             device_a.add_cookies([old_member])
             refused = device_a.request.get(withdrawal, max_redirects=0)
             assert refused.status in (401, 403)
@@ -377,6 +476,9 @@ def run(origin, container, executable, output):
                 'form[action="/account/withdrawal/reauth"] input[name="account_context"]').input_value(),
                 "_csrfToken": unquote(cookie(another, "csrfToken"))}
 
+            assert another.request.post(withdrawal + "/confirm", form=confirmed | fields_other,
+                                        max_redirects=0).status == 403
+
             def begin_other():
                 response = another.request.post(withdrawal + "/reauth", form=fields_other, max_redirects=0)
                 assert response.status == 303
@@ -421,6 +523,95 @@ def run(origin, container, executable, output):
                     fault_file.replace(state_file)
             assert read_other()["status"] == "exchanging"
             print("STEP2-A PASS: DB request deadline, old epoch, nonce and PKCE rejection, missing state at proof save")
+            usable = begin_other()
+            sleep(1.1)
+            assert another.request.get(callback_url(usable, "withdrawal-fresh", "dev009-other"),
+                                       max_redirects=0).status == 303
+            proof_other = read_other()
+            assert proof_other["status"] == "verified"
+            marker = state_file.with_suffix(".continued")
+            args = ["php", str(Path(__file__).with_name("withdrawal-consume.php"))]
+            fixture = {
+                "cookie": cookie(another, "cw_member"), "browser": proof_other["binding"]["browser"],
+                "operation": proof_other["operation"], "context": proof_other["context"], "marker": str(marker),
+                "handoff": {
+                    "operation": proof_other["operation"], "generation": proof_other["binding"]["generation"],
+                    "authenticated": proof_other["authenticated"], "expires": proof_other["expires"],
+                    "purpose": "withdrawal-reauth", "member": other_id,
+                },
+            }
+            payload = json.dumps(fixture) + "\n"
+            checksum = "CHECKSUM TABLE members, member_sessions, member_consents, learning_sessions, answers EXTENDED"
+            before_crashes = query(checksum)
+            exercise_crashes(args, fixture, state_file)
+            exercise_transitions(state_file, args, fixture)
+            session_id = proof_other["binding"]["session"]
+            modified = query(f"SELECT modified FROM member_sessions WHERE id={session_id}")
+
+            def reset_logout_fixture():
+                # Reset only this synthetic row between the two isolated orderings.
+                query(f"UPDATE member_sessions SET revoked_at=NULL, modified='{modified}' WHERE id={session_id}")
+
+            exercise_update_races(args, fixture, state_file, reset_logout_fixture)
+            exercise_wait_deadline(args, fixture, state_file)
+            assert query(checksum) == before_crashes
+
+            if os.geteuid() != 0:
+                for failing_part in ("witness", "records"):
+                    with TemporaryDirectory(dir=state_file.parent.parent) as copied_state, \
+                         TemporaryDirectory(dir="/dev/shm") as copied_witness:
+                        records_copy = Path(copied_state, "records")
+                        witness_copy = Path(copied_witness, "latest")
+                        records_copy.write_bytes(snapshot())
+                        before_witness = sha256(snapshot()).hexdigest()
+                        witness_copy.write_text(before_witness)
+                        Path(copied_witness, "lock").touch()
+                        fixture_env = os.environ | {
+                            "WITHDRAWAL_TEST_STATE": copied_state, "WITHDRAWAL_TEST_WITNESS": copied_witness,
+                        }
+                        readonly = Path(copied_witness if failing_part == "witness" else copied_state)
+                        readonly.chmod(0o500)
+                        try:
+                            fault = subprocess.run(args, input=payload + "start\n", text=True,
+                                                   capture_output=True, check=True, env=fixture_env)
+                            assert fault.stdout == "ready\n503\n" and not marker.exists()
+                            assert records_copy.read_bytes() == snapshot()
+                            assert (witness_copy.read_text() == before_witness) == (failing_part == "witness")
+                        finally:
+                            readonly.chmod(0o700)
+                        if failing_part == "records":
+                            retry = subprocess.run(args, input=payload + "start\n", text=True,
+                                                   capture_output=True, check=True, env=fixture_env)
+                            assert retry.stdout == "ready\n503\n" and not marker.exists()
+                print("STEP2-B PASS: failed witness write and ambiguous records write stop the continuation")
+
+            def ready_worker():
+                worker = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                worker.stdin.write(payload)
+                worker.stdin.flush()
+                assert worker.stdout.readline() == "ready\n"
+                return worker
+
+            workers = [ready_worker(), ready_worker()]
+            try:
+                for worker in workers:
+                    worker.stdin.write("start\n")
+                    worker.stdin.flush()
+                outcomes = sorted(worker.communicate(timeout=15)[0].strip() for worker in workers)
+            finally:
+                for worker in workers:
+                    if worker.poll() is None:
+                        worker.kill()
+                        worker.wait()
+            assert outcomes == ["403", "consumed"]
+            assert marker.read_text() == "continued\n"
+            assert read_other()["status"] == "consumed"
+            replay = subprocess.run(args, input=payload + "start\n", text=True, capture_output=True, check=True)
+            assert replay.stdout == "ready\n403\n" and marker.read_text() == "continued\n"
+            page.goto(withdrawal)
+            expect(page.locator('form[action="/account/withdrawal/confirm"]')).to_have_count(0)
+            print("STEP2-B PASS: signed form, deadline, no-consume POST and independent one-time proof consumption")
+
 
         oauth(page_a, email="changed@example.invalid")
         if page_a.get_by_role("button", name="同意して続ける").count():

@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Practice;
 
+use App\Service\Deletion\IsolatedRestoreEpoch;
 use Cake\Http\Exception\ForbiddenException;
 use Cake\Http\Exception\GoneException;
 use Cake\Http\Exception\HttpException;
@@ -113,7 +114,8 @@ final class GuestStore implements PracticeStore
     private static function sign(string $purpose, string $input): string
     {
         $epoch = getenv('LEARNING_SESSION_EPOCH');
-        $namespace = is_string($epoch) && $epoch !== '' ? 'restored:' . $epoch . ':' : '';
+        $epoch = IsolatedRestoreEpoch::effective(is_string($epoch) ? $epoch : '');
+        $namespace = $epoch !== '' ? 'restored:' . $epoch . ':' : '';
 
         return hash_hmac('sha256', $namespace . 'guest-practice:' . $purpose . ':' . $input, Security::getSalt());
     }

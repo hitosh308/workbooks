@@ -5,10 +5,13 @@ namespace App\Controller;
 
 use App\Poc\GoogleOidc;
 use App\Service\Account\AnalyticsConsent;
+use App\Service\Account\LoginSessionFiles;
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
+use App\Service\Account\OAuthRestartRequired;
 use App\Service\Account\WithdrawalReauthentication;
+use App\Service\Deletion\MemberAdmission;
 use App\Service\Practice\GuestStore;
 use Cake\Database\Connection;
 use Cake\Datasource\ConnectionManager;
@@ -31,7 +34,7 @@ final class MemberAccessController extends AppController
     private const LOGIN = '/account/login';
     private const WITHDRAWAL = '/account/withdrawal';
     private const PURPOSE = 'member-login';
-    private const LOGIN_COOKIE = 'cw_member_login';
+    private const LOGIN_COOKIE = LoginSessionFiles::COOKIE;
 
     private MemberSessions $members;
     private Connection $connection;
@@ -57,15 +60,9 @@ final class MemberAccessController extends AppController
         }
         $this->connection = $connection;
         $this->members = new MemberSessions($connection);
-        $this->loginSession = Session::create([
-            'cookie' => self::LOGIN_COOKIE, 'cookiePath' => '/account', 'timeout' => 10, 'defaults' => 'cake',
-            'ini' => [
-                'session.use_strict_mode' => 1, 'session.use_only_cookies' => 1,
-                'session.cookie_httponly' => 1, 'session.cookie_secure' => (int)$this->secure,
-                'session.cookie_samesite' => 'Lax', 'session.cookie_lifetime' => 0,
-                'session.cache_limiter' => '',
-            ],
-        ]);
+        if (in_array($this->request->getParam('action'), ['index', 'start', 'callback', 'consent', 'logout'], true)) {
+            $this->initializeLoginSession();
+        }
         $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store')
             ->withHeader('Referrer-Policy', 'no-referrer')->withHeader('X-Robots-Tag', 'noindex'));
         $this->set('navigation', [
@@ -76,11 +73,40 @@ final class MemberAccessController extends AppController
         ]);
     }
 
+    /** Configure only the native short-lived login namespace. */
+    private function initializeLoginSession(): void
+    {
+        $this->loginSession = PHP_SAPI === 'cli' ? Session::create() : $this->request->getSession();
+        $this->loginSession->setSessionLifetime(LoginSessionFiles::TIMEOUT_MINUTES * 60);
+        $this->loginSession->options([
+            'session.name' => self::LOGIN_COOKIE,
+            'session.cookie_path' => '/account',
+            'session.save_handler' => 'files',
+            'session.save_path' => LoginSessionFiles::directory(),
+            'session.serialize_handler' => 'php_serialize',
+            'session.gc_probability' => 0,
+            'session.use_trans_sid' => 0,
+            'session.use_cookies' => 1,
+            'session.use_strict_mode' => 1,
+            'session.use_only_cookies' => 1,
+            'session.cookie_httponly' => 1,
+            'session.cookie_secure' => (int)$this->secure,
+            'session.cookie_samesite' => 'Lax',
+            'session.cookie_lifetime' => 0,
+            'session.cache_limiter' => '',
+        ]);
+    }
+
     /** Show the login or consent screen. */
     public function index(): void
     {
         $this->request->allowMethod(['get']);
-        $auth = $this->members->authenticate($this->request->getCookie(MemberSessions::COOKIE));
+        $hasGuestHistory = MemberAdmission::required() && $this->request->getCookie(MemberSessions::COOKIE) !== null
+            ? $this->hasGuestHistory()
+            : null;
+        $cookie = $this->request->getCookie(MemberSessions::COOKIE);
+        $this->members->protectSession($cookie);
+        $auth = $this->members->authenticate($cookie);
         $error = new MemberAuthException($auth->status);
         if ($error->getCode() === 503) {
             throw $error;
@@ -107,7 +133,7 @@ final class MemberAccessController extends AppController
             'loginContext' => $pending === null && $error->clearCookie()
                 ? MemberSessions::browserContext(null) : $this->browserContext(),
             'memberLogoutContext' => $signedIn ? $this->browserContext() : null,
-            'signedIn' => $signedIn, 'hasGuestHistory' => $signedIn && $this->hasGuestHistory(),
+            'signedIn' => $signedIn, 'hasGuestHistory' => $signedIn && ($hasGuestHistory ?? $this->hasGuestHistory()),
             'returnTo' => self::returnPath($this->request->getQuery('return_to')),
             'notice' => $notice
                 ?? ($auth->status === MemberAuthStatus::ReconsentRequired ? $error->getMessage() : null),
@@ -128,7 +154,7 @@ final class MemberAccessController extends AppController
         ]);
     }
 
-    /** Explain the effects of withdrawal while the destructive path is blocked. */
+    /** Explain withdrawal and render the current verified confirmation. */
     public function withdrawal(): void
     {
         $this->request->allowMethod(['get']);
@@ -138,7 +164,7 @@ final class MemberAccessController extends AppController
         $browser = $this->withdrawalBrowser();
         $this->set([
             'withdrawalEnabled' => $reauth !== null,
-            'withdrawalProof' => $reauth !== null && $browser !== '' && $reauth->hasProof($token, $browser),
+            'withdrawalProof' => $browser !== '' ? $reauth?->confirmation($token, $browser) : null,
             'account' => $account,
             'privacy' => $this->members->policies()['PRIVACY'],
             'memberLogoutContext' => $this->browserContext(),
@@ -181,14 +207,50 @@ final class MemberAccessController extends AppController
         return is_string($csrf) && $csrf !== '' ? hash('sha256', $csrf . ':' . $this->browserContext()) : '';
     }
 
-    /** Keep final confirmation closed until the prerequisites are verified. */
-    public function withdrawalUnavailable(): never
+    /** Verify the explicit consent and return the independently confirmed result. */
+    public function withdrawalConfirm(): Response
     {
         $this->request->allowMethod(['post']);
-        $this->members->authenticate($this->request->getCookie(MemberSessions::COOKIE))->requireMember();
+        $token = $this->request->getCookie(MemberSessions::COOKIE);
+        $enabled = WithdrawalReauthentication::finalizationEnabled($this->connection);
+        if (!$enabled) {
+            $this->members->authenticate($token)->requireMember();
+        }
         $this->requireBrowserContext();
+        $reauth = $this->withdrawalReauthentication();
+        if ($reauth !== null) {
+            if ($this->request->getData('confirmed') !== '1') {
+                throw new BadRequestException('退会の意思を確認してください。');
+            }
+            if ($enabled) {
+                $result = $reauth->finalize(
+                    $token,
+                    $this->withdrawalBrowser(),
+                    $this->request->getData('withdrawal_operation'),
+                    $this->request->getData('withdrawal_context'),
+                );
+                $this->set(compact('result'));
+                $this->response = $this->response->withStatus(match ($result) {
+                    'completed' => 200,
+                    'processing' => 202,
+                    'unconfirmed' => 409,
+                    default => 503,
+                });
+                if (in_array($result, ['completed', 'processing'], true)) {
+                    $this->response = $this->response->withExpiredCookie(MemberSessions::cookie('', $this->secure));
+                }
 
-        throw new ServiceUnavailableException('現在、退会手続きを開始できません。');
+                return $this->render('withdrawal_result');
+            }
+            $reauth->confirm(
+                $token,
+                $this->withdrawalBrowser(),
+                $this->request->getData('withdrawal_operation'),
+                $this->request->getData('withdrawal_context'),
+            );
+        }
+
+        throw new ServiceUnavailableException('現在、退会を確定できません。');
     }
 
     /** Start a bound OAuth authorization request. */
@@ -219,6 +281,8 @@ final class MemberAccessController extends AppController
         $transaction = $google->transaction(null);
         $this->loginSession->write('transaction', $transaction + [
             'purpose' => self::PURPOSE,
+            'browserGeneration' => $this->oauthBrowserGeneration(),
+            'flow' => MemberAdmission::oauthFlowGeneration(),
             'browser' => $this->browserContext(),
             'returnTo' => self::returnPath($this->request->getData('return_to')),
         ]);
@@ -231,6 +295,9 @@ final class MemberAccessController extends AppController
     public function callback(): Response
     {
         $this->request->allowMethod(['get']);
+        if ($this->invalidCallbackParameters()) {
+            return $this->response->withStatus(400);
+        }
         $transaction = $this->loginSession->read('transaction');
         $state = $this->request->getQuery('state');
         $code = $this->request->getQuery('code');
@@ -281,6 +348,13 @@ final class MemberAccessController extends AppController
             return $this->failed('ログインを続行できませんでした。ゲストで学習を続けられます。');
         }
         $this->loginSession->delete('transaction');
+        if (
+            !is_int($transaction['flow'] ?? null) || $transaction['flow'] < 0
+            || !array_key_exists('browserGeneration', $transaction)
+            || $transaction['browserGeneration'] !== $this->oauthBrowserGeneration()
+        ) {
+            return $this->failed('ログイン画面を開き直して認証をやり直してください。');
+        }
         $returnTo = self::returnPath($transaction['returnTo'] ?? null);
         $error = $this->request->getQuery('error');
         if ($error === 'access_denied') {
@@ -302,17 +376,40 @@ final class MemberAccessController extends AppController
             return $this->failed('Googleアカウントを確認できませんでした。', $returnTo);
         }
         $profile = ['subject' => $result['subject'], 'email' => $result['email']];
-        $token = $this->members->signIn($profile, previousToken: $this->request->getCookie(MemberSessions::COOKIE));
-        if ($token !== null) {
-            return $this->signedIn($token, $returnTo);
-        }
-        $this->loginSession->renew();
-        $this->loginSession->write('profile', $profile + [
-            'expires' => time() + GoogleOidc::LIFETIME, 'returnTo' => $returnTo,
-            'browser' => $this->browserContext(), 'confirmation' => bin2hex(random_bytes(32)),
-        ]);
+        $guestHistory = $this->guestBeforeSignIn();
+        try {
+            return MemberAdmission::oauthFinalization(function () use (
+                $profile,
+                $transaction,
+                $returnTo,
+                $guestHistory,
+            ): Response {
+                $oauth = [
+                    'generation' => $this->members->oauthGeneration($profile['subject']),
+                    'browserGeneration' => $transaction['browserGeneration'],
+                    'flow' => $transaction['flow'],
+                ];
+                $token = $this->members->signIn(
+                    $profile,
+                    previousToken: $this->request->getCookie(MemberSessions::COOKIE),
+                    oauth: $oauth,
+                );
+                if ($token !== null) {
+                    return $this->signedIn($token, $returnTo, $guestHistory);
+                }
+                $this->loginSession->renew();
+                $this->loginSession->write('profile', $profile + $oauth + [
+                    'expires' => time() + GoogleOidc::LIFETIME, 'returnTo' => $returnTo,
+                    'browser' => $this->browserContext(), 'confirmation' => bin2hex(random_bytes(32)),
+                ]);
 
-        return $this->response->withStatus(303)->withLocation(self::LOGIN);
+                return $this->response->withStatus(303)->withLocation(self::LOGIN);
+            });
+        } catch (OAuthRestartRequired $error) {
+            $this->clearPending();
+
+            return $this->failed($error->getMessage(), $returnTo);
+        }
     }
 
     /** Accept exactly the policy versions shown to the verified Google account. */
@@ -351,13 +448,20 @@ final class MemberAccessController extends AppController
         if (!is_string($displayed) || !is_string($revision) || !hash_equals($displayed, $revision)) {
             return $this->failed('ログイン画面で最新の規約をご確認ください。', $profile['returnTo']);
         }
+        $guestHistory = $this->guestBeforeSignIn();
         try {
-            $token = $this->members->signIn(
+            $token = MemberAdmission::oauthFinalization(fn(): ?string => $this->members->signIn(
                 ['subject' => $profile['subject'], 'email' => $profile['email']],
                 $ids,
                 $this->request->getCookie(MemberSessions::COOKIE),
                 $displayed,
-            );
+                ['generation' => $profile['generation'], 'browserGeneration' => $profile['browserGeneration'],
+                    'flow' => $profile['flow']],
+            ));
+        } catch (OAuthRestartRequired $error) {
+            $this->clearPending();
+
+            return $this->failed($error->getMessage(), $profile['returnTo']);
         } catch (ConflictException) {
             return $this->failed(
                 '規約が更新されました。新しい版を確認してから同意してください。',
@@ -368,7 +472,7 @@ final class MemberAccessController extends AppController
             throw new RuntimeException('A member session was not issued after consent.');
         }
 
-        return $this->signedIn($token, $profile['returnTo']);
+        return $this->signedIn($token, $profile['returnTo'], $guestHistory);
     }
 
     /** Revoke only the current member session. */
@@ -382,6 +486,26 @@ final class MemberAccessController extends AppController
         return $this->response->withExpiredCookie(MemberSessions::cookie('', $this->secure))
             ->withExpiredCookie($this->loginCookie())
             ->withStatus(303)->withLocation('/');
+    }
+
+    /** Reject ambiguous OAuth parameters before routing or consuming either challenge. */
+    private function invalidCallbackParameters(): bool
+    {
+        $seen = [];
+        foreach (preg_split('/[&;]/', $this->request->getUri()->getQuery()) ?: [] as $parameter) {
+            $key = urldecode(explode('=', $parameter, 2)[0]);
+            if ($key !== '' && !preg_match('/\A[A-Za-z0-9_-]+\z/', $key)) {
+                return true;
+            }
+            if (in_array($key, ['state', 'code', 'error', 'iss'], true)) {
+                if (isset($seen[$key])) {
+                    return true;
+                }
+                $seen[$key] = true;
+            }
+        }
+
+        return isset($seen['code'], $seen['error']);
     }
 
     /** Require the deployed OAuth callback and the account route to agree. */
@@ -405,23 +529,45 @@ final class MemberAccessController extends AppController
         return $this->response->withType('txt')->withCharset('UTF-8')->withStringBody($document);
     }
 
-    /** @return array{subject:string,email:string,confirmation:string,returnTo:string}|null Verified pending profile. */
+    /**
+     * @return array{subject:string,email:string,confirmation:string,returnTo:string,generation:?string,
+     *     browserGeneration:?string,flow:int}|null Verified pending profile.
+     */
     private function pending(): ?array
     {
         $data = $this->loginSession->read('profile');
+        if ($data === null) {
+            return null;
+        }
         if (
             !is_array($data) || !is_string($data['subject'] ?? null) || !is_string($data['email'] ?? null)
             || !is_int($data['expires'] ?? null) || $data['expires'] <= time()
             || !is_string($data['confirmation'] ?? null) || !is_string($data['browser'] ?? null)
             || !hash_equals($data['browser'], $this->browserContext())
+            || !is_int($data['flow'] ?? null) || $data['flow'] < 0
+            || !array_key_exists('generation', $data)
+            || ($data['generation'] === null && $data['flow'] !== MemberAdmission::oauthFlowGeneration())
+            || $data['generation'] !== $this->members->oauthGeneration($data['subject'])
+            || !array_key_exists('browserGeneration', $data)
+            || $data['browserGeneration'] !== $this->oauthBrowserGeneration()
         ) {
+            $this->clearPending();
+
             return null;
         }
 
         return [
             'subject' => $data['subject'], 'email' => $data['email'], 'confirmation' => $data['confirmation'],
             'returnTo' => self::returnPath($data['returnTo'] ?? null),
+            'generation' => $data['generation'], 'browserGeneration' => $data['browserGeneration'],
+            'flow' => $data['flow'],
         ];
+    }
+
+    /** Resolve the generation of the current browser cookie without touching the session. */
+    private function oauthBrowserGeneration(): ?string
+    {
+        return $this->members->oauthBrowserGeneration($this->request->getCookie(MemberSessions::COOKIE));
     }
 
     /** Forget Google identity and displayed policy versions after cancellation or a new start. */
@@ -445,11 +591,12 @@ final class MemberAccessController extends AppController
     /**
      * @param string $token Newly issued member cookie.
      * @param string $returnTo Allowlisted public route.
+     * @param bool|null $guestHistory History checked before admission locks, when enabled.
      */
-    private function signedIn(string $token, string $returnTo): Response
+    private function signedIn(string $token, string $returnTo, ?bool $guestHistory): Response
     {
         $this->loginSession->destroy();
-        $destination = $this->hasGuestHistory()
+        $destination = $guestHistory ?? $this->hasGuestHistory()
             ? '/account/history-migration?' . http_build_query(['return_to' => $returnTo]) : $returnTo;
 
         return $this->response->withCookie(MemberSessions::cookie($token, $this->secure))
@@ -476,6 +623,17 @@ final class MemberAccessController extends AppController
     private function loginCookie(): Cookie
     {
         return new Cookie(self::LOGIN_COOKIE, '', null, '/account', null, $this->secure, true, 'Lax');
+    }
+
+    /** Resolve independent guest state before acquiring provider and member locks. */
+    private function guestBeforeSignIn(): ?bool
+    {
+        if (!MemberAdmission::required()) {
+            return null;
+        }
+        $this->loginSession->close();
+
+        return $this->hasGuestHistory();
     }
 
     /** Read guest history for the migration notice without changing it or extending its lifetime. */

@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Practice;
 
 use App\Service\Account\MemberSessions;
+use App\Service\Deletion\MemberAdmission;
 use Cake\Database\Connection;
 use Cake\Database\Exception\MissingConnectionException;
 use Cake\Http\Exception\ConflictException;
@@ -34,6 +35,14 @@ final class HistoryMigration
         $this->operations = new OperationContext($db);
         $this->members = new MemberSessions($db);
         $this->token = $request->getCookie(MemberSessions::COOKIE);
+        if (!MemberAdmission::required()) {
+            $this->bindMember();
+        }
+    }
+
+    /** Resolve again with admission after the guest source lock is acquired. */
+    private function bindMember(): void
+    {
         $auth = $this->members->authenticate($this->token);
         $this->member = $auth->requireMember();
         $this->generation = $auth->incarnationUuid ?? throw new ForbiddenException();
@@ -44,6 +53,7 @@ final class HistoryMigration
     {
         try {
             $data = $this->guest->open(expire: false, scope: ['migration' => true]);
+            $this->bindMember();
             if ($data === null) {
                 throw new NotFoundException('引き継ぐゲスト履歴がありません。');
             }
@@ -119,14 +129,6 @@ final class HistoryMigration
     /** @return array<string,mixed> Confirmed result for a new operation or an authenticated replay. */
     public function execute(string $snapshot, string $operation, mixed $context): array
     {
-        $this->operations->authorize(
-            $context,
-            $operation,
-            $this->subject(),
-            'history-migration',
-            [$snapshot, MemberSessions::actorContext($this->token)],
-        );
-        $hash = hash('sha256', serialize(['history-migration', $snapshot, true, $this->generation]));
         try {
             $expired = false;
             try {
@@ -135,6 +137,15 @@ final class HistoryMigration
                 $data = null;
                 $expired = true;
             }
+            $this->bindMember();
+            $this->operations->authorize(
+                $context,
+                $operation,
+                $this->subject(),
+                'history-migration',
+                [$snapshot, MemberSessions::actorContext($this->token)],
+            );
+            $hash = hash('sha256', serialize(['history-migration', $snapshot, true, $this->generation]));
             $meta = $this->guest->migrationMetadata();
             $this->db->begin();
             $auth = $this->members->authenticate($this->token, lock: true, knownMember: $this->member);
@@ -191,6 +202,8 @@ final class HistoryMigration
     /** @return array<string,mixed> Current member's retained success result. */
     public function result(string $id): array
     {
+        $this->bindMember();
+
         return $this->response($this->owned($id));
     }
 
