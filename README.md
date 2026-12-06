@@ -6,7 +6,6 @@
 
 - PHP 8.4、Composer 2、MySQL 8.4。バージョンは既存のCodexクラウド環境・Composerロック・MySQL検証環境に合わせている。
 - PHP拡張は `curl`、`intl`、`mbstring`、`dom`、`simplexml`、`xml`、`xmlwriter`、`pdo_sqlite` を有効にする。MySQLを使う場合は `pdo_mysql`、PoCのプロセス試験には `pcntl` と `posix` も有効にする。
-- Codexクラウドでは環境にセットアップ済みのPHP・Composerを使用する。隔離MySQL試験にはDockerも使用する。
 
 既存リポジトリのルートで以下を実行する。既にある `config/app_local.php` と `config/.env` はその環境の設定を確認してから使用する。
 
@@ -18,6 +17,16 @@ bin/cake server -H localhost -p 8765
 ```
 
 ブラウザで <http://localhost:8765> を開く。Composerの初回セットアップで生成される `config/app_local.php` に加え、シェルから読み込んだ環境変数でローカル設定を指定できる。検証用DB接続が必要な場合は専用アカウント付きの `DATABASE_URL` を設定する。
+
+### Codex Cloud
+
+公開済みの `hitosh308/workbooks` 開発環境を選び、リポジトリ直下で `bin/codex-dev check` を実行する。初回準備または依存関係を変更した場合は `bin/codex-dev setup` を実行する。`check` は依存を追加せず、ロックと導入済みパッケージの一致、空き容量、Chromiumの起動、PDOでの実MySQL接続を検査する。ソケット作成やChromium起動が権限で拒否された場合は、ローカル通信を許可した実行設定を確認する。
+
+- `setup` は PHP 8.4 とCI指定拡張、Composer 2、ロック済み依存、MySQL 8.4.13、CIと同じPythonパッケージを準備する。Cloudの既存Python・Chromium・日本語フォントを再利用する。既存の互換ブラウザは `DEV008_CHROMIUM` で指定できる。
+- 再利用先は既定で `/workspace/.workbooks-opt001`。変更時は `WORKBOOKS_RUNTIME` に固定の絶対パスを指定する。MySQLは公式イメージから照合したサーバーを使用し、実行ごとに専用DB、ランダムな認証情報、Unixソケットで起動する。TCPとX Protocolは無効で、終了時にDBと設定を破棄する。
+- 専用の開発チェックアウトと架空データを使い、本番の `app_local.php`、`.env`、資格情報を持ち込まない。`setup` はローカル設定が未作成の場合だけ設定例をコピーする。ブラウザランナーは試験ごとにsaltを生成する。
+
+環境を作成・更新するオーナーは **Settings → Codex Cloud → Environments** で対象リポジトリの環境を開く。**Install script** には `cd /workspace/workbooks && bin/codex-dev setup` を設定する。**Start skill** には `bin/codex-dev check` と、ロック差分で失敗した場合の `bin/codex-dev setup` を登録する。リポジトリの自動更新ではインストールは走らない。パッケージマネージャーのドメインを有効にし、試験DB・成果物・資格情報を残さずに **Publish**（更新時は **Republish**）する。公開済み環境からの新規タスクで `check` と関連試験を確認する。[Cloud環境設定](https://learn.chatgpt.com/docs/environments/cloud-environments)
 
 ## 環境設定
 
@@ -40,7 +49,14 @@ bin/cake server -H localhost -p 8765
 | `composer analyse` | `src/` を既存のPHPStanレベル8で解析する。 |
 | `composer check` | 規約、静的解析、PHPUnitを順に実行し、最初の失敗で終了する。 |
 
-Pull Requestと `main` へのpushでCIが起動し、Composer設定の検証とロック済み依存のインストール後に各チェックを実行する。DBが必要なPoCは次の手順を別ステップで実行する。
+ローカル試験の範囲は [試験ルール](AGENTS.md#試験ルール) に従う。通常実装では `composer test -- --display-skipped <対象のテストファイルまたはディレクトリ>` で絞り込み、Codex Cloudでは `bin/codex-dev exec` を前置して準備済みツールを使う。関連する実MySQL・Chromium試験も既存のランナーから選ぶ。
+
+```bash
+bin/codex-dev exec env DEV004_DB_ONLY=1 bash tests/Support/Dev004/run-mysql.sh
+bin/codex-dev exec bash tests/Support/Dev008/run.sh
+```
+
+`DEV004_DB_ONLY=1` は物理DB試験を選択する。認証などの試験に使う `Dev008` の各モードは [CI定義](.github/workflows/ci.yml) を参照する。STEP5媒体・復元試験とDBが必要なPoCは、それぞれ既存のDockerランナーを使用する。[STEP5の再現手順](docs/gap-005-011.md#隔離試験の再現手順)
 
 ```bash
 bash tests/Support/Poc03/run-mysql.sh
@@ -49,6 +65,19 @@ bash tests/Support/Poc07/run-mysql.sh --fail-on-skipped
 ```
 
 Googleへの実接続や外部保管・キャッシュとの統合確認はCIの判定範囲外。POC-01・07の外部接続項目はBLOCKEDとしてCIサマリーと [PoC検証記録](docs/poc-results.md) に表示する。
+
+### GitHub Actions
+
+ドラフトPRの開始・再開・更新時は、ベースとHEADの共通祖先からHEADまでの累積差分でプロファイルを選ぶ。文書のみ（`docs/` 配下のMarkdown、`README.md`、`AGENTS.md`）は `docs` で空白エラーを検査する。指定されたUI、資格カタログ、学習統計の変更は関連試験を実行し、Composer検証、PHPCS、PHPStanも実行する。認証、DB、共通基盤、未登録パス、複数の機能分類、アプリファイルの追加・削除、判定不能は `full` とする。[分類の詳細](.github/ci/classify.py)
+
+- レビュー可能なPRの開始・再開・更新、**Ready for review** への切り替え、`main` へのPush、手動実行は全回帰を実施する。PR実行のサマリーにはテストマージコミットと `Source HEAD` が表示される。
+- 選択試験に成功したドラフトでは `checks` が成功し、全回帰を要求する `Full regression` は失敗で終了する。文書のみのPRを含め、マージ前に最新ベースを取り込んだ `pull_request` 実行の `Source HEAD` とPRの最新HEADを照合し、`full` の `checks` と `Full regression` の成功を確認する。手動実行と `main` の実行はマージ判定に使わない。
+- `main` の保護ではPR経由、最新ベース、`checks` と `Full regression` を必須にし、通常のマージでバイパスしない。オーナー承認後にマージする。
+
+### 導入時の検証記録
+
+- **OPT-001** はCloudの新規チェックアウトで初回 `setup` 41.4秒、同一環境の再実行11.5秒、準備済み `check` 8.9秒を実測した。通常PHPUnitは291件中235件成功・専用ランナー対象56件スキップ、隔離MySQLの物理DB試験は5件・471アサーション成功。ゲスト演習・復習とGAP-007のChromium試験も成功した。[詳細記録](https://github.com/hitosh308/workbooks/blob/44989da3e1ed0a95593b96b0fe96f1bd9347df99/docs/handoff.md#opt-001の検証)
+- **CI-001** は公開済み環境の `check` を6.94秒と実測した。基準CIは経過9分22秒、合計ランナー稼働17分15秒、スクリーンショット1,722,420バイト。変更後のランナー稼働と保存容量の見積もり、分類・ゲート検証とローカル回帰の実績は導入時の記録を参照する。[基準CI](https://github.com/hitosh308/workbooks/actions/runs/47582961716) · [詳細記録](https://github.com/hitosh308/workbooks/blob/10b15bba7bcc80b0fdc2f409d706dabc8dbf2669/docs/handoff.md#計測と検証)
 
 ## 資格カタログ（DEV-006）
 
@@ -72,7 +101,7 @@ Googleへの実接続や外部保管・キャッシュとの統合確認はCIの
 
 ## Gitと正式資料
 
-`main` を安定ブランチとし、タスク単位で `feature/*` または `fix/*` からPRを作る。直接マージは禁止。PRには変更内容、テスト結果、未解決事項を記載し、本番公開にはオーナー承認を得る。
+スレッドの開始、ブランチ・ドラフトPRの継続、Push、マージ、完了報告は [AGENTS.md](AGENTS.md) に従う。作業の再開位置は [引継ぎ](docs/handoff.md) を参照する。
 
 要件定義Ver.0.2を最優先とする。正式な要件・設計資料の管理先は [プロジェクトのGoogle Drive](https://drive.google.com/drive/folders/12mTDIODXDgWNdwDW9m4eWg-3dlGDWphW)。
 
