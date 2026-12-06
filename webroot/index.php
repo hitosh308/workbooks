@@ -6,6 +6,7 @@ use App\Http\RestoreDrainServer;
 use App\Service\Deletion\MemberAdmission;
 use Cake\Http\Server;
 
+require_once dirname(__DIR__) . '/config/environment.php';
 require dirname(__DIR__) . '/vendor/autoload.php';
 
 if (PHP_SAPI === 'cli-server') {

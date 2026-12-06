@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Run with bin/codex-dev exec and local prefork Apache/mod_php matching the CLI.
+set -euo pipefail
+umask 077
+root=$(pwd -P)
+: "${WORKBOOKS_MYSQL_ROOT:?Use bin/codex-dev exec}" "${DEPLOY_TEST_HTTPD:?Path to apache2}" "${DEPLOY_TEST_MODULES:?Apache module directory}"
+sandbox=$(mktemp -d /tmp/deploy-test.XXXXXXXX)
+httpd_pid=
+source tests/Support/native-mysql.sh
+cleanup() {
+    if [[ -n "$httpd_pid" ]]; then
+        kill "$httpd_pid" 2>/dev/null || true
+        wait "$httpd_pid" 2>/dev/null || true
+    fi
+    stop_native_mysql
+    rm -rf -- "$sandbox"
+}
+trap cleanup EXIT
+mkdir "$sandbox/socket" "$sandbox/www" "$sandbox/www/workbooks" "$sandbox/tools"
+export DEV004_MYSQL_SOCKET="$sandbox/socket/mysql.sock"
+DEV004_MYSQL_PASSWORD=$(openssl rand -hex 24)
+start_native_mysql "$sandbox"
+export DEPLOY_TEST_DSN="mysql://dev004_sandbox:$DEV004_MYSQL_PASSWORD@localhost/dev004_sandbox?unix_socket=$DEV004_MYSQL_SOCKET&timezone=UTC"
+export DEPLOY_TEST_UUID
+DEPLOY_TEST_UUID=$("$WORKBOOKS_MYSQL_ROOT/usr/bin/mysql" --defaults-file="$native_mysql_client" -NBe 'SELECT @@server_uuid')
+git clone -q --no-local --single-branch "$root" "$sandbox/workbooks"
+cd "$sandbox/workbooks"
+git switch -q -C main
+git update-ref refs/remotes/origin/main HEAD
+mkdir -p logs tmp/cache/models tmp/cache/persistent tmp/sessions
+cp -R "$root/vendor" vendor
+mkdir -p "$sandbox/.workbooks-private/backups"
+"$WORKBOOKS_MYSQL_ROOT/usr/bin/mysqldump" --defaults-file="$native_mysql_client" --no-tablespaces \
+    --set-gtid-purged=OFF dev004_sandbox >"$sandbox/.workbooks-private/backups/fixture.sql"
+
+port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+export DEPLOY_TEST_ORIGIN="https://deploy.test:$port"
+export CURL_CA_BUNDLE="$sandbox/cert.pem"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=deploy.test -addext subjectAltName=DNS:deploy.test \
+    -keyout "$sandbox/key.pem" -out "$CURL_CA_BUNDLE" 2>/dev/null
+touch "$sandbox/window"
+cat >"$sandbox/httpd.conf" <<CONF
+ServerRoot "$sandbox"
+ServerName deploy.test
+KeepAlive Off
+Timeout 5
+StartServers 3
+MinSpareServers 2
+MaxSpareServers 4
+MaxRequestWorkers 8
+Listen 127.0.0.1:$port
+PidFile "$sandbox/httpd.pid"
+ErrorLog "$sandbox/apache.log"
+LoadModule mpm_prefork_module "$DEPLOY_TEST_MODULES/mod_mpm_prefork.so"
+LoadModule authz_core_module "$DEPLOY_TEST_MODULES/mod_authz_core.so"
+LoadModule authz_host_module "$DEPLOY_TEST_MODULES/mod_authz_host.so"
+LoadModule ssl_module "$DEPLOY_TEST_MODULES/mod_ssl.so"
+LoadModule dir_module "$DEPLOY_TEST_MODULES/mod_dir.so"
+LoadModule mime_module "$DEPLOY_TEST_MODULES/mod_mime.so"
+LoadModule rewrite_module "$DEPLOY_TEST_MODULES/mod_rewrite.so"
+LoadModule headers_module "$DEPLOY_TEST_MODULES/mod_headers.so"
+LoadModule php_module "$DEPLOY_TEST_MODULES/libphp8.4.so"
+php_value session.save_path "$sandbox/workbooks/tmp/sessions"
+TypesConfig /etc/mime.types
+DocumentRoot "$sandbox/www/workbooks"
+SSLEngine On
+SSLCertificateFile "$CURL_CA_BUNDLE"
+SSLCertificateKeyFile "$sandbox/key.pem"
+<Directory "$sandbox/www/workbooks">
+  Options FollowSymLinks
+  AllowOverride All
+  Require local
+</Directory>
+<Files "index.php">
+  SetHandler application/x-httpd-php
+</Files>
+RewriteEngine On
+RewriteCond "$sandbox/closed" -f
+RewriteRule ^ - [R=503,L]
+RewriteCond "$sandbox/window" -f
+RewriteCond %{REQUEST_METHOD} !^(GET|HEAD)$
+RewriteRule ^ - [R=503,L]
+Header always set Content-Security-Policy "default-src 'self'; style-src 'self'; object-src 'none'"
+CONF
+# Start with neither DB credentials nor signing keys exported to Apache.
+setsid env -u DEV004_MYSQL_SOCKET -u DEPLOY_TEST_DSN -u DEPLOY_TEST_UUID "$DEPLOY_TEST_HTTPD" -DFOREGROUND -f "$sandbox/httpd.conf" &
+httpd_pid=$!
+for attempt in {1..50}; do
+    curl -q -s --noproxy '*' --resolve "deploy.test:$port:127.0.0.1" "$DEPLOY_TEST_ORIGIN/" -o /dev/null && break
+    kill -0 "$httpd_pid" || { echo 'Apache startup failed'; exit 1; }
+    sleep .1
+done
+export COMPOSER_DISABLE_NETWORK=1
+python3 "$root/tests/Support/Deployment/verify.py"

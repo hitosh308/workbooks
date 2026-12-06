@@ -46,14 +46,18 @@ define('APP', ROOT . DS . APP_DIR . DS);
  */
 define('CONFIG', ROOT . DS . 'config' . DS);
 
-/*
- * File path to the webroot directory.
- *
- * To derive your webroot from your webserver change this to:
- *
- * `define('WWW_ROOT', rtrim($_SERVER['DOCUMENT_ROOT'], DS) . DS);`
- */
-define('WWW_ROOT', dirname(ROOT) . DS . 'workbooks' . DS);
+require_once __DIR__ . '/environment.php';
+$public = getenv('APP_WWW_ROOT');
+if ($public === false) {
+    $public = ROOT . DS . 'webroot';
+} elseif (
+    $public !== dirname(ROOT) . '/www/workbooks' || realpath($public) !== $public || !is_dir($public)
+    || str_starts_with($public . '/', ROOT . '/') || str_starts_with(ROOT . '/', $public . '/')
+) {
+    throw new RuntimeException('Invalid split public directory.');
+}
+define('WWW_ROOT', $public . DS);
+unset($public);
 
 /*
  * Path to the tests directory.

@@ -33,6 +33,24 @@ final class UiElementsTest extends TestCase
         self::assertSame('', $view->element('ui/material', $data + ['screenId' => 'S005']));
     }
 
+    public function testScoreRingPreservesPrecisionWithoutInlineStyles(): void
+    {
+        $view = new AppView();
+        foreach ([null, 0, 37.5, 100] as $accuracy) {
+            $html = $view->element('practice/result_summary', [
+                'result' => ['accuracy' => $accuracy],
+                'labels' => [],
+            ]);
+            self::assertStringNotContainsString(' style=', $html);
+            self::assertStringContainsString($accuracy === null ? '未測定' : $accuracy . '%', $html);
+            if ($accuracy === null) {
+                self::assertStringNotContainsString('<svg', $html);
+            } else {
+                self::assertStringContainsString('stroke-dasharray="' . $accuracy . ' 100"', $html);
+            }
+        }
+    }
+
     public function testExplanationRequiresExplicitConfirmation(): void
     {
         $view = new AppView();

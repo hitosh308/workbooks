@@ -114,7 +114,7 @@ def run(base_url, screenshots, executable):
         page.get_by_role("button", name="回答する").click()
         expect(page.get_by_text("不正解", exact=True)).to_be_visible()
 
-        page.route("**/dev007-diagram.png", lambda route: route.abort())
+        page.route("**/dev007-diagram.png*", lambda route: route.abort())
         page.goto(preview + "save-failure")
         expect(page.get_by_text("画像を表示できません。処理の流れを示す模式図")).to_be_visible()
         page.locator('input[value="51"]').check()
