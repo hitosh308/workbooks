@@ -5,15 +5,15 @@ if (($confirmed ?? false) !== true) {
 ?>
 <section class="card">
     <div class="card-body p-3 p-md-4">
-        <h2>解説</h2>
         <?= $this->element('ui/status', ['status' => $status]) ?>
+        <h2 class="h5 mt-3">解説</h2>
         <?php if (isset($markdown)) : ?>
             <?= $this->element('ui/question_markdown', ['markdown' => $markdown, 'text' => $explanation]) ?>
         <?php else : ?>
             <p class="ui-prose mt-3"><?= h($explanation) ?></p>
         <?php endif; ?>
         <?php if (!empty($versionContext)) : ?>
-            <p class="text-body-secondary small"><?= h($versionContext) ?></p>
+            <p class="border-top pt-2 mt-3 text-body-secondary small"><?= h($versionContext) ?></p>
         <?php endif; ?>
         <?php if (!empty($sources)) : ?>
             <h3 class="h6">根拠資料</h3>

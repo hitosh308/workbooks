@@ -18,7 +18,7 @@ $unanswered = count($available) - $answered;
     'title' => '実力テスト', 'position' => $position, 'total' => count($session['slots']),
     'prompt' => $question['body'], 'markdown' => $markdown,
 ]) ?>
-<p>回答済み <?= h($answered) ?>問 ／ 未回答 <?= h($unanswered) ?>問</p>
+<p class="practice-tally">回答済み <?= h($answered) ?>問 ／ 未回答 <?= h($unanswered) ?>問</p>
 <?php if (isset($answerError)) : ?>
     <?= $this->element('ui/message', ['tone' => 'error', 'message' => $answerError]) ?>
 <?php endif; ?>
@@ -37,10 +37,12 @@ $unanswered = count($available) - $answered;
 <?= $this->element('ui/confidence', ['confidenceChoices' => [
     ['id' => 'LOW', 'label' => '低い'], ['id' => 'NORMAL', 'label' => '普通'], ['id' => 'HIGH', 'label' => '高い'],
 ], 'selectedValue' => $draft['confidence'] ?? null]) ?>
-<?= $this->element('ui/button', ['label' => '仮回答を保存', 'submit' => true]) ?>
-<?= $this->Form->button('回答を解除', ['name' => 'clear_draft', 'value' => '1', 'class' => 'btn btn-outline-secondary']) ?>
+<div class="d-flex flex-wrap gap-2">
+    <?= $this->element('ui/button', ['label' => '仮回答を保存', 'submit' => true]) ?>
+    <?= $this->Form->button('回答を解除', ['name' => 'clear_draft', 'value' => '1', 'class' => 'btn btn-outline-secondary']) ?>
+</div>
 <?= $this->Form->end() ?>
-<p id="mock-unsaved" role="status">選択を変更した場合は、移動や提出の前に仮回答を保存してください。</p>
+<p class="small text-body-secondary mt-2" id="mock-unsaved" role="status">選択を変更した場合は、移動や提出の前に仮回答を保存してください。</p>
 <section aria-label="問題間の移動" class="my-3">
     <?php foreach (['前の問題' => $position - 1, '次の問題' => $position + 1] as $label => $number) : ?>
         <?php if (isset($available[$number])) : ?>
@@ -51,12 +53,13 @@ $unanswered = count($available) - $answered;
             ]) ?>
         <?php endif; ?>
     <?php endforeach; ?>
-    <ol class="list-unstyled d-flex flex-wrap gap-2 mt-2">
+    <h2 class="h5 mt-4">問題番号一覧</h2>
+    <ol class="list-unstyled practice-number-list">
     <?php foreach ($session['slots'] as $number => $slot) : ?>
         <?php $state = $slot['excluded'] ? '除外' : (empty($drafts[$number]['selected']) ? '未回答' : '回答済み'); ?>
-        <li>
+        <li data-state="<?= h($state) ?>">
             <?php if ($number === $position || $slot['excluded']) : ?>
-                <span><?= h($number . '問目 ' . $state . ($number === $position ? '（現在）' : '')) ?></span>
+                <span<?= $number === $position ? ' aria-current="step"' : '' ?>><?= h($number . '問目 ' . $state . ($number === $position ? '（現在）' : '')) ?></span>
             <?php else : ?>
                 <?= $this->element('ui/practice_post', [
                     'url' => $url . '/navigate', 'label' => $number . '問目 ' . $state, 'variant' => 'secondary',
@@ -74,9 +77,9 @@ $unanswered = count($available) - $answered;
         'operationKind' => $action, 'operationTarget' => $session['id'], 'fields' => $fields,
     ]) ?>
 <?php endforeach; ?>
-<details class="my-3">
-    <summary>提出内容を確認</summary>
-    <p>回答済み <?= h($answered) ?>問 ／ 未回答 <?= h($unanswered) ?>問。提出後は回答を変更できません。</p>
+<details class="border rounded-3 p-3 mt-4">
+    <summary class="fw-bold">提出内容を確認</summary>
+    <p class="practice-tally">回答済み <?= h($answered) ?>問 ／ 未回答 <?= h($unanswered) ?>問。提出後は回答を変更できません。</p>
     <?= $this->Form->create(null, ['url' => $url . '/submit']) ?>
     <?= $this->element('ui/practice_fields', [
         'fields' => $fields + $operationFields('submit', [], $session['id']),
