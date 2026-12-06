@@ -176,6 +176,7 @@ return [
     'Error' => [
         'errorLevel' => E_ALL,
         'exceptionRenderer' => App\Error\UiExceptionRenderer::class,
+        'logger' => App\Error\PrivateErrorLogger::class,
         'skipLog' => [],
         'log' => true,
         'trace' => true,
