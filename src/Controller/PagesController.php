@@ -45,6 +45,7 @@ class PagesController extends AppController
      */
     public function display(string ...$path): ?Response
     {
+        $this->setResponse($this->response->withHeader('X-Robots-Tag', 'noindex'));
         if (!$path) {
             return $this->redirect('/');
         }

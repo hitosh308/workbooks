@@ -25,6 +25,11 @@ final class Practice
         self::UNANSWERED_REVIEW => '未回答問題の演習',
         self::BOOKMARK_REVIEW => 'ブックマーク復習',
     ];
+    /**
+     * @var list<string> Events from a newly committed operation in this request.
+     */
+    public array $analyticsEvents = [];
+
     private const REVIEW_KEYS = [
         self::INCORRECT_REVIEW => 'incorrect',
         self::UNANSWERED_REVIEW => 'unanswered',
@@ -130,6 +135,7 @@ final class Practice
      */
     public function start(array $input): array
     {
+        $this->analyticsEvents = [];
         $idempotency = self::uuid($input['operation_id'] ?? null);
         $cert = self::code($input['certification_code'] ?? null);
         $exam = self::code($input['exam_version_code'] ?? null);
@@ -292,6 +298,9 @@ final class Practice
                 $data['operations'][$idempotency] = [$fingerprint, $id];
                 unset($data['shortage_offers'][$idempotency]);
                 $this->store->save($data);
+                $this->analyticsEvents = [match (true) {
+                    $mock => 'test_start', $review => 'review_start', default => 'practice_start',
+                }];
 
                 return ['session' => $session];
             });
@@ -650,6 +659,7 @@ final class Practice
     public function mutate(string $id, string $action, array $input): array
     {
         $id = self::uuid($id);
+        $this->analyticsEvents = [];
         $answer = $action === 'answer';
         $draft = $action === 'draft';
         $submit = $action === 'submit';
@@ -805,6 +815,14 @@ final class Practice
                 $data['sessions'][$id] = $session;
                 $data['operations'][$op] = $draft ? [$hash, $id, Progress::state($session)] : [$hash, $id];
                 $this->store->save($data);
+                if ($action === 'answer' && ($session['answers'][$position]['id'] ?? null) === $op) {
+                    $this->analyticsEvents = ['answer_submit'];
+                    if ($session['reason'] === 'ALL_ANSWERED') {
+                        $this->analyticsEvents[] = 'practice_complete';
+                    }
+                } elseif ($submit && $session['status'] === 'COMPLETED') {
+                    $this->analyticsEvents = ['test_submit'];
+                }
 
                 return $session;
             });

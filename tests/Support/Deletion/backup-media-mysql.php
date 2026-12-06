@@ -1545,7 +1545,7 @@ $restoredShape = $target->query(
     "SELECT COUNT(DISTINCT TABLE_NAME), COUNT(*) FROM information_schema.COLUMNS
      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT IN ('cake_migrations','cake_seeds')",
 )->fetch(PDO::FETCH_NUM);
-check(array_map('intval', $restoredShape) === [44, 386], 'Imported current application schema');
+check(array_map('intval', $restoredShape) === [47, 411], 'Imported current application schema');
 check(
     (int)$target->query("SELECT COUNT(*) FROM publication_events e JOIN admins a ON a.id=e.admin_id
         JOIN certifications c ON c.id=e.target_id WHERE a.login_id='restore-control' AND c.code='restore-control'

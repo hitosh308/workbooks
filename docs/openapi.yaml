@@ -2547,7 +2547,7 @@ paths:
     put:
       operationId: API20
       summary: 解析同意更新
-      description: 同意Cookie案。拒否・撤回は即時送信停止。個人識別情報非送信。
+      description: ブラウザー単位の明示同意をセッションCookieに保存。falseで拒否・撤回し、別タブの解析も停止する。会員IDや学習データは送信しない。
       tags:
       - 学習・会員
       security:

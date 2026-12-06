@@ -8,18 +8,31 @@ if (
 ?>
 <article class="card ui-material">
     <div class="card-body d-flex flex-wrap gap-3 p-3 p-md-4">
-        <?php if (!empty($image) && str_starts_with($image, 'img/') && !empty($imageAlt)) : ?>
+        <?php if (!empty($book['image_id'])) : ?>
+            <img src="/materials/<?= (int)$book['exam'] ?>/<?= (int)$book['id'] ?>/image" alt="<?= h($book['alt_text']) ?>" class="ui-material-image" loading="lazy">
+        <?php elseif (!empty($image) && str_starts_with($image, 'img/') && !empty($imageAlt)) : ?>
             <?= $this->Html->image('/' . $image, ['alt' => $imageAlt, 'class' => 'ui-material-image']) ?>
         <?php else : ?>
             <div class="ui-material-image" aria-hidden="true">教材</div>
         <?php endif; ?>
         <div class="ui-material-copy">
-            <p class="small fw-semibold text-body-secondary mb-1">広告</p>
+            <p class="small fw-semibold text-body-secondary mb-1">広告・アフィリエイトリンク</p>
             <h3 class="h5"><?= h($name) ?></h3>
             <p class="small text-body-secondary mb-2"><?= h($certification) ?> <?= h($version) ?> 対応</p>
             <p class="mb-2"><?= h($description) ?></p>
             <p class="small mb-2">購入は任意です。学習機能は無料で利用できます。</p>
-            <?php if ($this->Ui->isHttpsUrl($url ?? '')) : ?>
+            <?php if (isset($book)) : ?>
+                <p><?= h(implode(' ／ ', array_filter([$book['material_type'] === 'REFERENCE' ? '参考書' : '問題集',
+                    $book['publisher'], $book['edition'], $book['isbn'] ? 'ISBN ' . $book['isbn'] : '']))) ?></p>
+                <p><?= h($book['learning_purpose']) ?></p>
+                <p class="small">紹介料は採点・解説・学習分析に影響しません。</p>
+                <ul><?php foreach ($book['links'] as $link) : ?>
+                    <li><?= $this->Html->link($link['label'], $link['url'], ['target' => '_blank',
+                        'rel' => 'sponsored noopener noreferrer',
+                        'data-material' => $book['code'], 'data-certification' => $book['certification_code'],
+                        'data-placement' => $screenId, 'data-edition' => $book['exam_code'], 'data-provider' => $link['label']]) ?></li>
+                <?php endforeach; ?></ul>
+            <?php elseif ($this->Ui->isHttpsUrl($url ?? '')) : ?>
                 <?= $this->Html->link('教材の詳細を見る（外部サイト・別タブ）', $url, [
                     'class' => 'btn btn-outline-secondary',
                     'target' => '_blank',

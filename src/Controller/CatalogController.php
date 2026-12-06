@@ -5,18 +5,64 @@ namespace App\Controller;
 
 use App\Service\Account\MemberSessions;
 use App\Service\CertificationCatalog;
+use App\Service\Materials;
 use App\Service\Practice\GuestStore;
 use App\Service\Practice\PracticeActor;
 use App\Service\Practice\PracticeCatalog;
 use App\Service\PublicQuestions;
+use App\Service\Question\QuestionMedia;
 use App\Service\SearchText;
 use Cake\Http\Exception\BadRequestException;
 use Cake\Http\Exception\GoneException;
 use Cake\Http\Exception\NotFoundException;
 use Cake\Http\Response;
+use Cake\Routing\Router;
+use SimpleXMLElement;
 
 final class CatalogController extends AppController
 {
+    /** Advertise the sitemap, leaving private routes protected by their own authorization. */
+    public function robots(): Response
+    {
+        $body = "User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /admin/\n"
+            . 'Sitemap: ' . Router::url('/sitemap.xml', true) . "\n";
+
+        return $this->response->withType('text')->withStringBody($body);
+    }
+
+    /** List canonical public discovery URLs, independent of request parameters. */
+    public function sitemap(): Response
+    {
+        $catalog = new CertificationCatalog($this->getTableLocator());
+        $urls = ['/', '/certifications'];
+        foreach ($catalog->listing('', [])->all() as $row) {
+            $urls[] = '/certifications/' . rawurlencode($row['code']);
+        }
+        $xml = new SimpleXMLElement('<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"/>');
+        foreach ($urls as $path) {
+            $xml->addChild('url')->addChild('loc', htmlspecialchars(Router::url($path, true), ENT_XML1));
+        }
+
+        return $this->response->withType('xml')->withStringBody((string)$xml->asXML());
+    }
+
+    /** Recheck book visibility and rights before serving a private image file. */
+    public function materialImage(string $exam, string $material): Response
+    {
+        $db = $this->fetchTable('Categories')->getConnection();
+        $book = (new Materials($db))->forExam((int)$exam)[(int)$material] ?? null;
+        if (!$book || !$book['image_id']) {
+            throw new NotFoundException();
+        }
+        $asset = $db->execute("SELECT * FROM media_assets WHERE id=? AND status='PUBLISHED'
+            AND media_type='IMAGE' AND TRIM(rights_notes)<>''", [$book['image_id']])->fetch('assoc');
+        if (!$asset) {
+            throw new NotFoundException();
+        }
+
+        return (new QuestionMedia($db))->respond($this->response->withHeader('Cache-Control', 'no-store'), $asset);
+    }
+
     /**
      * Render the catalog home page.
      *
@@ -103,7 +149,8 @@ final class CatalogController extends AppController
             $home && ($this->request->getCookie(GuestStore::COOKIE)
                 || $this->request->getCookie(MemberSessions::COOKIE))
         ) {
-            $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store'));
+            $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store')
+                ->withHeader('X-Robots-Tag', 'noindex'));
             $actor = new PracticeActor($this->request, new PracticeCatalog($this->getTableLocator()));
             $this->set('operationFields', $actor->formFields(...));
             $practice = $actor->practice();
@@ -256,6 +303,8 @@ final class CatalogController extends AppController
             $practiceActor = new PracticeActor($this->request, new PracticeCatalog($this->getTableLocator()));
             $examId = (int)$selected['id'];
             $learning = $practiceActor->practice()->overview(bounded: true, exam: $examId);
+            $db = $this->fetchTable('Categories')->getConnection();
+            $this->set('materials', (new Materials($db))->forExam($examId));
             $statistics = $learning['statistics'][$examId];
             $this->set([
                 'examLearning' => $learning,

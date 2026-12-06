@@ -107,7 +107,7 @@ final class MemberPolicies
     /** Load the immutable UTF-8 document named after its SHA-256 digest. */
     public function document(string $hash): string
     {
-        $root = (string)env('MEMBER_POLICY_ROOT', '');
+        $root = (string)env('MEMBER_POLICY_ROOT', ROOT . '/resources/policies');
         if ($root === '' || !preg_match('/\\A[0-9a-f]{64}\\z/', $hash)) {
             throw new MemberAuthException(MemberAuthStatus::CorruptState);
         }

@@ -97,7 +97,7 @@ def tls_proxy(directory, backend):
                 length = int(self.headers.get("Content-Length", 0))
                 headers = {key: value for key, value in self.headers.items()
                            if key.lower() in {"cookie", "content-type", "content-length", "host", "x-csrf-token",
-                                              "x-actor-context", "x-operation-context"}}
+                                              "x-actor-context", "x-operation-context", "sec-fetch-dest"}}
                 connection.request(self.command, self.path, self.rfile.read(length), headers)
                 response = connection.getresponse()
                 self.send_response(response.status)
@@ -111,6 +111,7 @@ def tls_proxy(directory, backend):
 
         do_GET = forward
         do_POST = forward
+        do_PUT = forward
 
     class TlsTestServer(ThreadingHTTPServer):
         def handle_error(self, request, client_address):

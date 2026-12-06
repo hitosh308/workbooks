@@ -1,5 +1,5 @@
 <?= $this->element('ui/heading', [
-    'title' => '資格試験問題集',
+    'title' => 'シカクモ',
     'description' => '資格試験の問題演習と復習ができる学習サービスです。',
 ]) ?>
 <?= $this->element('ui/empty', [

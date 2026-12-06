@@ -30,6 +30,20 @@ $form = fn($action, $target, $label, $exam = 0) => $this->element('admin_content
         <?php endif; ?>
         <?= $form('stop-exam', $id, '試験版を停止') ?>
     <?php endif; ?>
+    <h3>教材・販売先リンク</h3>
+    <?= $form('save-material', 0, '教材を登録') ?>
+    <?= $form('attach-material', 0, '既存教材をこの試験版に追加') ?>
+    <?php foreach ($detail['materials'] as $book) : ?>
+        <h4><?= h($book['title']) ?> · <?= h($book['status']) ?></h4>
+        <?= $form('save-material', $book['id'], '教材を変更・停止') ?>
+        <?= $form('detach-material', $book['id'], 'この試験版の対応教材から外す') ?>
+        <?= $form('save-link', 0, '販売先を追加', $book['id']) ?>
+        <?php foreach ($detail['links'] as $link) : ?>
+            <?php if ($link['material_id'] == $book['id']) : ?>
+                <?= $form('save-link', $link['id'], $link['provider'] . ' の変更・停止', $book['id']) ?>
+            <?php endif; ?>
+        <?php endforeach; ?>
+    <?php endforeach; ?>
     <?= $form('test-settings', $id, '実力テスト設定を保存') ?>
 <?php elseif (isset($detail['question'])) : ?>
     <?php $question = $detail['question']; ?>

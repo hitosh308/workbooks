@@ -46,3 +46,5 @@ $certUrl = '/certifications/' . rawurlencode($session['certification_code']);
 <?= $this->Html->link('復習メニュー', '/review?' . http_build_query([
     'certification_code' => $session['certification_code'], 'exam_version_code' => $session['exam_code'],
 ])) ?>
+
+<?= $this->element('materials', ['placement' => 'S011']) ?>

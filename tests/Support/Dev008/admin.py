@@ -15,6 +15,7 @@ import urllib.request
 
 from playwright.sync_api import expect, sync_playwright
 from browser import sql
+from materials import verify as verify_materials
 from content import verify as verify_content
 from content_import import verify as verify_import
 from publication import verify as verify_publication
@@ -145,6 +146,7 @@ def verify(origin, container, executable, directory, pin):
                    "WHERE login_id='worker'").strip() == "1"
         worker, worker_pw = page(), token_hex(24)
         activate(worker, "worker", temp, worker_pw)
+        verify_materials(origin, container, worker, worker_pw, page())
         verify_operations(origin, container, member, worker, page(), worker_pw)
         verify_import(origin, container, directory, worker, owner)
         verify_publication(origin, container, worker, worker_pw, page(), directory)

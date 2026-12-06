@@ -3,7 +3,9 @@ declare(strict_types=1);
 
 namespace App\Controller;
 
+use App\Service\Account\AnalyticsEvents;
 use App\Service\Account\MemberAuthException;
+use App\Service\Materials;
 use App\Service\Practice\ContentSuspended;
 use App\Service\Practice\DuplicateConflict;
 use App\Service\Practice\GuestStore;
@@ -269,7 +271,8 @@ final class PracticeController extends AppController
             return $this->render('shortage');
         }
 
-        return $this->response->withStatus(303)->withLocation($this->destination($outcome['session']));
+        return AnalyticsEvents::success($this->request, $this->response, $this->practice->analyticsEvents)
+            ->withStatus(303)->withLocation($this->destination($outcome['session']));
     }
 
     /**
@@ -377,6 +380,8 @@ final class PracticeController extends AppController
         $this->request->allowMethod(['get', 'head']);
         [$session] = $this->practice->read($id);
         $this->set(['session' => $session, 'result' => $this->resultData($session)]);
+        $db = $this->practice->catalog->connection();
+        $this->set('materials', (new Materials($db))->forExam((int)$session['exam_id']));
         if ($session['mode'] === Practice::MOCK_TEST) {
             $domains = $this->practice->catalog->domains($session['exam_id']);
             $this->set('domainNames', array_column($domains, 'name', 'code'));
@@ -445,7 +450,8 @@ final class PracticeController extends AppController
             return $this->render('conflict');
         }
 
-        return $this->response->withStatus(303)->withLocation($action === 'pause' ? '/' : $this->destination($session));
+        return AnalyticsEvents::success($this->request, $this->response, $this->practice->analyticsEvents)
+            ->withStatus(303)->withLocation($action === 'pause' ? '/' : $this->destination($session));
     }
 
     /**
@@ -839,6 +845,9 @@ final class PracticeController extends AppController
             }
         }
         $frameSource = $videos ? "'self' https://www.youtube-nocookie.com" : "'none'";
+        if (AnalyticsEvents::stream() !== '') {
+            $frameSource = $videos ? $frameSource : "'self'";
+        }
         $this->setResponse($this->response->withHeader(
             'Content-Security-Policy',
             "frame-src $frameSource; object-src 'none'",
@@ -1016,7 +1025,11 @@ final class PracticeController extends AppController
      */
     private function json(array $payload, int $status = 200): Response
     {
-        return $this->response->withType('json')->withStatus($status)
+        $response = $status === 200
+            ? AnalyticsEvents::success($this->request, $this->response, $this->practice->analyticsEvents)
+            : $this->response;
+
+        return $response->withType('json')->withStatus($status)
             ->withStringBody(json_encode($payload, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
     }
 

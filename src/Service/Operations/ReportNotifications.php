@@ -19,6 +19,22 @@ final class ReportNotifications
     {
     }
 
+    /** Process an anonymous notice. The outbox contains no reply address, message or account reference. */
+    public function nextContact(Closure $deliver): bool
+    {
+        return MemberAdmission::run($this->db, fn() => $this->db->transactional(function () use ($deliver): bool {
+            $id = $this->db->execute("SELECT id FROM notification_outbox WHERE notification_type='CONTACT'
+                AND status='PENDING' AND next_retry_at<=UTC_TIMESTAMP(6) ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED")
+                ->fetchColumn(0);
+            if ($id === false) {
+                return false;
+            }
+            $this->send((int)$id, $deliver);
+
+            return true;
+        }));
+    }
+
     /** Deliver one due report while holding publication, generation and row locks, in that order. */
     public function next(Closure $deliver): bool
     {
@@ -50,22 +66,25 @@ final class ReportNotifications
                 if ($report === false) {
                     return true;
                 }
-                try {
-                    $deliver((int)$report);
-                } catch (Throwable) {
-                    $this->db->execute(
-                        'UPDATE notification_outbox SET retry_count=retry_count+1,
-                        next_retry_at=UTC_TIMESTAMP(6)+INTERVAL 5 MINUTE,modified=UTC_TIMESTAMP(6) WHERE id=?',
-                        [$job['id']],
-                    );
-
-                    return true;
-                }
-                $this->db->execute("UPDATE notification_outbox SET status='SENT',sent_at=UTC_TIMESTAMP(6),
-                    modified=UTC_TIMESTAMP(6) WHERE id=?", [$job['id']]);
+                $this->send((int)$job['id'], fn() => $deliver((int)$report));
 
                 return true;
             });
         });
+    }
+
+    /** Reuse the same retry interval and acknowledgement for both kinds of notice. */
+    private function send(int $id, Closure $deliver): void
+    {
+        try {
+            $deliver();
+        } catch (Throwable) {
+            $this->db->execute('UPDATE notification_outbox SET retry_count=retry_count+1,
+                next_retry_at=UTC_TIMESTAMP(6)+INTERVAL 5 MINUTE,modified=UTC_TIMESTAMP(6) WHERE id=?', [$id]);
+
+            return;
+        }
+        $this->db->execute("UPDATE notification_outbox SET status='SENT',sent_at=UTC_TIMESTAMP(6),
+            modified=UTC_TIMESTAMP(6) WHERE id=?", [$id]);
     }
 }

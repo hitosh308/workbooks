@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Controller;
 
 use App\Service\Account\AnalyticsConsent;
+use App\Service\Account\AnalyticsEvents;
 use App\Service\Account\MemberSessions;
 use App\Service\Practice\GuestStore;
 use Cake\Database\Connection;
@@ -17,6 +18,28 @@ use Cake\Validation\Validation;
 
 final class AnalyticsConsentController extends AppController
 {
+    /** Serve a separate, opaque document so the tag cannot inspect forms, navigation or learner data. */
+    public function frame(): Response
+    {
+        $stream = AnalyticsEvents::stream();
+        if (
+            $stream === '' || AnalyticsEvents::generation($this->request) === null || $this->request->getQueryParams()
+            || $this->request->getHeaderLine('Sec-Fetch-Dest') !== 'iframe'
+        ) {
+            throw new NotFoundException();
+        }
+        $this->viewBuilder()->disableAutoLayout();
+        $this->set('stream', $stream);
+        $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store')
+            ->withHeader('X-Robots-Tag', 'noindex')->withHeader('Referrer-Policy', 'no-referrer')
+            ->withHeader('Content-Security-Policy', "sandbox allow-scripts; default-src 'none'; "
+                . "frame-ancestors 'self'; script-src 'self' https://www.googletagmanager.com; "
+                . 'connect-src https://*.google-analytics.com '
+                . "https://*.analytics.google.com; img-src https://*.google-analytics.com; base-uri 'none'"));
+
+        return $this->render('frame');
+    }
+
     /** Update API20 for the current browser without changing its learning or authentication state. */
     public function update(): Response
     {
@@ -49,8 +72,11 @@ final class AnalyticsConsentController extends AppController
             throw new BadRequestException('解析設定の指定を確認してください。');
         }
 
+        $secure = $this->request->getUri()->getScheme() === 'https';
+
         return $this->response->withType('json')
-            ->withCookie(AnalyticsConsent::cookie($enabled, $this->request->getUri()->getScheme() === 'https'))
+            ->withCookie(AnalyticsEvents::signal($enabled, $secure, AnalyticsEvents::generation($this->request)))
+            ->withCookie(AnalyticsConsent::cookie($enabled, $secure))
             ->withStringBody(json_encode([
                 'data' => ['operation_id' => $operation, 'saved' => true],
             ], JSON_THROW_ON_ERROR));

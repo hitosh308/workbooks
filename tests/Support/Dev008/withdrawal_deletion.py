@@ -30,7 +30,7 @@ def run(origin, container, executable, fixtures):
         return sql(container, statement).strip()
 
     assert query("SELECT COUNT(DISTINCT table_name), COUNT(*) FROM information_schema.columns "
-                 "WHERE table_schema=DATABASE() AND table_name NOT IN ('cake_migrations','cake_seeds')") == "44\t386"
+                 "WHERE table_schema=DATABASE() AND table_name NOT IN ('cake_migrations','cake_seeds')") == "47\t411"
     member, generation = query(
         "SELECT id, incarnation_uuid FROM members WHERE email='changed@example.invalid'"
     ).split("\t")
@@ -47,7 +47,8 @@ def run(origin, container, executable, fixtures):
     shared = ("CHECKSUM TABLE categories,knowledge_items,sources,certifications,certification_categories,"
               "certification_aliases,exam_versions,exam_domains,questions,question_versions,question_choices,"
               "exam_questions,exam_question_domains,question_version_sources,quality_reviews,quality_review_items,"
-              "exam_domain_knowledge_items,exam_version_sources,media_assets,question_version_media,policy_versions,admins,admin_sessions,import_batches,publication_events EXTENDED")
+              "exam_domain_knowledge_items,exam_version_sources,media_assets,question_version_media,policy_versions,admins,admin_sessions,import_batches,publication_events,"
+              "materials,material_exam_versions,material_links EXTENDED")
 
     # A member and an administrator may have the same numeric ID in separate identity domains.
     query(f"""

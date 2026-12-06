@@ -38,7 +38,7 @@ class PagesControllerTest extends TestCase
         Configure::write('debug', true);
         $this->get('/pages/home');
         $this->assertResponseOk();
-        $this->assertResponseContains('資格試験問題集');
+        $this->assertResponseContains('シカクモ');
         $this->assertResponseContains('<html lang="ja">');
     }
 

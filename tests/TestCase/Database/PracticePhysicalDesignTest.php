@@ -3,11 +3,14 @@ declare(strict_types=1);
 
 namespace App\Test\TestCase\Database;
 
+use App\Service\Operations\ContactIntake;
+use App\Service\Operations\ReportNotifications;
 use App\Service\Practice\MemberStore;
 use App\Service\Practice\OperationContext;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Datasource\ConnectionManager;
+use Cake\Http\Exception\TooManyRequestsException;
 use Cake\Utility\Text;
 use Migrations\Migrations;
 use PDOException;
@@ -20,6 +23,36 @@ final class PracticePhysicalDesignTest extends TestCase
     private const BASELINE = 20261202000001;
     private const STEP_ONE = 20261203000001;
     private const NOW = '2026-12-03 01:02:03.123456';
+
+    /** Exercise the pending inbox contract using a transaction-local fictional inbox, with no mail transport. */
+    private function verifyContactIntake(Connection $db): void
+    {
+        $db->execute('CREATE TEMPORARY TABLE fixture_inbox (reply VARCHAR(254),body TEXT)');
+        $intake = new ContactIntake($db, static function (Connection $db, string $reply, string $kind, string $body) {
+            $db->execute('INSERT INTO fixture_inbox VALUES (?,?)', [$reply, $body]);
+        });
+        for ($i = 0; $i < 5; $i++) {
+            $intake->accept('192.0.2.1', 'example@example.invalid', 'service', 'fixture');
+        }
+        try {
+            $intake->accept('192.0.2.1', 'example@example.invalid', 'service', 'fixture');
+            self::fail('Sixth inquiry within one hour was accepted');
+        } catch (TooManyRequestsException $error) {
+            self::assertSame(429, $error->getCode());
+        }
+        self::assertSame(5, (int)$db->execute('SELECT COUNT(*) FROM fixture_inbox')->fetchColumn(0));
+        self::assertSame(['{}'], array_column($db->execute("SELECT DISTINCT CAST(payload AS CHAR)
+            FROM notification_outbox WHERE notification_type='CONTACT'")->fetchAll('num'), 0));
+        $worker = new ReportNotifications($db);
+        self::assertTrue($worker->nextContact(static fn() => throw new RuntimeException('offline')));
+        $retry = $db->execute("SELECT id FROM notification_outbox WHERE notification_type='CONTACT'
+            AND retry_count=1 AND next_retry_at>UTC_TIMESTAMP(6)")->fetchColumn(0);
+        self::assertNotFalse($retry);
+        $db->execute('UPDATE notification_outbox SET next_retry_at=UTC_TIMESTAMP(6) WHERE id=?', [$retry]);
+        self::assertTrue($worker->nextContact(static fn() => true));
+        self::assertSame('SENT', $db->execute('SELECT status FROM notification_outbox WHERE id=?', [$retry])
+            ->fetchColumn(0));
+    }
 
     /** Exercise the official application migrations, including upgrades from duplicate legacy sequences. */
     public function testUpgradeConstraintsAndInterleavedInserts(): void
@@ -180,8 +213,11 @@ final class PracticePhysicalDesignTest extends TestCase
             $this->assertTotals($db, [39, 338]);
             self::assertTrue($migrations->migrate($connection + ['target' => 20261206000004]));
             $this->assertTotals($db, [40, 349]);
-            self::assertTrue($migrations->migrate($connection));
+            self::assertTrue($migrations->migrate($connection + ['target' => 20261206000005]));
             $this->assertTotals($db, [44, 386]);
+            self::assertTrue($migrations->migrate($connection));
+            $this->assertTotals($db, [47, 411]);
+            $this->verifyContactIntake($db);
             self::assertSame([
                 'certification_requests' => 7, 'notification_outbox' => 9,
                 'question_reports' => 13, 'rate_limit_counters' => 8,
