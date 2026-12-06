@@ -118,6 +118,17 @@ return function (RouteBuilder $routes): void {
         $builder->post('/admin/accounts/actions/{operation}', 'AdminAuth::manage')
             ->setPatterns(['operation' => 'add|reset|disable'])->setPass(['operation']);
 
+        $builder->get('/admin/questions/media/{version}/{code}', 'AdminContent::media')
+            ->setPatterns(['version' => '[1-9][0-9]*', 'code' => '[A-Za-z0-9_-]{1,64}'])->setPass(['version', 'code']);
+        $sections = 'certifications|exam-versions|questions';
+        $builder->get('/admin/{section}', 'AdminContent::index')
+            ->setPatterns(['section' => $sections])->setPass(['section']);
+        foreach (\App\Service\Admin\ContentChanges::ACTIONS as $section => $actions) {
+            $builder->post('/admin/' . $section . '/actions/{operation}', ['controller' => 'AdminContent',
+                'action' => 'change', 'section' => $section])
+                ->setPatterns(['operation' => implode('|', array_keys($actions))])->setPass(['section', 'operation']);
+        }
+
         $builder->get('/account/login', 'MemberAccess::index');
         $builder->post('/account/login/start', 'MemberAccess::start');
         $builder->get('/account/login/callback', 'MemberAccess::callback');

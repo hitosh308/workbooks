@@ -94,6 +94,71 @@ final class AdminAuth
         });
     }
 
+    /**
+     * Read management content under the same active administrator session lock.
+     *
+     * @template T
+     * @param \Closure():T $read Screen query.
+     * @return T
+     */
+    public function contentScreen(string $token, Closure $read): mixed
+    {
+        return $this->operation(function () use ($token, $read) {
+            $this->session($token, 'content-view', false);
+
+            return $read();
+        });
+    }
+
+    /**
+     * Bind authority, password verification, content mutation and audit to one writer transaction.
+     *
+     * @param array<string,mixed> $input Submitted form.
+     */
+    public function changeContent(
+        string $token,
+        ContentChanges $changes,
+        string $screen,
+        string $action,
+        array $input,
+    ): void {
+        $this->operation(function () use ($token, $changes, $screen, $action, $input): void {
+            $table = ContentChanges::ACTIONS[$screen][$action] ?? null;
+            if ($table === null) {
+                $this->deny(null, 'content-change', 404);
+            }
+            $actor = $this->session($token, $action, false);
+            $admin = (int)$actor['id'];
+            $target = null;
+            $reason = $input['reason'] ?? null;
+            $reasons = ContentChanges::REASONS + ContentChanges::VERSION_STOPS;
+            $reason = is_string($reason) && isset($reasons[$reason]) ? $reason : null;
+            try {
+                $target = ContentChanges::id($input['target'] ?? null);
+                $cert = ContentChanges::id($input['cert'] ?? null);
+                $id = ContentChanges::id($input['id'] ?? null);
+            } catch (AdminDenied $denied) {
+                $this->audit($admin, $action, $target, 'DENIED', $reason, $table);
+                throw $denied;
+            }
+            $password = $input['current'] ?? null;
+            $this->verify($actor, is_string($password) ? $password : '', $action, $target, $table, $reason);
+            // The outer operation commits denials so that lockouts and rejection audits survive.
+            $this->db->createSavePoint('content');
+            try {
+                $affected = $changes->apply($screen, $action, $cert, $id, $target, $input);
+            } catch (AdminDenied $denied) {
+                $this->db->rollbackSavepoint('content');
+                $this->audit($admin, $action, $target, 'DENIED', $reason, $table);
+                throw $denied;
+            }
+            $type = $action === 'new-version' ? 'question_versions' : $table;
+            $this->audit($admin, $action, $affected, 'OK', $reason, $type, [
+                'certification_id' => $cert, 'form_target_id' => $target, 'revision' => $input['revision'],
+            ]);
+        });
+    }
+
     /** Revoke only the session supplied by this browser. */
     public function logout(string $token): void
     {
@@ -237,8 +302,14 @@ final class AdminAuth
     }
 
     /** @param array<string,mixed> $actor Locked account row. */
-    private function verify(array $actor, string $password, string $action): void
-    {
+    private function verify(
+        array $actor,
+        string $password,
+        string $action,
+        ?int $target = null,
+        string $type = 'admin',
+        ?string $reason = null,
+    ): void {
         if (strlen($password) <= 512 && password_verify($password, $actor['password_hash'])) {
             return;
         }
@@ -252,7 +323,8 @@ final class AdminAuth
                 modified=UTC_TIMESTAMP(6) WHERE id=?", [$id]);
             $this->revokeAll($id);
         }
-        $this->deny($id, $action, 401);
+        $this->audit($id, $action, $target, 'DENIED', $reason, $type);
+        throw new AdminDenied(self::DENIED, 401);
     }
 
     /** Insert or reset an account. The random plaintext is returned only in the immediate response. */
@@ -307,19 +379,25 @@ final class AdminAuth
             WHERE admin_id=? AND revoked_at IS NULL', [$id]);
     }
 
-    /** Record controlled operation names and internal IDs only. */
+    /**
+     * Record controlled actions, internal IDs and the accepted form revision.
+     *
+     * @param array<string,int|string> $context Verified content scope.
+     */
     private function audit(
         ?int $actor,
         string $action,
         ?int $target = null,
         string $result = 'OK',
         ?string $reason = null,
+        string $targetType = 'admin',
+        array $context = [],
     ): void {
         $this->db->execute(
             'INSERT INTO admin_audit_logs (admin_id,action,target_type,target_id,result,details,created)
             VALUES (?,?,?,?,?,?,UTC_TIMESTAMP(6))',
-            [$actor, $action, $target === null ? null : 'admin', $target, $result,
-                $reason === null ? null : json_encode(['reason' => $reason], JSON_THROW_ON_ERROR)],
+            [$actor, $action, $target === null ? null : $targetType, $target, $result,
+                $reason === null ? null : json_encode(['reason' => $reason] + $context, JSON_THROW_ON_ERROR)],
         );
     }
 

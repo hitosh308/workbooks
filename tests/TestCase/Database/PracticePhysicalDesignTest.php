@@ -172,8 +172,11 @@ final class PracticePhysicalDesignTest extends TestCase
             // The pre-TB35 fixture deliberately includes administrator receipts without an identity.
             $this->stops($migrations, $connection, 'Review existing administrator receipts');
             $db->execute('DELETE FROM operation_receipts WHERE admin_id IS NOT NULL');
-            self::assertTrue($migrations->migrate($connection));
+            self::assertTrue($migrations->migrate($connection + ['target' => 20261206000001]));
             $this->assertTotals($db, [36, 315]);
+            self::assertTrue($migrations->migrate($connection));
+            $this->assertTotals($db, [38, 327]);
+            $this->verifyContentReferences($db);
             $this->rejectSql(fn() => $this->receipt($db, Text::uuid(), null, $owner), 1452, 'fk_receipts_admin');
         } finally {
             if ($writer->inTransaction()) {
@@ -189,6 +192,33 @@ final class PracticePhysicalDesignTest extends TestCase
             }
             ConnectionManager::drop(self::NAME);
         }
+    }
+
+    /** Verify both keys of TB08 and same-exam membership of optional TB16 domains. */
+    private function verifyContentReferences(Connection $db): void
+    {
+        $domain = $db->execute('SELECT id,exam_version_id FROM exam_domains LIMIT 1')->fetch('assoc');
+        $knowledge = $db->execute('SELECT id FROM knowledge_items LIMIT 1')->fetchColumn(0);
+        $link = ['exam_domain_id' => $domain['id'], 'knowledge_item_id' => $knowledge];
+        $db->insert('exam_domain_knowledge_items', $link);
+        $this->rejectSql(fn() => $db->insert('exam_domain_knowledge_items', $link), 1062, 'PRIMARY');
+        $this->rejectSql(fn() => $db->insert('exam_domain_knowledge_items', [
+            'exam_domain_id' => $domain['id'], 'knowledge_item_id' => 0,
+        ]), 1452, 'knowledge_item_id');
+        $reference = [
+            'exam_version_id' => $domain['exam_version_id'], 'exam_domain_id' => $domain['id'],
+            'source_id' => $db->execute('SELECT id FROM sources LIMIT 1')->fetchColumn(0),
+            'reference_location' => 'scope', 'purpose' => 'SCOPE', 'created' => self::NOW, 'modified' => self::NOW,
+        ];
+        $db->insert('exam_version_sources', $reference);
+        $db->insert('exam_version_sources', ['exam_domain_id' => null] + $reference);
+        $other = $db->execute('SELECT id FROM exam_versions WHERE id<>? LIMIT 1', [$domain['exam_version_id']])
+            ->fetchColumn(0);
+        $this->rejectSql(
+            fn() => $db->insert('exam_version_sources', ['exam_version_id' => $other] + $reference),
+            1452,
+            'exam_domain_id',
+        );
     }
 
     /** Check original constraints and the new relations independently of one another. */

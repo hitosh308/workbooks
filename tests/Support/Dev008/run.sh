@@ -129,7 +129,8 @@ fi
 if [[ -n "${REV02_OPENAPI:-}" ]]; then
     server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/rev02-fault.php")
 fi
-if [[ -n "${REV02_OPENAPI:-}" || "${GAP002_MOCK:-0}" == 1 || "${GAP011_ADMISSION:-0}" == 1 ]]; then
+if [[ -n "${REV02_OPENAPI:-}" || "${GAP002_MOCK:-0}" == 1 || "${GAP011_ADMISSION:-0}" == 1 ||
+    "${DEV014_SETTINGS:-0}" == 1 ]]; then
     export QUESTION_MEDIA_ROOT="$sandbox/media" QUESTION_YOUTUBE_ENABLED=1
     mkdir -p "$QUESTION_MEDIA_ROOT/images"
     cp webroot/img/questions/dev007-diagram.png "$QUESTION_MEDIA_ROOT/images/prompt.png"
