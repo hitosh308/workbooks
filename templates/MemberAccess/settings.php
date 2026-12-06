@@ -3,7 +3,7 @@ $this->assign('title', '会員設定');
 $toJst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTimeZone('UTC')))
     ->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y年n月j日 H:i');
 ?>
-<div class="ui-reading">
+<div class="ui-reading account-page mx-auto">
     <h1>会員設定</h1>
 
     <section class="my-4">
@@ -29,7 +29,7 @@ $toJst = static fn(string $utc): string => (new DateTimeImmutable($utc, new Date
 
     <?= $this->element('analytics_consent') ?>
 
-    <section class="my-4">
+    <section class="my-4 account-caution">
         <h2 class="h4">退会</h2>
         <p><?= $this->Html->link('退会手続きの案内', '/account/withdrawal') ?></p>
     </section>

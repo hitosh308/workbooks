@@ -1,5 +1,5 @@
 <?php $this->assign('title', $title); ?>
-<div class="ui-reading">
+<div class="ui-reading account-page account-panel info-document mx-auto">
 <h1><?= h($title) ?></h1>
 <?php if ($page === 'about') : ?>
     <p>シカクモは資格試験の問題を解き、結果から復習できる完全無料の学習サービスです。</p>
@@ -15,12 +15,12 @@
     <p>教材の購入は任意です。紹介料は問題の採点、解説、学習分析に影響しません。演習中に広告は表示しません。</p>
 <?php elseif ($page === 'contact') : ?>
     <p>非会員の方、利用停止中の方も対象です。</p>
-    <?php if (!$contactEnabled) : ?><p>現在は受付を準備しています。個人情報の入力・送信はお控えください。</p><?php endif; ?>
-    <?php if (!empty($invalid)) : ?><p role="alert">入力内容を確認してください。</p><?php endif; ?>
+    <?php if (!$contactEnabled) : ?><p class="alert alert-warning">現在は受付を準備しています。個人情報の入力・送信はお控えください。</p><?php endif; ?>
+    <?php if (!empty($invalid)) : ?><p class="alert alert-danger" role="alert">入力内容を確認してください。</p><?php endif; ?>
     <?= $this->Form->create(null, ['url' => '/contact']) ?>
     <fieldset <?= $contactEnabled ? '' : 'disabled' ?>>
-        <label class="d-block">返信先メールアドレス <input type="email" name="reply" maxlength="254" required></label>
-        <label class="d-block">種別 <select name="kind"><option value="service">サービス</option><option value="privacy">個人情報</option><option value="other">その他</option></select></label>
+        <label class="d-block">返信先メールアドレス <input class="form-control" type="email" name="reply" maxlength="254" required></label>
+        <label class="d-block">種別 <select class="form-select" name="kind"><option value="service">サービス</option><option value="privacy">個人情報</option><option value="other">その他</option></select></label>
         <label class="d-block">内容（2,000文字以内）<textarea class="form-control" name="body" maxlength="2000" required></textarea></label>
         <label><input type="checkbox" name="consent" value="1" required> 返信・対応のための情報利用に同意します</label>
         <button class="btn btn-primary">送信する</button>
@@ -33,7 +33,7 @@
     <?php else : ?>
         <p>公開前の文案です。承認済みの版番号・適用日を現在表示できません。</p>
     <?php endif; ?>
-    <p><?= nl2br(h($document)) ?></p>
+    <p class="policy-text"><?= nl2br(h($document)) ?></p>
     <?php if ($page === 'privacy') : ?><?= $this->element('analytics_consent') ?><?php endif; ?>
 <?php endif; ?>
 </div>

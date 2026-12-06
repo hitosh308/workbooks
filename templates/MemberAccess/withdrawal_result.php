@@ -16,9 +16,12 @@ declare(strict_types=1);
 };
 $this->assign('title', $title);
 ?>
-<div class="ui-reading">
+<div class="ui-reading account-page account-panel mx-auto">
     <h1><?= h($title) ?></h1>
-    <p><?= h($message) ?></p>
+    <?= $this->element('ui/message', [
+        'tone' => $result === 'completed' ? 'success' : 'warning',
+        'message' => $message,
+    ]) ?>
     <?php if ($result === 'unconfirmed') : ?>
         <p><?= $this->Html->link('退会手続きへ戻る', '/account/withdrawal') ?></p>
     <?php else : ?>
