@@ -199,6 +199,9 @@ if [[ "${GAP011_ADMISSION:-0}" == 1 ]]; then
     printf '%s\n' '{"action":"init"}' | php tests/Support/Deletion/transition.php \
         "$WITHDRAWAL_ADMISSION_OBJECTS" "$WITHDRAWAL_ADMISSION_WITNESS" >/dev/null
 fi
+if [[ "${DEV014_SETTINGS:-0}" == 1 ]]; then
+    server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/admin-https.php")
+fi
 PHP_CLI_SERVER_WORKERS=4 setsid php "${server_options[@]}" -S "127.0.0.1:$port" -t webroot > >(sed -u -E 's#(/account/login/callback)\?[^ ]*#\1?[redacted]#g' >"$sandbox/server.log") 2>&1 &
 server=$!
 for ((attempt = 0; attempt < 60; attempt++)); do
@@ -241,6 +244,8 @@ if [[ "${GAP007_OPERATIONS:-0}" == 1 ]]; then
     exit
 fi
 if [[ "${DEV014_SETTINGS:-0}" == 1 ]]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/admin.py "$port" "$container" \
+        "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox"
     PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/settings.py "$origin" "$container" \
         "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox/members.json" \
         "${DEV008_SCREENSHOTS:-tmp/dev014-screenshots}"

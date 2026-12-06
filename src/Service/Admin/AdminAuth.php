@@ -1,0 +1,360 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Service\Admin;
+
+use App\Service\Deletion\IsolatedRestoreEpoch;
+use App\Service\Deletion\MemberAdmission;
+use Cake\Database\Connection;
+use Closure;
+
+final class AdminAuth
+{
+    public const COOKIE = '__Host-workbooks-admin';
+    public const REASONS = [
+        'assignment' => '担当の追加・変更', 'access' => '認証情報の紛失・期限切れ',
+        'security' => 'セキュリティ対応', 'other' => 'その他',
+    ];
+    private const DENIED = '認証情報または操作権限を確認してください。';
+
+    /** Use the writer throughout credential checks and disable logging of credential-derived values. */
+    public function __construct(private readonly Connection $db)
+    {
+        $db->getWriteDriver()->disableQueryLogging();
+    }
+
+    /** Issue the first OWNER or recover an existing OWNER without issuing a session. */
+    public function provision(string $mode, string $login): string
+    {
+        return $this->operation(function () use ($mode, $login): string {
+            $this->lockDirectory();
+            $target = $this->account($login);
+            if ($mode === 'init' && !$this->db->execute('SELECT id FROM admins LIMIT 1')->fetchColumn(0)) {
+                return $this->issue(null, 'init', $login, 'OWNER');
+            }
+            if ($mode === 'recover' && $target && $target['role'] === 'OWNER') {
+                return $this->issue(null, 'recover', $login, 'OWNER', (int)$target['id']);
+            }
+            $this->deny(null, 'provision', 403);
+        });
+    }
+
+    /** Consume temporary passwords and issue a new opaque token after verification. */
+    public function login(string $login, string $password): string
+    {
+        return $this->operation(function () use ($login, $password): string {
+            $actor = $this->account($login);
+            if (!$actor || $actor['status'] === 'DISABLED' || $actor['status'] === 'LOCKED') {
+                $this->deny($actor ? (int)$actor['id'] : null, 'login', 401);
+            }
+            $id = (int)$actor['id'];
+            if ($actor['status'] === 'PENDING' && !(int)$actor['temporary_valid']) {
+                $this->deny($id, 'login', 401);
+            }
+            $this->verify($actor, $password, 'login');
+            $token = bin2hex(random_bytes(32));
+            $this->db->execute(
+                'INSERT INTO admin_sessions
+                (admin_id,token_hash,authenticated_at,last_accessed_at,expires_at,created,modified)
+                VALUES (?,UNHEX(?),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),
+                LEAST(UTC_TIMESTAMP(6)+INTERVAL 8 HOUR,COALESCE(?,UTC_TIMESTAMP(6)+INTERVAL 8 HOUR)),
+                UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))',
+                [$id, $this->digest($token), $actor['temporary_password_expires_at']],
+            );
+            if ($actor['status'] === 'PENDING') {
+                $this->db->execute('UPDATE admins SET temporary_password_expires_at=NULL,modified=UTC_TIMESTAMP(6)
+                    WHERE id=?', [$id]);
+            }
+            $this->audit($id, 'login');
+
+            return $token;
+        });
+    }
+
+    /**
+     * Fetch only displayable account attributes, within the same authorization transaction.
+     *
+     * @return array<string,mixed>
+     */
+    public function screen(string $token, bool $passwordOnly = false): array
+    {
+        return $this->operation(function () use ($token, $passwordOnly): array {
+            $actor = $this->session($token, 'view', $passwordOnly);
+            $accounts = [];
+            if (!$passwordOnly && $actor['role'] === 'OWNER') {
+                $accounts = $this->db->execute('SELECT id,login_id,role,status FROM admins ORDER BY id')
+                    ->fetchAll('assoc');
+                $this->audit((int)$actor['id'], 'list');
+            }
+
+            return [
+                'login' => $actor['login_id'], 'role' => $actor['role'],
+                'pending' => $actor['status'] === 'PENDING', 'accounts' => $accounts,
+            ];
+        });
+    }
+
+    /** Revoke only the session supplied by this browser. */
+    public function logout(string $token): void
+    {
+        $this->operation(function () use ($token): void {
+            $actor = $this->session($token, 'logout', true);
+            $this->db->execute('UPDATE admin_sessions SET revoked_at=UTC_TIMESTAMP(6),modified=UTC_TIMESTAMP(6)
+                WHERE id=?', [$actor['session_id']]);
+            $this->audit((int)$actor['id'], 'logout');
+        });
+    }
+
+    /** Replace the credential and invalidate even the session used to submit the change. */
+    public function change(string $token, string $current, string $password): void
+    {
+        $this->operation(function () use ($token, $current, $password): void {
+            $actor = $this->session($token, 'change', true);
+            $id = (int)$actor['id'];
+            // A consumed temporary password authenticated this restricted session exactly once.
+            if ($actor['status'] !== 'PENDING') {
+                $this->verify($actor, $current, 'change');
+            }
+            if (
+                !AdminPassword::allowed($password, $actor['login_id'])
+                || password_verify($password, $actor['password_hash'])
+            ) {
+                $this->deny($id, 'change', 422, message: '15〜128文字で、推測されにくい別のパスワードを入力してください。');
+            }
+            $this->db->execute(
+                "UPDATE admins SET password_hash=?,status='ACTIVE',password_changed_at=UTC_TIMESTAMP(6),
+                temporary_password_expires_at=NULL,locked_until=NULL,modified=UTC_TIMESTAMP(6) WHERE id=?",
+                [password_hash($password, PASSWORD_ARGON2ID), $id],
+            );
+            $this->revokeAll($id);
+            $this->audit($id, 'change', $id);
+        });
+    }
+
+    /**
+     * Serialize changes to the owner set before checking authority and effective owner count.
+     *
+     * @return array{temporary?:string,signedOut?:bool}
+     */
+    public function manage(
+        string $token,
+        string $password,
+        string $action,
+        string $login,
+        string $role,
+        string $reason,
+    ): array {
+        return $this->operation(function () use ($token, $password, $action, $login, $role, $reason): array {
+            if (!in_array($action, ['add', 'reset', 'disable'], true)) {
+                $this->deny(null, 'manage', 403);
+            }
+            $this->lockDirectory();
+            $actor = $this->session($token, $action, false);
+            $id = (int)$actor['id'];
+            if ($actor['role'] !== 'OWNER') {
+                $this->deny($id, 'manage', 403);
+            }
+            if (!isset(self::REASONS[$reason])) {
+                $this->deny($id, $action, 422, message: '操作理由を選択してください。');
+            }
+            $this->verify($actor, $password, $action);
+            $target = $this->account($login);
+            if ($action === 'add' && !$target && in_array($role, ['OWNER', 'ADMIN'], true)) {
+                return ['temporary' => $this->issue($id, $action, $login, $role, reason: $reason)];
+            }
+            if (!$target || $action === 'add' || $target['status'] === 'DISABLED') {
+                $this->deny($id, $action, 409);
+            }
+            $targetId = (int)$target['id'];
+            if ($action === 'reset' && $targetId === $id) {
+                $this->deny($id, $action, 403, $targetId);
+            }
+            if (
+                $target['role'] === 'OWNER' && !$this->db->execute(
+                    "SELECT id FROM admins WHERE role='OWNER' AND id<>? AND (status='ACTIVE'
+                    OR (status='LOCKED' AND locked_until <= UTC_TIMESTAMP(6) AND password_changed_at IS NOT NULL))
+                    LIMIT 1 FOR UPDATE",
+                    [$targetId],
+                )->fetchColumn(0)
+            ) {
+                $this->deny($id, $action, 409, $targetId, '最後の有効なOWNERは保護されています。');
+            }
+            if ($action === 'reset') {
+                return ['temporary' => $this->issue($id, $action, $login, $target['role'], $targetId, $reason)];
+            }
+            $this->db->execute("UPDATE admins SET status='DISABLED',temporary_password_expires_at=NULL,
+                locked_until=NULL,modified=UTC_TIMESTAMP(6) WHERE id=?", [$targetId]);
+            $this->revokeAll($targetId);
+            $this->audit($id, $action, $targetId, reason: $reason);
+
+            return ['signedOut' => $id === $targetId];
+        });
+    }
+
+    /** @return array<string,mixed>|false */
+    private function account(string $login): array|false
+    {
+        if (!preg_match('/\A[A-Za-z0-9._-]{1,64}\z/', $login)) {
+            return false;
+        }
+        $actor = $this->db->execute('SELECT *,temporary_password_expires_at > UTC_TIMESTAMP(6) AS temporary_valid,
+            locked_until <= UTC_TIMESTAMP(6) AS unlocked FROM admins WHERE login_id=? FOR UPDATE', [$login])
+            ->fetch('assoc');
+        if ($actor && $actor['status'] === 'LOCKED' && (int)$actor['unlocked']) {
+            $actor['status'] = $actor['password_changed_at'] === null ? 'PENDING' : 'ACTIVE';
+            $this->db->execute(
+                'UPDATE admins SET status=?,locked_until=NULL,modified=UTC_TIMESTAMP(6) WHERE id=?',
+                [$actor['status'], $actor['id']],
+            );
+        }
+
+        return $actor;
+    }
+
+    /** @return array<string,mixed> */
+    private function session(string $token, string $action, bool $allowPending): array
+    {
+        $hash = $this->digest($token);
+        $login = $this->db->execute('SELECT a.login_id FROM admins a JOIN admin_sessions s ON a.id=s.admin_id
+            WHERE s.token_hash=UNHEX(?)', [$hash])->fetchColumn(0);
+        $actor = is_string($login) ? $this->account($login) : false;
+        $session = $this->db->execute(
+            'SELECT id FROM admin_sessions WHERE token_hash=UNHEX(?) AND revoked_at IS NULL
+            AND last_accessed_at > UTC_TIMESTAMP(6)-INTERVAL 30 MINUTE AND expires_at > UTC_TIMESTAMP(6) FOR UPDATE',
+            [$hash],
+        )->fetchColumn(0);
+        if (!$actor || !$session || !in_array($actor['status'], ['PENDING', 'ACTIVE'], true)) {
+            $this->deny(null, $action, 401);
+        }
+        if (!$allowPending && $actor['status'] !== 'ACTIVE') {
+            $this->deny((int)$actor['id'], $action, 403, message: '先に仮パスワードを変更してください。');
+        }
+        $this->db->execute('UPDATE admin_sessions SET last_accessed_at=UTC_TIMESTAMP(6),modified=UTC_TIMESTAMP(6)
+            WHERE id=?', [$session]);
+        $actor['session_id'] = $session;
+
+        return $actor;
+    }
+
+    /** @param array<string,mixed> $actor Locked account row. */
+    private function verify(array $actor, string $password, string $action): void
+    {
+        if (strlen($password) <= 512 && password_verify($password, $actor['password_hash'])) {
+            return;
+        }
+        $id = (int)$actor['id'];
+        $this->audit($id, 'password_failure', $id, 'FAILED');
+        $count = $this->db->execute("SELECT COUNT(*) FROM admin_audit_logs WHERE admin_id=?
+            AND action='password_failure'
+            AND created > UTC_TIMESTAMP(6)-INTERVAL 15 MINUTE FOR UPDATE", [$id])->fetchColumn(0);
+        if ((int)$count >= 5) {
+            $this->db->execute("UPDATE admins SET status='LOCKED',locked_until=UTC_TIMESTAMP(6)+INTERVAL 15 MINUTE,
+                modified=UTC_TIMESTAMP(6) WHERE id=?", [$id]);
+            $this->revokeAll($id);
+        }
+        $this->deny($id, $action, 401);
+    }
+
+    /** Insert or reset an account. The random plaintext is returned only in the immediate response. */
+    private function issue(
+        ?int $actor,
+        string $action,
+        string $login,
+        string $role,
+        ?int $target = null,
+        ?string $reason = null,
+    ): string {
+        if (!preg_match('/\A[A-Za-z0-9._-]{1,64}\z/', $login)) {
+            $this->deny($actor, $action, 422, message: '管理者IDは半角英数字・ピリオド・ハイフン・下線の1〜64文字です。');
+        }
+        $temporary = bin2hex(random_bytes(24));
+        $hash = password_hash($temporary, PASSWORD_ARGON2ID);
+        if ($target === null) {
+            $this->db->execute(
+                "INSERT INTO admins (id,login_id,password_hash,role,status,temporary_password_expires_at,
+                created,modified) VALUES (?,?,?,?,'PENDING',UTC_TIMESTAMP(6)+INTERVAL 24 HOUR,
+                UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
+                [$action === 'init' ? 1 : null, $login, $hash, $role],
+            );
+            $target = $action === 'init' ? 1 : (int)$this->db->execute('SELECT LAST_INSERT_ID()')->fetchColumn(0);
+        } else {
+            $this->db->execute("UPDATE admins SET status='PENDING',password_hash=?,password_changed_at=NULL,
+                locked_until=NULL,temporary_password_expires_at=UTC_TIMESTAMP(6)+INTERVAL 24 HOUR,
+                modified=UTC_TIMESTAMP(6) WHERE id=?", [$hash, $target]);
+            $this->revokeAll($target);
+        }
+        $this->audit($actor, $action, $target, reason: $reason);
+
+        return $temporary;
+    }
+
+    /** Acquire the management lock in a consistent order; rows are never physically removed. */
+    private function lockDirectory(): void
+    {
+        $this->db->execute('SELECT id FROM admins FORCE INDEX (PRIMARY) ORDER BY id FOR UPDATE')->fetchAll();
+    }
+
+    /** Bind a random token to the external restore generation before looking it up. */
+    private function digest(string $token): string
+    {
+        return hash('sha256', IsolatedRestoreEpoch::effective('admin-session-v1') . ':' . $token);
+    }
+
+    /** Invalidate every device in the credential update transaction. */
+    private function revokeAll(int $id): void
+    {
+        $this->db->execute('UPDATE admin_sessions SET revoked_at=UTC_TIMESTAMP(6),modified=UTC_TIMESTAMP(6)
+            WHERE admin_id=? AND revoked_at IS NULL', [$id]);
+    }
+
+    /** Record controlled operation names and internal IDs only. */
+    private function audit(
+        ?int $actor,
+        string $action,
+        ?int $target = null,
+        string $result = 'OK',
+        ?string $reason = null,
+    ): void {
+        $this->db->execute(
+            'INSERT INTO admin_audit_logs (admin_id,action,target_type,target_id,result,details,created)
+            VALUES (?,?,?,?,?,?,UTC_TIMESTAMP(6))',
+            [$actor, $action, $target === null ? null : 'admin', $target, $result,
+                $reason === null ? null : json_encode(['reason' => $reason], JSON_THROW_ON_ERROR)],
+        );
+    }
+
+    /** Return a safe reason to the caller after committing the rejection record. */
+    private function deny(
+        ?int $actor,
+        string $action,
+        int $code,
+        ?int $target = null,
+        string $message = self::DENIED,
+    ): never {
+        $this->audit($actor, $action, $target, 'DENIED');
+        throw new AdminDenied($message, $code);
+    }
+
+    /**
+     * Commit audited rejections and lockouts. Storage failures roll back the complete operation.
+     *
+     * @template T
+     * @param \Closure():T $work Authorized operation.
+     * @return T
+     */
+    private function operation(Closure $work): mixed
+    {
+        $result = MemberAdmission::run($this->db, fn() => $this->db->transactional(static function () use ($work) {
+            try {
+                return $work();
+            } catch (AdminDenied $denied) {
+                return $denied;
+            }
+        }));
+        if ($result instanceof AdminDenied) {
+            throw $result;
+        }
+
+        return $result;
+    }
+}

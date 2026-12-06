@@ -161,7 +161,7 @@ final class PracticePhysicalDesignTest extends TestCase
             $this->assertTotals($db, [32, 283]);
             $before = $this->answerContents($db);
             $receipts = $db->execute('SELECT * FROM operation_receipts')->fetchAll('assoc');
-            self::assertTrue($migrations->migrate($connection));
+            self::assertTrue($migrations->migrate($connection + ['target' => 20261205000001]));
             $this->assertTotals($db, [33, 288]);
             self::assertSame($before, $this->answerContents($db));
             self::assertSame($receipts, $db->execute('SELECT * FROM operation_receipts')->fetchAll('assoc'));
@@ -169,6 +169,12 @@ final class PracticePhysicalDesignTest extends TestCase
                 'SELECT COUNT(*) FROM withdrawal_deletion_receipts',
             )->fetchColumn(0));
             $this->verifyWithdrawalReceiptConstraints($db, $migrations, $connection);
+            // The pre-TB35 fixture deliberately includes administrator receipts without an identity.
+            $this->stops($migrations, $connection, 'Review existing administrator receipts');
+            $db->execute('DELETE FROM operation_receipts WHERE admin_id IS NOT NULL');
+            self::assertTrue($migrations->migrate($connection));
+            $this->assertTotals($db, [36, 315]);
+            $this->rejectSql(fn() => $this->receipt($db, Text::uuid(), null, $owner), 1452, 'fk_receipts_admin');
         } finally {
             if ($writer->inTransaction()) {
                 $writer->rollback();
@@ -219,9 +225,9 @@ final class PracticePhysicalDesignTest extends TestCase
         )), 3819, 'chk_wdr_verification_version');
         $db->execute('DELETE FROM cake_migrations WHERE version = 20261205000001');
         $db->execute('ALTER TABLE withdrawal_deletion_receipts ALTER CHECK chk_wdr_verified_at NOT ENFORCED');
-        $this->stops($migrations, $connection, 'definition requires review');
+        $this->stops($migrations, $connection + ['target' => 20261205000001], 'definition requires review');
         $db->execute('ALTER TABLE withdrawal_deletion_receipts ALTER CHECK chk_wdr_verified_at ENFORCED');
-        self::assertTrue($migrations->migrate($connection));
+        self::assertTrue($migrations->migrate($connection + ['target' => 20261205000001]));
         self::assertSame($record['verification_mac'], $db->execute(
             'SELECT verification_mac FROM withdrawal_deletion_receipts',
         )->fetchColumn(0));

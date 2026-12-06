@@ -13,7 +13,8 @@ $items = $adminNavigation ?? array_map(static fn ($label) => ['label' => $label]
         <?php endif; ?>
     </div>
 </header>
-<div class="ui-admin-grid">
+<div class="<?= !empty($adminAuthentication) ? 'container text-break' : 'ui-admin-grid' ?>">
+    <?php if (empty($adminAuthentication)) : ?>
     <aside class="ui-sidebar">
         <details class="d-lg-none">
             <summary>管理メニュー</summary>
@@ -23,8 +24,9 @@ $items = $adminNavigation ?? array_map(static fn ($label) => ['label' => $label]
             'label' => '管理メニュー', 'items' => $items, 'class' => 'd-none d-lg-block',
         ]) ?>
     </aside>
+    <?php endif; ?>
     <main id="main-content" class="p-3 p-lg-4" tabindex="-1">
-        <?= $this->Flash->render() ?>
+        <?= empty($adminAuthentication) ? $this->Flash->render() : '' ?>
         <?= $this->fetch('content') ?>
     </main>
 </div>
