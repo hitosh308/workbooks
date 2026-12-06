@@ -402,3 +402,125 @@ dialog::backdrop { background: rgb(14 27 49 / 58%); }
 @media (max-width: 22rem) {
     .question-choice { grid-template-columns: minmax(0, 1fr); gap: .25rem; }
 }
+
+/* Learning results, review, and member records */
+.learning-dashboard {
+    max-width: 64rem;
+    margin-inline: auto;
+    color: var(--ui-text);
+    font-variant-numeric: tabular-nums;
+}
+.learning-dashboard h1,
+.learning-dashboard h2 {
+    border-inline-start: .24rem solid var(--ui-primary);
+    padding-inline-start: .65rem;
+}
+.learning-dashboard .dashboard-context { font-weight: 650; color: var(--ui-navy); }
+.learning-dashboard .dashboard-state {
+    display: inline-block;
+    padding: .15rem .75rem;
+    background: var(--ui-surface);
+    color: var(--ui-primary-hover);
+    border-radius: var(--ui-control-radius);
+    font-weight: 650;
+}
+.learning-dashboard .dashboard-panel,
+.learning-dashboard .dashboard-summary {
+    margin-block: 1rem;
+    padding: clamp(.875rem, 2vw, 1.5rem);
+    border: 1px solid var(--ui-border);
+    border-radius: var(--ui-radius);
+    box-shadow: var(--ui-shadow);
+    background: white;
+    min-width: 0;
+}
+.learning-dashboard .dashboard-panel > :last-child { margin-bottom: 0; }
+.learning-dashboard .dashboard-summary {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+    align-items: center;
+    gap: 1.5rem;
+}
+.learning-dashboard .dashboard-score {
+    margin: 0;
+    display: grid;
+    justify-items: center;
+}
+.learning-dashboard .dashboard-score-value {
+    width: min(100%, 12rem);
+    aspect-ratio: 1;
+    border-radius: 50%;
+    background: radial-gradient(closest-side, white 85%, transparent 86%),
+        conic-gradient(var(--ui-primary) var(--score, 0%), var(--ui-border) 0);
+    display: grid;
+    align-content: center;
+    text-align: center;
+}
+.learning-dashboard .dashboard-score-value:not([style]) { background: var(--ui-surface); }
+.learning-dashboard .dashboard-score-value dd {
+    font-size: clamp(1.5rem, 4vw, 2.5rem);
+    font-weight: 750;
+    color: var(--ui-navy);
+    margin: 0;
+}
+.learning-dashboard .dashboard-counts,
+.learning-dashboard .dashboard-facts {
+    display: grid;
+    gap: .35rem 1rem;
+    margin: 0;
+}
+.learning-dashboard .dashboard-counts > div,
+.learning-dashboard .dashboard-facts {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr);
+}
+.learning-dashboard .dashboard-counts > div {
+    display: grid;
+    padding-block: .35rem;
+    border-bottom: 1px solid var(--ui-border);
+}
+.learning-dashboard .dashboard-counts dd {
+    margin: 0;
+    font-size: 1.125rem;
+    font-weight: 700;
+    text-align: end;
+}
+.learning-dashboard .dashboard-counts small { font-size: .875rem; margin-inline-start: .2em; }
+.learning-dashboard .dashboard-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .75rem 1rem;
+    margin-block: 1rem;
+}
+.learning-dashboard .dashboard-review-grid,
+.learning-dashboard .dashboard-questions {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+    gap: 1rem;
+}
+.learning-dashboard .dashboard-review {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+}
+.learning-dashboard .dashboard-review p:last-child { margin-top: auto; }
+.learning-dashboard .dashboard-list,
+.learning-dashboard .dashboard-questions { list-style: none; padding: 0; }
+.learning-dashboard .dashboard-list > li { padding-block: .4rem; }
+.learning-dashboard .dashboard-list > li + li { border-top: 1px solid var(--ui-border); }
+.learning-dashboard .dashboard-list progress { margin-block: .4rem; }
+.learning-dashboard .dashboard-questions {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+    gap: .5rem;
+}
+.learning-dashboard .dashboard-questions li {
+    border: 1px solid var(--ui-border);
+    border-radius: var(--ui-control-radius);
+    background: white;
+    padding: .55rem .8rem;
+}
+.learning-dashboard .dashboard-facts > dd { margin-bottom: .5rem; }
+.learning-dashboard .dashboard-facts > dt { color: var(--bs-secondary-color); }
+.learning-dashboard .dashboard-rate { font-size: 1.45rem; font-weight: 700; color: var(--ui-navy); }
+.learning-dashboard .dashboard-rate span { font-size: .875rem; font-weight: 400; }
+.learning-dashboard .form-select { min-width: 0; }
