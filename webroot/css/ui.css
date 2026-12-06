@@ -25,7 +25,7 @@ h1 { font-size: clamp(1.6rem, 1.2rem + 1.5vw, 2.25rem); line-height: 1.35; }
 h2 { font-size: clamp(1.25rem, 1.1rem + .55vw, 1.55rem); }
 legend { font-size: 1rem; }
 a:focus-visible, button:focus-visible, .btn:focus-visible, input:focus-visible,
-select:focus-visible, textarea:focus-visible, summary:focus-visible {
+select:focus-visible, textarea:focus-visible, summary:focus-visible, .form-check-input:focus-visible {
     outline: .1875rem solid #10459d;
     outline-offset: .1875rem;
 }
