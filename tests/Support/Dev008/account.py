@@ -806,11 +806,13 @@ def run(origin, container, executable, output):
             winner = workers.submit(send, first, "hold-commit")
             try:
                 wait_for("history-commit-ready")
+                sweep = subprocess.Popen(["php", "bin/cake.php", "purge_guest_sessions", "--apply"])
                 contender = workers.submit(send, second, "observe-worker")
                 wait_for("history-observe-worker")
                 same_operation = workers.submit(send, first, "observe-replay")
                 wait_for("history-observe-replay")
                 assert not contender.done() and not same_operation.done()
+                assert sweep.poll() is None
                 assert query("SELECT COUNT(*) FROM history_migrations") == "1"
             finally:
                 (sandbox / "history-commit-release").touch()
@@ -820,9 +822,14 @@ def run(origin, container, executable, output):
             assert duplicate_status == 200 and duplicate_result == result, duplicate_result
             status, result = contender.result()
             assert status == 409, result
+        assert sweep.wait(timeout=10) == 0
+        member_state = query("CHECKSUM TABLE member_sessions EXTENDED")
+        subprocess.run(["php", "bin/cake.php", "purge_guest_sessions", "--apply"], check=True)
+        assert query("CHECKSUM TABLE member_sessions EXTENDED") == member_state
         assert query("SELECT COUNT(*) FROM history_migrations") == "2"
         assert query("SELECT COUNT(*) FROM answers") == "2"
         print("GAP-001 PASS: independent PHP workers, different member generations and snapshots, one commit")
+        print("GAP-022 PASS: guest maintenance waits for migration and preserves member sessions")
         # Register another new member, invalidate the first preview, and finish using only the SSR form.
         before_paused = set(directory.glob("sess_*"))
         newcomer, newcomer_page = learner()

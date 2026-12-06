@@ -604,6 +604,10 @@ try {
         str_contains(finish(start([], '', 0, 'poc02_purge'), 1), 'Restore admission unavailable.'),
         'Ordinary maintenance CLI is rejected by the shared drain gate',
     );
+    check(
+        str_contains(finish(start(['--apply'], '', 0, 'purge_guest_sessions'), 1), 'Restore admission unavailable.'),
+        'Guest maintenance CLI is rejected by the shared drain gate',
+    );
     operate(['acquire', 'closed-dump'], 1);
     check(proc_terminate($closure[0], 9), 'Kill closer after CLOSED');
 } finally {

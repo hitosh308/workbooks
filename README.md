@@ -28,6 +28,21 @@ bin/cake server -H localhost -p 8765
 
 環境を作成・更新するオーナーは **Settings → Codex Cloud → Environments** で対象リポジトリの環境を開く。**Install script** には `cd /workspace/workbooks && bin/codex-dev setup` を設定する。**Start skill** には `bin/codex-dev check` と、ロック差分で失敗した場合の `bin/codex-dev setup` を登録する。リポジトリの自動更新ではインストールは走らない。パッケージマネージャーのドメインを有効にし、試験DB・成果物・資格情報を残さずに **Publish**（更新時は **Republish**）する。公開済み環境からの新規タスクで `check` と関連試験を確認する。[Cloud環境設定](https://learn.chatgpt.com/docs/environments/cloud-environments)
 
+## ゲスト学習データの保守（GAP-022）
+
+アプリと同じ設定・実行ユーザーで、リポジトリ直下から実行する。
+
+```sh
+bin/cake purge_guest_sessions
+bin/cake purge_guest_sessions --apply
+```
+
+最初のコマンドは処理対象のゲストSession件数を確認する。`--apply` で保存済みの最終操作時刻から24時間、または作成から7日間に達した学習データと移行プレビュー情報を整理する。旧Cookieが有効な可能性がある間は失効フラグと掃除可能時刻を保持し、その時刻に達した失効記録は次の掃除で削除する。旧形式の失効記録でCookie期限が不明な場合、初回整理から既存のCookie有効期間を上限として保持する。
+
+保守は学習・移行と同じファイルロックを使う。中断後は同じコマンドで再開できる。終了コードが非ゼロの場合はログの件数と復元ゲートを確認し、ゲートが開き原因が解消してから再実行する。
+
+DEV-021でアプリと同じ非公開Session領域、実行ユーザー、復元ゲートを使うジョブを設定し、終了コードと件数の監視を受け入れる。実行間隔の暫定案は日次。配備環境では復元ゲートが利用可能になるまで保守を停止する。
+
 ## 環境設定
 
 | 環境 | 設定 |

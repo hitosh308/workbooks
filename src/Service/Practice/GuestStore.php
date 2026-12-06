@@ -22,6 +22,10 @@ final class GuestStore implements PracticeStore
     private const MIGRATION_KEY = 'GuestMigration';
     private const SCHEMA = 1;
     private const COOKIE_SECONDS = 691200;
+    private const IDLE_SECONDS = 86400;
+    private const ABSOLUTE_SECONDS = 604800;
+    private const GC_SECONDS = self::COOKIE_SECONDS + 86400;
+    private const DIRECTORY = TMP . 'sessions' . DIRECTORY_SEPARATOR . 'guest-practice';
 
     private ?Session $session = null;
     private ?GuestSessionFiles $files = null;
@@ -155,7 +159,7 @@ final class GuestStore implements PracticeStore
 
         // The native identifier is derived exclusively from an authenticated, server-issued cookie.
         $id = self::sign('native-session', $cookie);
-        $directory = TMP . 'sessions' . DIRECTORY_SEPARATOR . 'guest-practice';
+        $directory = self::DIRECTORY;
         if (!$create && !is_file($directory . DIRECTORY_SEPARATOR . 'sess_' . $id)) {
             return null;
         }
@@ -169,6 +173,163 @@ final class GuestStore implements PracticeStore
                 restore_error_handler();
             }
         }
+        $session = $this->startSession($id, $scope);
+        $cookieExpires = (int)substr($cookie, 65, 10);
+        // A waiter may outlive its cookie while maintenance holds the bucket.
+        if ($cookieExpires <= time()) {
+            $this->abort();
+            if ($create) {
+                throw new ForbiddenException('演習画面を開き直してください。');
+            }
+
+            return null;
+        }
+
+        $this->writing = $scope['write'] ?? false;
+        if ($this->writing) {
+            try {
+                ($this->operations ?? throw new ForbiddenException())->checkWrite($scope['operation'] ?? null);
+            } catch (Throwable $failure) {
+                $this->abort();
+                throw $failure;
+            }
+        }
+        $now = time();
+        $data = $session->read(self::KEY);
+        if ($data === null && $create) {
+            return [
+                'source_id' => bin2hex(random_bytes(32)),
+                'schema_version' => self::SCHEMA, 'created_at' => $now, 'activity_at' => $now,
+                'sessions' => [], 'operations' => [], 'bookmarks' => [], 'preferences' => [],
+            ];
+        }
+        if ($data === null) {
+            $this->abort();
+
+            return null;
+        }
+        $deadline = self::deadline($data);
+        if ($deadline === null || $now >= $deadline) {
+            if (!$expire) {
+                $this->abort();
+                if ($scope['clearExpiredCookie'] ?? false) {
+                    self::sendCookie($this->request, '', 1);
+                }
+                throw new GoneException('ゲスト学習データの期限が切れたか、保存形式が更新されました。');
+            }
+            // Keep a tombstone until the browser identity expires. An in-flight request may still have the old cookie.
+            try {
+                if ($session->read() !== [self::KEY => ['expired' => true, 'purge_at' => $cookieExpires]]) {
+                    $this->replaceWithTombstone($cookieExpires);
+                }
+                self::sendCookie($this->request, '', 1);
+            } finally {
+                $this->abort();
+            }
+            throw new GoneException('ゲスト学習データの期限が切れたか、保存形式が更新されました。');
+        }
+
+        return $this->originalLearning = $data;
+    }
+
+    /**
+     * Inspect guest records under the same bucket locks used for learning and migration.
+     *
+     * @return array{records:int, pending:int, failed:int}
+     */
+    public static function purgeExpired(bool $apply): array
+    {
+        $result = ['records' => 0, 'pending' => 0, 'failed' => 0];
+        if (!file_exists(self::DIRECTORY) && !is_link(self::DIRECTORY)) {
+            return $result;
+        }
+
+        $store = new self(new ServerRequest());
+        foreach (GuestSessionFiles::sessionIds(self::DIRECTORY) as $id) {
+            try {
+                if ($store->purgeRecord($id, $apply)) {
+                    $result['records']++;
+                }
+            } catch (Throwable) {
+                $result['failed']++;
+            } finally {
+                $store->abort();
+            }
+        }
+        if ($apply) {
+            $result['pending'] = (new GuestSessionFiles(self::DIRECTORY, ''))->gc(self::GC_SECONDS);
+        }
+
+        return $result;
+    }
+
+    /** Check the record and, if requested, retire it before releasing its lock. */
+    private function purgeRecord(string $id, bool $apply): bool
+    {
+        $session = $this->startSession($id, maintenance: true);
+        $payload = $session->read();
+        $data = $session->read(self::KEY);
+        $now = time();
+        if (!$payload) {
+            return false;
+        }
+        if (is_array($data) && ($data['expired'] ?? null) === true && !isset($data['schema_version'])) {
+            // Legacy tombstones have no identity deadline. Bound it from this sweep.
+            $purgeAt = $data['purge_at'] ?? $now + self::COOKIE_SECONDS;
+            if (!is_int($purgeAt) || $purgeAt <= 0) {
+                throw new RuntimeException('Invalid guest tombstone deadline.');
+            }
+            if ($now < $purgeAt && $payload === [self::KEY => ['expired' => true, 'purge_at' => $purgeAt]]) {
+                return false;
+            }
+        } else {
+            $deadline = self::deadline($data);
+            if ($deadline === null) {
+                throw new RuntimeException('Unknown guest session record.');
+            }
+            if ($now < $deadline) {
+                return false;
+            }
+            // The cookie was issued no later than the creation of the learning record.
+            $purgeAt = $data['created_at'] + self::COOKIE_SECONDS;
+        }
+        if ($apply) {
+            if ($now < $purgeAt) {
+                $this->replaceWithTombstone($purgeAt, maintenance: true);
+            } elseif (!$this->files?->remove($id)) {
+                throw new RuntimeException('Guest session removal failed.');
+            }
+        }
+
+        return true;
+    }
+
+    /** Return the first deadline from a recognized learning record. */
+    private static function deadline(mixed $data): ?int
+    {
+        if (
+            !is_array($data) || ($data['schema_version'] ?? null) !== self::SCHEMA
+            || !is_int($data['created_at'] ?? null) || !is_int($data['activity_at'] ?? null)
+            || $data['created_at'] <= 0 || $data['created_at'] > PHP_INT_MAX - self::COOKIE_SECONDS
+            || $data['activity_at'] <= 0 || $data['activity_at'] > PHP_INT_MAX - self::IDLE_SECONDS
+        ) {
+            return null;
+        }
+
+        return min($data['created_at'] + self::ABSOLUTE_SECONDS, $data['activity_at'] + self::IDLE_SECONDS);
+    }
+
+    /** Atomically replace the entire native payload, including migration metadata. */
+    private function replaceWithTombstone(int $purgeAt, bool $maintenance = false): void
+    {
+        $this->session?->clear();
+        $this->session?->write(self::KEY, ['expired' => true, 'purge_at' => $purgeAt]);
+        $this->commit($maintenance);
+    }
+
+    /** @param array<string,mixed> $scope Storage scope and guest cookie handling. */
+    private function startSession(string $id, array $scope = [], bool $maintenance = false): Session
+    {
         if (session_status() !== PHP_SESSION_NONE || ini_get('session.save_handler') === 'user') {
             throw new ServiceUnavailableException('ゲスト学習データを開けませんでした。');
         }
@@ -176,11 +337,11 @@ final class GuestStore implements PracticeStore
         $ini = [
             'session.name' => self::COOKIE,
             'session.save_handler' => 'files',
-            'session.save_path' => $directory,
+            'session.save_path' => self::DIRECTORY,
             'session.serialize_handler' => 'php',
             'session.cache_limiter' => '',
-            'session.gc_maxlifetime' => self::COOKIE_SECONDS + 86400,
-            'session.gc_probability' => 1,
+            'session.gc_maxlifetime' => self::GC_SECONDS,
+            'session.gc_probability' => $maintenance ? 0 : 1,
             'session.gc_divisor' => 1000,
             'session.lazy_write' => 0,
             'session.use_cookies' => 0,
@@ -199,10 +360,17 @@ final class GuestStore implements PracticeStore
         try {
             $beforePublish = ($scope['write'] ?? false) && $this->operations !== null
                 ? $this->operations->checkDeadline(...) : null;
-            $this->files = new GuestSessionFiles($directory, $id, $beforePublish, $scope['migration'] ?? false);
+            $this->files = new GuestSessionFiles(
+                self::DIRECTORY,
+                $id,
+                $beforePublish,
+                $scope['migration'] ?? false,
+                $maintenance,
+            );
             $this->session = new Session(['timeout' => 0, 'ini' => $ini, 'handler' => ['engine' => $this->files]]);
             $this->session->id($id);
-            if (!$this->session->start()) {
+            // CakePHP otherwise replaces the native session with an in-memory CLI session.
+            if ($maintenance ? !session_start() : !$this->session->start()) {
                 throw new RuntimeException();
             }
         } catch (Throwable) {
@@ -212,52 +380,8 @@ final class GuestStore implements PracticeStore
             restore_error_handler();
         }
 
-        $this->writing = $scope['write'] ?? false;
-        if ($this->writing) {
-            try {
-                ($this->operations ?? throw new ForbiddenException())->checkWrite($scope['operation'] ?? null);
-            } catch (Throwable $failure) {
-                $this->abort();
-                throw $failure;
-            }
-        }
-        $now = time();
-        $data = $this->session->read(self::KEY);
-        if ($data === null && $create) {
-            return [
-                'source_id' => bin2hex(random_bytes(32)),
-                'schema_version' => self::SCHEMA, 'created_at' => $now, 'activity_at' => $now,
-                'sessions' => [], 'operations' => [], 'bookmarks' => [], 'preferences' => [],
-            ];
-        }
-        if ($data === null) {
-            $this->abort();
 
-            return null;
-        }
-        if (
-            !is_array($data) || ($data['schema_version'] ?? null) !== self::SCHEMA
-            || $now >= $data['created_at'] + 604800 || $now >= $data['activity_at'] + 86400
-        ) {
-            if (!$expire) {
-                $this->abort();
-                if ($scope['clearExpiredCookie'] ?? false) {
-                    self::sendCookie($this->request, '', 1);
-                }
-                throw new GoneException('ゲスト学習データの期限が切れたか、保存形式が更新されました。');
-            }
-            // Keep a tombstone until the browser identity expires. An in-flight request may still have the old cookie.
-            $this->session->write(self::KEY, ['expired' => true]);
-            try {
-                $this->close();
-                self::sendCookie($this->request, '', 1);
-            } finally {
-                $this->abort();
-            }
-            throw new GoneException('ゲスト学習データの期限が切れたか、保存形式が更新されました。');
-        }
-
-        return $this->originalLearning = $data;
+        return $this->session;
     }
 
     /** Detect migration candidates without writing or refreshing the guest session. */
@@ -323,12 +447,18 @@ final class GuestStore implements PracticeStore
     /** Confirm the native write before emitting a success response. */
     public function close(): void
     {
+        $this->commit(false);
+    }
+
+    /** Close the session through the entry point used to open it. */
+    private function commit(bool $maintenance): void
+    {
         set_error_handler(static function (): never {
             throw new RuntimeException('PHP Session write failed.');
         }, E_WARNING);
         try {
-            $this->session?->close();
-            if (!$this->files?->written()) {
+            $closed = $maintenance ? session_write_close() : $this->session?->close();
+            if (!$closed || !$this->files?->written()) {
                 throw new RuntimeException('The guest session payload was not committed.');
             }
         } catch (HttpException $exception) {
