@@ -1532,8 +1532,11 @@ check(
     $asset['location'] === $server . '/dev004_sandbox/' . hash('sha256', (string)getenv('WITHDRAWAL_RESTORE_SOCKET')),
     'Verified target identity tracked',
 );
-check((int)$target->query('SELECT COUNT(*) FROM information_schema.TABLES
-    WHERE TABLE_SCHEMA = DATABASE()')->fetchColumn() > 33, 'Imported real MySQL schema');
+$restoredShape = $target->query(
+    "SELECT COUNT(DISTINCT TABLE_NAME), COUNT(*) FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT IN ('cake_migrations','cake_seeds')",
+)->fetch(PDO::FETCH_NUM);
+check(array_map('intval', $restoredShape) === [36, 315], 'Imported current application schema');
 check(file_get_contents($root . '/publication') === 'CLOSED', 'Verified import stays closed');
 check(
     (int)$target->query('SELECT COUNT(*) FROM members WHERE id = 9101')->fetchColumn() === 0,
