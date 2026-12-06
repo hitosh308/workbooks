@@ -31,6 +31,7 @@ final class GuestSessionFiles implements SessionHandlerInterface
         private string $key,
         private ?Closure $beforePublish = null,
         private bool $retainLock = false,
+        private bool $maintenance = false,
     ) {
     }
 
@@ -89,6 +90,9 @@ final class GuestSessionFiles implements SessionHandlerInterface
         }
         $path = $this->recordPath($id);
         clearstatcache(true, $path);
+        if ($this->maintenance && (is_link($path) || (file_exists($path) && !is_file($path)))) {
+            return false;
+        }
 
         return is_file($path) ? file_get_contents($path) : '';
     }
@@ -153,6 +157,13 @@ final class GuestSessionFiles implements SessionHandlerInterface
      */
     public function destroy(string $id): bool
     {
+        // PHP may call destroy when native decoding fails. Maintenance must preserve such a record.
+        return !$this->maintenance && $this->remove($id);
+    }
+
+    /** Remove an explicitly retired record while still holding its lock. */
+    public function remove(string $id): bool
+    {
         if ($id !== $this->key || $this->lock === null) {
             return false;
         }
@@ -161,8 +172,11 @@ final class GuestSessionFiles implements SessionHandlerInterface
         return !is_file($path) || unlink($path);
     }
 
+    // The namespace is private and expected I/O failures fail closed.
+    // phpcs:disable Generic.PHP.NoSilencedErrors
+
     /**
-     * Clean obsolete files after their signed identity and tombstone retention expire.
+     * Clean abandoned staging files. Published records require a payload deadline check.
      *
      * @param int $max_lifetime Native GC retention in seconds.
      * @return int
@@ -172,36 +186,40 @@ final class GuestSessionFiles implements SessionHandlerInterface
         $removed = 0;
         $cutoff = time() - $max_lifetime;
         foreach (glob($this->directory . '/pending-*') ?: [] as $pending) {
-            if (filemtime($pending) < $cutoff) {
-                unlink($pending);
-            }
-        }
-        foreach (glob($this->directory . '/sess_*') ?: [] as $path) {
-            $id = substr(basename($path), 5);
-            if (!preg_match('/\A[0-9a-f]{64}\z/', $id)) {
+            clearstatcache(true, $pending);
+            $modified = @filemtime($pending);
+            if ($modified === false || $modified >= $cutoff) {
                 continue;
             }
-            $lock = fopen($this->lockPath($id), 'c+b');
-            if ($lock === false) {
+            if (@unlink($pending)) {
+                $removed++;
                 continue;
             }
-            try {
-                if (flock($lock, LOCK_EX | LOCK_NB)) {
-                    clearstatcache(true, $path);
-                    if (is_file($path) && filemtime($path) < $cutoff && unlink($path)) {
-                        $removed++;
-                    }
-                }
-            } finally {
-                fclose($lock);
+            clearstatcache(true, $pending);
+            if (file_exists($pending)) {
+                throw new RuntimeException('Guest session staging cleanup failed.');
             }
         }
 
         return $removed;
     }
 
-    // The namespace is private and expected I/O failures fail closed.
-    // phpcs:disable Generic.PHP.NoSilencedErrors
+    /** @return list<string> */
+    public static function sessionIds(string $directory): array
+    {
+        $entries = @scandir($directory);
+        if ($entries === false || realpath($directory) !== $directory) {
+            throw new RuntimeException('Guest session inventory unavailable.');
+        }
+        $ids = [];
+        foreach ($entries as $entry) {
+            if (preg_match('/\Asess_([0-9a-f]{64})\z/', $entry, $match)) {
+                $ids[] = $match[1];
+            }
+        }
+
+        return $ids;
+    }
 
     /** Erase the dedicated guest namespace after all admitted requests have drained. */
     public static function purgeRestoreDirectory(

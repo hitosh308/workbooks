@@ -284,8 +284,10 @@ def run(origin, screenshots, executable, container):
         for payload in (a, b):
             _, failure = signed_update(ctx, origin, path + "/answers", "POST", payload, actor)
             assert failure is None, failure.text()
+        purge = ["php", "bin/cake.php", "purge_guest_sessions"]
         with guest_file.with_name("lock_" + guest_file.name[5:7]).open("rb") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
+            sweep = subprocess.Popen([*purge, "--apply"])
             for tab, payload in ((page, a), (second, b)):
                 tab.evaluate("() => { window.sendAnswer = " + send + "; }")
                 tab.evaluate("""(args) => {
@@ -293,7 +295,9 @@ def run(origin, screenshots, executable, container):
                     window.pending = window.sendAnswer(args).finally(() => { window.finished = true; });
                 }""", [url, payload, actor, csrf, _contexts[payload["answer_id"]]["operation_context"]])
             assert not page.evaluate("window.finished") and not second.evaluate("window.finished")
-        # Releasing the file lock now lets the requests compete for the same saved revision.
+            assert sweep.poll() is None
+        # Releasing the file lock lets maintenance and both writes inspect the latest revision.
+        assert sweep.wait(timeout=10) == 0
         first_result = page.evaluate("() => window.pending")
         second_result = second.evaluate("() => window.pending")
         assert sorted([first_result[0], second_result[0]]) == [200, 409], (first_result, second_result)
@@ -438,9 +442,76 @@ def run(origin, screenshots, executable, container):
                 sql(container, "UPDATE questions SET status='PUBLISHED' WHERE code='practice-example-1';")
         print("公開停止競合 PASS: 停止トランザクションが先行した同時回答を遮断")
 
+        saved = guest_file.read_bytes()
+        near_expiry = saved
+        for field, limit in [(b"created_at", 604800), (b"activity_at", 86400)]:
+            near_expiry = re.sub(
+                rb'(s:\d+:"' + field + rb'";i:)\d+(;)',
+                lambda found: found[1] + str(int(time.time()) - limit + 60).encode() + found[2],
+                near_expiry, count=1,
+            )
+        guest_file.write_bytes(near_expiry)
+        try:
+            os.utime(guest_file, (1, 1))
+            subprocess.run([*purge, "--apply"], check=True)
+            assert guest_file.read_bytes() == near_expiry, "File mtime must not expire a valid session"
+        finally:
+            guest_file.write_bytes(saved)
+
+        # Reuse the same real record format to stop the CLI between two bucket-locked retirements.
+        repair = [
+            storage / ("sess_" + "00" * 32),
+            storage / ("sess_" + "ff" * 32),
+        ]
+        expired_payload, changes = re.subn(
+            rb'(s:\d+:"activity_at";i:)\d+(;)',
+            lambda found: found[1] + str(int(time.time()) - 86400).encode() + found[2],
+            saved, count=1,
+        )
+        assert changes == 1
+        expired_payload += b'GuestMigration|a:1:{s:7:"fixture";b:1;}'
+        for record in repair:
+            assert not record.exists()
+            record.write_bytes(expired_payload)
+        try:
+            dry = subprocess.run(purge, check=True, capture_output=True, text=True)
+            assert "Eligible guest session records: 2" in dry.stdout
+            assert all(record.read_bytes() == expired_payload for record in repair)
+            lock_path = storage / "lock_ff"
+            with lock_path.open("a+b") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                with subprocess.Popen([*purge, "--apply"], stdout=subprocess.DEVNULL) as worker:
+                    try:
+                        deadline = time.monotonic() + 10
+                        while repair[0].read_bytes() == expired_payload and worker.poll() is None:
+                            assert time.monotonic() < deadline, "Maintenance did not process the first bucket"
+                            time.sleep(0.01)
+                        assert worker.poll() is None and repair[1].read_bytes() == expired_payload
+                        first = repair[0].read_bytes()
+                        assert re.fullmatch(rb'GuestLearning\|a:2:{s:7:"expired";b:1;s:8:"purge_at";i:\d+;}', first)
+                        # A pre-existing writer can refresh this record while holding the same lock.
+                        repair[1].write_bytes(saved)
+                    finally:
+                        if worker.poll() is None:
+                            worker.kill()
+                        worker.wait()
+            subprocess.run([*purge, "--apply"], check=True)
+            assert repair[0].read_bytes() == first and repair[1].read_bytes() == saved
+            repair[1].write_bytes(expired_payload)
+            subprocess.run([*purge, "--apply"], check=True)
+            assert repair[1].read_bytes() == first
+            repair[0].write_bytes(first.replace(re.search(rb'i:\d+;', first)[0], b'i:1;'))
+            subprocess.run([*purge, "--apply"], check=True)
+            assert not repair[0].exists()
+        finally:
+            for record in repair:
+                record.unlink(missing_ok=True)
+        assert guest_file.read_bytes() == saved
+        print("ゲスト保守 PASS: 無訪問の期限切れ、現行Session維持、排他、強制終了後の再試行")
+
         update = [
-            (b"activity_at", int(time.time()) - 86401),
-            (b"created_at", int(time.time()) - 604801),
+            (b"activity_at", int(time.time()) - 86400),
+            (b"created_at", int(time.time()) - 604800),
             (b"schema_version", 99),
         ]
         for field, value in update:
@@ -464,12 +535,21 @@ def run(origin, screenshots, executable, container):
             )
             assert changes == 1
             expired.write_bytes(revised)
+            if field != b"schema_version":
+                subprocess.run([*purge, "--apply"], check=True)
+                assert b'"expired";b:1' in expired.read_bytes()
+                assert b'"source_id"' not in expired.read_bytes()
             path = "/learning-sessions/" + page.url.rsplit("/", 1)[-1]
             payload = {"operation_id": first_operation, "certification_code": "sample-ai",
                        "exam_version_code": "2026", "mode": "SINGLE_QUESTION", "question_count": 1,
                        "question_code": "practice-example-1"}
+            old_cookie = next(value for value in ctx.cookies() if value["name"] == "cw_guest")
             stale = api_request(ctx, origin, "/learning-sessions", "POST", payload, first_actor)
             assert stale.status == 410, stale.text()
+            if field != b"schema_version":
+                ctx.add_cookies([old_cookie])
+                again = api_request(ctx, origin, "/learning-sessions", "POST", payload, first_actor)
+                assert again.status == 410 and b'"source_id"' not in expired.read_bytes(), again.text()
             page.goto(origin + "/questions/practice-example-1")
             mismatch = api_request(ctx, origin, "/learning-sessions", "POST", payload, first_actor)
             assert mismatch.status == 403 and b'"expired";b:1' in expired.read_bytes()
