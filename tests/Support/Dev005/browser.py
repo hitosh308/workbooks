@@ -18,6 +18,8 @@ shots = {
     ('standard', 390): 'standard-mobile',
     ('standard', 1440): 'standard-desktop',
     ('exercise', 390): 'exercise',
+    ('exercise', 1440): 'exercise-desktop',
+    ('admin', 390): 'admin-mobile',
     ('admin', 1440): 'admin-desktop',
     ('components', 1440): 'components',
 }
@@ -35,6 +37,17 @@ with sync_playwright() as playwright:
             assert response.status == (404 if screen == '404' else 200), (width, screen, response.status)
             assert page.evaluate('document.documentElement.scrollWidth === innerWidth'), (width, screen)
             expect(page.locator('h1')).to_have_count(1)
+            if width == 390 and screen in ('standard', 'exercise', 'admin'):
+                brand = page.locator('header img.ui-brand-image')
+                expect(brand).to_be_visible()
+                assert brand.evaluate('img => img.naturalWidth > 0 && img.alt.trim() !== ""')
+                icon = page.locator('link[rel="icon"]')
+                assert icon.evaluate('''async el => {
+                    const img = new Image();
+                    img.src = el.href;
+                    await img.decode();
+                    return img.naturalWidth === 64 && img.naturalHeight === 64;
+                }''')
             if screen in ('standard', 'components'):
                 nav = page.locator('.ui-bottom-nav')
                 if width < 768:

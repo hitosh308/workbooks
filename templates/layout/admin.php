@@ -7,7 +7,10 @@ $items = $adminNavigation ?? array_map(static fn ($label) => ['label' => $label]
 <?= $this->element('ui/document_start', ['bodyClass' => 'ui-admin']) ?>
 <header class="ui-admin-header">
     <div class="container-fluid px-3 px-lg-4 ui-header-row">
-        <strong>管理コンソール</strong>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            <?= $this->element('ui/brand') ?>
+            <strong>管理コンソール</strong>
+        </div>
         <?php if (!empty($administratorLabel)) : ?>
             <span class="small"><?= h($administratorLabel) ?></span>
         <?php endif; ?>
