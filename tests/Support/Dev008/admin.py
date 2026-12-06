@@ -18,6 +18,7 @@ from browser import sql
 from content import verify as verify_content
 from content_import import verify as verify_import
 from publication import verify as verify_publication
+from operations import verify as verify_operations
 
 proxy_spec = importlib.util.spec_from_file_location("poc02", Path(__file__).parents[1] / "Poc02/browser.py")
 proxy = importlib.util.module_from_spec(proxy_spec)
@@ -100,7 +101,8 @@ def verify(origin, container, executable, directory, pin):
         owner.get_by_role("button", name="変更して再ログイン").click()
         assert login(owner, "root", root_pw) == 303
         assert show(owner, "/admin") == 200
-        assert owner.url.endswith("/admin/accounts")
+        assert owner.url.endswith("/admin")
+        owner.get_by_role("link", name="管理者アカウント管理").click()
         assert owner.locator("html").evaluate("el => el.scrollWidth <= innerWidth")
         cookies = owner.context.cookies()
         assert {c["name"] for c in cookies} == {"__Host-workbooks-admin", "__Host-workbooks-admin-csrf"}
@@ -143,6 +145,7 @@ def verify(origin, container, executable, directory, pin):
                    "WHERE login_id='worker'").strip() == "1"
         worker, worker_pw = page(), token_hex(24)
         activate(worker, "worker", temp, worker_pw)
+        verify_operations(origin, container, member, worker, page(), worker_pw)
         verify_import(origin, container, directory, worker, owner)
         verify_publication(origin, container, worker, worker_pw, page(), directory)
         verify_content(origin, container, directory, worker, worker_pw, page(), owner, root_pw)

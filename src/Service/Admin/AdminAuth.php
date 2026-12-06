@@ -118,6 +118,7 @@ final class AdminAuth
         ?Closure $finish = null,
         ?string $password = null,
         string $targetType = 'import_batch',
+        ?Closure $beforeTransaction = null,
     ): mixed {
         return $this->operation(function () use ($token, $action, $work, $password, $targetType) {
             $session = $this->session($token, $action, false);
@@ -135,16 +136,20 @@ final class AdminAuth
             }
             $target = is_array($result) ? ($result['id'] ?? null) : null;
             $outcome = is_array($result) ? ($result['status'] ?? null) : null;
+            if (is_array($result) && ($result['replayed'] ?? false) === true) {
+                return $result;
+            }
             $this->audit(
                 $actor,
                 $action,
                 $target,
                 in_array($outcome, ['INVALID', 'FAILED'], true) ? 'DENIED' : 'OK',
+                reason: $targetType === 'member' ? ($result['reason'] ?? null) : null,
                 targetType: $targetType,
             );
 
             return $result;
-        }, $finish);
+        }, $finish, $beforeTransaction);
     }
 
     /**
@@ -457,9 +462,12 @@ final class AdminAuth
      * @param \Closure():T $work Authorized operation.
      * @return T
      */
-    private function operation(Closure $work, ?Closure $finish = null): mixed
+    private function operation(Closure $work, ?Closure $finish = null, ?Closure $beforeTransaction = null): mixed
     {
-        $result = MemberAdmission::run($this->db, function () use ($work, $finish) {
+        $result = MemberAdmission::run($this->db, function () use ($work, $finish, $beforeTransaction) {
+            if ($beforeTransaction !== null) {
+                $beforeTransaction();
+            }
             try {
                 return $this->db->transactional(static function () use ($work) {
                     try {

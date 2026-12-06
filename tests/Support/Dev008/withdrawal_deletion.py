@@ -30,7 +30,7 @@ def run(origin, container, executable, fixtures):
         return sql(container, statement).strip()
 
     assert query("SELECT COUNT(DISTINCT table_name), COUNT(*) FROM information_schema.columns "
-                 "WHERE table_schema=DATABASE() AND table_name NOT IN ('cake_migrations','cake_seeds')") == "40\t349"
+                 "WHERE table_schema=DATABASE() AND table_name NOT IN ('cake_migrations','cake_seeds')") == "44\t386"
     member, generation = query(
         "SELECT id, incarnation_uuid FROM members WHERE email='changed@example.invalid'"
     ).split("\t")
@@ -42,12 +42,12 @@ def run(origin, container, executable, fixtures):
     scripts = Path(__file__).resolve().parents[1] / "Deletion"
     tables = "members,member_sessions,learning_sessions,learning_session_items,answers,test_draft_answers," \
              "test_results,test_domain_results,bookmarks,learning_preferences,history_migrations," \
-             "operation_receipts,member_consents"
+             "operation_receipts,member_consents,question_reports,certification_requests,notification_outbox,rate_limit_counters"
     checksums = f"CHECKSUM TABLE {tables} EXTENDED"
     shared = ("CHECKSUM TABLE categories,knowledge_items,sources,certifications,certification_categories,"
               "certification_aliases,exam_versions,exam_domains,questions,question_versions,question_choices,"
               "exam_questions,exam_question_domains,question_version_sources,quality_reviews,quality_review_items,"
-              "exam_domain_knowledge_items,exam_version_sources,media_assets,question_version_media,policy_versions,admins,admin_sessions,admin_audit_logs,import_batches,publication_events EXTENDED")
+              "exam_domain_knowledge_items,exam_version_sources,media_assets,question_version_media,policy_versions,admins,admin_sessions,import_batches,publication_events EXTENDED")
 
     # A member and an administrator may have the same numeric ID in separate identity domains.
     query(f"""
@@ -69,8 +69,23 @@ def run(origin, container, executable, fixtures):
         VALUES ({member},'login','admin',{member},'OK',UTC_TIMESTAMP(6));
     """)
 
+    fixture_vars = f"SET @target={member}, @control={control}, @generation='{generation}';"
+    query(fixture_vars + (scripts / 'operations-fixture.sql').read_text())
+
+    query(f"""
+        INSERT INTO admin_audit_logs (admin_id,action,target_type,target_id,result,details,created)
+        SELECT {member},'member-suspend','member',id,'OK',JSON_OBJECT('reason','fixture reason'),UTC_TIMESTAMP(6)
+        FROM members WHERE id IN ({member},{control});
+        INSERT INTO operation_receipts
+        (admin_id,operation_uuid,operation_type,request_hash,result_reference,expires_at,created,modified)
+        SELECT {member},UUID(),'MEMBER_MANAGEMENT',RANDOM_BYTES(32),JSON_OBJECT('target',id),
+        UTC_TIMESTAMP(6)+INTERVAL 30 DAY,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6) FROM members WHERE id IN ({member},{control});
+    """)
+
     def control_data():
         return [
+            query("SELECT * FROM admin_audit_logs WHERE target_type<>'member' OR target_type IS NULL ORDER BY id"),
+            query(f"SELECT * FROM admin_audit_logs WHERE target_type='member' AND target_id={control} ORDER BY id"),
             query(f"SELECT * FROM members WHERE id={control}"),
             query(f"SELECT * FROM member_consents WHERE member_id={control} ORDER BY id"),
             query(f"SELECT * FROM learning_sessions WHERE member_id={control} ORDER BY id"),
@@ -856,6 +871,8 @@ def run(origin, container, executable, fixtures):
                 sleep(0.01)
             return client, barrier, int(ready.read_text()), future
 
+        query(f"UPDATE notification_outbox o JOIN question_reports r ON r.id=JSON_EXTRACT(o.payload,'$.report_id') "
+              f"SET next_retry_at=UTC_TIMESTAMP(6)+INTERVAL 1 DAY WHERE r.member_id={control}")
         baseline = query(checksums)
         shared_before = query(shared)
         controls = control_data()
@@ -878,6 +895,7 @@ def run(origin, container, executable, fixtures):
                 assert pid != resume_pid and os.getpgid(pid) != pid
                 pending = ledger("inspect")
                 assert ledger("authorize", root=pending["root"], version=pending["pending"]) is True
+                subprocess.run(["php", "bin/cake.php", "report_notifications"], capture_output=True, check=True)
                 assert remove(str(uuid4())) == "denied"
                 witness = Path(env["WITHDRAWAL_ADMISSION_WITNESS"], "latest")
                 parked = witness.with_name("test-parked")
@@ -971,6 +989,11 @@ def run(origin, container, executable, fixtures):
         assert api_request(owner.context, origin, "/learning-sessions", "POST", intent, actor).status == 401
         assert other.request.get(origin + "/account/settings").status == 200
         assert query(shared) == shared_before
+        assert query(fixture_vars + (scripts / "operations-verified.sql").read_text()) == "1"
+        assert query(f"SELECT COUNT(*) FROM admin_audit_logs WHERE admin_id={member} AND action='member-suspend' "
+                     "AND target_type='member' AND target_id IS NULL AND details IS NULL") == "1"
+        assert query("SELECT JSON_EXTRACT(result_reference,'$.target') FROM operation_receipts "
+                     "WHERE operation_type='MEMBER_MANAGEMENT'") == control
         assert control_data() == controls
         assert guest.context.cookies() == independent_guest
         other.context.add_cookies([cookie for cookie in independent_guest if cookie["name"] == "cw_guest"])

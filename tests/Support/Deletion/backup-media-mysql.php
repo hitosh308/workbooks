@@ -723,6 +723,11 @@ $seeds = ['DevelopmentMastersSeed', 'DevelopmentCatalogSeed', 'DevelopmentPracti
 foreach ($seeds as $seed) {
     check($migrations->seed(['seed' => $seed]), 'Seed synthetic learning data for restored HTTP');
 }
+$db->execute('SET @target=9101,@control=9102');
+foreach (explode(';', trim(file_get_contents(__DIR__ . '/operations-fixture.sql'), ";\n")) as $statement) {
+    $db->execute($statement);
+}
+
 $policyDirectory = dirname($root) . '/policies';
 check(mkdir($policyDirectory, 0700), 'Create external synthetic policy directory');
 foreach (['restore-terms', 'restore-privacy'] as $document) {
@@ -1540,7 +1545,7 @@ $restoredShape = $target->query(
     "SELECT COUNT(DISTINCT TABLE_NAME), COUNT(*) FROM information_schema.COLUMNS
      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT IN ('cake_migrations','cake_seeds')",
 )->fetch(PDO::FETCH_NUM);
-check(array_map('intval', $restoredShape) === [40, 349], 'Imported current application schema');
+check(array_map('intval', $restoredShape) === [44, 386], 'Imported current application schema');
 check(
     (int)$target->query("SELECT COUNT(*) FROM publication_events e JOIN admins a ON a.id=e.admin_id
         JOIN certifications c ON c.id=e.target_id WHERE a.login_id='restore-control' AND c.code='restore-control'
@@ -1556,6 +1561,11 @@ check(
 check(
     $target->query('SELECT incarnation_uuid FROM members WHERE id = 9102')->fetchColumn() === $control,
     'Prepared control remains unchanged',
+);
+$target->exec('SET @target=9101,@control=9102,@generation=' . $target->quote($live));
+check(
+    (int)$target->query(file_get_contents(__DIR__ . '/operations-verified.sql'))->fetchColumn() === 1,
+    'Restored operations data removes only the withdrawn generation',
 );
 $minimized = $target->query("SELECT member_id, migrated_counts, HEX(snapshot_hash), expires_at
     FROM history_migrations WHERE migration_uuid = 'fcaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'")->fetch(PDO::FETCH_NUM);

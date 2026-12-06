@@ -35,8 +35,10 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
      */
     public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
     {
-        $pattern = '~^/(?:account|practice|mock-test|review|mypage|questions|learning(?:-bookmarks|-preferences)?'
-            . '|api/v1/(?:learning-sessions|bookmarks|learning-preferences|analytics-consent'
+        $pattern = '~^/(?:account|question-reports|certification-requests'
+            . '|practice|mock-test|review|mypage|questions|learning(?:-bookmarks|-preferences)?'
+            . '|api/v1/(?:question-reports|certification-requests'
+            . '|learning-sessions|bookmarks|learning-preferences|analytics-consent'
             . '|operation-contexts|history-migrations|review))'
             . '(?:/|$)~';
         if (!$request instanceof ServerRequest) {
@@ -73,6 +75,7 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
                     405 => 'METHOD_NOT_ALLOWED',
                     409 => $exception instanceof DuplicateConflict ? 'DUPLICATE_CONFLICT' : 'REVISION_CONFLICT',
                     410 => 'SESSION_EXPIRED',
+                    422 => 'VALIDATION_ERROR',
                     429 => 'RATE_LIMIT_EXCEEDED',
                     503 => 'SERVICE_UNAVAILABLE',
                     default => 'INTERNAL_ERROR',

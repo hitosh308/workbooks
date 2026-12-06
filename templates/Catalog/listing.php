@@ -105,3 +105,6 @@ require __DIR__ . '/seo.php';
 <?php else : ?>
     <?= $this->element('ui/pagination', compact('page', 'totalPages', 'previousUrl', 'nextUrl')) ?>
 <?php endif; ?>
+<?php if ($this->getRequest()->getAttribute('memberLogoutContext') !== null) : ?>
+    <?= $this->Html->link('収録資格をリクエスト', '/certification-requests/new') ?>
+<?php endif; ?>

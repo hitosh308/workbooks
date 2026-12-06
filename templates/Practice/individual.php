@@ -34,3 +34,9 @@ $this->Html->script(['/vendor/katex-0.19.1/katex.min.js', 'question-content'], [
         'return_to' => 'individual', 'enabled' => (int)!$bookmarked],
 ]) ?>
 <?= $this->Html->link('資格詳細に戻る', '/certifications/' . rawurlencode($version['certification_code'])) ?>
+<?php if (!empty($memberLogoutContext)) : ?>
+    <?= $this->Html->link('この問題の誤りを報告', '/question-reports/new?' . http_build_query([
+        'certification_code' => $version['certification_code'], 'exam_version_code' => $version['code'],
+        'question_code' => $question['code'], 'question_version' => $question['version_no'],
+    ])) ?>
+<?php endif; ?>

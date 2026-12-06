@@ -41,18 +41,6 @@ final class AdminAuthController extends AdminController
         }
     }
 
-    /** S045 is reserved for the subsequent dashboard feature. */
-    public function landing(): Response
-    {
-        try {
-            $this->auth->screen($this->token);
-
-            return $this->response->withStatus(302)->withLocation('/admin/accounts');
-        } catch (AdminDenied $error) {
-            return $this->rejected($error);
-        }
-    }
-
     /** Show the account controls available to this actor. */
     public function accounts(): Response
     {

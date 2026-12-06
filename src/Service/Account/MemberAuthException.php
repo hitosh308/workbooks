@@ -11,7 +11,7 @@ final class MemberAuthException extends HttpException
     public function __construct(public readonly MemberAuthStatus $status)
     {
         [$code, $message] = match ($status) {
-            MemberAuthStatus::AccountDisabled => [403, 'このアカウントではログインできません。'],
+            MemberAuthStatus::AccountDisabled => [403, 'このアカウントではログインできません。運営窓口にお問い合わせください。'],
             MemberAuthStatus::ReconsentRequired => [403, 'ログイン画面で新しい規約をご確認ください。'],
             MemberAuthStatus::CorruptState, MemberAuthStatus::StorageUnavailable =>
                 [503, '現在ログイン状態を確認できません。復旧後にもう一度お試しください。'],

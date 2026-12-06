@@ -109,7 +109,16 @@ return function (RouteBuilder $routes): void {
             ->setPatterns(['code' => '(?!search(?:/|$))[^/]+'])->setPass(['code']);
         $builder->get('/certifications/{code}/{version}', 'Catalog::version')->setPass(['code', 'version']);
 
-        $builder->get('/admin', 'AdminAuth::landing');
+        $builder->get('/admin', 'AdminOperations::dashboard');
+        foreach (['members', 'question-reports'] as $section) {
+            $route = ['controller' => 'AdminOperations', 'section' => $section];
+            $builder->get('/admin/' . $section, $route + ['action' => 'index'])->setPass(['section']);
+            if ($section === 'members') {
+                $builder->post('/admin/members/search', $route + ['action' => 'index'])->setPass(['section']);
+            }
+            $builder->post('/admin/' . $section . '/{id}', $route + ['action' => 'change'])
+                ->setPatterns(['id' => '[1-9][0-9]*'])->setPass(['section', 'id']);
+        }
         $builder->get('/admin/login', 'AdminAuth::login');
         $builder->post('/admin/login', 'AdminAuth::signIn');
         $builder->post('/admin/logout', 'AdminAuth::logout');
@@ -161,6 +170,11 @@ return function (RouteBuilder $routes): void {
         $builder->post('/account/withdrawal/reauth', 'MemberAccess::withdrawalReauth');
         $builder->post('/account/withdrawal/confirm', 'MemberAccess::withdrawalConfirm');
 
+        foreach (['question-reports', 'certification-requests'] as $kind) {
+            $route = ['controller' => 'Operations', 'action' => 'submission', 'kind' => $kind];
+            $builder->connect('/' . $kind . '/new', $route)->setMethods(['GET', 'POST'])->setPass(['kind']);
+            $builder->post('/api/v1/' . $kind, $route)->setPass(['kind']);
+        }
         $builder->get('/mypage', 'Practice::mypage');
         $builder->get('/mypage/history', 'Practice::history');
         $builder->get('/mypage/statistics/{certification}/{version}', 'Practice::statistics')
