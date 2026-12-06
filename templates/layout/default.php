@@ -1,5 +1,4 @@
 <?php
-$serviceName = (string)\Cake\Core\Configure::read('App.serviceName', 'シカクモ');
 $items = $navigation ?? [
     ['label' => 'ホーム', 'url' => '/', 'active' => $this->getRequest()->getPath() === '/'],
     ['label' => '資格検索'],
@@ -16,7 +15,7 @@ $account = $accountNavigation ?? ['label' => 'ログイン', 'url' => \App\Contr
 <?= $this->element('ui/document_start', ['bodyClass' => 'ui-standard']) ?>
 <header class="ui-header">
     <div class="container ui-header-row">
-        <?= $this->Html->link($serviceName, '/', ['class' => 'ui-brand']) ?>
+        <?= $this->Html->link($this->element('ui/brand'), '/', ['class' => 'ui-brand', 'escapeTitle' => false]) ?>
         <?= $this->element('ui/navigation', [
             'label' => 'メインナビゲーション', 'class' => 'd-none d-md-block', 'items' => $items,
         ]) ?>

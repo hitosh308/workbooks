@@ -1,6 +1,7 @@
-<?= $this->element('ui/document_start') ?>
+<?= $this->element('ui/document_start', ['bodyClass' => 'ui-exercise']) ?>
 <header class="ui-header">
     <div class="container ui-reading py-3">
+        <?= $this->element('ui/brand') ?>
         <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
             <div>
                 <strong><?= h($exercise['certification']) ?></strong>
