@@ -93,7 +93,7 @@ return [
      * enable timestamping regardless of debug value.
      */
     'Asset' => [
-        //'timestamp' => true,
+        'timestamp' => 'force',
         // 'cacheTime' => '+1 year'
     ],
 
@@ -292,6 +292,7 @@ return [
          */
         'default' => [
             'className' => Connection::class,
+            'url' => env('DATABASE_URL', null),
             'driver' => Mysql::class,
             'persistent' => false,
             'timezone' => 'UTC',

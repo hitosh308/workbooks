@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Question;
 
+use Cake\Routing\Asset;
 use League\CommonMark\Environment\Environment;
 use League\CommonMark\Extension\CommonMark\CommonMarkCoreExtension;
 use League\CommonMark\Extension\CommonMark\Node\Block\HtmlBlock;
@@ -63,7 +64,8 @@ final class QuestionMarkdown
                     $node->replaceWith(new Text('画像を表示できません。'));
                     continue;
                 }
-                $node->setUrl($image['url']);
+                $url = $image['url'];
+                $node->setUrl(str_starts_with($url, '/img/questions/') ? Asset::imageUrl($url) : $url);
                 $node->replaceChildren([new Text($image['alt'])]);
                 $node->data->set('attributes/class', 'question-image');
             } elseif ($node instanceof Link && !self::isAllowedLink($node->getUrl())) {

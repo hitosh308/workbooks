@@ -1,5 +1,6 @@
 #!/usr/bin/php -q
 <?php
+require_once dirname(__DIR__) . '/config/environment.php';
 require dirname(__DIR__) . '/vendor/autoload.php';
 
 use App\Application;

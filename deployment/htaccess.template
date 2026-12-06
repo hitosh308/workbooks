@@ -1,0 +1,18 @@
+# Restricted verification vhost. The outer access/write fence must also cover static files.
+Options -Indexes -MultiViews
+Require local
+DirectoryIndex index.php
+RewriteEngine On
+RewriteCond %{HTTP_HOST} !^@HOST_REGEX@$ [NC,OR]
+RewriteCond %{HTTPS} !=on
+RewriteRule ^ - [F,END]
+RewriteRule (^|/)\. - [F,END]
+RewriteRule ^(?:config|src|templates|logs|tmp|storage|bin|tests)(?:/|$) - [F,END,NC]
+RewriteRule ^$ index.php [END]
+RewriteRule ^index\.php$ - [END]
+RewriteCond %{REQUEST_FILENAME} -f
+RewriteRule ^(?:css/[a-zA-Z0-9_/-]+\.css|js/[a-zA-Z0-9_/-]+\.js|img/[a-zA-Z0-9_/-]+\.(?:png|webp|jpe?g)|vendor/[a-zA-Z0-9_-]+-[0-9.]+/(?:[a-zA-Z0-9_-]+(?:\.min)?\.(?:css|js)|LICENSE))$ - [END]
+RewriteCond %{REQUEST_FILENAME} -f [OR]
+RewriteCond %{REQUEST_FILENAME} -d
+RewriteRule ^ - [F,END]
+RewriteRule ^ index.php [END]

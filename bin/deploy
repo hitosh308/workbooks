@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+"""Deploy only to a fenced verification installation. Run in the Git root."""
+import argparse
+import difflib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
+
+ROOT = Path.cwd()
+PRIVATE = ROOT.parent / ".workbooks-private"
+PUBLIC = ROOT.parent / "www/workbooks"
+REPOSITORY = "hitosh308/workbooks"
+LIVE_ROOT = Path("/home/heibon-salaryman/workbooks")
+LIVE_ORIGIN = "https://shikakumo.heibon-salaryman.com"
+CONTROLS = ("index.php", ".htaccess")
+ASSET = re.compile(r"(?:css/[\w/-]+\.css|js/[\w/-]+\.js|img/[\w/-]+\.(?:png|webp|jpe?g)|"
+                   r"vendor/[\w-]+-[0-9.]+/(?:[\w-]+(?:\.min)?\.(?:css|js)|LICENSE))", re.ASCII)
+
+
+class Failure(Exception):
+    pass
+
+
+def need(condition, label):
+    if not condition:
+        raise Failure(label)
+
+
+def command(*args, input_data=None, directory=ROOT, umask=-1):
+    result = subprocess.run(args, cwd=directory, input=input_data or b"", stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, check=False, umask=umask)
+    need(result.returncode == 0, Path(args[0]).name)
+    return result.stdout
+
+
+def git(*args):
+    return command("git", "--no-optional-locks", "-c", "core.hooksPath=/dev/null", *args)
+
+
+def blob(target, path):
+    return git("show", f"{target}:{path}")
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def private_path(path, mode):
+    need(path.resolve() == path and path.stat().st_uid == os.getuid()
+         and path.stat().st_mode & 0o777 == mode, "private ownership or mode")
+
+
+def atomic(path, data, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            out.write(data)
+            out.flush()
+            os.fchmod(out.fileno(), mode)
+            os.fsync(out.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def save(path, data):
+    atomic(path, (json.dumps(data, indent=2) + "\n").encode())
+
+
+def initialize():
+    PRIVATE.mkdir(mode=0o700, exist_ok=True)
+    private_path(PRIVATE, 0o700)
+    need(not (PRIVATE / "environment.json").exists(), "private configuration already exists")
+    values = {
+        "APP_ENV": "production", "DEBUG": "false", "APP_FULL_BASE_URL": "",
+        "APP_WWW_ROOT": str(PUBLIC), "SECURITY_SALT": secrets.token_hex(32),
+        "OPERATION_CONTEXT_KEYS": json.dumps({"k1": secrets.token_hex(32)}),
+        "OPERATION_CONTEXT_ACTIVE_KEY": "k1", "OPERATION_CONTEXT_EPOCH": secrets.token_hex(16),
+        "LEARNING_SESSION_EPOCH": secrets.token_hex(16),
+    }
+    # Exclusive creation. Even an interrupted initialization never replaces old keys.
+    with (PRIVATE / "environment.json").open("x") as out:
+        json.dump(values, out, indent=2)
+        out.write("\n")
+    print("OK private configuration created")
+
+
+def split_paths():
+    need(ROOT.name == "workbooks" and git("rev-parse", "--show-toplevel").decode().strip() == str(ROOT),
+         "run in the workbooks checkout root")
+    need(PRIVATE.resolve() == PRIVATE and PUBLIC.resolve() == PUBLIC and PUBLIC.is_dir()
+         and ROOT not in PUBLIC.parents and PUBLIC not in ROOT.parents, "split directory layout")
+    need("www" not in ROOT.parent.parts and "public_html" not in ROOT.parent.parts
+         and (ROOT / "webroot").resolve() == ROOT / "webroot", "private checkout and source directory")
+
+
+def layout():
+    file = PRIVATE / "environment.json"
+    private_path(file, 0o600)
+    need(file.is_file() and file.stat().st_nlink == 1 and file.stat().st_size <= 65536, "private configuration")
+    env = json.loads(file.read_bytes())
+    need(isinstance(env, dict) and env.get("APP_WWW_ROOT") == str(PUBLIC), "public destination")
+    origin = env.get("APP_FULL_BASE_URL", "")
+    if ROOT == LIVE_ROOT:
+        need(env.get("APP_ENV") == "production" and env.get("APP_FULL_BASE_URL") == LIVE_ORIGIN,
+             "production identity")
+    elif env.get("APP_ENV") == "staging":
+        profile = PRIVATE / "verification.json"
+        private_path(profile, 0o600)
+        approved = json.loads(profile.read_bytes())
+        need(re.fullmatch(r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::[0-9]{1,5})?", origin)
+             and urlsplit(origin).hostname != urlsplit(LIVE_ORIGIN).hostname
+             and approved["origin"] == origin and approved["checkout"] == str(ROOT), "approved verification site")
+    else:
+        need(env.get("APP_ENV") == "dev004-isolated"
+             and re.fullmatch(r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.test(?::[0-9]{1,5})?",
+                              env.get("APP_FULL_BASE_URL", "")), "restricted verification site")
+    for directory, dirs, files in os.walk(PUBLIC):
+        for name in dirs + files:
+            item = Path(directory) / name
+            need(not item.is_symlink() and (name != ".htaccess" or item.parent == PUBLIC),
+                 "link or nested public control")
+    print("OK split directories and private configuration")
+    return urlsplit(env["APP_FULL_BASE_URL"])
+
+
+def revision(target):
+    need(re.fullmatch("[0-9a-f]{40}", target), "full approved commit required")
+    head = git("rev-parse", "HEAD").decode().strip()
+    need(git("symbolic-ref", "--short", "HEAD").strip() == b"main", "deployment branch")
+    need(not git("status", "--porcelain", "--untracked-files=all"), "dirty worktree")
+    need(git("rev-parse", "refs/remotes/origin/main").decode().strip() == target, "fetched origin/main")
+    git("merge-base", "--is-ancestor", head, target)
+    need(Path(__file__).read_bytes() == blob(target, "bin/deploy"), "use the target bin/deploy")
+    print(f"OK Git {head} -> {target}")
+
+
+def inspect(lock=None):
+    args = ["php", "-d", "display_errors=0", "deployment/inspect.php"]
+    inherited = ()
+    if lock is not None:
+        inherited = (lock.fileno(),)
+        args.extend(["migrate", str(lock.fileno())])
+    result = subprocess.run(args, capture_output=True, check=False, pass_fds=inherited)
+    applied = set()
+    last = ""
+    for line in result.stdout.decode(errors="replace").splitlines():
+        if re.fullmatch(r"(?:OK|FAIL) (?:PHP|environment|admission|signature|database|migration-ledger|migrations)", line):
+            print(line)
+            last = line
+        elif re.fullmatch(r"UP [0-9]{14}", line):
+            applied.add(line[3:])
+    need(result.returncode == 0 and last == ("OK migrations" if lock else "OK migration-ledger"), "application preflight")
+    return applied
+
+
+def migration_plan(target, applied):
+    names = git("ls-tree", "--name-only", "-r", target, "config/Migrations").decode().splitlines()
+    ids = set()
+    for name in names:
+        match = re.fullmatch(r"config/Migrations/([0-9]{14})_[A-Za-z0-9_]+\.php", name)
+        need(match and match[1] not in ids, "migration filename")
+        ids.add(match[1])
+    need(applied <= ids, "unknown applied migration")
+    pending = sorted(ids - applied)
+    print("Migrations:", " ".join(pending) or "current")
+    return pending
+
+
+def dependencies(target):
+    with tempfile.TemporaryDirectory(dir=PRIVATE) as stage:
+        for filename in ["composer.json", "composer.lock"]:
+            (Path(stage) / filename).write_bytes(blob(target, filename))
+        command("composer", "validate", "--no-plugins", "--no-check-publish", directory=stage)
+        command("composer", "check-platform-reqs", "--lock", "--no-dev", "--no-plugins", directory=stage)
+        locked = json.loads((Path(stage) / "composer.lock").read_bytes())["packages"]
+    installed = json.loads((ROOT / "vendor/composer/installed.json").read_bytes())["packages"]
+
+    def versions(packages):
+        return {p["name"]: (p["version"], p.get("source", {}).get("reference")) for p in packages}
+
+    wanted, current = versions(locked), versions(installed)
+    changes = [name for name in sorted(wanted.keys() | current.keys()) if wanted.get(name) != current.get(name)]
+    for name in changes:
+        need(re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+", name), "package name")
+        print("Composer", "remove" if name not in wanted else "install" if name not in current else "update", name)
+    print("OK locked dependencies and PHP platform")
+    return changes
+
+
+def asset_plan(target):
+    changes = {}
+    records = git("ls-tree", "-rz", target, "webroot").split(b"\0")
+    tracked = set()
+    for record in filter(None, records):
+        meta, path = record.decode().split("\t", 1)
+        if path == "webroot/index.php":
+            continue
+        relative = path.removeprefix("webroot/")
+        need(meta.startswith("100644 blob ") and ASSET.fullmatch(relative), "unapproved public asset")
+        src, dest = ROOT / path, PUBLIC / relative
+        need(src.resolve() == src and dest.resolve() == dest and (not dest.exists() or dest.is_file()),
+             "unsafe asset path")
+        tracked.add(relative)
+        content = blob(target, path)
+        if not dest.exists() or dest.read_bytes() != content:
+            changes[relative] = content
+            print("Asset", "update" if dest.exists() else "add", relative)
+    for dest in PUBLIC.rglob("*"):
+        relative = dest.relative_to(PUBLIC).as_posix()
+        if dest.is_file() and ASSET.fullmatch(relative) and relative not in tracked:
+            print("Asset retain (outside release)", relative)
+    print("OK public asset inventory")
+    return changes
+
+
+def control_plan(target, origin):
+    desired = {"index.php": blob(target, "deployment/index.php"),
+               ".htaccess": blob(target, "deployment/htaccess.template").replace(
+                   b"@HOST_REGEX@", re.escape(origin.netloc).encode("ascii"))}
+    changes = {}
+    for name, new in desired.items():
+        path = PUBLIC / name
+        need(path.resolve() == path and (not path.exists() or path.is_file()), "unsafe public control")
+        old = path.read_bytes() if path.exists() else None
+        if old != new:
+            changes[name] = (old, new)
+            # Existing controls may contain credentials. Only line counts leave the private review.
+            matcher = difflib.SequenceMatcher(None, (old or b"").splitlines(), new.splitlines(), autojunk=False)
+            plus = minus = 0
+            for tag, i, j, k, end in matcher.get_opcodes():
+                if tag != "equal":
+                    minus += j - i
+                    plus += end - k
+            print(f"Control {name}: +{plus} -{minus} lines")
+    return changes
+
+
+def reviewed(target, controls):
+    return {"target": target, "files": {name: [digest(old) if old is not None else None, digest(new)]
+                                        for name, (old, new) in controls.items()}}
+
+
+def review(target, changes):
+    directory = PRIVATE / "review"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    private_path(directory, 0o700)
+    for name, (old, new) in changes.items():
+        atomic(directory / (name + ".before"), old or b"")
+        atomic(directory / (name + ".after"), new)
+    save(directory / "manifest.json", reviewed(target, changes))
+    print("OK private review prepared")
+
+
+def verify_ci(target):
+    api = (f"https://api.github.com/repos/{REPOSITORY}/actions/workflows/ci.yml/runs"
+           f"?event=push&branch=main&head_sha={target}&per_page=10")
+    response = json.loads(command("curl", "-q", "--fail", "--silent", "--max-time", "30", api))
+    runs = response["workflow_runs"]
+    need(runs and runs[0]["status"] == "completed" and runs[0]["conclusion"] == "success"
+         and runs[0]["event"] == "push" and runs[0]["head_branch"] == "main"
+         and runs[0]["head_sha"] == target and runs[0]["path"] == ".github/workflows/ci.yml"
+         and runs[0]["head_repository"]["full_name"] == REPOSITORY, "target main CI")
+    print("OK target main CI")
+
+
+def https(origin, path, *options):
+    port = origin.port or 443
+    return command("curl", "-q", "--silent", "--show-error", "--max-time", "15", "--noproxy", "*",
+                   "--resolve", f"{origin.hostname}:{port}:127.0.0.1", *options, origin.geturl() + path)
+
+
+def write_fence(origin):
+    code = https(origin, "/__deployment_write_probe__", "--request", "POST", "--output", "/dev/null",
+                 "--write-out", "%{http_code}")
+    need(code == b"503", "upstream write fence")
+    print("OK upstream write fence")
+
+
+def conditions(args, controls, origin):
+    need(args.window_confirmed and args.backup, "confirm upstream access restriction, drained writers and backup")
+    backup = Path(args.backup)
+    need(backup.is_absolute() and backup.parent == PRIVATE / "backups" and backup.is_file()
+         and backup.stat().st_size and 0 <= time.time() - backup.stat().st_mtime <= 86400, "recent private backup")
+    private_path(backup, 0o600)
+    need(set(args.approve_public) == set(controls), "explicit public control approval")
+    if controls:
+        manifest = PRIVATE / "review/manifest.json"
+        private_path(manifest, 0o600)
+        need(json.loads(manifest.read_bytes()) == reviewed(args.target, controls), "review changed; review again")
+        for name, (old, new) in controls.items():
+            for suffix, expected in [(".before", old or b""), (".after", new)]:
+                copy = manifest.parent / (name + suffix)
+                private_path(copy, 0o600)
+                need(copy.read_bytes() == expected, "review copy changed; review again")
+    write_fence(origin)
+    print("OK maintenance window, backup and approvals")
+
+
+def sync_assets(target, changes, dry=False):
+    with tempfile.TemporaryDirectory(dir=PRIVATE) as temp:
+        source = Path(temp)
+        for name, data in changes.items():
+            dest = PUBLIC / name
+            if not dry:
+                src = ROOT / "webroot" / name
+                need(src.resolve() == src and src.read_bytes() == data, "checkout asset mismatch")
+            file = source / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_bytes(data)
+            # Cake uses seconds. A second release within the same second needs a distinct URL.
+            stamp = max(int(time.time()), int(dest.stat().st_mtime) + 1 if dest.exists() else 0)
+            os.utime(file, (stamp, stamp))
+        command("rsync", "-rpt", "--no-implied-dirs", "--checksum", "--chmod=F644", "--files-from=-",
+                *(["--dry-run"] if dry else []), str(source) + "/", str(PUBLIC) + "/",
+                input_data="".join(name + "\n" for name in changes).encode(), umask=0o022)
+    if not dry:
+        need(not asset_plan(target), "published asset mismatch")
+
+
+def apply(args, origin, controls, lock):
+    state_file = PRIVATE / "deployment.json"
+
+    def stage(label):
+        save(state_file, {"target": args.target, "step": label, "at": now()})
+        print("Apply", label, flush=True)
+
+    verify_ci(args.target)
+    conditions(args, controls, origin)
+    stage("git")
+    git("merge", "--ff-only", "--no-overwrite-ignore", args.target)
+    need(git("rev-parse", "HEAD").decode().strip() == args.target, "updated commit")
+    stage("composer")
+    command("composer", "install", "--no-dev", "--no-scripts", "--no-interaction", "--prefer-dist",
+            "--optimize-autoloader")
+    need(not dependencies(args.target), "installed dependencies")
+    stage("migrations")
+    pending = migration_plan(args.target, inspect())
+    if pending:
+        inspect(lock)
+        need(not migration_plan(args.target, inspect()), "unapplied migrations")
+    stage("assets")
+    sync_assets(args.target, asset_plan(args.target))
+    stage("public-controls")
+    need(control_plan(args.target, origin) == controls, "public controls changed during deployment")
+    for name, (_, new) in controls.items():
+        dest = PUBLIC / name
+        atomic(dest, new, dest.stat().st_mode & 0o777 if dest.exists() else 0o644)
+    stage("cache")
+    for cache in ["_cake_model_", "_cake_translations_"]:
+        command("php", "bin/cake.php", "cache", "clear", cache)
+    stage("smoke")
+    need(b"<!doctype html" in https(origin, "/", "--fail").lower(), "HTTP application")
+    need(https(origin, "/css/ui.css", "--fail") == blob(args.target, "webroot/css/ui.css"), "HTTP asset")
+    need(https(origin, "/config/app.php", "--output", "/dev/null", "--write-out", "%{http_code}") == b"403",
+         "HTTP private boundary")
+    need(git("rev-parse", "HEAD").decode().strip() == args.target and not git("status", "--porcelain"),
+         "checkout changed during deployment")
+    save(PRIVATE / "success.json", {"commit": args.target, "at": now()})
+    state_file.unlink()
+    print("OK deployed", args.target)
+
+
+def main():
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument("action", choices=["init", "check", "dry-run", "review", "apply", "status"])
+    args.add_argument("target", nargs="?")
+    args.add_argument("--window-confirmed", action="store_true")
+    args.add_argument("--backup")
+    args.add_argument("--approve-public", nargs="+", choices=CONTROLS, default=[])
+    opts = args.parse_args()
+    need(ROOT.name == "workbooks" and (ROOT / ".git").exists(), "run in the private Git checkout")
+    os.umask(0o077)
+    if opts.action == "init":
+        split_paths()
+        initialize()
+        return
+    split_paths()
+    private_path(PRIVATE, 0o700)
+    state = PRIVATE / "deployment.json"
+    success = PRIVATE / "success.json"
+    if opts.action == "status":
+        for file, fields in [(success, ("commit", "at")), (state, ("target", "step", "at"))]:
+            if file.exists():
+                private_path(file, 0o600)
+                record = json.loads(file.read_bytes())
+                need(re.fullmatch("[0-9a-f]{40}", record[fields[0]]) and
+                     re.fullmatch(r"[0-9]{4}-[0-9T:+-]{20}", record["at"]), "invalid deployment record")
+                if file == state:
+                    need(record["step"] in {"git", "composer", "migrations", "assets", "public-controls",
+                                            "cache", "smoke"}, "invalid deployment step")
+                print(file.stem, *(record[key] for key in fields))
+        need(not state.exists(), "unfinished deployment; inspect last step")
+        need(success.exists(), "no successful deployment recorded")
+        opts.target = json.loads(success.read_bytes())["commit"]
+    else:
+        need(opts.target, "approved commit required")
+    if opts.action == "apply":
+        need(ROOT != LIVE_ROOT, "production restore gate unavailable")
+    origin = layout()
+    lock = None
+    if opts.action == "apply":
+        lock = (PRIVATE / "deploy.lock").open("a")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    need(not state.exists(), "unfinished deployment")
+    if opts.action == "status":
+        need(git("rev-parse", "HEAD").decode().strip() == opts.target and not git("status", "--porcelain"),
+             "deployed checkout drift")
+    else:
+        revision(opts.target)
+    if opts.action == "review":
+        review(opts.target, control_plan(opts.target, origin))
+        return
+    for directory in (ROOT, ROOT / "tmp", ROOT / "logs", PUBLIC, PRIVATE):
+        need(directory.resolve() == directory and directory.is_dir() and os.access(directory, os.W_OK)
+             and directory.stat().st_mode & 0o022 == 0
+             and shutil.disk_usage(directory).free >= 64 * 1024**2, "directory permissions or free space")
+    need(shutil.which("rsync"), "rsync unavailable")
+    print("OK directory permissions and free space")
+    packages = dependencies(opts.target)
+    pending = migration_plan(opts.target, inspect())
+    changes = asset_plan(opts.target)
+    controls = control_plan(opts.target, origin)
+    if opts.action == "check":
+        need(ROOT != LIVE_ROOT, "production restore gate unavailable")
+        write_fence(origin)
+    elif opts.action == "dry-run":
+        sync_assets(opts.target, changes, dry=True)
+        print("Cache: _cake_model_, _cake_translations_")
+    elif opts.action == "apply":
+        apply(opts, origin, controls, lock)
+    elif opts.action == "status":
+        need(not (pending or changes or controls or packages), "deployment drift")
+        print("OK deployed state")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Failure as error:
+        sys.exit("FAIL " + str(error))
+    except BlockingIOError:
+        sys.exit("FAIL deployment already in progress")
+    except (OSError, ValueError, KeyError, TypeError):
+        sys.exit("FAIL file, tool or configuration unavailable")

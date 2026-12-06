@@ -1,0 +1,280 @@
+"""Black-box checks on the disposable checkout, HTTPS vhost and MySQL created by run.sh."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import time
+
+from playwright.sync_api import expect, sync_playwright
+
+root = Path.cwd()
+sandbox = root.parent
+public = sandbox / "www/workbooks"
+private = sandbox / ".workbooks-private"
+file = private / "environment.json"
+origin = os.environ["DEPLOY_TEST_ORIGIN"]
+target = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+tools = sandbox / "tools"
+real_curl = shutil.which("curl")
+os.environ["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
+
+
+def run(*cmd, ok=True):
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if (p.returncode == 0) != ok:
+        # bin/deploy outputs only item names. Suppress all other programs' diagnostics.
+        raise AssertionError((cmd[0], p.returncode, p.stdout + p.stderr if Path(cmd[0]).name in ("deploy", "approved-deploy") else "failed"))
+    return p.stdout
+
+
+def deploy(action, *extra, ok=True):
+    return run("bin/deploy", action, target, *extra, ok=ok)
+
+
+def fake(name, body):
+    dest = tools / name
+    dest.write_text("#!/bin/sh\n" + body)
+    dest.chmod(0o700)
+
+
+def snapshot(folder):
+    return {p.relative_to(folder): (hashlib.sha256(p.read_bytes()).digest(), p.stat().st_mtime_ns)
+            for p in folder.rglob("*") if p.is_file()}
+
+
+def ci_response(conclusion="success", sha=None):
+    result = {"status": "completed", "conclusion": conclusion, "event": "push", "head_branch": "main",
+              "head_sha": sha or target, "path": ".github/workflows/ci.yml",
+              "head_repository": {"full_name": "hitosh308/workbooks"}}
+    (tools / "ci.json").write_text(json.dumps({"workflow_runs": [result]}))
+
+
+def commit(message):
+    global target
+    run("git", "add", "-u")
+    run("git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", message)
+    target = run("git", "rev-parse", "HEAD").strip()
+    run("git", "update-ref", "refs/remotes/origin/main", target)
+    ci_response()
+
+
+run("bin/deploy", "init")
+initial = file.read_bytes()
+run("bin/deploy", "init", ok=False)
+assert initial == file.read_bytes()
+env = json.loads(initial)
+env.update(APP_ENV="dev004-isolated", APP_FULL_BASE_URL=origin, DATABASE_URL=os.environ.pop("DEPLOY_TEST_DSN"),
+           DEV004_MYSQL_SOCKET=os.environ.pop("DEV004_MYSQL_SOCKET"), DEPLOY_DB_UUID=os.environ.pop("DEPLOY_TEST_UUID"))
+file.write_text(json.dumps(env))
+# Preserve the existing app_local.php DB route when the private file has no DATABASE_URL.
+local = root / "config/app_local.php"
+local.write_text("<?php return ['Datasources' => ['default' => ['url' => getenv('DEV004_TEST_DSN')]]];")
+file.write_text(json.dumps({k: v for k, v in env.items() if k != "DATABASE_URL"} | {"DEV004_TEST_DSN": env["DATABASE_URL"]}))
+deploy("check")
+local.unlink()
+# A non-fixture verification vhost requires an independent inventory pin.
+file.write_text(json.dumps(env | {"APP_ENV": "staging"}))
+deploy("check", ok=False)
+profile = {"checkout": str(root), "origin": origin, "database": "dev004_sandbox", "user": "dev004_sandbox",
+           "host": "localhost", "port": "3306", "socket": env["DEV004_MYSQL_SOCKET"], "uuid": env["DEPLOY_DB_UUID"]}
+(private / "verification.json").write_text(json.dumps(profile))
+deploy("check")
+file.write_text(json.dumps(env))
+# Only CI metadata is synthetic. HTTPS smoke requests still go to the local Apache server.
+fake("curl", f'''case "$*" in
+  *"api.github.com/repos/hitosh308/workbooks/actions/workflows/ci.yml/runs?"*) cat "{tools}/ci.json" ;;
+  *) exec {real_curl} "$@" ;;
+esac
+''')
+ci_response()
+for key, bad in [("APP_ENV", "production"), ("APP_WWW_ROOT", str(root)), ("OPERATION_CONTEXT_KEYS", "{{"),
+                 ("DEPLOY_DB_UUID", "other"), ("DATABASE_URL", env["DATABASE_URL"].replace("/dev004_sandbox?", "/other?")), ("SECURITY_SALT", None), ("WITHDRAWAL_ADMISSION", "isolated")]:
+    changed = env.copy()
+    if bad is None:
+        changed.pop(key)
+    else:
+        changed[key] = bad
+    file.write_text(json.dumps(changed))
+    deploy("check", ok=False)
+file.write_text(json.dumps(env))
+(root / "untracked").touch()
+deploy("check", ok=False)
+(root / "untracked").unlink()
+(public / "img").symlink_to(private)
+deploy("check", ok=False)
+(public / "img").unlink()
+(public / "old.txt").write_text("preserve")
+(root / "webroot/css/.env").write_text("private fixture")
+# Ignored files never enter a release, and untracked work rejects deployment.
+deploy("dry-run", ok=False)
+with (root / ".git/info/exclude").open("a") as excluded:
+    excluded.write("\n/webroot/css/.env\n")
+
+def table_count():
+    return run("php", "-r", 'require "vendor/autoload.php"; require "config/bootstrap.php"; '
+               '$db = Cake\\Datasource\\ConnectionManager::get("default"); '
+               'echo $db->execute("SELECT COUNT(*) FROM information_schema.tables '
+               'WHERE table_schema=DATABASE()")->fetchColumn(0);')
+
+
+public_before, settings_before = snapshot(public), snapshot(private)
+runtime_before = snapshot(root / "tmp"), snapshot(root / "logs")
+assert table_count() == "0"
+preview = deploy("dry-run")
+assert "20261130000001" in preview and "Asset add css/ui.css" in preview
+assert snapshot(public) == public_before and snapshot(private) == settings_before
+assert run("git", "rev-parse", "HEAD").strip() == target
+assert deploy("dry-run") == preview and table_count() == "0"
+assert (snapshot(root / "tmp"), snapshot(root / "logs")) == runtime_before
+for key in ("SECURITY_SALT", "OPERATION_CONTEXT_EPOCH", "LEARNING_SESSION_EPOCH"):
+    assert env[key] not in preview
+deploy("review")
+args = ["--backup", str(private / "backups/fixture.sql"), "--window-confirmed",
+        "--approve-public", "index.php", ".htaccess"]
+with (private / "deploy.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    deploy("apply", *args, ok=False)
+assert not (private / "deployment.json").exists()
+(public / "index.php").write_text("changed after review")
+deploy("apply", *args, ok=False)
+assert not (private / "deployment.json").exists()
+(public / "index.php").unlink()
+review_copy = private / "review/index.php.after"
+candidate = review_copy.read_bytes()
+review_copy.write_text("manually edited")
+deploy("apply", *args, ok=False)
+assert not (private / "deployment.json").exists()
+review_copy.write_bytes(candidate)
+
+for conclusion, sha in [("failure", target), ("success", "a" * 40)]:
+    ci_response(conclusion, sha)
+    deploy("apply", *args, ok=False)
+    assert not (private / "deployment.json").exists()
+ci_response()
+fake("rsync", "exit 23\n")
+deploy("apply", *args, ok=False)
+assert json.loads((private / "deployment.json").read_bytes())["step"] == "assets"
+assert not (public / "index.php").exists()
+run("bin/deploy", "status", ok=False)
+deploy("apply", *args, ok=False)
+(private / "deployment.json").rename(private / "reconciled-assets.json")
+(tools / "rsync").unlink()
+deploy("apply", *args)
+run("bin/deploy", "status")
+assert (public / "old.txt").read_text() == "preserve" and not (public / "css/.env").exists()
+assert "OK signature" in run("env", "-i", "PATH=" + os.environ["PATH"], "php", "deployment/inspect.php")
+published = public / "css/ui.css"
+original = published.read_bytes()
+mtime = published.stat().st_mtime_ns
+published.write_bytes(original + b"/* drift */")
+run("bin/deploy", "status", ok=False)
+published.write_bytes(original)
+os.utime(published, ns=(mtime, mtime))
+assert not (public / "config").exists() and not (public / "vendor/autoload.php").exists()
+
+# Web workers bootstrap exclusively from the private file. Close the synthetic write window
+# only after deployment, then seed the disposable DB for a real guest form submission.
+(sandbox / "window").unlink()
+for seed in ["DevelopmentMastersSeed", "DevelopmentCatalogSeed", "DevelopmentPracticeSeed", "DevelopmentQuestionMetadataSeed"]:
+    run("php", "-r", 'require "vendor/autoload.php"; require "config/bootstrap.php"; '
+        'exit((new Migrations\\Migrations())->seed(["seed" => $argv[1]]) ? 0 : 1);', seed)
+with sync_playwright() as playwright:
+    browser = playwright.chromium.launch(executable_path=os.environ["DEV008_CHROMIUM"], args=[
+        "--no-sandbox", "--no-proxy-server", "--host-resolver-rules=MAP deploy.test 127.0.0.1"])
+    page = browser.new_page(ignore_https_errors=True)
+    page.goto(origin + "/certifications/sample-ai")
+    def versions():
+        return [page.locator(selector).first.get_attribute(attr) for selector, attr in [
+            ('link[href*="/css/ui.css"]', "href"), ('script[src*="/js/ui.js"]', "src"),
+            ('img[src*="/brand/shikakumo.webp"]', "src")]]
+
+    urls = versions()
+    assert all("?" in url for url in urls)
+    page.get_by_role("link", name="演習設定").click()
+    page.locator('select[name="question_count"]').select_option("5")
+    assert page.locator('input[name="operation_id"]').first.input_value()
+    assert page.locator('input[name="operation_context"]').first.input_value()
+    page.get_by_role("button", name="演習を開始").click()
+    expect(page.get_by_role("heading", name="問題演習")).to_be_visible()
+    assert page.goto(origin + "/config/app.php").status == 403
+    page.goto(origin)
+    assert versions() == urls
+    (sandbox / "window").touch()
+    previous = target
+    css = root / "webroot/css/ui.css"
+    css.write_text(css.read_text() + "\n/* fixture revision */\n")
+    js = root / "webroot/js/ui.js"
+    js.write_text(js.read_text() + "\n/* fixture revision */\n")
+    shutil.copyfile(root / "webroot/img/brand/shikakumo-character.webp", root / "webroot/img/brand/shikakumo.webp")
+    launcher = root / "bin/deploy"
+    launcher.write_text(launcher.read_text() + "\n# changed launcher fixture\n")
+    approved_launcher = private / "approved-deploy"
+    shutil.copy2(launcher, approved_launcher)
+    commit("Change one stylesheet")
+    run("git", "switch", "-q", "-C", "main", previous)
+    no_controls = args[:3]
+    deploy("apply", *no_controls, ok=False)
+    run(str(approved_launcher), "apply", target, *no_controls)
+    page.reload()
+    assert all(before != after for before, after in zip(urls, versions()))
+    assert "fixture revision" in page.evaluate("(url) => fetch(url).then(r => r.text())", versions()[0])
+
+    rings = run("php", "-r", 'require "vendor/autoload.php"; require "config/bootstrap.php"; '
+                '$v = new App\\View\\AppView(); foreach ([null,0,37.5,100] as $n) '
+                'echo $v->element("practice/result_summary", ["result"=>["accuracy"=>$n],"labels"=>[]]);')
+    versions_css = versions()[0]
+    page.route(origin + "/__score", lambda route: route.fulfill(headers={
+        "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": "default-src 'self'; style-src 'self'"
+    }, body=f'<link rel="stylesheet" href="{versions_css}"><main class="learning-dashboard">{rings}</main>'))
+    page.goto(origin + "/__score")
+    values = page.locator(".dashboard-score-value")
+    assert values.count() == 4 and values.nth(0).inner_text().endswith("未測定")
+    assert not values.nth(0).locator("svg").count()
+    for i, amount in enumerate(["0", "37.5", "100"], start=1):
+        ring = values.nth(i).locator("circle").last
+        assert ring.evaluate("el => getComputedStyle(el).strokeDasharray").startswith(amount + "px")
+        assert ring.evaluate("el => getComputedStyle(el).stroke") != "none"
+    # Apache closes every public response at the outer restore fence, including direct static files.
+    (sandbox / "closed").touch()
+    for path in ["/", "/css/ui.css", "/admin"]:
+        assert page.goto(origin + path).status == 503
+    (sandbox / "closed").unlink()
+    file.write_text(json.dumps(env | {"WITHDRAWAL_ADMISSION": "isolated"}))
+    assert page.goto(origin + "/").status == 503
+    run("php", "bin/cake.php", "cache", "clear", "_cake_model_", ok=False)
+    file.write_text(json.dumps(env))
+    browser.close()
+run("bin/deploy", "status")
+# Simulate termination while a child is in progress. Reconcile only in this disposable fixture.
+fake("rsync", f'touch "{sandbox}/entered"; sleep 1; touch "{sandbox}/child-finished"; exit 23\n')
+process = subprocess.Popen(["bin/deploy", "apply", target, *no_controls],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+for _ in range(400):
+    if (sandbox / "entered").exists():
+        break
+    assert process.poll() is None
+    time.sleep(.05)
+assert (sandbox / "entered").exists()
+process.kill()
+process.wait()
+deploy("apply", *no_controls, ok=False)
+run("bin/deploy", "status", ok=False)
+assert json.loads((private / "deployment.json").read_bytes())["step"] == "assets"
+for _ in range(100):
+    if (sandbox / "child-finished").exists():
+        break
+    time.sleep(.05)
+assert (sandbox / "child-finished").exists()
+(private / "deployment.json").rename(private / "reconciled-interruption.json")
+(tools / "rsync").unlink()
+migration = root / "config/Migrations/20261231000001_FailingFixture.php"
+migration.write_text("<?php throw new RuntimeException('fixture');")
+run("git", "add", str(migration))
+commit("Fail a synthetic migration")
+deploy("apply", *no_controls, ok=False)
+assert json.loads((private / "deployment.json").read_bytes())["step"] == "migrations"
+assert json.loads((private / "success.json").read_bytes())["commit"] != target
+print("PASS split deployment, fenced fast-forward, signing, dry-run, drift and fail-stop recovery")

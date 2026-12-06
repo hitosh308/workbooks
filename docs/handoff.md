@@ -31,6 +31,11 @@
 - UI-005（PR #57）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47659476257)は4分18秒で成功。
 - UI-006（PR #58）はmain統合済み。[統合後CI #192](https://github.com/hitosh308/workbooks/actions/runs/47663286284)成功。管理ナビと長い分野名の折返しを修正。隔離環境の画面・状態別結果、受入判定、画像、配備前の残件は[最終レビュー](ui-design/final-review.md)を参照。
 
+- DEV-021 STEP1（PR #59）のマージコミット `cb2fbbd` と [main CI #194](https://github.com/hitosh308/workbooks/actions/runs/47705554059) の全13ジョブ成功を照合。
+- DEV-021-2ABは `feature/dev-021-deployment`。非公開共通設定、WWW_ROOT、公開設定の差分承認、`bin/deploy`、キャッシュバスティング、CSP対応を実装。[初回・通常更新・障害時の操作](deployment.md)
+- Cloud内の別Git／DocumentRoot、Apache 2.4＋TLS・MySQL 8.4・Chromiumで演習開始、更新URL、厳格CSP、静的配信と閉鎖を確認。CI照会応答だけをテストデータに置換。設定／DB／宛先不正、汚れたGit、差分承認失効、排他、migration・rsync失敗、強制終了後の再実行拒否を確認した。[隔離試験](../tests/Support/Deployment/run.sh)
+- 本番applyは拒否。実機のPHP版・SAPIとSession設定可変性、UID、既存index／Rewrite、実DB、通常Safari、上位の全入口閉鎖はオーナー確認待ち。STEP1の露出済み開発用saltは廃止・再利用有無と影響範囲を実値抜きで確認する。
+
 ## 次回の再開位置
 
 1. DEV-021 STEP1の[配備判断・費用・実測手順](dev-021.md)をレビュー。T021はKAGOYA 4GBを承認、さくらスタンダードへの変更記録は未確認。D21-01〜07の判断と公開ゲート完了まで公開保留。実運用のCNT基準、法務・実案件・問い合わせの保持／外部送信、POC-08の承認記録も公開前に確認する。
