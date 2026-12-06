@@ -27,17 +27,19 @@ final class ReportNotificationsCommand extends Command
         try {
             MemberAdmission::run($db, fn() => $db->execute('DELETE FROM rate_limit_counters
                 WHERE expires_at<=UTC_TIMESTAMP(6) ORDER BY expires_at LIMIT 1000'));
-            $deliver = static function (int $report): void {
+            $deliver = static function (?int $report = null): void {
                 $recipient = getenv('OPERATIONS_NOTIFICATION_TO');
                 $sender = getenv('OPERATIONS_NOTIFICATION_FROM');
                 if (!filter_var($recipient, FILTER_VALIDATE_EMAIL) || !filter_var($sender, FILTER_VALIDATE_EMAIL)) {
                     throw new RuntimeException('Transport unavailable');
                 }
-                (new Mailer())->setFrom($sender)->setTo($recipient)->setSubject('問題の誤り報告')
-                    ->deliver("報告番号 {$report} を管理画面で確認してください。");
+                $subject = $report === null ? 'お問い合わせ' : '問題の誤り報告';
+                $body = $report === null ? 'お問い合わせ窓口の新着を確認してください。'
+                    : "報告番号 {$report} を管理画面で確認してください。";
+                (new Mailer())->setFrom($sender)->setTo($recipient)->setSubject($subject)->deliver($body);
             };
             for ($i = 0; $i < 50; $i++) {
-                if (!$worker->next($deliver)) {
+                if (!$worker->next($deliver) && !$worker->nextContact($deliver)) {
                     break;
                 }
             }

@@ -87,6 +87,12 @@ final class ContentCatalog
         if ($screen === 'exam-versions') {
             $data['exam'] = $read('SELECT * FROM exam_versions WHERE certification_id=? AND id=?', [$cert, $id])[0]
                 ?? throw new AdminDenied('対象の試験版を確認してください。', 404);
+            $data['materials'] = array_column($read('SELECT m.*,a.learning_purpose,a.sort_order
+                FROM materials m JOIN material_exam_versions a ON a.material_id=m.id
+                WHERE a.exam_version_id=? ORDER BY a.sort_order,m.id', [$id]), null, 'id');
+            $data['links'] = array_column($read('SELECT l.* FROM material_links l JOIN material_exam_versions a
+                ON a.material_id=l.material_id WHERE a.exam_version_id=?
+                ORDER BY l.sort_order,l.id', [$id]), null, 'id');
             $data['domains'] = $read('SELECT d.name,d.code,d.status,k.name AS knowledge FROM exam_domains d
                 LEFT JOIN exam_domain_knowledge_items map ON map.exam_domain_id=d.id
                 LEFT JOIN knowledge_items k ON k.id=map.knowledge_item_id

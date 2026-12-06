@@ -5,6 +5,7 @@ namespace App\Controller;
 
 use App\Poc\GoogleOidc;
 use App\Service\Account\AnalyticsConsent;
+use App\Service\Account\AnalyticsEvents;
 use App\Service\Account\LoginSessionFiles;
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
@@ -472,7 +473,11 @@ final class MemberAccessController extends AppController
             throw new RuntimeException('A member session was not issued after consent.');
         }
 
-        return $this->signedIn($token, $profile['returnTo'], $guestHistory);
+        $response = $this->signedIn($token, $profile['returnTo'], $guestHistory);
+
+        return $profile['generation'] === null
+            ? AnalyticsEvents::success($this->request, $response, ['sign_up'])
+            : $response;
     }
 
     /** Revoke only the current member session. */

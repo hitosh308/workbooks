@@ -1,5 +1,5 @@
 <?php
-$serviceName = (string)\Cake\Core\Configure::read('App.serviceName', '資格試験問題集');
+$serviceName = (string)\Cake\Core\Configure::read('App.serviceName', 'シカクモ');
 $title = trim($this->fetch('title'));
 ?>
 <!doctype html>

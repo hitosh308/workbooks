@@ -112,6 +112,13 @@ final class IsolatedBackupMedia
         if ($expected === [40, 349] && in_array('question_reports', $tables, true)) {
             $expected = [44, 386];
         }
+        $materials = array_intersect(['materials', 'material_exam_versions', 'material_links'], $tables);
+        if ($materials) {
+            if ($expected !== [44, 386] || count($materials) !== 3) {
+                throw self::unavailable();
+            }
+            $expected = [47, 411];
+        }
         if (
             $this->tables($db) !== $tables
             || $totals === false || array_map('intval', $totals) !== $expected

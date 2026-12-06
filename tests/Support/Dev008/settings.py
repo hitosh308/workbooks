@@ -67,7 +67,7 @@ def run(origin, container, executable, fixtures, screenshots):
         check_reflow(owner)
         assert owner.locator("html").evaluate("(node) => node.scrollWidth <= window.innerWidth")
         for label, document in (("利用規約", "terms-fixture"), ("プライバシーポリシー", "privacy-fixture")):
-            url = owner.get_by_role("link", name=label, exact=True).get_attribute("href")
+            url = owner.locator("main").get_by_role("link", name=label, exact=True).get_attribute("href")
             assert owner.request.get(origin + url).text() == document
 
         device = learner(tokens["device"])

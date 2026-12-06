@@ -12,7 +12,8 @@ final class ContentChanges
     public const ACTIONS = [
         'certifications' => ['stop-certification' => 'certifications'],
         'exam-versions' => ['default-exam' => 'exam_versions', 'test-settings' => 'exam_versions',
-            'stop-exam' => 'exam_versions'],
+            'save-material' => 'materials', 'attach-material' => 'materials', 'detach-material' => 'materials',
+            'save-link' => 'material_links', 'stop-exam' => 'exam_versions'],
         'questions' => ['stop-question' => 'questions', 'edit-draft' => 'question_versions',
             'stop-version' => 'question_versions', 'new-version' => 'exam_questions',
             'stop-inclusion' => 'exam_questions'],
@@ -52,6 +53,9 @@ final class ContentChanges
             throw new AdminDenied('内容が変更されています。一覧から対象を再確認してください。', 409);
         }
         $table = self::ACTIONS[$screen][$action];
+        if ($table === 'materials' || $table === 'material_links') {
+            return (new MaterialChanges($this->db))->save($action, $target, $exam, $id, $input, $state);
+        }
         $row = match ($table) {
             'certifications' => $state['certification'],
             'exam_versions' => $state['exam'],

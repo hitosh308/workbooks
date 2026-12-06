@@ -102,6 +102,15 @@ return function (RouteBuilder $routes): void {
          * to use (in this case, templates/Pages/home.php)...
          */
         $builder->get('/', 'Catalog::home');
+        foreach (\App\Controller\InformationController::PAGES as $page => $title) {
+            $builder->connect('/' . $page, ['controller' => 'Information', 'action' => 'show', 'page' => $page])
+                ->setMethods($page === 'contact' ? ['GET', 'HEAD', 'POST'] : ['GET', 'HEAD'])->setPass(['page']);
+        }
+        $builder->get('/analytics/frame', 'AnalyticsConsent::frame');
+        $builder->get('/robots.txt', 'Catalog::robots');
+        $builder->get('/sitemap.xml', 'Catalog::sitemap');
+        $builder->get('/materials/{exam}/{material}/image', 'Catalog::materialImage')
+            ->setPatterns(['exam' => '[1-9][0-9]*', 'material' => '[1-9][0-9]*'])->setPass(['exam', 'material']);
         $builder->get('/certifications', 'Catalog::index');
         $builder->get('/certifications/search', 'Catalog::search');
         $builder->get('/categories/{code}', 'Catalog::category')->setPass(['code']);

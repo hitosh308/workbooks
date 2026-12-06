@@ -619,6 +619,16 @@ final class MemberDeletion
         if ($engine !== 'InnoDB') {
             throw new RuntimeException('Transactional withdrawal receipt storage unavailable');
         }
+        $materialTables = $db->execute("SELECT TABLE_NAME,COUNT(*) AS n FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('materials','material_exam_versions','material_links')
+            GROUP BY TABLE_NAME ORDER BY TABLE_NAME")->fetchAll('assoc');
+        $materialMigration = $db->execute('SELECT 1 FROM cake_migrations WHERE version=20261206000006')->fetchColumn(0);
+        $expectedMaterials = $materialMigration === false ? [] : [
+            'material_exam_versions' => 4, 'material_links' => 9, 'materials' => 12,
+        ];
+        if (array_map('intval', array_column($materialTables, 'n', 'TABLE_NAME')) !== $expectedMaterials) {
+            throw new RuntimeException('Unexpected shared material schema');
+        }
         $edges = $db->execute(
             "SELECT DISTINCT TABLE_NAME, REFERENCED_TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS
              WHERE CONSTRAINT_SCHEMA = DATABASE() AND UNIQUE_CONSTRAINT_SCHEMA = DATABASE()

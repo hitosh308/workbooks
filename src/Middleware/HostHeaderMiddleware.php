@@ -36,8 +36,12 @@ class HostHeaderMiddleware implements MiddlewareInterface
         }
 
         $fullBaseUrl = Configure::read('App.fullBaseUrl');
-        $configuredHost = is_string($fullBaseUrl) ? parse_url($fullBaseUrl, PHP_URL_HOST) : null;
-        if (!is_string($configuredHost) || $configuredHost === '') {
+        $base = is_string($fullBaseUrl) ? parse_url($fullBaseUrl) : false;
+        $configuredHost = $base['host'] ?? '';
+        if (
+            $configuredHost === '' || !in_array($base['scheme'] ?? '', ['http', 'https'], true)
+            || isset($base['user']) || isset($base['pass']) || isset($base['query']) || isset($base['fragment'])
+        ) {
             throw new InternalErrorException(
                 'SECURITY: App.fullBaseUrl must specify a host. ' .
                 'This is required in production to prevent Host Header Injection attacks. ' .

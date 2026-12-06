@@ -17,6 +17,8 @@ return [
      * Development Mode:
      * true: Errors and warnings shown.
      */
+    'Analytics' => ['measurementId' => env('GA4_MEASUREMENT_ID', '')],
+    'Materials' => ['campaigns' => json_decode((string)env('MATERIAL_CAMPAIGNS', '{}'), true) ?: []],
     'debug' => filter_var(env('DEBUG', false), FILTER_VALIDATE_BOOLEAN),
 
     /*
@@ -51,6 +53,7 @@ return [
      */
     'App' => [
         'namespace' => 'App',
+        'serviceName' => 'シカクモ',
         'encoding' => env('APP_ENCODING', 'UTF-8'),
         'defaultLocale' => env('APP_DEFAULT_LOCALE', 'en_US'),
         'defaultTimezone' => env('APP_DEFAULT_TIMEZONE', 'UTC'),

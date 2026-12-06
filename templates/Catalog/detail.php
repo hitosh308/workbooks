@@ -112,11 +112,4 @@ $official = $certification['official_url'];
     <?php endforeach; ?>
     </ul>
 <?php endif; ?>
-<?php if (!empty($materials) && !$stopped) : ?>
-    <section aria-label="対応教材" class="mt-4">
-        <h2 class="h4">対応教材</h2>
-        <?php foreach ($materials as $material) : ?>
-            <?= $this->element('ui/material', ['screenId' => $version ? 'S006' : 'S005'] + $material) ?>
-        <?php endforeach; ?>
-    </section>
-<?php endif; ?>
+<?= $this->element('materials', ['placement' => $version ? 'S006' : 'S005']) ?>

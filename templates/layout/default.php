@@ -1,5 +1,5 @@
 <?php
-$serviceName = (string)\Cake\Core\Configure::read('App.serviceName', '資格試験問題集');
+$serviceName = (string)\Cake\Core\Configure::read('App.serviceName', 'シカクモ');
 $items = $navigation ?? [
     ['label' => 'ホーム', 'url' => '/', 'active' => $this->getRequest()->getPath() === '/'],
     ['label' => '資格検索'],
@@ -39,7 +39,13 @@ $account = $accountNavigation ?? ['label' => 'ログイン', 'url' => \App\Contr
     <?= $this->fetch('content') ?>
 </main>
 <footer class="ui-footer">
-    <div class="container py-3 small"><?= h($serviceName) ?></div>
+    <div class="container py-3 small">
+        <nav aria-label="サイト情報" class="d-flex flex-wrap gap-3">
+            <?php foreach (\App\Controller\InformationController::PAGES as $page => $label) : ?>
+                <?= $this->Html->link($label, '/' . $page) ?>
+            <?php endforeach; ?>
+        </nav>
+    </div>
 </footer>
 <?= $this->element('ui/navigation', [
     'label' => 'メインナビゲーション', 'class' => 'ui-bottom-nav d-md-none', 'items' => $items,

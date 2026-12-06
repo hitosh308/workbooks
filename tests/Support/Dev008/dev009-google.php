@@ -19,6 +19,14 @@ if (
     require __DIR__ . '/withdrawal-finalization-fault.php';
 }
 
+if (
+    PHP_SAPI === 'cli-server' && getenv('APP_ENV') === 'dev004-isolated' && getenv('DEV009_AUTH') === '1'
+    && ($_SERVER['REQUEST_URI'] ?? '') === '/account/login/consent'
+) {
+    // Exercise the registration receipt only; no rendered page loads a vendor tag in this fixture.
+    putenv('GA4_MEASUREMENT_ID=G-FIXTURE20');
+}
+
 // The isolated CLI web server loads this fixture explicitly. Production never loads it.
 $keyFile = getenv('DEV009_OIDC_FIXTURE_KEY');
 if (

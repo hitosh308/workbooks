@@ -13,6 +13,10 @@
             attempt = {operation_id: crypto.randomUUID(), analytics_enabled: enabled};
         }
 
+        if (!enabled) {
+            document.cookie = 'cw_measurement=0; Path=/; SameSite=Lax' + (location.protocol === 'https:' ? '; Secure' : '');
+            window.dispatchEvent(new Event('measurement-change'));
+        }
         controls.disabled = true;
         result.textContent = '保存しています。';
         try {
@@ -32,6 +36,12 @@
             const {data: receipt} = await response.json();
             if (receipt.operation_id !== attempt.operation_id || receipt.saved !== true) {
                 throw new Error('Invalid consent response');
+            }
+            window.dispatchEvent(new Event('measurement-change'));
+            if (typeof BroadcastChannel === 'function') {
+                const channel = new BroadcastChannel('cw-measurement');
+                channel.postMessage('changed');
+                channel.close();
             }
             current.textContent = enabled ? '同意する' : '同意しない';
             result.textContent = '解析設定を保存しました。';

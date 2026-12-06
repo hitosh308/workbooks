@@ -1,0 +1,68 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Service;
+
+use App\Service\Question\QuestionMarkdown;
+use Cake\Core\Configure;
+use Cake\Database\Connection;
+
+final class Materials
+{
+    /** Use the same catalog database as the learning screen. */
+    public function __construct(private readonly Connection $db)
+    {
+    }
+
+    /** Require an individually approved campaign URL and an exact authorized seller host. */
+    public static function approved(string $provider, string $url): bool
+    {
+        $campaign = Configure::read('Materials.campaigns.' . $provider);
+        $parts = parse_url($url);
+
+        return preg_match('/\A[A-Za-z0-9_-]{1,32}\z/', $provider) === 1
+            && is_array($campaign) && is_array($parts)
+            && ($parts['scheme'] ?? '') === 'https' && !isset($parts['user']) && !isset($parts['pass'])
+            && !isset($parts['port']) && !isset($parts['fragment']) && !str_contains($url, '\\')
+            && QuestionMarkdown::isAllowedLink($url)
+            && is_array($campaign['hosts'] ?? null) && is_array($campaign['urls'] ?? null)
+            && in_array($parts['host'] ?? '', $campaign['hosts'], true)
+            && in_array($url, $campaign['urls'], true);
+    }
+
+    /**
+     * Look up only the selected published edition and never expose a book without an approved offer.
+     *
+     * @return array<int,array<string,mixed>>
+     */
+    public function forExam(int $exam): array
+    {
+        if (!Configure::read('Materials.campaigns')) {
+            return [];
+        }
+        $rows = $this->db->execute("SELECT m.id,m.code,m.title,m.material_type,m.publisher,m.edition,m.isbn,
+            m.description,map.learning_purpose,l.provider,l.affiliate_url,
+            c.code AS certification_code,c.name AS certification,e.code AS exam_code,e.name AS version,
+            a.alt_text,a.id AS image_id
+            FROM material_exam_versions map JOIN exam_versions e ON e.id=map.exam_version_id
+            JOIN certifications c ON c.id=e.certification_id JOIN materials m ON m.id=map.material_id
+            JOIN material_links l ON l.material_id=m.id
+            LEFT JOIN media_assets a ON a.id=m.image_asset_id AND a.status='PUBLISHED' AND a.media_type='IMAGE'
+                AND TRIM(a.rights_notes)<>'' AND TRIM(a.alt_text)<>''
+            WHERE e.id=? AND c.status='PUBLISHED' AND e.status='PUBLISHED' AND m.status='PUBLISHED'
+                AND m.material_type IN ('REFERENCE','WORKBOOK')
+                AND l.status='PUBLISHED' AND l.checked_at<=UTC_TIMESTAMP(6)
+            ORDER BY map.sort_order,m.id,l.sort_order,l.id", [$exam])->fetchAll('assoc');
+        $books = [];
+        foreach ($rows as $row) {
+            if (!self::approved($row['provider'], $row['affiliate_url'])) {
+                continue;
+            }
+            $id = (int)$row['id'];
+            $books[$id] ??= $row + ['links' => [], 'exam' => $exam];
+            $books[$id]['links'][] = ['label' => $row['provider'], 'url' => $row['affiliate_url']];
+        }
+
+        return $books;
+    }
+}

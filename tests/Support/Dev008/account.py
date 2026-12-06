@@ -158,12 +158,15 @@ def run(origin, container, executable, output):
         assert page_a.evaluate("document.documentElement.scrollWidth === window.innerWidth")
         page_a.screenshot(path=output / "dev009-consent.png", full_page=True)
         for label, text in (("利用規約", "terms-fixture"), ("プライバシーポリシー", "privacy-fixture")):
-            href = page_a.get_by_role("link", name=label).get_attribute("href")
+            href = page_a.locator("main").get_by_role("link", name=label).get_attribute("href")
             document = device_a.request.get(origin + href)
             assert document.ok and document.text() == text and "text/plain" in document.headers["content-type"]
         assert device_a.request.get(callback, max_redirects=0).status == 303
         fresh()
-        page_a.get_by_role("button", name="同意して続ける").click()
+        device_a.add_cookies([{"name": "cw_analytics_consent", "value": "1", "url": origin, "httpOnly": True}])
+        with page_a.expect_response(lambda r: r.url.endswith("/account/login/consent")) as registered:
+            page_a.get_by_role("button", name="同意して続ける").click()
+        assert any("cw_event_" in h and ".sign_up" in h for h in registered.value.header_values("set-cookie"))
         expect(page_a.get_by_role("heading", name="ゲストの学習履歴を引き継ぐ")).to_be_visible()
         assert cookie(device_a, "cw_guest") == guest_cookie
         assert cookie(device_a, "cw_member").startswith("v1.")

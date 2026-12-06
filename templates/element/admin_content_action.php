@@ -15,7 +15,29 @@ if ($action === 'stop-version' && $detail['versions'][$target]['status'] === 'SU
 <?php foreach (compact('cert', 'id', 'target', 'exam', 'revision') as $key => $value) : ?>
     <input type="hidden" name="<?= h($key) ?>" value="<?= h((string)$value) ?>">
 <?php endforeach; ?>
-<?php if ($action === 'test-settings') : ?>
+<?php if ($action === 'attach-material') : ?>
+    <label>この試験版に適合する教材のコード <input name="code" required maxlength="64"></label>
+<?php elseif (in_array($action, ['save-material', 'save-link'], true)) : ?>
+    <?php $isBook = $action === 'save-material';
+    $row = $detail[$isBook ? 'materials' : 'links'][$target] ?? [];
+    $fields = $isBook ? ['code' => '教材コード', 'title' => '教材名', 'publisher' => '出版社', 'edition' => '対応版',
+        'isbn' => 'ISBN', 'description' => '紹介文', 'learning_purpose' => '学習目的', 'image_asset_id' => '許諾画像ID']
+        : ['provider' => '販売先', 'affiliate_url' => '販売先URL', 'checked_at' => 'リンク確認日']; ?>
+    <?php if ($isBook) : ?>
+        <label>教材種別 <select name="material_type"><option value="REFERENCE">参考書</option>
+            <option value="WORKBOOK" <?= ($row['material_type'] ?? '') === 'WORKBOOK' ? 'selected' : '' ?>>問題集</option></select></label>
+    <?php endif; ?>
+    <?php foreach ($fields as $key => $caption) : ?>
+        <label class="d-block"><?= h($caption) ?><input class="form-control" name="<?= h($key) ?>"
+            type="<?= $key === 'checked_at' ? 'date' : 'text' ?>"
+            value="<?= h($key === 'checked_at' ? substr($row[$key] ?? '', 0, 10) : ($row[$key] ?? '')) ?>"></label>
+    <?php endforeach; ?>
+    <label>表示順 <input name="sort_order" type="number" min="0" value="<?= (int)($row['sort_order'] ?? 0) ?>"></label>
+    <label>公開状態 <select name="status">
+    <?php foreach (['DRAFT' => '下書き', 'PUBLISHED' => '公開', 'SUSPENDED' => '停止'] as $key => $caption) : ?>
+        <option value="<?= $key ?>" <?= ($row['status'] ?? 'DRAFT') === $key ? 'selected' : '' ?>><?= h($caption) ?></option>
+    <?php endforeach; ?></select></label>
+<?php elseif ($action === 'test-settings') : ?>
     <label>実力テストの提供 <select name="enabled">
     <?php foreach ([0 => '停止', 1 => '提供'] as $value => $text) : ?>
         <option value="<?= $value ?>" <?= (int)$detail['exam']['test_enabled'] === $value ? 'selected' : '' ?>><?= $text ?></option>

@@ -12,3 +12,5 @@ AND (SELECT COUNT(*) FROM notification_outbox o JOIN question_reports r ON r.id=
 AND (SELECT COUNT(*) FROM rate_limit_counters WHERE subject_hash=UNHEX(SHA2(@generation,256)))=0
 AND (SELECT COUNT(*) FROM rate_limit_counters c JOIN members m ON c.subject_hash=UNHEX(SHA2(m.incarnation_uuid,256))
       WHERE m.id=@control AND c.request_count=1)=1
+AND (SELECT COUNT(*) FROM materials m JOIN material_exam_versions e ON e.material_id=m.id
+      JOIN material_links l ON l.material_id=m.id WHERE m.code='fixture_shared' AND l.provider='fixture')=1
