@@ -183,7 +183,7 @@ jobs:
           DEV008_SCREENSHOTS: ${{ runner.temp }}/ci-screenshots/dev013
         run: bash tests/Support/Dev008/run.sh
 
-      - name: DEV-014 account settings (isolated MySQL and Chromium)
+      - name: DEV-014 account settings and DEV-015 administrator authentication (isolated MySQL and Chromium)
         id: account_settings
         if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && contains(matrix.required, 'account_settings') }}
         env:

@@ -100,7 +100,12 @@ final class IsolatedBackupMedia
             "SELECT COUNT(DISTINCT TABLE_NAME), COUNT(*) FROM information_schema.COLUMNS
              WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT IN ('cake_migrations', 'cake_seeds')",
         )->fetch('num');
-        if ($this->tables($db) !== $tables || $totals === false || array_map('intval', $totals) !== [33, 288]) {
+        $adminTables = array_intersect(['admins', 'admin_sessions', 'admin_audit_logs'], $tables);
+        $expected = $adminTables === [] ? [33, 288] : [36, 315];
+        if (
+            !in_array(count($adminTables), [0, 3], true) || $this->tables($db) !== $tables
+            || $totals === false || array_map('intval', $totals) !== $expected
+        ) {
             throw self::unavailable();
         }
         $digest = hash_init('sha256');
@@ -326,7 +331,9 @@ final class IsolatedBackupMedia
             }
         }
         if (
-            (int)$db->execute('SELECT COUNT(*) FROM member_sessions')->fetchColumn(0) !== 0
+            (in_array('admin_sessions', $this->tables($db), true)
+                && (int)$db->execute('SELECT COUNT(*) FROM admin_sessions')->fetchColumn(0) !== 0)
+            || (int)$db->execute('SELECT COUNT(*) FROM member_sessions')->fetchColumn(0) !== 0
             || (int)$db->execute('SELECT COUNT(*) FROM withdrawal_deletion_receipts')->fetchColumn(0) !== 0
         ) {
             throw self::unavailable();
@@ -630,6 +637,12 @@ final class IsolatedBackupMedia
         $db = $target->connection();
         $db->begin();
         try {
+            if (in_array('admin_sessions', $this->tables($db), true)) {
+                $db->execute('DELETE FROM admin_sessions ORDER BY id');
+                if ((int)$db->execute('SELECT COUNT(*) FROM admin_sessions')->fetchColumn(0) !== 0) {
+                    throw self::unavailable();
+                }
+            }
             $db->execute('DELETE FROM member_sessions ORDER BY id');
             if ((int)$db->execute('SELECT COUNT(*) FROM member_sessions')->fetchColumn(0) !== 0 || !$db->commit()) {
                 throw self::unavailable();

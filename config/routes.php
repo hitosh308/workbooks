@@ -109,6 +109,15 @@ return function (RouteBuilder $routes): void {
             ->setPatterns(['code' => '(?!search(?:/|$))[^/]+'])->setPass(['code']);
         $builder->get('/certifications/{code}/{version}', 'Catalog::version')->setPass(['code', 'version']);
 
+        $builder->get('/admin', 'AdminAuth::landing');
+        $builder->get('/admin/login', 'AdminAuth::login');
+        $builder->post('/admin/login', 'AdminAuth::signIn');
+        $builder->post('/admin/logout', 'AdminAuth::logout');
+        $builder->post('/admin/password/change', 'AdminAuth::change');
+        $builder->get('/admin/accounts', 'AdminAuth::accounts');
+        $builder->post('/admin/accounts/actions/{operation}', 'AdminAuth::manage')
+            ->setPatterns(['operation' => 'add|reset|disable'])->setPass(['operation']);
+
         $builder->get('/account/login', 'MemberAccess::index');
         $builder->post('/account/login/start', 'MemberAccess::start');
         $builder->get('/account/login/callback', 'MemberAccess::callback');

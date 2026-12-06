@@ -16,6 +16,7 @@ declare(strict_types=1);
  */
 namespace App;
 
+use App\Middleware\AdminResponseMiddleware;
 use App\Middleware\HostHeaderMiddleware;
 use App\Middleware\Poc02AccessMiddleware;
 use App\Middleware\PracticeResponseMiddleware;
@@ -95,6 +96,7 @@ class Application extends BaseApplication
 
             // Drain all application requests before the restore fence is granted.
             ->add(new RestoreDrainMiddleware())
+            ->add(new AdminResponseMiddleware())
 
             // Handle plugin/theme assets like CakePHP normally does.
             ->add(new AssetMiddleware([

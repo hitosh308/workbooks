@@ -5,6 +5,8 @@ use App\Middleware\RestoreDrainMiddleware;
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
+use App\Service\Admin\AdminAuth;
+use App\Service\Admin\AdminDenied;
 use App\Service\Deletion\DeletionLedger;
 use App\Service\Deletion\DeletionRecord;
 use App\Service\Deletion\IsolatedBackupCatalog;
@@ -685,6 +687,13 @@ $db->execute(
     "INSERT INTO certifications (code,name,status,created,modified)
     VALUES ('restore-control','Synthetic shared certification','ACTIVE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
 );
+$admin = new AdminAuth($db);
+$adminPassword = bin2hex(random_bytes(24));
+$adminTemp = $admin->provision('init', 'restore-control');
+$admin->change($admin->login('restore-control', $adminTemp), '', $adminPassword);
+$oldAdminToken = $admin->login('restore-control', $adminPassword);
+check($admin->screen($oldAdminToken)['role'] === 'OWNER', 'Source administrator session is valid');
+$oldAdminHash = $db->execute('SELECT HEX(token_hash) FROM admin_sessions WHERE revoked_at IS NULL')->fetchColumn(0);
 $db->execute(
     "INSERT INTO member_sessions
     (member_id,token_hash,authenticated_at,last_accessed_at,expires_at,revoked_at,created,modified)
@@ -1516,11 +1525,18 @@ operate($apply);
 $asset = entries($root, $witness, $db)['restored'];
 check($asset['result'] === 'replayed', 'Verified replay recorded');
 check(
+    (int)$target->query('SELECT COUNT(*) FROM admin_sessions')->fetchColumn() === 0,
+    'Restored administrator sessions erased before reopening',
+);
+check(
     $asset['location'] === $server . '/dev004_sandbox/' . hash('sha256', (string)getenv('WITHDRAWAL_RESTORE_SOCKET')),
     'Verified target identity tracked',
 );
-check((int)$target->query('SELECT COUNT(*) FROM information_schema.TABLES
-    WHERE TABLE_SCHEMA = DATABASE()')->fetchColumn() > 33, 'Imported real MySQL schema');
+$restoredShape = $target->query(
+    "SELECT COUNT(DISTINCT TABLE_NAME), COUNT(*) FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT IN ('cake_migrations','cake_seeds')",
+)->fetch(PDO::FETCH_NUM);
+check(array_map('intval', $restoredShape) === [36, 315], 'Imported current application schema');
 check(file_get_contents($root . '/publication') === 'CLOSED', 'Verified import stays closed');
 check(
     (int)$target->query('SELECT COUNT(*) FROM members WHERE id = 9101')->fetchColumn() === 0,
@@ -1757,6 +1773,22 @@ try {
         !(new OperationContext($reader))->matchesWithdrawal($oldWithdrawal, $oldWithdrawalClaims),
         'The same reauthentication proof claims no longer validate after OPEN',
     );
+    // Even a reintroduced, unexpired row from the old dump cannot authenticate in the new epoch.
+    $reader->execute(
+        'INSERT INTO admin_sessions (admin_id,token_hash,authenticated_at,last_accessed_at,expires_at,created,modified)
+        VALUES (1,UNHEX(?),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)+INTERVAL 8 HOUR,
+        UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))',
+        [$oldAdminHash],
+    );
+    $restoredAdmin = new AdminAuth($reader);
+    try {
+        $restoredAdmin->screen($oldAdminToken);
+        throw new RuntimeException('Old administrator session crossed restore boundary');
+    } catch (AdminDenied $error) {
+        check($error->getCode() === 401, 'Old administrator session rejected after OPEN');
+    }
+    $freshAdmin = $restoredAdmin->login('restore-control', $adminPassword);
+    check($restoredAdmin->screen($freshAdmin)['role'] === 'OWNER', 'New administrator login after OPEN');
     $newControlCookie = $signIn($reader, $controlProfile);
     check(is_string($newControlCookie), 'A new control member session can be issued after OPEN');
     $replacementProfile = $target->query('SELECT google_sub, email FROM members WHERE id = 9101')->fetch(PDO::FETCH_NUM);

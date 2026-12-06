@@ -37,6 +37,37 @@ def run(directory):
             )
     (directory / "mode").write_text("enabled")
     (directory / "clock").write_text(str(int(time.time())))
+    backend = free_port()
+    web, pin = tls_proxy(directory, backend)
+    server = subprocess.Popen(
+        [os.environ.get("POC02_PHP", "php"), "-S", f"127.0.0.1:{backend}", "-t", directory,
+         ROOT / "tests/Support/Poc02/router.php"],
+        cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env=dict(os.environ, POC02_TEST_DIRECTORY=str(directory), DEBUG="0",
+                 APP_FULL_BASE_URL="https://127.0.0.1", DATABASE_URL="sqlite:///:memory:",
+                 DATABASE_TEST_URL="sqlite:///:memory:"),
+    )
+    worker = threading.Thread(target=web.serve_forever, daemon=True)
+    worker.start()
+    try:
+        for _ in range(100):
+            try:
+                with socket.create_connection(("127.0.0.1", backend), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.02)
+        else:
+            raise RuntimeError("Local PHP backend did not start")
+        verify_browser(directory, web.server_port, pin)
+    finally:
+        web.shutdown()
+        web.server_close()
+        server.terminate()
+        server.wait(timeout=5)
+
+
+def tls_proxy(directory, backend):
+    """Create the pinned loopback TLS endpoint used by administrator browser tests."""
     certificate, key = directory / "cert.pem", directory / "key.pem"
     subprocess.run(
         ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
@@ -47,7 +78,6 @@ def run(directory):
     public_key = subprocess.check_output(["openssl", "x509", "-in", certificate, "-pubkey", "-noout"])
     der = subprocess.check_output(["openssl", "pkey", "-pubin", "-outform", "DER"], input=public_key)
     pin = base64.b64encode(hashlib.sha256(der).digest()).decode()
-    backend = free_port()
 
     class Proxy(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -92,31 +122,7 @@ def run(directory):
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(certificate, key)
     web.socket = tls.wrap_socket(web.socket, server_side=True)
-    server = subprocess.Popen(
-        [os.environ.get("POC02_PHP", "php"), "-S", f"127.0.0.1:{backend}", "-t", directory,
-         ROOT / "tests/Support/Poc02/router.php"],
-        cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        env=dict(os.environ, POC02_TEST_DIRECTORY=str(directory), DEBUG="0",
-                 APP_FULL_BASE_URL="https://127.0.0.1", DATABASE_URL="sqlite:///:memory:",
-                 DATABASE_TEST_URL="sqlite:///:memory:"),
-    )
-    worker = threading.Thread(target=web.serve_forever, daemon=True)
-    worker.start()
-    try:
-        for _ in range(100):
-            try:
-                with socket.create_connection(("127.0.0.1", backend), timeout=0.2):
-                    break
-            except OSError:
-                time.sleep(0.02)
-        else:
-            raise RuntimeError("Local PHP backend did not start")
-        verify_browser(directory, web.server_port, pin)
-    finally:
-        web.shutdown()
-        web.server_close()
-        server.terminate()
-        server.wait(timeout=5)
+    return web, pin
 
 
 def verify_browser(directory, port, pin):

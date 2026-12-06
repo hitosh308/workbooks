@@ -67,7 +67,8 @@ final class UiPreviewControllerTest extends TestCase
         $this->assertResponseContains('管理者アカウント管理');
         $this->assertResponseNotContains('ui-bottom-nav');
         $this->get('/admin');
-        $this->assertResponseCode(404);
+        $this->assertResponseCode(403);
+        $this->assertHeader('Cache-Control', 'private, no-store');
     }
 
     public function testComponentsAndPagination(): void

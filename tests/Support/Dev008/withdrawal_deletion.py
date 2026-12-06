@@ -30,7 +30,7 @@ def run(origin, container, executable, fixtures):
         return sql(container, statement).strip()
 
     assert query("SELECT COUNT(DISTINCT table_name), COUNT(*) FROM information_schema.columns "
-                 "WHERE table_schema=DATABASE() AND table_name NOT IN ('cake_migrations','cake_seeds')") == "33\t288"
+                 "WHERE table_schema=DATABASE() AND table_name NOT IN ('cake_migrations','cake_seeds')") == "36\t315"
     member, generation = query(
         "SELECT id, incarnation_uuid FROM members WHERE email='changed@example.invalid'"
     ).split("\t")
@@ -47,7 +47,18 @@ def run(origin, container, executable, fixtures):
     shared = ("CHECKSUM TABLE categories,knowledge_items,sources,certifications,certification_categories,"
               "certification_aliases,exam_versions,exam_domains,questions,question_versions,question_choices,"
               "exam_questions,exam_question_domains,question_version_sources,quality_reviews,quality_review_items,"
-              "media_assets,question_version_media,policy_versions EXTENDED")
+              "media_assets,question_version_media,policy_versions,admins,admin_sessions,admin_audit_logs EXTENDED")
+
+    # A member and an administrator may have the same numeric ID in separate identity domains.
+    query(f"""
+        INSERT INTO admins (id,login_id,password_hash,role,status,password_changed_at,created,modified)
+        VALUES ({member},'withdrawal-control','unusable','ADMIN','ACTIVE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+        INSERT INTO admin_sessions (admin_id,token_hash,authenticated_at,last_accessed_at,expires_at,created,modified)
+        VALUES ({member},RANDOM_BYTES(32),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)+INTERVAL 8 HOUR,
+                UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+        INSERT INTO admin_audit_logs (admin_id,action,target_type,target_id,result,created)
+        VALUES ({member},'login','admin',{member},'OK',UTC_TIMESTAMP(6));
+    """)
 
     def control_data():
         return [

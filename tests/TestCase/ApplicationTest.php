@@ -17,6 +17,7 @@ declare(strict_types=1);
 namespace App\Test\TestCase;
 
 use App\Application;
+use App\Middleware\AdminResponseMiddleware;
 use App\Middleware\HostHeaderMiddleware;
 use App\Middleware\RestoreDrainMiddleware;
 use Cake\Core\Configure;
@@ -100,8 +101,10 @@ class ApplicationTest extends TestCase
         $middleware->seek(2);
         $this->assertInstanceOf(RestoreDrainMiddleware::class, $middleware->current());
         $middleware->seek(3);
-        $this->assertInstanceOf(AssetMiddleware::class, $middleware->current());
+        $this->assertInstanceOf(AdminResponseMiddleware::class, $middleware->current());
         $middleware->seek(4);
+        $this->assertInstanceOf(AssetMiddleware::class, $middleware->current());
+        $middleware->seek(5);
         $this->assertInstanceOf(RoutingMiddleware::class, $middleware->current());
     }
 }
