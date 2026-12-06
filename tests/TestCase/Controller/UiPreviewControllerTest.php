@@ -41,8 +41,8 @@ final class UiPreviewControllerTest extends TestCase
         $this->assertHeader('Cache-Control', 'no-store');
         $this->assertResponseContains('パンくずリスト');
         $this->assertResponseContains('ui-bottom-nav');
-        $this->assertResponseContains('準備中');
-        $this->assertResponseNotContains('href="/certifications');
+        // The header and mobile navigation both provide the catalog link.
+        $this->assertSame(2, substr_count((string)$this->_response->getBody(), 'href="/certifications"'));
         $this->assertResponseNotContains('管理コンソール');
     }
 

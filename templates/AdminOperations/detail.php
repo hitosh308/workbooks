@@ -5,7 +5,7 @@ $title = $members ? '会員詳細' : '誤り報告詳細';
 $this->assign('title', $title);
 $path = '/admin/' . $section;
 ?>
-<?= $this->element('admin_content_navigation', ['links' => ['' => 'ダッシュボード', $section => $members ? '会員管理' : '誤り報告管理']]) ?>
+<?= $this->element('admin_content_navigation') ?>
 <h1><?= h($title) ?></h1>
 <p>ID <?= h($row['id']) ?></p>
 <?php if ($members) : ?>

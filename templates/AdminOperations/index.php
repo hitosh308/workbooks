@@ -4,7 +4,7 @@ $title = $members ? '会員管理' : '誤り報告管理';
 $this->assign('title', $title);
 $path = '/admin/' . $section;
 ?>
-<?= $this->element('admin_content_navigation', ['links' => ['' => 'ダッシュボード', $section => $members ? '会員管理' : '誤り報告管理']]) ?>
+<?= $this->element('admin_content_navigation') ?>
 <h1><?= h($title) ?></h1>
 <?php if ($members) : ?>
 <?= $this->Form->create(null, ['class' => 'admin-filter', 'url' => $path . '/search']) ?>

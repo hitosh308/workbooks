@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 
 from playwright.sync_api import expect, sync_playwright
 
-from browser import api_request, fictional_metadata, mysql, sql, uuid4
+from browser import api_request, check_reflow, fictional_metadata, mysql, sql, uuid4
 
 CODES = {"certification_code": "sample-ai", "exam_version_code": "2026"}
 QUERY = "?" + urlencode(CODES)
@@ -187,6 +187,7 @@ def run(origin, container, executable, fixture, screenshots):
 
         storage = Path("tmp/sessions/guest-practice")
         guest, owner, other = [learner(token) for token in (None, tokens["owner"], tokens["other"])]
+        check_reflow(guest[0])  # The setup form includes the long domain label from this fixture.
         [a, b, c, d, e] = QUESTIONS
         initial = set(storage.glob("sess_*"))
         assert guest[0].request.get(origin + DASHBOARD).status == 401
