@@ -1,5 +1,6 @@
 <?= $this->element('ui/choices', [
     'selectedValue' => $selectedValue ?? null,
+    'compact' => true,
     'name' => $name ?? 'confidence',
     'legend' => '自信度（任意）',
     'choices' => $confidenceChoices ?? [

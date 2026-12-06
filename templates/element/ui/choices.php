@@ -5,7 +5,7 @@ if (isset($selectedValue)) {
     $inputOptions['value'] = $selectedValue;
 }
 ?>
-<fieldset class="mb-3 ui-choices">
+<fieldset class="mb-3 ui-choices<?= !empty($compact) ? ' practice-confidence' : '' ?>">
     <legend><?= h($legend) ?></legend>
     <?php if (isset($choiceMarkdown)) : ?>
         <?php foreach ($choices as $index => $choice) : ?>

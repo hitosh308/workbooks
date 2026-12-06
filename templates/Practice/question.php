@@ -26,15 +26,6 @@ $this->end();
     'title' => $explaining ? '正解・解説' : '問題演習', 'position' => $position,
     'total' => $exercise['total'], 'prompt' => $question['body'], 'markdown' => $markdown,
 ]) ?>
-<div class="my-3">
-    <?= $this->element('ui/practice_post', [
-        'url' => '/learning-bookmarks/' . rawurlencode($question['code']),
-        'operationKind' => $bookmarked ? 'remove' : 'register', 'operationTarget' => $question['code'],
-        'label' => $bookmarked ? 'ブックマーク解除' : 'ブックマーク登録', 'variant' => 'secondary',
-        'fields' => ['actor' => $actor, 'enabled' => (int)!$bookmarked,
-            'session_id' => $session['id']],
-    ]) ?>
-</div>
 <?php if (!$explaining) : ?>
     <?php if (isset($answerError)) : ?>
         <?= $this->element('ui/message', ['tone' => 'error', 'message' => $answerError]) ?>
@@ -67,15 +58,17 @@ $this->end();
                 ->format('Y年n月j日'),
     ]) ?>
     <h2 class="h5 mt-4">選択肢別の解説</h2>
-    <ol>
+    <ol class="practice-choice-notes">
         <?php foreach ($explanation['choices'] as $choice) : ?>
-            <li>
-                <p class="fw-semibold mb-1">
+            <li class="<?= $choice['is_correct'] ? 'practice-correct-choice' : '' ?>">
+                <p class="small fw-semibold mb-2">
                     <?= $choice['selected'] ? '選択済み' : '未選択' ?> ／
                     <?= $choice['is_correct'] ? '正しい選択肢' : '誤った選択肢' ?>
                 </p>
                 <?= $this->element('ui/question_markdown', ['text' => $choice['body'], 'markdown' => $markdown]) ?>
-                <?= $this->element('ui/question_markdown', ['text' => $choice['explanation'], 'markdown' => $markdown]) ?>
+                <div class="border-top pt-2">
+                    <?= $this->element('ui/question_markdown', ['text' => $choice['explanation'], 'markdown' => $markdown]) ?>
+                </div>
             </li>
         <?php endforeach; ?>
     </ol>
@@ -95,10 +88,19 @@ $this->end();
             ['class' => 'btn btn-primary']) ?>
     <?php endif; ?>
 <?php endif; ?>
-<?php if ($explaining && !empty($memberLogoutContext)) : ?>
-    <?= $this->Html->link('この問題の誤りを報告', '/question-reports/new?' . http_build_query([
-        'certification_code' => $session['certification_code'], 'exam_version_code' => $session['exam_code'],
-        'question_code' => $question['code'], 'question_version' => $question['version_no'],
-        'return_to' => $this->getRequest()->getPath(),
-    ])) ?>
-<?php endif; ?>
+<div class="practice-tools">
+    <?= $this->element('ui/practice_post', [
+        'url' => '/learning-bookmarks/' . rawurlencode($question['code']),
+        'operationKind' => $bookmarked ? 'remove' : 'register', 'operationTarget' => $question['code'],
+        'label' => $bookmarked ? 'ブックマーク解除' : 'ブックマーク登録', 'variant' => 'secondary',
+        'fields' => ['actor' => $actor, 'enabled' => (int)!$bookmarked,
+            'session_id' => $session['id']],
+    ]) ?>
+    <?php if ($explaining && !empty($memberLogoutContext)) : ?>
+        <?= $this->Html->link('この問題の誤りを報告', '/question-reports/new?' . http_build_query([
+            'certification_code' => $session['certification_code'], 'exam_version_code' => $session['exam_code'],
+            'question_code' => $question['code'], 'question_version' => $question['version_no'],
+            'return_to' => $this->getRequest()->getPath(),
+        ])) ?>
+    <?php endif; ?>
+</div>
