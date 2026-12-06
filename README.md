@@ -98,6 +98,7 @@ Googleへの実接続や外部保管・キャッシュとの統合確認はCIの
 
 - **OPT-001** はCloudの新規チェックアウトで初回 `setup` 41.4秒、同一環境の再実行11.5秒、準備済み `check` 8.9秒を実測した。通常PHPUnitは291件中235件成功・専用ランナー対象56件スキップ、隔離MySQLの物理DB試験は5件・471アサーション成功。ゲスト演習・復習とGAP-007のChromium試験も成功した。[詳細記録](https://github.com/hitosh308/workbooks/blob/44989da3e1ed0a95593b96b0fe96f1bd9347df99/docs/handoff.md#opt-001の検証)
 - **CI-001** は公開済み環境の `check` を6.94秒と実測した。基準CIは経過9分22秒、合計ランナー稼働17分15秒、スクリーンショット1,722,420バイト。変更後のランナー稼働と保存容量の見積もり、分類・ゲート検証とローカル回帰の実績は導入時の記録を参照する。[基準CI](https://github.com/hitosh308/workbooks/actions/runs/47582961716) · [詳細記録](https://github.com/hitosh308/workbooks/blob/10b15bba7bcc80b0fdc2f409d706dabc8dbf2669/docs/handoff.md#計測と検証)
+- **CI-002 完了**。PR #45 の CI #162 は全13ジョブ成功。全回帰の経過時間は3分59秒（#159 は16分15秒、#160 は19分20秒）、ランナー総時間は24分20秒。経過時間は目標の5〜8分を下回った。[CI #162](https://github.com/hitosh308/workbooks/actions/runs/47608890753)
 
 ## 資格カタログ（DEV-006）
 

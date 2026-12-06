@@ -69,14 +69,39 @@ def run(base_url, screenshots, executable):
         expect(page.locator("iframe")).to_have_count(1)
         expect(page.get_by_text("根拠資料", exact=True)).to_be_visible()
 
+        page.set_viewport_size({"width": 640, "height": 320})
         page.goto(preview + "fixed?shuffle=off")
+        page.locator("html").evaluate("el => el.style.fontSize = '200%'")
+        expect(page.locator("html")).to_have_css("font-size", "32px")
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
         expect(page.get_by_text("2件選んでください。", exact=True)).to_be_visible()
         expect(page.locator('input[name="selected[]"]')).to_have_count(5)
-        page.locator('input[value="21"]').check()
+        page.keyboard.press("Tab")
+        expect(page.get_by_role("link", name="本文へ移動")).to_be_focused()
+        page.keyboard.press("Enter")
+        expect(page.locator("main")).to_be_focused()
+        choice = page.locator('input[value="21"]')
+        submit = page.get_by_role("button", name="回答する")
+
+        def tab_to(target):
+            for _ in range(25):
+                page.keyboard.press("Tab")
+                if target.evaluate("el => el === document.activeElement"):
+                    break
+            expect(target).to_be_focused()
+            expect(target).to_be_in_viewport()
+            expect(target).to_have_css("outline-style", "solid")
+
+        tab_to(choice)
+        page.keyboard.press("Space")
+        expect(choice).to_be_checked()
+        tab_to(submit)
         with page.expect_response(lambda item: item.request.method == "POST") as invalid:
-            page.get_by_role("button", name="回答する").click()
+            page.keyboard.press("Enter")
         assert invalid.value.status == 422
-        expect(page.get_by_text("選択肢を2件選んでください。")).to_be_visible()
+        expect(page.get_by_role("alert")).to_be_visible()
+        expect(page.get_by_role("alert")).to_contain_text("選択肢を2件選んでください。")
+        page.set_viewport_size({"width": 360, "height": 800})
         page.screenshot(path=screenshots / "03-validation-mobile.png", full_page=True)
         page.locator('input[value="21"]').check()
         page.locator('input[value="22"]').check()

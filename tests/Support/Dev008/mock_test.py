@@ -16,7 +16,7 @@ from urllib.request import Request, urlopen
 from playwright.sync_api import expect, sync_playwright
 import yaml
 
-from browser import api_request, bulk_catalog, fictional_metadata, mysql, signed_update, sql, uuid4
+from browser import api_request, bulk_catalog, check_reflow, fictional_metadata, mysql, signed_update, sql, uuid4
 from rev02 import setup_media, validator
 
 SETUP = "/mock-test/setup?certification_code=sample-ai&exam_version_code=2026"
@@ -109,6 +109,7 @@ def run(origin, container, executable, fixture):
         saved_guest = migration_file.read_bytes()
         assert page.request.get(origin + f"/mock-test/{guest_id}/explanation/1").status == 404
         assert api(guest, guest_path) == state and migration_file.read_bytes() == saved_guest
+        check_reflow(page)
         assert page.evaluate("document.documentElement.scrollWidth === window.innerWidth")
         required = item["item"]["required_selection_count"] or 1
         for index in range(required):
@@ -134,6 +135,7 @@ def run(origin, container, executable, fixture):
         page.get_by_label("未回答の問題があることを確認しました").check()
         page.get_by_role("button", name="提出する", exact=True).click()
         expect(page.get_by_role("heading", name="実力テスト結果")).to_be_visible()
+        check_reflow(page)
         guest_score = api(guest, guest_path + "/result")
         assert guest_score["accuracy"] == 0 and guest_score["answered_count"] == 0
         assert api(guest, guest_path + "/items/1")["explanation"]["is_correct"] is None

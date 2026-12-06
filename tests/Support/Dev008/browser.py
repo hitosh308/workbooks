@@ -161,6 +161,21 @@ def bulk_catalog(container, count=101, test_enabled=False):
     COMMIT;""")
 
 
+def check_reflow(page):
+    """Check the current SSR state without reloading or submitting its forms."""
+    original = page.viewport_size
+    root = page.locator("html")
+    original_font = root.evaluate("el => el.style.fontSize")
+    for width, height, scale in ((320, 640, 100), (640, 320, 200)):
+        page.set_viewport_size({"width": width, "height": height})
+        root.evaluate("(el, size) => el.style.fontSize = size", f"{scale}%")
+        expect(root).to_have_css("font-size", "32px" if scale == 200 else "16px")
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth"), (page.title(), width, scale)
+        expect(page.get_by_role("heading", level=1)).to_be_visible()
+    root.evaluate("(el, size) => el.style.fontSize = size", original_font)
+    page.set_viewport_size(original)
+
+
 def run(origin, screenshots, executable, container):
     screenshots.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright, tempfile.TemporaryDirectory(prefix="dev008-browser-") as profile:
@@ -176,15 +191,18 @@ def run(origin, screenshots, executable, container):
         expect(page.get_by_role("heading", name="最近利用した資格")).to_have_count(0)
         expect(page.get_by_role("heading", name="演習を続ける")).to_have_count(0)
         assert not any(cookie["name"] == "cw_guest" for cookie in persistent.cookies())
+        check_reflow(page)
         page.locator("input[name=q]").fill("サンプル検定")
         page.get_by_role("button", name="検索").click()
         page.locator('a[href="/certifications/sample-ai"]').first.click()
+        check_reflow(page)
         page.get_by_role("link", name="演習設定").click()
         expect(page.locator('select[name="question_count"]')).to_have_value("10")
         page.locator('select[name="question_count"]').select_option("5")
         page.locator('select[name="order"]').select_option("REGISTERED")
         page.locator('input[name="domain_codes[]"][value="basics"]').check()
         page.locator('input[name="shuffle_choices"][type=checkbox]').uncheck()
+        check_reflow(page)
         page.screenshot(path=screenshots / "01-setup.png", full_page=True)
         page.get_by_role("button", name="演習を開始").click()
         expect(page.get_by_role("heading", name="問題演習")).to_be_visible()
@@ -197,7 +215,7 @@ def run(origin, screenshots, executable, container):
         assert page.request.get(practice_url + "/explanation/1").status == 404
         assert page.request.get(origin + "/learning").status in (404, 405)
         assert not page.locator(".ui-bottom-nav, iframe, [data-ad-slot]").count()
-        assert page.evaluate("document.documentElement.scrollWidth === window.innerWidth")
+        check_reflow(page)
         page.screenshot(path=screenshots / "02-question.png", full_page=True)
         page.get_by_role("button", name="ブックマーク登録").click()
         expect(page.get_by_role("button", name="ブックマーク解除")).to_be_visible()
@@ -235,6 +253,7 @@ def run(origin, screenshots, executable, container):
         expect(page.get_by_role("button", name="ブックマーク登録")).to_be_visible()
         page.get_by_role("button", name="ブックマーク登録").click()
         explanation_url = page.url
+        check_reflow(page)
         page.screenshot(path=screenshots / "03-explanation.png", full_page=True)
         page.get_by_role("button", name="中断", exact=True).click()
         expect(page.get_by_role("heading", name="演習を続ける")).to_be_visible()
@@ -265,6 +284,7 @@ def run(origin, screenshots, executable, container):
         expect(page.get_by_role("heading", name="演習結果")).to_be_visible()
         result = api_request(persistent, origin, path + "/result", actor=actor).json()["data"]
         assert (result["correct_count"], result["answered_count"], result["accuracy"]) == (5, 5, 100)
+        check_reflow(page)
         page.screenshot(path=screenshots / "04-result.png", full_page=True)
         [guest_file] = set(storage.glob("sess_*")) - previous_files
         saved = json.loads(subprocess.check_output(
@@ -275,6 +295,7 @@ def run(origin, screenshots, executable, container):
         [marked] = saved["bookmarks"].values()
         mark_time = datetime.fromtimestamp(marked, ZoneInfo("Asia/Tokyo")).strftime("%Y/%m/%d %H:%M:%S")
         page.goto(origin + "/review/bookmarks?certification_code=sample-ai&exam_version_code=2026")
+        check_reflow(page)
         expect(page.get_by_text(f"登録日時 {mark_time} JST", exact=True)).to_be_visible()
         page.get_by_role("link", name="ブックマーク復習の設定へ").click()
         page.get_by_role("button", name="演習を開始").click()
@@ -283,6 +304,7 @@ def run(origin, screenshots, executable, container):
         review_item = api_request(persistent, origin, f"/learning-sessions/{review_id}/items/1", actor=actor)
         assert review_item.json()["data"]["item"]["question_code"] == api_item["item"]["question_code"]
         page.goto(origin + "/mypage")
+        check_reflow(page)
         expect(page.get_by_role("link", name="演習結果へ")).to_have_attribute(
             "href", practice_url.removeprefix(origin) + "/result")
         expect(page.get_by_role("link", name="続きから")).to_have_attribute("href", "/practice/" + review_id)

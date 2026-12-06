@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from playwright.sync_api import expect, sync_playwright
 
-from browser import sql
+from browser import check_reflow, sql
 
 
 def run(origin, container, executable, fixtures, screenshots):
@@ -64,6 +64,7 @@ def run(origin, container, executable, fixtures, screenshots):
         expect(owner.get_by_text("other@example.invalid")).to_have_count(0)
         expect(owner.get_by_text("同意済みの版 fixture-1", exact=False)).to_have_count(2)
         expect(owner.get_by_text("登録日時", exact=True)).to_be_visible()
+        check_reflow(owner)
         assert owner.locator("html").evaluate("(node) => node.scrollWidth <= window.innerWidth")
         for label, document in (("利用規約", "terms-fixture"), ("プライバシーポリシー", "privacy-fixture")):
             url = owner.get_by_role("link", name=label, exact=True).get_attribute("href")
@@ -122,6 +123,7 @@ def run(origin, container, executable, fixtures, screenshots):
         expect(owner.get_by_text("現在、退会手続きを開始できません。")).to_be_visible()
         expect(owner.get_by_text("changed@example.invalid", exact=True)).to_be_visible()
         expect(owner.locator("form[action^='/account/withdrawal']")).to_have_count(0)
+        check_reflow(owner)
         owner.screenshot(path=screenshots / "s030-withdrawal-unavailable.png", full_page=True)
         account_context = owner.locator('input[name="account_context"]').input_value()
         for suffix in ("reauth", "confirm"):
