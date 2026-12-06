@@ -42,6 +42,26 @@ class PagesControllerTest extends TestCase
         $this->assertResponseContains('<html lang="ja">');
     }
 
+    public function testHostCheckFailsClosedWhenBaseUrlHasNoHost(): void
+    {
+        Configure::write('debug', false);
+        Configure::write('App.fullBaseUrl', '/');
+        $this->get('https://localhost/pages/home');
+        $this->assertResponseCode(500);
+        $this->assertResponseNotContains('fullBaseUrl');
+    }
+
+    public function testPublicPageIssuingCsrfCookieIsPrivate(): void
+    {
+        $this->get('https://localhost/pages/home');
+        $this->assertResponseOk();
+        $this->assertHeader('Cache-Control', 'private, no-store');
+        $cookie = $this->_response->getCookieCollection()->get('csrfToken');
+        $this->assertTrue($cookie->isSecure());
+        $this->assertTrue($cookie->isHttpOnly());
+        $this->assertSame('Lax', $cookie->getSameSite()?->value);
+    }
+
     /**
      * Test that missing template renders 404 page in production
      *

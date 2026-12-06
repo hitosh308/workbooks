@@ -24,6 +24,8 @@ use Cake\Error\Middleware\ErrorHandlerMiddleware;
 use Cake\Http\MiddlewareQueue;
 use Cake\Routing\Middleware\AssetMiddleware;
 use Cake\Routing\Middleware\RoutingMiddleware;
+use Cake\Routing\RouteBuilder;
+use Cake\Routing\RouteCollection;
 use Cake\TestSuite\IntegrationTestTrait;
 use Cake\TestSuite\TestCase;
 
@@ -64,6 +66,20 @@ class ApplicationTest extends TestCase
         $plugins = $app->getPlugins();
 
         $this->assertTrue($plugins->has('DebugKit'), 'plugins has DebugKit?');
+    }
+
+    public function testApplicationRoutesDeclareTheirControllerAndAction(): void
+    {
+        $collection = new RouteCollection();
+        $configure = require CONFIG . 'routes.php';
+        $configure(new RouteBuilder($collection, '/'));
+
+        $routes = $collection->routes();
+        $this->assertNotEmpty($routes);
+        foreach ($routes as $route) {
+            $this->assertIsString($route->defaults['controller'] ?? null, $route->template);
+            $this->assertIsString($route->defaults['action'] ?? null, $route->template);
+        }
     }
 
     /**

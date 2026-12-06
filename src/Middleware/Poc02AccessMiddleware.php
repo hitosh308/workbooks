@@ -47,11 +47,20 @@ final class Poc02AccessMiddleware implements MiddlewareInterface
         }
 
         if (($request->getAttribute('params')['prefix'] ?? null) !== 'Poc02') {
-            return (new CsrfProtectionMiddleware([
+            $response = (new CsrfProtectionMiddleware([
                 'httponly' => true,
                 'samesite' => 'Lax',
                 'secure' => $request->getUri()->getScheme() === 'https',
             ]))->process($request, $handler);
+            // A first visit to a public page can issue a browser-specific CSRF cookie.
+            if (
+                $response instanceof Response && $response->getCookieCollection()->has('csrfToken')
+                && !str_contains($response->getHeaderLine('Cache-Control'), 'no-store')
+            ) {
+                return $response->withHeader('Cache-Control', 'private, no-store');
+            }
+
+            return $response;
         }
 
         if (!self::allows($request)) {

@@ -36,18 +36,18 @@ class HostHeaderMiddleware implements MiddlewareInterface
         }
 
         $fullBaseUrl = Configure::read('App.fullBaseUrl');
-        if (!$fullBaseUrl) {
+        $configuredHost = is_string($fullBaseUrl) ? parse_url($fullBaseUrl, PHP_URL_HOST) : null;
+        if (!is_string($configuredHost) || $configuredHost === '') {
             throw new InternalErrorException(
-                'SECURITY: App.fullBaseUrl is not configured. ' .
+                'SECURITY: App.fullBaseUrl must specify a host. ' .
                 'This is required in production to prevent Host Header Injection attacks. ' .
                 'Set APP_FULL_BASE_URL environment variable or configure App.fullBaseUrl in config/app.php',
             );
         }
 
-        $configuredHost = parse_url($fullBaseUrl, PHP_URL_HOST);
         $requestHost = $request->getUri()->getHost();
 
-        if ($configuredHost && $requestHost && strtolower($configuredHost) !== strtolower($requestHost)) {
+        if (strcasecmp($configuredHost, $requestHost) !== 0) {
             throw new BadRequestException(
                 'Invalid Host header. Request host does not match configured application host.',
             );
