@@ -1,6 +1,8 @@
 """Exercise guest learning through Chromium and concurrent HTTP requests on an isolated MySQL catalog."""
 import argparse
+from datetime import datetime, timedelta
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -9,6 +11,7 @@ import subprocess
 import tempfile
 import uuid
 from urllib.parse import unquote
+from zoneinfo import ZoneInfo
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -164,10 +167,14 @@ def run(origin, screenshots, executable, container):
         chromium = playwright.chromium
         viewport = {"width": 390, "height": 844}
         launch = {"executable_path": executable, "args": ["--no-sandbox"]}
-        persistent = chromium.launch_persistent_context(profile, viewport=viewport, **launch)
+        persistent = chromium.launch_persistent_context(profile, viewport={"width": 320, "height": 844}, **launch)
         page = persistent.pages[0]
         page.set_default_timeout(7000)
+        storage = Path(__file__).resolve().parents[3] / "tmp" / "sessions" / "guest-practice"
+        previous_files = set(storage.glob("sess_*"))
         page.goto(origin + "/")
+        expect(page.get_by_role("heading", name="最近利用した資格")).to_have_count(0)
+        expect(page.get_by_role("heading", name="演習を続ける")).to_have_count(0)
         assert not any(cookie["name"] == "cw_guest" for cookie in persistent.cookies())
         page.locator("input[name=q]").fill("サンプル検定")
         page.get_by_role("button", name="検索").click()
@@ -197,23 +204,49 @@ def run(origin, screenshots, executable, container):
         answer = page.locator("#question-answer .ui-choices").first
         answer.locator("input").first.check()
         page.locator('input[name=confidence][value=HIGH]').check()
+        # Drop the first response after the server has saved this exact form.
+        answer_action = page.locator("#question-answer").evaluate("form => form.action")
+
+        def lose_response(route):
+            response = route.fetch(max_redirects=0)
+            assert response.status in (302, 303), response.status
+            route.abort("connectionreset")
+
+        page.route(answer_action, lose_response)
+        try:
+            failed = page.locator("#question-answer").evaluate("""async form => {
+                try {
+                    await fetch(form.action, {method: 'POST', body: new FormData(form)});
+                    return false;
+                } catch (error) { return error.name === 'TypeError'; }
+            }""")
+            assert failed
+        finally:
+            page.unroute(answer_action, lose_response)
+        committed = api_request(persistent, origin, path, actor=actor).json()["data"]
+        assert committed["answered_count"] == 1
         page.get_by_role("button", name="回答する").click()
         expect(page.get_by_role("heading", name="正解・解説")).to_be_visible()
         api_item = api_request(persistent, origin, path + "/items/1", actor=actor).json()["data"]
+        assert api_request(persistent, origin, path, actor=actor).json()["data"] == committed
         assert api_item["item"]["confidence"] == "HIGH"
         assert api_item["explanation"]["is_correct"] is True
         page.get_by_role("button", name="ブックマーク解除").click()
         expect(page.get_by_role("button", name="ブックマーク登録")).to_be_visible()
+        page.get_by_role("button", name="ブックマーク登録").click()
         explanation_url = page.url
         page.screenshot(path=screenshots / "03-explanation.png", full_page=True)
         page.get_by_role("button", name="中断", exact=True).click()
         expect(page.get_by_role("heading", name="演習を続ける")).to_be_visible()
         persistent.close()
 
-        persistent = chromium.launch_persistent_context(profile, viewport=viewport, **launch)
+        persistent = chromium.launch_persistent_context(profile, viewport={"width": 320, "height": 844}, **launch)
         page = persistent.pages[0]
         page.set_default_timeout(7000)
         page.goto(origin + "/")
+        recent = page.get_by_role("heading", name="最近利用した資格").locator("..")
+        expect(recent.get_by_role("link")).to_have_attribute("href", "/certifications/sample-ai")
+        expect(page.get_by_role("button", name="検索")).to_be_visible()
         page.get_by_role("button", name="再開", exact=True).click()
         assert page.url == explanation_url
         page.get_by_role("button", name="次の問題").click()
@@ -233,14 +266,37 @@ def run(origin, screenshots, executable, container):
         result = api_request(persistent, origin, path + "/result", actor=actor).json()["data"]
         assert (result["correct_count"], result["answered_count"], result["accuracy"]) == (5, 5, 100)
         page.screenshot(path=screenshots / "04-result.png", full_page=True)
+        [guest_file] = set(storage.glob("sess_*")) - previous_files
+        saved = json.loads(subprocess.check_output(
+            ["php", str(Path(__file__).with_name("guest-state.php")), str(guest_file)], text=True))
+        answers = saved["sessions"][practice_url.rsplit("/", 1)[-1]]["answers"]
+        assert [answers[str(i)]["guest_order"] for i in range(1, 6)] == list(range(1, 6))
+        assert all(datetime.fromisoformat(row["answered_at"]).utcoffset() == timedelta(0) for row in answers.values())
+        [marked] = saved["bookmarks"].values()
+        mark_time = datetime.fromtimestamp(marked, ZoneInfo("Asia/Tokyo")).strftime("%Y/%m/%d %H:%M:%S")
+        page.goto(origin + "/review/bookmarks?certification_code=sample-ai&exam_version_code=2026")
+        expect(page.get_by_text(f"登録日時 {mark_time} JST", exact=True)).to_be_visible()
+        page.get_by_role("link", name="ブックマーク復習の設定へ").click()
+        page.get_by_role("button", name="演習を開始").click()
+        page.get_by_role("button", name="1問で開始").click()
+        review_id = page.url.rsplit("/", 1)[-1]
+        review_item = api_request(persistent, origin, f"/learning-sessions/{review_id}/items/1", actor=actor)
+        assert review_item.json()["data"]["item"]["question_code"] == api_item["item"]["question_code"]
+        page.goto(origin + "/mypage")
+        expect(page.get_by_role("link", name="演習結果へ")).to_have_attribute(
+            "href", practice_url.removeprefix(origin) + "/result")
+        expect(page.get_by_role("link", name="続きから")).to_have_attribute("href", "/practice/" + review_id)
         persistent.close()
+        print("GAP-016 PASS: recent certification, lost response and replay, UTC/JST, review and My Page")
         print("A/B PASS: 通常演習・採点・ブックマーク・ブラウザ再起動後の解説復元")
 
         browser = chromium.launch(**launch)
         ctx = browser.new_context(viewport=viewport)
         page = ctx.new_page()
+        page.goto(origin + "/")
+        expect(page.get_by_role("heading", name="最近利用した資格")).to_have_count(0)
+        expect(page.get_by_role("heading", name="演習を続ける")).to_have_count(0)
         page.goto(origin + "/certifications/sample-ai")
-        storage = Path(__file__).resolve().parents[3] / "tmp" / "sessions" / "guest-practice"
         previous_files = set(storage.glob("sess_*"))
         page.get_by_role("button", name="クイック演習（全分野から5問）").click()
         [guest_file] = set(storage.glob("sess_*")) - previous_files
@@ -544,6 +600,11 @@ def run(origin, screenshots, executable, container):
                        "exam_version_code": "2026", "mode": "SINGLE_QUESTION", "question_count": 1,
                        "question_code": "practice-example-1"}
             old_cookie = next(value for value in ctx.cookies() if value["name"] == "cw_guest")
+            assert page.goto(origin + "/").ok
+            expect(page.get_by_role("heading", name="最近利用した資格")).to_have_count(0)
+            expect(page.get_by_role("heading", name="演習を続ける")).to_have_count(0)
+            expect(page.get_by_role("button", name="検索")).to_be_visible()
+            ctx.add_cookies([old_cookie])
             stale = api_request(ctx, origin, "/learning-sessions", "POST", payload, first_actor)
             assert stale.status == 410, stale.text()
             if field != b"schema_version":
@@ -591,6 +652,12 @@ def run(origin, screenshots, executable, container):
             try:
                 outcome = api_request(ctx, origin, scope + "/result", actor=actor)
                 assert outcome.ok and outcome.json()["data"]["excluded_count"] == 1, outcome.text()
+                if table == "exam_versions":
+                    sid = scope.rsplit("/", 1)[-1]
+                    assert page.goto(origin + "/").ok
+                    expect(page.locator(f'a[href="/practice/{sid}"]')).to_have_count(0)
+                    assert page.goto(origin + f"/practice/{sid}/result").ok
+                    expect(page.get_by_text("対象の公開が停止されたため演習を終了しました。")).to_be_visible()
                 stopped = page.request.get(origin + "/questions/practice-example-1")
                 assert stopped.status == 404 and "検証用の架空問題" not in stopped.text()
             finally:
