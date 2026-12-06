@@ -263,7 +263,9 @@ final class FoundationTest extends TestCase
         try {
             $this->get('/');
             $this->assertResponseOk();
-            $this->assertResponseContains('無料で学習');
+            $this->assertResponseContains('無料で学べる');
+            $this->assertResponseContains('資格問題集『シカクモ』');
+            $this->assertResponseContains('分野から資格を探す');
             $this->assertResponseNotContains('中断中の演習');
             $this->get('/certifications');
             $this->assertResponseOk();
@@ -357,6 +359,14 @@ final class FoundationTest extends TestCase
             $db->insert('certifications', $dates + ['code' => 'pagination-' . $index, 'name' => $name,
                 'status' => 'PUBLISHED']);
         }
+        $this->get('/');
+        $this->assertResponseOk();
+        self::assertSame(6, substr_count((string)$this->_response->getBody(), '<article'));
+        $this->get('/certifications/pagination-0');
+        $this->assertResponseOk();
+        $this->assertResponseContains('標準公開版は未設定');
+        $this->assertResponseNotContains('クイック演習');
+
         $this->get('/certifications/search?q=aq');
         $this->assertResponseOk();
         $this->assertResponseContains('24件');

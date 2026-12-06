@@ -1,18 +1,23 @@
-<article class="card h-100">
-    <div class="card-body p-3 p-md-4">
-        <h3 class="h5 card-title"><?= h($name) ?></h3>
-        <p class="text-body-secondary mb-3">
-            <?= h($version) ?>
-            <?php if ($questionCount !== null) : ?>
-                <span class="ms-2">収録 <?= h($questionCount) ?>問</span>
-                <?php if ((int)$questionCount === 0) : ?><span>（準備中）</span><?php endif; ?>
-            <?php endif; ?>
-        </p>
-        <?php if (!empty($otherVersions)) : ?><p><?= h(implode('、', $otherVersions)) ?></p><?php endif; ?>
-        <?php if (!empty($aliases)) : ?><p><?= h(implode('、', $aliases)) ?></p><?php endif; ?>
-        <?php if (!empty($categories)) : ?><p><?= h(implode('、', $categories)) ?></p><?php endif; ?>
-        <?php if (isset($url)) : ?>
-            <?= $this->element('ui/button', ['label' => $linkLabel ?? '資格の詳細を見る', 'url' => $url, 'variant' => 'secondary']) ?>
+<article class="card catalog-cert h-100">
+    <div class="card-body d-flex flex-column gap-2 p-3 p-md-4">
+        <?php if (!empty($categories)) : ?>
+            <ul class="list-unstyled d-flex flex-wrap gap-1 mb-0">
+                <?php foreach ($categories as $category) : ?>
+                    <li class="catalog-tag"><?= h($category) ?></li>
+                <?php endforeach; ?>
+            </ul>
         <?php endif; ?>
+        <h3 class="h5 mb-0"><?= h($name) ?></h3>
+        <?php if (!empty($aliases)) : ?><p class="small text-body-secondary mb-0">略称・別名　<?= h(implode('、', $aliases)) ?></p><?php endif; ?>
+        <p class="mb-0">対応試験版　<?= h($version) ?></p>
+        <?php if (!empty($otherVersions)) : ?><p class="mb-0"><?= h(implode('、', $otherVersions)) ?></p><?php endif; ?>
+        <div class="catalog-cert-foot mt-auto pt-3">
+            <?php if ($questionCount !== null) : ?>
+                <strong>収録 <?= h($questionCount) ?>問<?php if ((int)$questionCount === 0) : ?>（準備中）<?php endif; ?></strong>
+            <?php endif; ?>
+            <?php if (isset($url)) : ?>
+                <?= $this->element('ui/button', ['label' => $linkLabel ?? '資格の詳細を見る', 'url' => $url]) ?>
+            <?php endif; ?>
+        </div>
     </div>
 </article>
