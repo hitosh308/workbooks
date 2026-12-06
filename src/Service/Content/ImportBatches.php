@@ -12,7 +12,7 @@ use PDOException;
 final class ImportBatches
 {
     /** Share the authenticated writer connection and private filesystem. */
-    public function __construct(private Connection $db, private ImportFiles $files)
+    public function __construct(private Connection $db, private ImportFiles $files, private bool $reviews = false)
     {
     }
 
@@ -23,8 +23,9 @@ final class ImportBatches
      */
     public function validate(string $file, int $admin): array
     {
-        $package = ImportPackage::read($file);
-        $uuid = $package->data['manifest']['package_id'];
+        $package = $this->read($file);
+        $manifest = $package->data['manifest'] ?? $package->data;
+        $uuid = $manifest['package_id'];
         $batch = $this->db->execute('SELECT * FROM import_batches WHERE package_uuid=? FOR UPDATE', [$uuid])
             ->fetch('assoc');
         if ($batch && (int)$batch['admin_id'] !== $admin) {
@@ -36,7 +37,7 @@ final class ImportBatches
         if (($batch['status'] ?? null) === 'COMMITTED') {
             return self::result($batch);
         }
-        $plan = new ImportPlan($this->db, $package);
+        $plan = $this->plan($package);
         $status = $plan->counts['errors'] ? 'INVALID' : 'VALIDATED';
         if ($status === 'VALIDATED') {
             $bytes = file_get_contents($file);
@@ -59,7 +60,7 @@ final class ImportBatches
             VALUES (?,?,UNHEX(?),?,?,?,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
             ON DUPLICATE KEY UPDATE status=?,imported_counts=?,validation_result=?,completed_at=NULL,
             modified=UTC_TIMESTAMP(6)',
-            [$uuid, $admin, $package->hash, $package->data['manifest']['schema_version'], $status, $counts, $validation,
+            [$uuid, $admin, $package->hash, $manifest['schema_version'], $status, $counts, $validation,
                 $status, $counts, $validation],
         );
 
@@ -83,9 +84,10 @@ final class ImportBatches
         }
         $receipt = $this->db->execute('SELECT operation_type,request_hash FROM operation_receipts
             WHERE admin_id=? AND operation_uuid=? FOR UPDATE', [$admin, $operation])->fetch('assoc');
-        $requestHash = ImportPackage::digest(['import', $uuid, $hash]);
+        $type = $this->reviews ? 'review-import' : 'content-import';
+        $requestHash = ImportPackage::digest([$this->reviews ? 'review' : 'import', $uuid, $hash]);
         if (
-            $receipt && ($receipt['operation_type'] !== 'content-import'
+            $receipt && ($receipt['operation_type'] !== $type
             || bin2hex($receipt['request_hash']) !== $requestHash)
         ) {
             throw new AdminDenied('操作IDの対象が異なります。', 409);
@@ -98,11 +100,11 @@ final class ImportBatches
             ) {
                 throw new AdminDenied('再度Dry Runを実行してください。', 409);
             }
-            $package = ImportPackage::read($path);
-            $plan = new ImportPlan($this->db, $package);
+            $package = $this->read($path);
+            $plan = $this->plan($package);
             $stored = json_decode($batch['validation_result'], true, flags: JSON_THROW_ON_ERROR);
             if (
-                $package->hash !== $hash || $package->data['manifest']['package_id'] !== $uuid
+                $package->hash !== $hash || ($package->data['manifest'] ?? $package->data)['package_id'] !== $uuid
                 || $plan->counts['errors'] || $plan->revision() !== $stored['revision']
             ) {
                 throw new AdminDenied('対象または内容が変更されました。再度Dry Runを実行してください。', 409);
@@ -113,7 +115,11 @@ final class ImportBatches
                     $relative = 'images/import-' . hash('sha256', $bytes) . '.' . pathinfo($name, PATHINFO_EXTENSION);
                     $this->files->put($relative, $bytes);
                 }
-                $stored['version_hashes'] = $plan->apply();
+                if ($plan instanceof ReviewPlan) {
+                    $stored['reviews'] = $plan->apply((int)$batch['id']);
+                } else {
+                    $stored['version_hashes'] = $plan->apply();
+                }
             } catch (PDOException $failure) {
                 // If the server rolled back the whole transaction this rollback also fails and propagates.
                 $this->db->rollbackSavepoint('write_package');
@@ -135,8 +141,8 @@ final class ImportBatches
         if (!$receipt) {
             $this->db->execute("INSERT INTO operation_receipts
                 (operation_uuid,admin_id,operation_type,request_hash,result_reference,expires_at,created,modified)
-                VALUES (?,?,'content-import',UNHEX(?),JSON_OBJECT('package_id',?),UTC_TIMESTAMP(6)+INTERVAL 30 DAY,
-                UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))", [$operation, $admin, $requestHash, $uuid]);
+                VALUES (?,?,?,UNHEX(?),JSON_OBJECT('package_id',?),UTC_TIMESTAMP(6)+INTERVAL 30 DAY,
+                UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))", [$operation, $admin, $type, $requestHash, $uuid]);
         }
 
         return $this->detail($preview, $admin);
@@ -149,8 +155,11 @@ final class ImportBatches
      */
     private function row(string $preview, int $admin): array
     {
-        $row = $this->db->execute("SELECT * FROM import_batches WHERE admin_id=?
-            AND validation_result->>'$.batch_id'=? FOR UPDATE", [$admin, $preview])->fetch('assoc');
+        $row = $this->db->execute(
+            "SELECT * FROM import_batches WHERE admin_id=? AND (schema_version='review-1.0')=?
+            AND validation_result->>'$.batch_id'=? FOR UPDATE",
+            [$admin, (int)$this->reviews, $preview],
+        )->fetch('assoc');
         if (!$row) {
             throw new AdminDenied('対象の登録履歴を参照できません。', 404);
         }
@@ -176,7 +185,20 @@ final class ImportBatches
     public function history(int $admin): array
     {
         return $this->db->execute("SELECT package_uuid,status,modified,validation_result->>'$.batch_id' AS batch_id
-            FROM import_batches WHERE admin_id=? ORDER BY id DESC LIMIT 100", [$admin])->fetchAll('assoc');
+            FROM import_batches WHERE admin_id=? AND (schema_version='review-1.0')=?
+            ORDER BY id DESC LIMIT 100", [$admin, (int)$this->reviews])->fetchAll('assoc');
+    }
+
+    /** Select format by the authenticated route. */
+    private function read(string $path): ImportPackage
+    {
+        return $this->reviews ? ImportPackage::readReview($path) : ImportPackage::read($path);
+    }
+
+    /** Rebuild the same plan at validation and commit. */
+    private function plan(ImportPackage $package): ReviewPlan|ImportPlan
+    {
+        return $this->reviews ? new ReviewPlan($this->db, $package) : new ImportPlan($this->db, $package);
     }
 
     /**

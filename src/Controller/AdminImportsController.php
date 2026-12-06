@@ -8,6 +8,7 @@ use App\Service\Content\ContentExport;
 use App\Service\Content\ImportBatches;
 use App\Service\Content\ImportFiles;
 use App\Service\Content\ImportPackage;
+use App\Service\Content\Publication;
 use Cake\Database\Connection;
 use Cake\Datasource\ConnectionManager;
 use Cake\Http\Response;
@@ -32,8 +33,38 @@ final class AdminImportsController extends AdminController
     public function index(): Response
     {
         return $this->handle('import-history', function (ImportBatches $batches, int $admin): array {
-            return ['history' => $batches->history($admin)];
+            $history = ['history' => $batches->history($admin)];
+            if (!$this->request->getParam('reviews')) {
+                return $history;
+            }
+            $beforeReview = filter_var($this->request->getQuery('before_review'), FILTER_VALIDATE_INT);
+            $beforeEvent = filter_var($this->request->getQuery('before_event'), FILTER_VALIDATE_INT);
+
+            return $history + (new Publication($this->db))->dashboard(
+                $beforeReview ?: PHP_INT_MAX,
+                $beforeEvent ?: PHP_INT_MAX,
+                $this->request->getQuery('group'),
+            );
         });
+    }
+
+    /** Submit a human quality decision through the same authenticated admission gate. */
+    public function qualityChange(string $operation): Response
+    {
+        try {
+            $input = (array)$this->request->getData();
+            $this->auth->importOperation(
+                $this->token,
+                'quality-' . $operation,
+                fn($admin) => (new Publication($this->db))->change($operation, $input, $admin),
+                password: is_string($input['current'] ?? null) ? $input['current'] : '',
+                targetType: 'publication_event',
+            );
+
+            return $this->response->withStatus(303)->withLocation('/admin/quality');
+        } catch (AdminDenied $error) {
+            return $this->rejected($error);
+        }
     }
 
     /** Read one validation or commit result. */
@@ -96,12 +127,15 @@ final class AdminImportsController extends AdminController
         $api = str_starts_with($this->request->getUri()->getPath(), '/admin/api/');
         try {
             $files = null;
-            $run = function (int $admin) use ($work, &$files) {
+            $review = (bool)$this->request->getParam('reviews');
+            $run = function (int $admin) use ($work, $review, &$files) {
                 $files = new ImportFiles($this->db);
                 $files->acquire();
 
-                return $work(new ImportBatches($this->db, $files), $admin, $files);
+                return $work(new ImportBatches($this->db, $files, $review), $admin, $files);
             };
+            $this->set('reviewMode', $review);
+            $action = $review ? str_replace('import-', 'review-', $action) : $action;
             $result = $this->auth->importOperation($this->token, $action, $run, function () use (&$files): void {
                 $files?->release();
             });

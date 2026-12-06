@@ -176,8 +176,19 @@ final class PracticePhysicalDesignTest extends TestCase
             $this->assertTotals($db, [36, 315]);
             self::assertTrue($migrations->migrate($connection + ['target' => 20261206000002]));
             $this->assertTotals($db, [38, 327]);
-            self::assertTrue($migrations->migrate($connection));
+            self::assertTrue($migrations->migrate($connection + ['target' => 20261206000003]));
             $this->assertTotals($db, [39, 338]);
+            self::assertTrue($migrations->migrate($connection));
+            $this->assertTotals($db, [40, 349]);
+            self::assertSame([
+                ['publication_events', 'admin_id', 'admins'],
+                ['quality_review_items', 'resolved_by', 'admins'],
+                ['quality_reviews', 'import_batch_id', 'import_batches'],
+            ], $db->execute("SELECT TABLE_NAME,COLUMN_NAME,REFERENCED_TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE
+                WHERE TABLE_SCHEMA=DATABASE() AND (TABLE_NAME,COLUMN_NAME) IN
+                (('quality_reviews','import_batch_id'),('quality_review_items','resolved_by'),
+                ('publication_events','admin_id')) AND REFERENCED_TABLE_NAME IS NOT NULL
+                ORDER BY TABLE_NAME")->fetchAll('num'));
             $this->verifyContentReferences($db);
             $this->rejectSql(fn() => $this->receipt($db, Text::uuid(), null, $owner), 1452, 'fk_receipts_admin');
         } finally {

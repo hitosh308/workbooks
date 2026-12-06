@@ -22,6 +22,25 @@ final class ImportPackage
     {
     }
 
+    /** Read a separate, bounded independent review document under its own schema. */
+    public static function readReview(string $path): self
+    {
+        if (filesize($path) > 2097152) {
+            throw new AdminDenied('レビューJSONは2 MiB以下にしてください。', 413);
+        }
+        $json = file_get_contents($path) ?: '';
+        $value = json_decode($json, false, 64);
+        $schema = json_decode((string)file_get_contents(ROOT . '/resources/content/review.schema.json'));
+        $error = (new Validator())->validate($value, $schema)->error();
+        if ($error !== null) {
+            throw new AdminDenied('レビューSchemaに一致しません。' .
+                mb_substr(implode(', ', array_keys((new ErrorFormatter())->format($error))), 0, 256), 422);
+        }
+        $data = json_decode($json, true, 64, JSON_THROW_ON_ERROR);
+
+        return new self($data, [], self::digest($value));
+    }
+
     /** Read bounded entries directly without creating files from archive paths. */
     public static function read(string $path): self
     {

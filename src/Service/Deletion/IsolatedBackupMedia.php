@@ -106,7 +106,7 @@ final class IsolatedBackupMedia
             [0, 0, false] => [33, 288],
             [3, 0, false] => [36, 315],
             [3, 2, false] => [38, 327],
-            [3, 2, true] => [39, 338],
+            [3, 2, true] => in_array('publication_events', $tables, true) ? [40, 349] : [39, 338],
             default => throw self::unavailable(),
         };
         if (

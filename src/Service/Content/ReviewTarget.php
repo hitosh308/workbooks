@@ -1,0 +1,154 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Service\Content;
+
+use App\Service\Admin\AdminDenied;
+use App\Service\Question\QuestionMarkdown;
+use App\Service\Question\QuestionMedia;
+use Cake\Database\Connection;
+
+/** Locked identity, external evidence and inclusion bound to one independent assessment. */
+final class ReviewTarget
+{
+    /**
+     * @param array<string,mixed> $review Submitted identity and registration receipt.
+     * @return array<string,mixed> Current locked target and scope fingerprint.
+     */
+    public static function inspect(Connection $db, array $review): array
+    {
+        $rows = $db->execute(
+            'SELECT v.id,v.question_id,v.version_no,v.status,v.modified,v.predecessor_version_id,
+            LOWER(HEX(v.content_hash)) AS digest,v.content_hidden,v.score_invalidated_at,v.approved_quality_review_id,
+            q.status AS question_status,i.id AS inclusion,i.status AS inclusion_status,
+            i.modified AS inclusion_modified,i.sort_order,e.id AS exam,
+            e.name AS exam_name,e.valid_from,e.valid_to,e.certification_id,
+            e.status AS exam_status,c.status AS cert_status FROM questions q
+            JOIN question_versions v ON v.question_id=q.id JOIN certifications c ON c.id=q.certification_id
+            JOIN exam_versions e ON e.certification_id=c.id
+            JOIN exam_questions i ON i.question_id=q.id AND i.question_version_id=v.id AND i.exam_version_id=e.id
+            WHERE q.code=? AND v.version_no=? AND c.code=? AND e.code=? FOR UPDATE',
+            [$review['question_code'], $review['version_no'], $review['certification'], $review['exam']],
+        )->fetchAll('assoc');
+        if (count($rows) !== 1) {
+            throw new AdminDenied('問題コード・版・資格・収録先が一致しません。', 409);
+        }
+        $row = $rows[0];
+        $id = (int)$row['id'];
+        $receipt = $db->execute(
+            "SELECT validation_result,completed_at FROM import_batches
+            WHERE package_uuid=? AND schema_version='1.0' AND status='COMMITTED' FOR SHARE",
+            [$review['registration_package_id']],
+        )->fetch('assoc');
+        $key = $review['question_code'] . '/' . $review['version_no'];
+        $registered = json_decode($receipt['validation_result'] ?? '', true)['version_hashes'][$key] ?? null;
+        if (
+            $registered !== $row['digest'] || $registered !== $review['content_hash']
+            || QuestionContent::hash($db, $id) !== $registered || $row['content_hidden'] || $row['score_invalidated_at']
+        ) {
+            throw new AdminDenied('登録時・レビュー対象・現在版の内容または表示・採点条件を確認してください。', 409);
+        }
+        $row['registered_at'] = $receipt['completed_at'];
+        $content = QuestionContent::read($db, $id, true);
+        $digest = QuestionContent::registrationDigest($content);
+        $others = $db->execute(
+            'SELECT v.id,q.code,v.version_no FROM question_versions v JOIN questions q ON q.id=v.question_id
+            WHERE v.question_id<>? AND BINARY v.body=BINARY ? ORDER BY v.id FOR SHARE',
+            [$row['question_id'], $content['body']],
+        )->fetchAll('assoc');
+        $similar = [];
+        foreach ($others as $other) {
+            if ($digest === QuestionContent::registrationDigest(QuestionContent::read($db, (int)$other['id'], true))) {
+                throw new AdminDenied('完全重複 ' . $other['code'] . '/' . $other['version_no'], 409);
+            }
+            $similar[] = $other['code'] . '/' . $other['version_no'];
+        }
+        $sources = $db->execute('SELECT s.code,s.title,s.url,s.edition,s.publisher,s.source_type,s.status,
+            s.published_at,r.reference_location,r.purpose
+            FROM question_version_sources r JOIN sources s ON s.id=r.source_id
+            WHERE r.question_version_id=? ORDER BY r.id FOR SHARE', [$id])->fetchAll('assoc');
+        $assets = $db->execute('SELECT m.* FROM question_version_media r JOIN media_assets m ON m.id=r.media_asset_id
+            WHERE r.question_version_id=? ORDER BY m.id FOR SHARE', [$id])->fetchAll('assoc');
+        foreach ($assets as $asset) {
+            if (!in_array($asset['status'], ['DRAFT', 'PUBLISHED'], true) || !trim($asset['rights_notes'])) {
+                throw new AdminDenied('媒体の権利・状態を確認してください。', 409);
+            }
+            $valid = match ($asset['media_type']) {
+                'IMAGE' => trim((string)$asset['alt_text']) !== '' && QuestionMedia::imagePath(
+                    $asset['storage_path'],
+                    $asset['mime_type'], $asset['content_hash'],
+                ) !== null,
+                'VIDEO' => (new QuestionMarkdown())->videoUrl(
+                    (string)$asset['external_provider'],
+                    (string)$asset['external_media_id'], getenv('QUESTION_YOUTUBE_ENABLED') === '1',
+                ) !== null,
+                default => false,
+            };
+            if (!$valid) {
+                throw new AdminDenied('媒体の実体と登録情報が一致しません。', 409);
+            }
+        }
+        $domains = $db->execute(
+            'SELECT d.id,d.exam_version_id,d.parent_id,d.code,d.name,d.status,k.code AS knowledge
+            FROM exam_question_domains l
+            JOIN exam_domains d ON d.id=l.exam_domain_id
+            LEFT JOIN exam_domain_knowledge_items m ON m.exam_domain_id=d.id
+            LEFT JOIN knowledge_items k ON k.id=m.knowledge_item_id
+            WHERE l.exam_question_id=? ORDER BY d.id,k.id FOR SHARE',
+            [$row['inclusion']],
+        )->fetchAll('assoc');
+        foreach ($domains as $domain) {
+            if ($domain['exam_version_id'] !== $row['exam'] || $domain['status'] === 'SUSPENDED') {
+                throw new AdminDenied('収録分野が対象試験版に適合しません。', 409);
+            }
+        }
+        $active = $db->execute(
+            "SELECT i.id,i.question_version_id,i.modified,v.status AS version_status,v.modified AS version_modified,
+            LOWER(HEX(v.content_hash)) AS hash FROM exam_questions i
+            JOIN question_versions v ON v.id=i.question_version_id
+            WHERE i.question_id=? AND i.exam_version_id=? AND i.status='ACTIVE' FOR UPDATE",
+            [$row['question_id'], $row['exam']],
+        )->fetch('assoc');
+        if ($active && QuestionContent::hash($db, (int)$active['question_version_id']) !== $active['hash']) {
+            throw new AdminDenied('実際の置換前版と保存ハッシュが一致しません。', 409);
+        }
+        $row['active'] = $active ?: null;
+        $row['similar'] = $similar;
+        $references = $db->execute('SELECT r.exam_domain_id,r.reference_location,r.purpose,r.verification_notes,
+            r.verified_at,s.code,s.url,s.edition,s.status,s.title,s.publisher,s.source_type,s.published_at
+            FROM exam_version_sources r JOIN sources s ON s.id=r.source_id
+            WHERE r.exam_version_id=? AND (r.exam_domain_id IS NULL OR EXISTS
+                (SELECT 1 FROM exam_question_domains d WHERE d.exam_question_id=?
+                    AND d.exam_domain_id=r.exam_domain_id))
+            ORDER BY r.id FOR SHARE', [$row['exam'], $row['inclusion']])->fetchAll('assoc');
+        foreach (array_merge($sources, $references) as $source) {
+            if (
+                !QuestionMarkdown::isAllowedLink($source['url']) || !trim($source['title'])
+                || !trim($source['reference_location']) || !trim($source['purpose'])
+                || !in_array($source['status'], ['DRAFT', 'PUBLISHED'], true)
+            ) {
+                throw new AdminDenied('根拠資料の状態・URL・参照箇所を確認してください。', 409);
+            }
+        }
+        // A serious error requires a fresh examination of versions using the same source or approval set.
+        $incident = $db->execute(
+            "SELECT stop.id,stop.created FROM publication_events stop
+            WHERE stop.target_type='question_versions' AND stop.action='stop-version' AND stop.reason='serious'
+            AND (stop.target_id=? OR EXISTS (SELECT 1 FROM question_version_sources a JOIN question_version_sources b
+                ON b.source_id=a.source_id WHERE a.question_version_id=stop.target_id AND b.question_version_id=?)
+            OR EXISTS (SELECT 1 FROM publication_events a JOIN publication_events b
+                ON b.approval_group_uuid=a.approval_group_uuid WHERE a.action='approve' AND b.action='approve'
+                AND a.target_id=stop.target_id AND b.target_id=?)) ORDER BY stop.id DESC LIMIT 1 FOR SHARE",
+            [$id, $id, $id],
+        )->fetch('assoc');
+        $row['recheck_after'] = $incident['created'] ?? null;
+        $row['scope_hash'] = ImportPackage::digest([
+            $row['certification_id'], $row['exam'], $row['exam_name'], $row['valid_from'], $row['valid_to'],
+            $row['inclusion'], $row['sort_order'], $domains, $sources, $references, $similar, $incident['id'] ?? null,
+        ]);
+        $row['correct'] = array_column(array_filter($content['choices'], static fn($c) => $c['is_correct']), 'code');
+        sort($row['correct'], SORT_STRING);
+
+        return $row;
+    }
+}

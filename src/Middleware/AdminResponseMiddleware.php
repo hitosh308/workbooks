@@ -35,7 +35,8 @@ final class AdminResponseMiddleware implements MiddlewareInterface
         }
 
         if (
-            str_starts_with($path, '/admin/api/v1/imports') && $response->getStatusCode() >= 400
+            (str_starts_with($path, '/admin/api/v1/imports') || str_starts_with($path, '/admin/api/v1/reviews'))
+            && $response->getStatusCode() >= 400
             && !str_contains($response->getHeaderLine('Content-Type'), 'application/json')
         ) {
             $code = match ($response->getStatusCode()) {

@@ -118,6 +118,15 @@ return function (RouteBuilder $routes): void {
         $builder->post('/admin/accounts/actions/{operation}', 'AdminAuth::manage')
             ->setPatterns(['operation' => 'add|reset|disable'])->setPass(['operation']);
 
+        $builder->get('/admin/quality', ['controller' => 'AdminImports', 'action' => 'index', 'reviews' => true]);
+        $builder->post('/admin/quality/actions/{operation}', 'AdminImports::qualityChange')
+            ->setPatterns(['operation' => 'verify|resolve|accept-warn|approve|publish|draft|archive|republish'])->setPass(['operation']);
+        foreach (['/admin/quality', '/admin/api/v1/reviews'] as $base) {
+            $builder->post($base . '/validate', ['controller' => 'AdminImports', 'action' => 'validatePackage', 'reviews' => true]);
+            $builder->post($base . '/{id}/commit', ['controller' => 'AdminImports', 'action' => 'commit', 'reviews' => true])->setPass(['id']);
+            $builder->get($base . '/{id}', ['controller' => 'AdminImports', 'action' => 'result', 'reviews' => true])->setPass(['id']);
+        }
+
         $builder->get('/admin/imports', 'AdminImports::index');
         $builder->get('/admin/imports/export', 'AdminImports::export');
         foreach (['/admin/imports', '/admin/api/v1/imports'] as $base) {

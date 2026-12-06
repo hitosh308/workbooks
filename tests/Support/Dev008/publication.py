@@ -1,0 +1,340 @@
+"""Exercise publication using synthetic independent-review records, never production evidence."""
+import copy
+import hashlib
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
+from browser import api_request, sql
+
+
+def verify(origin, container, manager, password, learner, directory):
+    query = lambda statement: sql(container, statement).strip()
+    response = manager.goto(origin + "/admin/quality")
+    assert response.ok, (response.status, response.text()[-1500:])
+    csrf = manager.locator("input[name=_csrfToken]").first.input_value()
+    headers = {"X-CSRF-Token": csrf}
+    api = origin + "/admin/api/v1/"
+
+    def preview(kind, data):
+        response = manager.request.post(api + kind + "/validate", headers=headers, multipart={
+            "file": {"name": "payload.json", "mimeType": "application/json", "buffer": json.dumps(data).encode()}})
+        assert response.ok, response.text()
+        return response.json()["data"]
+
+    def commit(kind, batch, op=None, status=200):
+        response = manager.request.post(api + kind + "/" + batch["batch_id"] + "/commit", headers=headers,
+                                        data={"operation_id": op or str(uuid4()), "package_hash": batch["package_hash"]})
+        assert response.status == status, response.text()
+        if response.ok:
+            assert response.json()["data"]["status"] == "COMMITTED", response.text()
+
+    def action(name, data, status=303):
+        response = manager.request.post(origin + "/admin/quality/actions/" + name, headers=headers, max_redirects=0,
+            data={"reason": "隔離試験の確認", "current": password} | data)
+        assert response.status == status, (name, response.status, response.text()[-1400:])
+
+    def selection(review_id):
+        response = manager.goto(origin + "/admin/quality")
+        assert response.ok, response.text()
+        revision = manager.locator(f'input[name="revision[{review_id}]"]').input_value()
+        return {"selected": [review_id], "revision": {str(review_id): revision}}
+
+    sample = json.loads(Path("resources/content/genai-example.json").read_text())
+    blank = json.loads(Path("resources/content/review-example.json").read_text())
+    package_id = str(uuid4())
+    manifest = sample["manifest"] | {"package_id": package_id, "expected_counts": {"questions": 1, "exam_questions": 1}}
+    question = sample["questions"][0] | {"certification": "publication-test", "body": "隔離試験で訓練に使うデータは？"}
+    inclusion = sample["exam_questions"][0] | {"certification": "publication-test", "exam": "first", "domains": []}
+    code = "Q-" + hashlib.sha256((package_id + "/sample-q1").encode()).hexdigest()[:32]
+    doc = {"manifest": manifest, "questions": [question], "exam_questions": [inclusion]}
+    sibling = question | {"local_id": "sibling", "body": "同じ承認セットの別問題", "media": ["import-figure"]}
+    excluded = question | {"local_id": "excluded", "body": "不合格としてセット外に残す問題"}
+    question["media"] = ["import-figure"]
+    edited = sibling | {"local_id": "edited", "body": "個別編集前の別問題"}
+    doc["questions"] += [sibling, excluded, edited]
+    doc["exam_questions"] += [inclusion | {"question": row["local_id"]} for row in [sibling, excluded, edited]]
+    doc["manifest"] = manifest | {"expected_counts": {"questions": 4, "exam_questions": 4}}
+    doc["certifications"] = [sample["certifications"][0] | {"code": "publication-test"}]
+    doc["exam_versions"] = [sample["exam_versions"][0] | {"certification": "publication-test", "code": "first"}]
+    doc["manifest"]["expected_counts"].update(certifications=1, exam_versions=1)
+    content = preview("imports", doc)
+    assert content["status"] == "VALIDATED", content
+    commit("imports", content)
+    version, digest = query(f"SELECT v.id,LOWER(HEX(content_hash)) FROM question_versions v JOIN questions q "
+                            f"ON q.id=v.question_id WHERE q.code='{code}'").split("\t")
+    def review_doc(version_no, digest, registration):
+        check = {"check_code": "ANSWER", "result": "PASS", "findings": "試験専用", "evidence": ["fixture"]}
+        at = datetime.now(timezone.utc).isoformat()
+        review = blank["reviews"][0] | {"question_code": code, "version_no": version_no, "content_hash": digest,
+            "blind_answered_at": at, "reviewed_at": at, "registration_package_id": registration, "score": 90, "suitability_evidence": "隔離試験版の基礎分野", "certification": "publication-test", "exam": "first",
+            "blind_answer_ids": ["A"], "checks": [check, check | {"check_code": "SCOPE", "result": "WARN"}]}
+        return blank | {"package_id": str(uuid4()), "rule_version": "ISOLATED-TEST", "reviews": [review]}
+
+    def ingest(doc):
+        batch = preview("reviews", doc)
+        assert batch["status"] == "VALIDATED", batch
+        token = str(uuid4())
+        commit("reviews", batch, token)
+        commit("reviews", batch, token)
+        assert manager.request.get(api + "reviews/" + batch["batch_id"]).ok
+        assert manager.request.get(api + "imports/" + batch["batch_id"]).status == 404
+        return query(f"SELECT r.id FROM quality_reviews r JOIN import_batches b ON b.id=r.import_batch_id "
+                     f"WHERE b.package_uuid='{doc['package_id']}'")
+
+    review = review_doc(1, digest, package_id)
+    action("publish", {"group": str(uuid4())}, 409)
+    for field, value in [("content_hash", "0" * 64), ("exam", "another-exam"), ("registration_package_id", str(uuid4()))]:
+        bad = copy.deepcopy(review)
+        bad["reviews"][0][field] = value
+        assert preview("reviews", bad)["status"] == "INVALID"
+        review["package_id"] = str(uuid4())
+    for score, defects, result in [(89, [], "PASS"), (100, ["試験専用の重大不備"], "PASS"),
+                                   (100, [], "FAIL"), (100, [], "NOT_CHECKED")]:
+        bad = copy.deepcopy(review)
+        bad["package_id"] = str(uuid4())
+        at = datetime.now(timezone.utc).isoformat()
+        bad["reviews"][0].update(score=score, major_defects=defects, reviewed_at=at, blind_answered_at=at)
+        bad["reviews"][0]["checks"][1]["result"] = result
+        rid = ingest(bad)
+        assert query(f"SELECT status FROM question_versions WHERE id={version}") == "REJECTED"
+        action("verify", selection(rid), 409)
+        action("draft", selection(rid))
+    def related(local):
+        related_code = "Q-" + hashlib.sha256((package_id + "/" + local).encode()).hexdigest()[:32]
+        v, digest = query(f"SELECT v.id,LOWER(HEX(content_hash)) FROM question_versions v JOIN questions q "
+                          f"ON q.id=v.question_id WHERE q.code='{related_code}'").split("\t")
+        result = review_doc(1, digest, package_id)
+        result["reviews"][0]["question_code"] = related_code
+        return v, result
+
+    rejected_version, rejected = related("excluded")
+    rejected["reviews"][0]["score"] = 0
+    rejected_review = ingest(rejected)
+    sibling_version, other = related("sibling")
+    other["reviews"][0]["checks"][1]["result"] = "PASS"
+    # An otherwise complete submission cannot supply its own authorization rules.
+    unknown = other | {"package_id": str(uuid4()), "rule_version": "UNKNOWN"}
+    action("verify", selection(ingest(unknown)), 409)
+    missing = copy.deepcopy(other)
+    missing["package_id"] = str(uuid4())
+    missing["reviews"][0]["checks"].pop()
+    action("verify", selection(ingest(missing)), 409)
+    other["reviews"][0]["checks"].append({"check_code": "fixture_optional", "result": "N/A",
+        "findings": "", "evidence": [], "reason": "この試験例では適用外"})
+    other_review = ingest(other)
+    action("verify", selection(other_review))
+    review = review_doc(1, digest, package_id)
+    previewed = preview("reviews", review)
+    edited_version, _ = related("edited")
+    cert, question_id = query(f"SELECT q.certification_id,q.id FROM questions q JOIN question_versions v "
+                              f"ON v.question_id=q.id WHERE v.id={edited_version}").split("\t")
+
+    def edit_draft(body, explanation):
+        assert manager.goto(origin + f"/admin/questions?cert={cert}&id={question_id}").ok
+        form = manager.locator('form[action$="/actions/edit-draft"]')
+        fields = form.evaluate("f => Object.fromEntries(new FormData(f))")
+        response = manager.request.post(origin + form.get_attribute("action"), max_redirects=0,
+            form=fields | {"body": body, "explanation": explanation, "reason": "correction", "current": password})
+        assert response.status == 303, response.text()
+
+    edit_draft(question["body"], question["explanation"])
+    commit("reviews", previewed, status=409)
+    duplicate = preview("reviews", review)
+    assert duplicate["status"] == "INVALID" and "完全重複" in duplicate["issues"][0]["message"]
+    edit_draft(question["body"], question["explanation"] + "補足")
+    similar = preview("reviews", review)
+    assert similar["status"] == "VALIDATED" and similar["issues"][0]["code"] == "SYSTEM_BODY_MATCH"
+    edit_draft(edited["body"], edited["explanation"])
+    good = ingest(review)
+    selected = selection(good)
+    action("verify", selected, 409)
+    item = query(f"SELECT id FROM quality_review_items WHERE quality_review_id={good} AND result='WARN'")
+    action("resolve", selected | {"item": {good: item}})
+    action("verify", selected, 409)
+    selection(good)
+    form = manager.locator('form[action="/admin/quality/actions/approve"]')
+    form.locator(f'input[name="selected[]"][value="{good}"]').check()
+    form.locator('input[name="current"]').fill(password)
+    form.locator('[name="reason"]').fill("警告処理と根拠を確認")
+    form.get_by_role("button", name="品質を検証").click()
+    assert query(f"SELECT status FROM question_versions WHERE id={version}") == "VERIFIED"
+    selected = selection(good)
+    action("approve", selected | {"prior": {good: "1"}, "change": {good: "INITIAL"}, "inherit": {good: "0"}}, 409)
+    both = selection(other_review)
+    both = {"selected": [good, other_review], "revision": both["revision"] | selected["revision"],
+            "prior": {good: "0", other_review: "0"}, "change": {good: "INITIAL", other_review: "INITIAL"},
+            "inherit": {good: "0", other_review: "0"}}
+    rejected_selection = selection(rejected_review)
+    action("approve", both | {"selected": [good, rejected_review],
+                              "revision": both["revision"] | rejected_selection["revision"]}, 409)
+    assert query(f"SELECT status FROM question_versions WHERE id={version}") == "VERIFIED"
+    action("approve", both, 409)
+    both["parents"] = {good: "1", other_review: "1"}
+    action("approve", both)
+    group = query(f"SELECT approval_group_uuid FROM publication_events WHERE target_id={version} AND action='approve'")
+    assert manager.goto(origin + "/admin/quality?group=" + group).ok
+    report = manager.locator('form[action="/admin/quality/actions/publish"]')
+    assert report.locator('input[name="group"]').input_value() == group
+    assert manager.get_by_text(f"レビュー #{good} · INITIAL", exact=False).count() == 1
+    media = directory / "media" / query("SELECT storage_path FROM media_assets WHERE code='import-figure'")
+    image = media.read_bytes()
+    try:
+        media.write_bytes(image + b"modified")
+        action("publish", {"group": group}, 409)
+    finally:
+        media.write_bytes(image)
+    query(f"UPDATE question_versions SET explanation=CONCAT(explanation,'!') WHERE id={sibling_version}")
+    action("publish", {"group": group}, 409)
+    assert query(f"SELECT status FROM question_versions WHERE id={version}") == "APPROVED"
+    query(f"UPDATE question_versions SET explanation=LEFT(explanation,CHAR_LENGTH(explanation)-1) WHERE id={sibling_version}")
+    query("CREATE TRIGGER dev018_fault BEFORE INSERT ON admin_audit_logs FOR EACH ROW "
+          "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='isolated audit failure'")
+    try:
+        action("publish", {"group": group}, 503)
+    finally:
+        query("DROP TRIGGER dev018_fault")
+    assert query(f"SELECT status FROM question_versions WHERE id={version}") == "APPROVED"
+    assert query(f"SELECT COUNT(*) FROM publication_events WHERE target_type='question_versions' AND target_id={version} AND action='publish'") == "0"
+    action("publish", {"group": group})
+    action("publish", {"group": group}, 409)
+
+    assert query("SELECT COUNT(*) FROM admin_audit_logs a JOIN publication_events e ON e.id=a.target_id "
+                 "WHERE a.action='quality-publish' AND a.target_type='publication_event' AND e.action='publish'") == "1"
+    assert query(f"SELECT status FROM question_versions WHERE id={rejected_version}") == "REJECTED"
+    assert query(f"SELECT status FROM question_versions WHERE id={sibling_version}") == "PUBLISHED"
+    public = "http://127.0.0.1:" + os.environ.get("DEV008_HTTP_PORT", "8769")
+    learner.context.add_cookies([{"url": public, "name": "cw_member",
+                                 "value": json.loads((directory / "members.json").read_text())["other"]}])
+    assert learner.goto(public + "/practice/setup?certification_code=publication-test&exam_version_code=first").ok
+    actor = learner.locator("input[name=actor]").input_value()
+    def start():
+        response = api_request(learner.context, public, "/learning-sessions", "POST", {
+            "certification_code": "publication-test", "exam_version_code": "first", "mode": "SINGLE_QUESTION",
+            "question_code": code, "question_count": 1, "operation_id": str(uuid4())}, actor)
+        assert response.ok, response.text()
+        return "/learning-sessions/" + response.json()["data"]["session_id"] + "/items/1"
+
+    # A separate suitability review may add the published version to a new exam without changing its adoption.
+    additional = str(uuid4())
+    additional_exam = doc["exam_versions"][0] | {"code": "second"}
+    extra = preview("imports", {"manifest": manifest | {"package_id": additional,
+        "expected_counts": {"exam_versions": 1, "exam_questions": 1}}, "exam_versions": [additional_exam],
+        "exam_questions": [inclusion | {"exam": "second", "question": code}]})
+    commit("imports", extra)
+    scope_slot = query(f"SELECT i.id FROM exam_questions i JOIN exam_versions e ON e.id=i.exam_version_id "
+                       f"WHERE i.question_version_id={version} AND e.code='second'")
+    scope = review_doc(1, digest, package_id)
+    scope["reviews"][0].update(exam="second", suitability_evidence="追加試験版の範囲を照合")
+    scope["reviews"][0]["checks"][1]["result"] = "PASS"
+    scope_id = ingest(scope)
+    action("verify", selection(scope_id))
+    scope_row = selection(scope_id) | {"prior": {scope_id: "0"}, "change": {scope_id: "ADD"},
+                                       "inherit": {scope_id: "0"}, "parents": {scope_id: "1"}}
+    action("approve", scope_row)
+    scope_group = query("SELECT approval_group_uuid FROM publication_events WHERE action='approve-scope'")
+    action("publish", {"group": scope_group})
+    action("publish", {"group": scope_group}, 409)
+    assert query(f"SELECT approved_quality_review_id FROM question_versions WHERE id={version}") == good
+    assert query(f"SELECT COUNT(*) FROM exam_questions WHERE question_version_id={version} AND status='ACTIVE'") == "2"
+
+    pinned = start()
+    def item(path):
+        return api_request(learner.context, public, path, actor=actor).json()["data"]["item"]
+    assert item(pinned)["question_version"] == 1
+    # Register a real replacement and retain the original inclusion for the pinned exercise.
+    new_package = str(uuid4())
+    updated = question | {"code": code, "version_no": 2, "update": True, "change_type": "MINOR",
+                          "change_reason": "表記修正", "body": question["body"] + "（修正版）"}
+    del updated["local_id"]
+    new = preview("imports", {"manifest": manifest | {"package_id": new_package}, "questions": [updated],
+        "exam_questions": [inclusion | {"version_no": 2, "question": code}]})
+    commit("imports", new)
+    version2, digest2 = query(f"SELECT v.id,LOWER(HEX(content_hash)) FROM question_versions v JOIN questions q ON "
+                              f"q.id=v.question_id WHERE q.code='{code}' AND version_no=2").split("\t")
+    second = review_doc(2, digest2, new_package)
+    second["reviews"][0]["checks"][1]["result"] = "PASS"
+    rid = ingest(second)
+    action("verify", selection(rid))
+    action("approve", selection(rid) | {"prior": {rid: version}, "change": {rid: "MINOR"}, "inherit": {rid: "1"}})
+    group = query(f"SELECT approval_group_uuid FROM publication_events WHERE action='approve' AND target_id={version2}")
+    # A different live slot must not acquire the candidate version as a side effect.
+    query(f"UPDATE exam_questions SET question_version_id={version2} WHERE id={scope_slot}")
+    action("publish", {"group": group}, 409)
+    query(f"UPDATE exam_questions SET question_version_id={version} WHERE id={scope_slot}")
+    action("publish", {"group": group})
+    assert item(pinned)["question_version"] == 1 and item(start())["question_version"] == 2
+    assert query(f"SELECT inherits_history,predecessor_version_id FROM question_versions WHERE id={version2}") == "1\t" + version
+    old_item = item(pinned)
+    correct = next(c["id"] for c in old_item["choices"] if c["body"] == question["choices"][0]["body"])
+    payload = {"answer_id": str(uuid4()), "position": 1, "revision": old_item["revision"],
+               "selected_choice_ids": [correct], "confidence": "HIGH"}
+    graded = api_request(learner.context, public, pinned.removesuffix("/items/1") + "/answers", "POST", payload, actor)
+    answer = payload["answer_id"]  # API21 issued identity, used by both the request and the stored answer.
+    assert graded.ok, graded.text()
+    explanation = graded.json()["data"]["explanation"]
+    assert explanation["is_correct"] and explanation["verified_at"] == review["reviews"][0]["reviewed_at"].replace("+00:00", "Z")
+
+    def stop(target, reason, action="stop-version"):
+        cert, question_id = query(f"SELECT certification_id,id FROM questions WHERE code='{code}'").split("\t")
+        assert manager.goto(origin + f"/admin/questions?cert={cert}&id={question_id}").ok
+        form = manager.locator(f'form[action$="/actions/{action}"]').filter(
+            has=manager.locator(f'input[name="target"][value="{target}"]'))
+        fields = form.evaluate("f => Object.fromEntries(new FormData(f))")
+        response = manager.request.post(origin + form.get_attribute("action"), max_redirects=0,
+                                        form=fields | {"reason": reason, "current": password})
+        assert response.status == 303, response.text()
+
+    inclusion2 = query(f"SELECT id FROM exam_questions WHERE question_version_id={version2}")
+    stop(inclusion2, "maintenance", "stop-inclusion")
+    action("republish", selection(rid))
+    assert query(f"SELECT status FROM exam_questions WHERE id={inclusion2}") == "ACTIVE"
+    stop(version2, "maintenance")
+    action("republish", selection(rid))
+    assert item(start())["question_version"] == 2
+    def total():
+        assert learner.goto(public + "/mypage/statistics/publication-test/first").ok
+        return learner.locator("dt:text-is('累計回答数') + dd").first.inner_text().splitlines()[0]
+
+    assert total() == "1 件"
+    third_package = str(uuid4())
+    scoring = updated | {"version_no": 3, "change_type": "SCORING", "change_reason": "採点条件の修正",
+                         "body": question["body"] + "（採点修正の隔離例）"}
+    third_content = preview("imports", {"manifest": manifest | {"package_id": third_package},
+        "questions": [scoring], "exam_questions": [inclusion | {"version_no": 3, "question": code}]})
+    commit("imports", third_content)
+    version3, digest3 = query(f"SELECT v.id,LOWER(HEX(content_hash)) FROM question_versions v JOIN questions q ON "
+                              f"q.id=v.question_id WHERE q.code='{code}' AND version_no=3").split("\t")
+    third = review_doc(3, digest3, third_package)
+    third["reviews"][0]["checks"][1]["result"] = "PASS"
+    rid3 = ingest(third)
+    action("verify", selection(rid3))
+    selected = selection(rid3) | {"prior": {rid3: version2}, "change": {rid3: "SCORING"}}
+    action("approve", selected | {"inherit": {rid3: "1"}}, 409)
+    action("approve", selected | {"inherit": {rid3: "0"}})
+    group3 = query(f"SELECT approval_group_uuid FROM publication_events WHERE target_id={version3} AND action='approve'")
+    results = manager.evaluate("""async ([csrf,group,current]) => await Promise.all([0,1].map(async () =>
+        (await fetch('/admin/quality/actions/publish', {method:'POST',headers:{'X-CSRF-Token':csrf},
+        body:new URLSearchParams({group,current,reason:'隔離並行試験'})})).status))""", [csrf, group3, password])
+    assert sorted(results) == [200, 409], results
+    assert item(start())["question_version"] == 3 and total() == "0 件"
+    historical = query(f"SELECT question_version_id,is_correct FROM answers WHERE id='{answer}'")
+    assert historical == version + "\t1", (historical, version, explanation)
+    additional_slot = query(f"SELECT i.id FROM exam_questions i JOIN exam_versions e ON e.id=i.exam_version_id "
+                            f"WHERE i.question_version_id={version} AND e.code='second'")
+    stop(additional_slot, "maintenance", "stop-inclusion")
+    action("republish", selection(scope_id))
+    assert query(f"SELECT status FROM exam_questions WHERE id={additional_slot}") == "ACTIVE"
+    stop(version3, "serious")
+    action("republish", selection(rid3), 409)
+    assert query(f"SELECT content_hidden,score_invalidated_at IS NOT NULL FROM question_versions WHERE id={version3}") == "1\t1"
+    action("archive", selection(rid3))
+    assert query(f"SELECT status FROM question_versions WHERE id={version3}") == "ARCHIVED"
+    # The old scope review cannot release a related question after a serious error in a shared source.
+    stop(additional_slot, "maintenance", "stop-inclusion")
+    action("republish", selection(scope_id), 409)
+    stop(version, "rights")
+    assert not api_request(learner.context, public, pinned, actor=actor).ok
+    print("PASS DEV-018 isolated review, gate, atomic approval/publication, replay, replacement and pinned exercise")
