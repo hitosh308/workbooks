@@ -19,15 +19,17 @@ concurrency:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  checks:
+  select:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 5
     outputs:
       profile: ${{ steps.select.outputs.profile }}
-      verified: ${{ steps.verify.outputs.verified }}
-    env:
-      DEV008_CHROMIUM: /usr/bin/google-chrome
+      matrix: ${{ steps.select.outputs.matrix }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -47,16 +49,43 @@ jobs:
                 "$PR_DRAFT" == true ]]; then
             profile=$(python3 .github/ci/classify.py "$PR_BASE" "$PR_HEAD")
           fi
-          case "$profile" in docs|ui|catalog|statistics|full) ;; *) exit 1 ;; esac
+          if [[ "$profile" == full ]]; then
+            python3 -B -m unittest discover -s .github/ci
+          fi
+          matrix=$(python3 .github/ci/plan.py "$profile")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            parents=$(git cat-file -p "$GITHUB_SHA" | sed -n '1,/^$/s/^parent //p')
+            if [[ "$parents" != "$PR_BASE"$'\n'"$PR_HEAD" ]]; then
+              echo "::error::Test merge does not match PR base $PR_BASE and HEAD $PR_HEAD."
+              exit 1
+            fi
+          fi
           echo "profile=$profile" >> "$GITHUB_OUTPUT"
           {
-            echo "### CI profile: `$profile`"
-            echo "- Tested commit: `$GITHUB_SHA`"
-            echo "- Source HEAD: `${PR_HEAD:-$GITHUB_SHA}`"
+            printf '### CI profile: `%s`\n' "$profile"
+            printf -- '- Tested commit: `%s`\n' "$GITHUB_SHA"
+            if [[ -n "$PR_BASE" ]]; then printf -- '- PR base: `%s`\n' "$PR_BASE"; fi
+            printf -- '- Source HEAD: `%s`\n' "${PR_HEAD:-$GITHUB_SHA}"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  suites:
+    name: Test / ${{ matrix.group }}
+    needs: select
+    if: needs.select.outputs.profile != 'docs'
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      DEV008_CHROMIUM: /usr/bin/google-chrome
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
       - name: Set up PHP
-        if: steps.select.outputs.profile != 'docs'
         uses: shivammathur/setup-php@v2
         with:
           php-version: '8.4'
@@ -67,11 +96,9 @@ jobs:
 
       - name: Locate Composer download cache
         id: composer_cache
-        if: steps.select.outputs.profile != 'docs'
         run: echo "dir=$(composer config cache-files-dir)" >> "$GITHUB_OUTPUT"
 
       - name: Cache Composer downloads
-        if: steps.select.outputs.profile != 'docs'
         uses: actions/cache@v5
         with:
           path: ${{ steps.composer_cache.outputs.dir }}
@@ -80,42 +107,34 @@ jobs:
 
       - name: Validate Composer files
         id: validate
-        if: steps.select.outputs.profile != 'docs'
         run: composer validate --strict
 
       - name: Install locked dependencies
         id: dependencies
-        if: steps.select.outputs.profile != 'docs'
         run: composer install --no-interaction --prefer-dist --no-progress
 
       - name: CakePHP coding standards
         id: coding_standards
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && contains(matrix.required, 'coding_standards') }}
         run: composer cs-check
 
       - name: PHPStan
         id: phpstan
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && contains(matrix.required, 'phpstan') }}
         run: composer analyse
-
-      - name: CI classification tests
-        id: classification_tests
-        if: ${{ !cancelled() && steps.select.outputs.profile == 'full' }}
-        run: python3 -B -m unittest discover -s .github/ci
 
       - name: PHPUnit (SQLite and local HTTP)
         id: phpunit
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && steps.select.outputs.profile == 'full' }}
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && contains(matrix.required, 'phpunit') }}
         run: |
           composer test -- --display-skipped --fail-on-empty-test-suite --log-junit "$RUNNER_TEMP/phpunit.xml"
           python3 .github/ci/verify-phpunit.py "$RUNNER_TEMP/phpunit.xml"
 
       - name: Related PHPUnit tests
         id: related_phpunit
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' &&
-                (steps.select.outputs.profile == 'ui' || steps.select.outputs.profile == 'statistics') }}
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && contains(matrix.required, 'related_phpunit') }}
         env:
-          PROFILE: ${{ steps.select.outputs.profile }}
+          PROFILE: ${{ needs.select.outputs.profile }}
         run: |
           case "$PROFILE" in
             ui) composer test -- --fail-on-skipped --fail-on-empty-test-suite tests/TestCase/View/UiElementsTest.php \
@@ -126,13 +145,12 @@ jobs:
 
       - name: DEV-004 foundation and DEV-006 catalog (isolated MySQL)
         id: foundation
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' &&
-                (steps.select.outputs.profile == 'full' || steps.select.outputs.profile == 'catalog') }}
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && contains(matrix.required, 'foundation') }}
         run: bash tests/Support/Dev004/run-mysql.sh
 
       - name: Set up Chromium test dependencies
         id: browser_setup
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && contains(matrix.required, 'browser_setup') }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk
@@ -143,16 +161,15 @@ jobs:
 
       - name: DEV-008 guest practice and DEV-009 Google fixtures (isolated MySQL and Chromium)
         id: guest_practice
-        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' &&
-                steps.select.outputs.profile != 'statistics' }}
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && contains(matrix.required, 'guest_practice') }}
         env:
-          DEV009_AUTH: ${{ steps.select.outputs.profile == 'full' && '1' || '0' }}
+          DEV009_AUTH: ${{ needs.select.outputs.profile == 'full' && '1' || '0' }}
           DEV008_SCREENSHOTS: ${{ runner.temp }}/ci-screenshots/dev008
         run: bash tests/Support/Dev008/run.sh
 
       - name: DEV-012 bookmark review (isolated MySQL and Chromium)
         id: bookmark_review
-        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && contains(matrix.required, 'bookmark_review') }}
         env:
           DEV012_REVIEW: '1'
           DEV008_SCREENSHOTS: ${{ runner.temp }}/ci-screenshots/dev012
@@ -160,7 +177,7 @@ jobs:
 
       - name: DEV-013 My Page (isolated MySQL and Chromium)
         id: mypage
-        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && contains(matrix.required, 'mypage') }}
         env:
           DEV013_MYPAGE: '1'
           DEV008_SCREENSHOTS: ${{ runner.temp }}/ci-screenshots/dev013
@@ -168,73 +185,58 @@ jobs:
 
       - name: DEV-014 account settings (isolated MySQL and Chromium)
         id: account_settings
-        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && contains(matrix.required, 'account_settings') }}
         env:
           DEV014_SETTINGS: '1'
           DEV008_SCREENSHOTS: ${{ runner.temp }}/ci-screenshots/dev014
         run: bash tests/Support/Dev008/run.sh
 
       - name: GAP-011 isolated member admission (MySQL and Chromium)
-        id: admission_1
-        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
+        id: admission
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && contains(matrix.required, 'admission') }}
         env:
           GAP011_ADMISSION: '1'
-          GAP011_IAC21_PART: '1'
+          GAP011_IAC21_PART: ${{ matrix.partition }}
         run: bash tests/Support/Dev008/run.sh
-
-      - name: GAP-011 admission partitions 2–4 (isolated MySQL and Chromium)
-        id: admission_2_to_4
-        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
-        env:
-          GAP011_ADMISSION: '1'
-        run: |
-          result=0
-          for part in 2 3 4; do
-            echo "::group::GAP-011 admission partition $part"
-            GAP011_IAC21_PART="$part" bash tests/Support/Dev008/run.sh || result=1
-            echo "::endgroup::"
-          done
-          exit "$result"
 
       - name: GAP-011 isolated member deletion (MySQL and Chromium)
         id: member_deletion
-        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && contains(matrix.required, 'member_deletion') }}
         env:
           GAP011_DELETE: '1'
         run: bash tests/Support/Dev008/run.sh
 
       - name: GAP-011 formal withdrawal (MySQL and Chromium)
         id: formal_withdrawal
-        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && contains(matrix.required, 'formal_withdrawal') }}
         env:
           GAP011_FINALIZE: '1'
         run: bash tests/Support/Dev008/run.sh
 
       - name: GAP-007 signed operation contexts and physical receipt purge
         id: operations
-        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && contains(matrix.required, 'operations') }}
         env:
           GAP007_OPERATIONS: '1'
         run: bash tests/Support/Dev008/run.sh
 
       - name: GAP-002 and GAP-018 mock tests (isolated MySQL and Chromium)
         id: mock_tests
-        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && contains(matrix.required, 'mock_tests') }}
         env:
           GAP002_MOCK: '1'
         run: bash tests/Support/Dev008/run.sh
 
       - name: GAP-003 and GAP-018 review (isolated MySQL and Chromium)
         id: effective_review
-        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && steps.select.outputs.profile == 'full' }}
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && contains(matrix.required, 'effective_review') }}
         env:
           GAP003_REVIEW: '1'
         run: bash tests/Support/Dev008/run.sh
 
       - name: GAP-004 learning dashboard (isolated MySQL and Chromium)
         id: learning_statistics
-        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' &&
-                (steps.select.outputs.profile == 'full' || steps.select.outputs.profile == 'statistics') }}
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && contains(matrix.required, 'learning_statistics') }}
         env:
           GAP004_STATISTICS: '1'
           DEV008_SCREENSHOTS: ${{ runner.temp }}/ci-screenshots/gap004
@@ -242,21 +244,22 @@ jobs:
 
       - name: POC-03 (isolated MySQL)
         id: poc03
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && steps.select.outputs.profile == 'full' }}
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && contains(matrix.required, 'poc03') }}
         run: bash tests/Support/Poc03/run-mysql.sh
 
       - name: POC-04 (isolated MySQL)
         id: poc04
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && steps.select.outputs.profile == 'full' }}
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && contains(matrix.required, 'poc04') }}
         run: bash tests/Support/Poc04/run.sh tests/TestCase/Poc04 --fail-on-skipped
 
       - name: POC-07 (isolated MySQL and local substitutes)
         id: poc07
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && steps.select.outputs.profile == 'full' }}
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && contains(matrix.required, 'poc07') }}
         run: bash tests/Support/Poc07/run-mysql.sh --fail-on-skipped
 
       - name: External PoC status
-        if: ${{ !cancelled() && steps.select.outputs.profile == 'full' }}
+        id: external_status
+        if: ${{ !cancelled() && contains(matrix.required, 'external_status') }}
         run: |
           {
             echo '### External PoC checks'
@@ -265,62 +268,74 @@ jobs:
             echo '- See docs/poc-results.md for acceptance results.'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Verify selected checks ran successfully
-        id: verify
+      - name: Verify required steps
         if: ${{ !cancelled() }}
         env:
-          PROFILE: ${{ steps.select.outputs.profile }}
+          REQUIRED: ${{ toJSON(matrix.required) }}
           STEP_RESULTS: ${{ toJSON(steps) }}
         run: |
-          required=(select)
-          if [[ "$PROFILE" != docs ]]; then
-            required+=(validate dependencies coding_standards phpstan browser_setup)
-          fi
-          case "$PROFILE" in
-            docs) ;;
-            ui) required+=(related_phpunit guest_practice) ;;
-            catalog) required+=(foundation guest_practice) ;;
-            statistics) required+=(related_phpunit learning_statistics) ;;
-            full) required+=(classification_tests phpunit foundation guest_practice bookmark_review mypage account_settings
-                             admission_1 admission_2_to_4 member_deletion formal_withdrawal operations
-                             mock_tests effective_review learning_statistics poc03 poc04 poc07) ;;
-            *) exit 1 ;;
-          esac
-          for step in "${required[@]}"; do
-            if ! jq -e --arg step "$step" '.[$step].outcome == "success"' <<< "$STEP_RESULTS" >/dev/null; then
-              echo "::error::Required step $step did not succeed ($PROFILE)."
-              exit 1
-            fi
-          done
-          echo 'verified=true' >> "$GITHUB_OUTPUT"
+          jq -en --argjson required "$REQUIRED" --argjson steps "$STEP_RESULTS" '
+            [$required[] | select($steps[.].outcome != "success")] as $missing
+            | if ($missing | length) == 0 then true else error("Required steps: " + ($missing | join(", "))) end'
 
       - name: Upload browser screenshots
         if: ${{ !cancelled() && (failure() || inputs.screenshots == true) }}
         uses: actions/upload-artifact@v7
         with:
-          name: browser-screenshots
+          name: browser-screenshots-${{ matrix.group }}
           path: ${{ runner.temp }}/ci-screenshots/**/*.png
           if-no-files-found: ignore
           compression-level: 0
           retention-days: 7
 
+  checks:
+    needs: [select, suites]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Verify profile and suite results
+        env:
+          SELECTION: ${{ needs.select.result }}
+          PROFILE: ${{ needs.select.outputs.profile }}
+          SUITES: ${{ needs.suites.result }}
+        run: |
+          [[ "$SELECTION" == success ]]
+          case "$PROFILE" in
+            docs) [[ "$SUITES" == skipped ]] ;;
+            full|ui|catalog|statistics) [[ "$SUITES" == success ]] ;;
+            *) exit 1 ;;
+          esac
+
   full-regression:
     name: Full regression
-    needs: checks
+    needs: [select, checks]
     if: ${{ always() }}
+    permissions:
+      pull-requests: read
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
       - name: Require successful full regression for this revision
         env:
-          PROFILE: ${{ needs.checks.outputs.profile }}
+          PROFILE: ${{ needs.select.outputs.profile }}
           RESULT: ${{ needs.checks.result }}
-          VERIFIED: ${{ needs.checks.outputs.verified }}
         run: |
-          if [[ "$RESULT" != success || "$VERIFIED" != true || "$PROFILE" != full ]]; then
-            echo "::error::Full regression is required (profile=${PROFILE:-unknown}, checks=$RESULT)."
-            if [[ "$RESULT" == success && "$VERIFIED" == true && "$PROFILE" != full ]]; then
+          if [[ "$PROFILE" != full || "$RESULT" != success ]]; then
+            if [[ "$RESULT" == success && "$PROFILE" != full ]]; then
               echo "Selected draft checks passed. Mark the PR ready for review to run full regression."
             fi
+            echo "::error::Full regression is required (profile=${PROFILE:-unknown}, checks=$RESULT)."
             exit 1
           fi
+
+      - name: Verify current PR revisions
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
+            jq -e --arg base "$BASE" --arg head "$HEAD_SHA" '.base.sha == $base and .head.sha == $head'
