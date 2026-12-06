@@ -213,6 +213,21 @@ def run(origin, container, executable, fixture, screenshots):
         test_path, pending = draft(owner, e)
 
         fixed_rates = ["50% （3 / 6）", "33.3% （1 / 3）", "66.7% （2 / 3）", "33.3% （1 / 3）"]
+        device = learner(tokens["device"])
+        device_page = stats(device, 3, 5, 6, fixed_rates)
+        review(device, 2, 2, 1)
+        assert device_page.goto(origin + "/mypage/history?session=" + first_session).ok
+        assert device_page.goto(origin + "/").ok
+        recent = device_page.get_by_role("heading", name="最近利用した資格").locator("..")
+        expect(recent.get_by_role("link")).to_have_attribute("href", CATALOG)
+        device_page.get_by_role("link", name="続きから", exact=True).click()
+        expect(device_page.locator("#mock-draft")).to_be_visible()
+        assert pending["session_id"] in device_page.url
+        assert device_page.goto(origin + "/").ok
+        device_page.get_by_role("button", name="ログアウト").click()
+        assert device_page.goto(origin + "/").ok
+        expect(device_page.get_by_role("heading", name="最近利用した資格")).to_have_count(0)
+        assert device_page.request.get(origin + DASHBOARD).status == 401
         page = stats(owner, 3, 5, 6, fixed_rates)
         assert query(f"SELECT COUNT(*), COUNT(DISTINCT question_id), SUM(is_correct) FROM answers "
                      f"WHERE member_id={owner_id} AND exam_version_id={exam}") == "6\t3\t3"

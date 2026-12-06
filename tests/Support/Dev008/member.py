@@ -230,6 +230,7 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         registration = {"operation_id": uuid4()}
         bookmark = api_request(owner, origin, bookmark_path, "PUT", registration, actor)
         assert bookmark.ok and item(normal, ctx=device, context=device_actor)["item"]["bookmarked"]
+        validator(spec, "/api/v1/bookmarks/{questionCode}", "put", 200).validate(bookmark.json())
         public_question = origin + "/questions/" + current_question
         assert device_page.goto(public_question).ok
         assert device_page.get_by_text("ブックマーク登録済み", exact=True).is_visible()
@@ -242,6 +243,7 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
             guest.close()
         removed = api_request(owner, origin, bookmark_path, "DELETE", {"operation_id": uuid4()}, actor)
         assert removed.ok
+        validator(spec, "/api/v1/bookmarks/{questionCode}", "delete", 200).validate(removed.json())
         assert api_request(owner, origin, bookmark_path, "PUT", registration, actor).ok
         assert device_page.reload().ok
         assert device_page.get_by_text("ブックマーク登録済み", exact=True).count() == 0
@@ -274,6 +276,7 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
                     "question_count": 5, "order": "REGISTERED", "shuffle_choices": False}
         saved = api_request(owner, origin, settings_path, "PUT", settings, actor)
         assert saved.ok, saved.text()
+        validator(spec, "/api/v1/learning-preferences/{examCode}", "put", 200).validate(saved.json())
         newer_settings = settings | {"operation_id": uuid4(), "order": "RANDOM"}
         saved = api_request(owner, origin, settings_path, "PUT", newer_settings, actor)
         assert saved.ok, saved.text()
