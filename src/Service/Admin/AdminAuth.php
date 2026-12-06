@@ -110,6 +110,33 @@ final class AdminAuth
         });
     }
 
+    /** Authorize the batch and commit its audit with the same writer transaction. */
+    public function importOperation(string $token, string $action, Closure $work, ?Closure $finish = null): mixed
+    {
+        return $this->operation(function () use ($token, $action, $work) {
+            $actor = (int)$this->session($token, $action, false)['id'];
+            $this->db->createSavePoint('content_import');
+            try {
+                $result = $work($actor);
+            } catch (AdminDenied $error) {
+                $this->db->rollbackSavepoint('content_import');
+                $this->audit($actor, $action, result: 'DENIED');
+                throw $error;
+            }
+            $target = is_array($result) ? ($result['id'] ?? null) : null;
+            $outcome = is_array($result) ? ($result['status'] ?? null) : null;
+            $this->audit(
+                $actor,
+                $action,
+                $target,
+                in_array($outcome, ['INVALID', 'FAILED'], true) ? 'DENIED' : 'OK',
+                targetType: 'import_batch',
+            );
+
+            return $result;
+        }, $finish);
+    }
+
     /**
      * Bind authority, password verification, content mutation and audit to one writer transaction.
      *
@@ -420,15 +447,24 @@ final class AdminAuth
      * @param \Closure():T $work Authorized operation.
      * @return T
      */
-    private function operation(Closure $work): mixed
+    private function operation(Closure $work, ?Closure $finish = null): mixed
     {
-        $result = MemberAdmission::run($this->db, fn() => $this->db->transactional(static function () use ($work) {
+        $result = MemberAdmission::run($this->db, function () use ($work, $finish) {
             try {
-                return $work();
-            } catch (AdminDenied $denied) {
-                return $denied;
+                return $this->db->transactional(static function () use ($work) {
+                    try {
+                        return $work();
+                    } catch (AdminDenied $denied) {
+                        return $denied;
+                    }
+                });
+            } finally {
+                // Filesystem recovery reads the final DB state while the restore admission gate is held.
+                if ($finish !== null) {
+                    $finish();
+                }
             }
-        }));
+        });
         if ($result instanceof AdminDenied) {
             throw $result;
         }

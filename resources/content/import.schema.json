@@ -1,0 +1,704 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "manifest": {
+      "type": "object",
+      "properties": {
+        "package_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+          "maxLength": 36
+        },
+        "schema_version": {
+          "const": "1.0"
+        },
+        "created_by": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "pattern": "\\S"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "pattern": "\\S"
+          },
+          "maxItems": 101
+        },
+        "expected_counts": {
+          "type": "object",
+          "properties": {
+            "categories": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "certifications": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "knowledge_items": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "sources": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "exam_versions": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "exam_domains": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "media_assets": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "questions": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            "exam_questions": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            }
+          },
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "package_id",
+        "schema_version",
+        "created_by",
+        "created_at",
+        "files",
+        "expected_counts"
+      ],
+      "additionalProperties": false
+    },
+    "categories": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/category"
+      },
+      "maxItems": 500
+    },
+    "certifications": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/certification"
+      },
+      "maxItems": 500
+    },
+    "knowledge_items": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/knowledge"
+      },
+      "maxItems": 500
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/source"
+      },
+      "maxItems": 500
+    },
+    "exam_versions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/exam"
+      },
+      "maxItems": 500
+    },
+    "exam_domains": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/domain"
+      },
+      "maxItems": 500
+    },
+    "media_assets": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/media"
+      },
+      "maxItems": 500
+    },
+    "questions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/question"
+      },
+      "maxItems": 500
+    },
+    "exam_questions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/inclusion"
+      },
+      "maxItems": 500
+    }
+  },
+  "required": [
+    "manifest"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "code": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+      "maxLength": 64
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 12000,
+      "pattern": "\\S"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "pattern": "\\S"
+    },
+    "number": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "flag": {
+      "type": "boolean"
+    },
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "maxLength": 36
+    },
+    "category": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/code"
+        },
+        "name": {
+          "$ref": "#/$defs/name"
+        },
+        "parent": {
+          "$ref": "#/$defs/code"
+        },
+        "sort_order": {
+          "$ref": "#/$defs/number"
+        },
+        "update": {
+          "$ref": "#/$defs/flag"
+        }
+      },
+      "required": [
+        "code",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "certification": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/code"
+        },
+        "name": {
+          "$ref": "#/$defs/name"
+        },
+        "description": {
+          "$ref": "#/$defs/text"
+        },
+        "organization": {
+          "$ref": "#/$defs/name"
+        },
+        "official_url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "pattern": "\\S"
+        },
+        "categories": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/code"
+          },
+          "maxItems": 500,
+          "uniqueItems": true
+        },
+        "aliases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/name"
+          },
+          "maxItems": 500,
+          "uniqueItems": true
+        },
+        "update": {
+          "$ref": "#/$defs/flag"
+        }
+      },
+      "required": [
+        "code",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "knowledge": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/code"
+        },
+        "name": {
+          "$ref": "#/$defs/name"
+        },
+        "description": {
+          "$ref": "#/$defs/text"
+        },
+        "update": {
+          "$ref": "#/$defs/flag"
+        }
+      },
+      "required": [
+        "code",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "source": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/code"
+        },
+        "title": {
+          "$ref": "#/$defs/name"
+        },
+        "source_type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "\\S"
+        },
+        "publisher": {
+          "$ref": "#/$defs/name"
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2048,
+          "pattern": "\\S"
+        },
+        "edition": {
+          "$ref": "#/$defs/name"
+        },
+        "update": {
+          "$ref": "#/$defs/flag"
+        },
+        "published_at": {
+          "type": "string",
+          "format": "date"
+        }
+      },
+      "required": [
+        "code",
+        "title",
+        "source_type",
+        "publisher",
+        "url"
+      ],
+      "additionalProperties": false
+    },
+    "reference": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/code"
+        },
+        "reference_location": {
+          "$ref": "#/$defs/name"
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "\\S"
+        }
+      },
+      "required": [
+        "code",
+        "reference_location",
+        "purpose"
+      ],
+      "additionalProperties": false
+    },
+    "exam": {
+      "type": "object",
+      "properties": {
+        "certification": {
+          "$ref": "#/$defs/code"
+        },
+        "code": {
+          "$ref": "#/$defs/code"
+        },
+        "name": {
+          "$ref": "#/$defs/name"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reference"
+          },
+          "maxItems": 500,
+          "uniqueItems": true
+        },
+        "update": {
+          "$ref": "#/$defs/flag"
+        },
+        "valid_from": {
+          "type": "string",
+          "format": "date"
+        },
+        "valid_to": {
+          "type": "string",
+          "format": "date"
+        }
+      },
+      "required": [
+        "certification",
+        "code",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "domain": {
+      "type": "object",
+      "properties": {
+        "certification": {
+          "$ref": "#/$defs/code"
+        },
+        "exam": {
+          "$ref": "#/$defs/code"
+        },
+        "code": {
+          "$ref": "#/$defs/code"
+        },
+        "name": {
+          "$ref": "#/$defs/name"
+        },
+        "parent": {
+          "$ref": "#/$defs/code"
+        },
+        "sort_order": {
+          "$ref": "#/$defs/number"
+        },
+        "knowledge": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/code"
+          },
+          "maxItems": 500,
+          "uniqueItems": true
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reference"
+          },
+          "maxItems": 500,
+          "uniqueItems": true
+        },
+        "update": {
+          "$ref": "#/$defs/flag"
+        }
+      },
+      "required": [
+        "certification",
+        "exam",
+        "code",
+        "name"
+      ],
+      "additionalProperties": false
+    },
+    "media": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/code"
+        },
+        "file": {
+          "type": "string",
+          "pattern": "^images/[A-Za-z0-9_-]{1,80}\\.(png|jpg|jpeg|webp)$"
+        },
+        "alt_text": {
+          "$ref": "#/$defs/name"
+        },
+        "rights_notes": {
+          "$ref": "#/$defs/text"
+        },
+        "update": {
+          "$ref": "#/$defs/flag"
+        },
+        "external_provider": {
+          "const": "YOUTUBE"
+        },
+        "external_media_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{11}$",
+          "maxLength": 11
+        }
+      },
+      "required": [
+        "code",
+        "rights_notes"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "file",
+            "alt_text"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "external_provider"
+                ]
+              },
+              {
+                "required": [
+                  "external_media_id"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "external_provider",
+            "external_media_id"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "file"
+                ]
+              },
+              {
+                "required": [
+                  "alt_text"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "choice": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/code"
+        },
+        "body": {
+          "$ref": "#/$defs/text"
+        },
+        "is_correct": {
+          "type": "boolean"
+        },
+        "explanation": {
+          "$ref": "#/$defs/text"
+        }
+      },
+      "required": [
+        "code",
+        "body",
+        "is_correct",
+        "explanation"
+      ],
+      "additionalProperties": false
+    },
+    "question": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/code"
+        },
+        "local_id": {
+          "$ref": "#/$defs/code"
+        },
+        "certification": {
+          "$ref": "#/$defs/code"
+        },
+        "version_no": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "knowledge": {
+          "$ref": "#/$defs/code"
+        },
+        "question_type": {
+          "enum": [
+            "SINGLE",
+            "MULTIPLE"
+          ]
+        },
+        "difficulty": {
+          "enum": [
+            "BASIC",
+            "STANDARD",
+            "ADVANCED"
+          ]
+        },
+        "required_selection_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 20
+        },
+        "shuffle_enabled": {
+          "type": "boolean"
+        },
+        "body": {
+          "$ref": "#/$defs/text"
+        },
+        "explanation": {
+          "$ref": "#/$defs/text"
+        },
+        "choices": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/choice"
+          },
+          "maxItems": 20,
+          "minItems": 2
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reference"
+          },
+          "maxItems": 500,
+          "uniqueItems": true
+        },
+        "media": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/code"
+          },
+          "maxItems": 500,
+          "uniqueItems": true
+        },
+        "change_type": {
+          "enum": [
+            "MINOR",
+            "SCORING"
+          ]
+        },
+        "change_reason": {
+          "$ref": "#/$defs/name"
+        },
+        "update": {
+          "$ref": "#/$defs/flag"
+        }
+      },
+      "required": [
+        "certification",
+        "version_no",
+        "knowledge",
+        "question_type",
+        "difficulty",
+        "required_selection_count",
+        "shuffle_enabled",
+        "body",
+        "explanation",
+        "choices",
+        "sources",
+        "media"
+      ],
+      "additionalProperties": false,
+      "oneOf": [
+        {
+          "required": [
+            "code"
+          ]
+        },
+        {
+          "required": [
+            "local_id"
+          ]
+        }
+      ]
+    },
+    "inclusion": {
+      "type": "object",
+      "properties": {
+        "certification": {
+          "$ref": "#/$defs/code"
+        },
+        "exam": {
+          "$ref": "#/$defs/code"
+        },
+        "question": {
+          "$ref": "#/$defs/code"
+        },
+        "version_no": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sort_order": {
+          "$ref": "#/$defs/number"
+        },
+        "domains": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/code"
+          },
+          "maxItems": 500,
+          "uniqueItems": true
+        },
+        "update": {
+          "$ref": "#/$defs/flag"
+        }
+      },
+      "required": [
+        "certification",
+        "exam",
+        "question",
+        "version_no",
+        "sort_order",
+        "domains"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

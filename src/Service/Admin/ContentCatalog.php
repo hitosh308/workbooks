@@ -141,7 +141,7 @@ final class ContentCatalog
     public function preview(array $v, array $prompt, array $feedback): array
     {
         $media = new QuestionMedia($this->db);
-        $assets = $v['content_hidden'] ? [] : $media->visible((int)$v['id'], $prompt, $feedback);
+        $assets = $v['content_hidden'] ? [] : $media->visible((int)$v['id'], $prompt, $feedback, true);
         $images = $videos = [];
         foreach ($assets as $code => $asset) {
             $url = '/admin/questions/media/' . $v['id'] . '/' . $code;
@@ -178,6 +178,7 @@ final class ContentCatalog
             $version,
             [$v['body'], ...array_column($choices, 'body')],
             [$v['explanation'], ...array_column($choices, 'explanation')],
+            true,
         );
         if (!isset($assets[$code])) {
             throw new AdminDenied('媒体を表示できません。', 404);

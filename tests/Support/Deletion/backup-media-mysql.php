@@ -1536,7 +1536,7 @@ $restoredShape = $target->query(
     "SELECT COUNT(DISTINCT TABLE_NAME), COUNT(*) FROM information_schema.COLUMNS
      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT IN ('cake_migrations','cake_seeds')",
 )->fetch(PDO::FETCH_NUM);
-check(array_map('intval', $restoredShape) === [38, 327], 'Imported current application schema');
+check(array_map('intval', $restoredShape) === [39, 338], 'Imported current application schema');
 check(file_get_contents($root . '/publication') === 'CLOSED', 'Verified import stays closed');
 check(
     (int)$target->query('SELECT COUNT(*) FROM members WHERE id = 9101')->fetchColumn() === 0,

@@ -1,0 +1,129 @@
+{
+  "manifest": {
+    "package_id": "34eea131-a53f-48bb-a188-dfe619c0a206",
+    "schema_version": "1.0",
+    "created_by": "教材制作サンプル",
+    "created_at": "2026-12-06T00:00:00Z",
+    "files": [
+      "content.json"
+    ],
+    "expected_counts": {
+      "categories": 1,
+      "certifications": 1,
+      "exam_versions": 1,
+      "knowledge_items": 1,
+      "sources": 1,
+      "exam_domains": 1,
+      "questions": 1,
+      "exam_questions": 1
+    }
+  },
+  "categories": [
+    {
+      "code": "ai-example",
+      "name": "AI（例）"
+    }
+  ],
+  "certifications": [
+    {
+      "code": "genai-example",
+      "name": "生成AIパスポート 制作例",
+      "categories": [
+        "ai-example"
+      ]
+    }
+  ],
+  "exam_versions": [
+    {
+      "certification": "genai-example",
+      "code": "example",
+      "name": "制作検証版"
+    }
+  ],
+  "knowledge_items": [
+    {
+      "code": "training-data",
+      "name": "訓練データ"
+    }
+  ],
+  "sources": [
+    {
+      "code": "example-glossary",
+      "title": "検証用語集",
+      "source_type": "WEB",
+      "publisher": "サンプル編集部",
+      "url": "https://example.invalid/glossary"
+    }
+  ],
+  "exam_domains": [
+    {
+      "certification": "genai-example",
+      "exam": "example",
+      "code": "basics",
+      "name": "基礎",
+      "knowledge": [
+        "training-data"
+      ]
+    }
+  ],
+  "questions": [
+    {
+      "local_id": "sample-q1",
+      "certification": "genai-example",
+      "version_no": 1,
+      "knowledge": "training-data",
+      "question_type": "SINGLE",
+      "difficulty": "BASIC",
+      "required_selection_count": 1,
+      "shuffle_enabled": true,
+      "body": "モデルの学習に使うデータを何と呼びますか。",
+      "explanation": "パラメータの調整には訓練データを使います。",
+      "choices": [
+        {
+          "code": "A",
+          "body": "訓練データ",
+          "is_correct": true,
+          "explanation": "学習に使用します。"
+        },
+        {
+          "code": "B",
+          "body": "テストデータ",
+          "is_correct": false,
+          "explanation": "学習後の評価に使用します。"
+        },
+        {
+          "code": "C",
+          "body": "検証データ",
+          "is_correct": false,
+          "explanation": "通常は設定やモデルを選ぶための評価に使用します。"
+        },
+        {
+          "code": "D",
+          "body": "推論時の入力データ",
+          "is_correct": false,
+          "explanation": "学習済みモデルに予測を求める際に入力します。"
+        }
+      ],
+      "media": [],
+      "sources": [
+        {
+          "code": "example-glossary",
+          "reference_location": "訓練データの項",
+          "purpose": "ANSWER"
+        }
+      ]
+    }
+  ],
+  "exam_questions": [
+    {
+      "certification": "genai-example",
+      "exam": "example",
+      "question": "sample-q1",
+      "version_no": 1,
+      "sort_order": 1,
+      "domains": [
+        "basics"
+      ]
+    }
+  ]
+}

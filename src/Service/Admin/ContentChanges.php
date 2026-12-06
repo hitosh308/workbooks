@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Admin;
 
+use App\Service\Content\QuestionContent;
 use App\Service\Question\Question;
 use Cake\Database\Connection;
 
@@ -183,6 +184,8 @@ final class ContentChanges
         $this->db->execute('INSERT INTO question_version_media (question_version_id,media_asset_id)
             SELECT ?,media_asset_id FROM question_version_media WHERE question_version_id=?', [$new, $source['id']]);
 
+        QuestionContent::refresh($this->db, $new);
+
         return $new;
     }
 
@@ -256,13 +259,9 @@ final class ContentChanges
             $this->db->execute('UPDATE question_choices SET body=?,explanation=?,is_correct=?,modified=UTC_TIMESTAMP(6)
                 WHERE id=?', [...$values, $choiceId]);
         }
-        $hash = hash('sha256', serialize([$v['question_type'], $v['difficulty'], $v['knowledge_item_id'],
-            $v['required_selection_count'], $v['shuffle_enabled'], $body, $explanation, array_values($edited),
-            array_column($v['choices'], 'code'), array_column($v['choices'], 'sort_order'),
-            array_column($sources, 'source_id'),
-            array_column($sources, 'purpose'), array_column($sources, 'reference_location'), $v['media']]));
-        $this->db->execute('UPDATE question_versions SET body=?,explanation=?,content_hash=UNHEX(?),
-            modified=UTC_TIMESTAMP(6) WHERE id=?', [$body, $explanation, $hash, $v['id']]);
+        $this->db->execute('UPDATE question_versions SET body=?,explanation=?,modified=UTC_TIMESTAMP(6)
+            WHERE id=?', [$body, $explanation, $v['id']]);
+        QuestionContent::refresh($this->db, (int)$v['id']);
     }
 
     /** Check required text and keep form processing bounded. */

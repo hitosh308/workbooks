@@ -16,6 +16,7 @@ import urllib.request
 from playwright.sync_api import expect, sync_playwright
 from browser import sql
 from content import verify as verify_content
+from content_import import verify as verify_import
 
 proxy_spec = importlib.util.spec_from_file_location("poc02", Path(__file__).parents[1] / "Poc02/browser.py")
 proxy = importlib.util.module_from_spec(proxy_spec)
@@ -141,6 +142,7 @@ def verify(origin, container, executable, directory, pin):
                    "WHERE login_id='worker'").strip() == "1"
         worker, worker_pw = page(), token_hex(24)
         activate(worker, "worker", temp, worker_pw)
+        verify_import(origin, container, directory, worker, owner)
         verify_content(origin, container, directory, worker, worker_pw, page(), owner, root_pw)
         expect(worker.get_by_role("heading", name="管理者一覧")).to_have_count(0)
         for operation in ["add", "disable", "reset"]:
