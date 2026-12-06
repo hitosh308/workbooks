@@ -380,7 +380,6 @@ final class GuestStore implements PracticeStore
             restore_error_handler();
         }
 
-
         return $this->session;
     }
 
