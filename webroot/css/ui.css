@@ -318,10 +318,12 @@ dialog::backdrop { background: rgb(14 27 49 / 58%); }
     cursor: pointer;
 }
 .practice-domains label {
+    overflow-wrap: anywhere;
     border: 1px solid var(--ui-input-border);
     border-radius: var(--ui-control-radius);
     padding: .4rem .875rem;
 }
+.practice-domains .form-check-input { flex-shrink: 0; }
 .practice-rules {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));

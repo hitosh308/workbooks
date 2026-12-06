@@ -69,10 +69,22 @@ def verify(origin, container, executable, directory, pin):
             assert match and "no-store" in response.headers["cache-control"]
             return match[1]
 
+        def check_menu(p):
+            paths = ["/admin" + suffix for suffix in ("", "/certifications", "/exam-versions", "/questions",
+                     "/imports", "/quality", "/question-reports", "/members", "/accounts")]
+            for path in paths:
+                assert show(p, path) == 200
+                menus = p.locator('aside nav[aria-label="管理メニュー"]')
+                assert menus.count() == 2
+                for menu in menus.all():
+                    assert menu.locator("a").evaluate_all("links => links.map(a => a.pathname)") == paths
+                    assert menu.locator('[aria-current="page"]').get_attribute("href") == path
+
         def activate(p, name, temporary, new):
             assert login(p, name, temporary) == 303
             assert show(p, "/admin/login") == 200
             expect(p.get_by_role("heading", name="初回パスワード変更")).to_be_visible()
+            assert p.locator("aside").count() == 0
             assert p.request.get(origin + "/admin/accounts").status == 403
             assert login(page(), name, temporary) == 401
             assert post(p, "/admin/password/change", csrf(p), password=new).status == 303
@@ -82,7 +94,9 @@ def verify(origin, container, executable, directory, pin):
 
         owner = page()
         assert show(owner, "/admin/accounts") == 401
+        assert owner.locator("aside").count() == 0
         assert show(owner, "/admin/login") == 200
+        assert owner.locator("aside").count() == 0
         assert owner.request.post(origin + "/admin/login", form={"login_id": "root"}).status == 403
         owner.keyboard.press("Tab")
         expect(owner.get_by_role("link", name="本文へ移動")).to_be_focused()
@@ -138,6 +152,7 @@ def verify(origin, container, executable, directory, pin):
         form.get_by_label("対象の管理者ID").fill("worker")
         form.get_by_label("本人のパスワード", exact=False).fill(root_pw)
         form.get_by_role("button").click()
+        assert owner.locator("aside").count() == 0
         temp = owner.locator("code").inner_text()
         assert re.fullmatch(r"[0-9a-f]{48}", temp)
         owner.get_by_role("link", name="管理者アカウント管理へ").click()
@@ -146,6 +161,8 @@ def verify(origin, container, executable, directory, pin):
                    "WHERE login_id='worker'").strip() == "1"
         worker, worker_pw = page(), token_hex(24)
         activate(worker, "worker", temp, worker_pw)
+        check_menu(owner)
+        check_menu(worker)
         verify_materials(origin, container, worker, worker_pw, page())
         verify_operations(origin, container, member, worker, page(), worker_pw)
         verify_import(origin, container, directory, worker, owner)
