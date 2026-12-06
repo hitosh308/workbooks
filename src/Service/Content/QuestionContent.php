@@ -1,0 +1,79 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Service\Content;
+
+use Cake\Database\Connection;
+
+/** Portable review target shared by bulk registration and individual draft editing. */
+final class QuestionContent
+{
+    /**
+     * Read the semantic fields in deterministic order, excluding review and workflow state.
+     *
+     * @return array<string,mixed>
+     */
+    public static function read(Connection $db, int $id, bool $lock = false): array
+    {
+        $suffix = $lock ? ' FOR SHARE' : '';
+        $q = $db->execute('SELECT k.code AS knowledge,v.question_type,v.difficulty,v.required_selection_count,
+            v.shuffle_enabled,v.body,v.explanation FROM question_versions v
+            JOIN knowledge_items k ON k.id=v.knowledge_item_id WHERE v.id=?' . $suffix, [$id])->fetch('assoc');
+        $q['shuffle_enabled'] = (bool)$q['shuffle_enabled'];
+        $q['required_selection_count'] = isset($q['required_selection_count'])
+            ? (int)$q['required_selection_count'] : null;
+        $q['choices'] = $db->execute('SELECT code,body,is_correct,explanation FROM question_choices
+            WHERE question_version_id=? ORDER BY sort_order' . $suffix, [$id])->fetchAll('assoc');
+        foreach ($q['choices'] as &$choice) {
+            $choice['is_correct'] = (bool)$choice['is_correct'];
+        }
+        $q['sources'] = $db->execute('SELECT s.code,r.reference_location,r.purpose FROM question_version_sources r
+            JOIN sources s ON s.id=r.source_id WHERE r.question_version_id=? ORDER BY BINARY s.code,
+            BINARY r.reference_location,BINARY r.purpose' . $suffix, [$id])->fetchAll('assoc');
+        $q['media'] = $db->execute('SELECT m.code FROM question_version_media r JOIN media_assets m
+            ON m.id=r.media_asset_id WHERE r.question_version_id=? ORDER BY BINARY m.code' . $suffix, [$id])
+            ->fetchAll('num');
+        $q['media'] = array_column($q['media'], 0);
+
+        return $q;
+    }
+
+    /**
+     * Compare registration fields from a package or read(), independently of question identity and stored reviews.
+     *
+     * @param array<string,mixed> $version Question version with resolved management codes.
+     */
+    public static function registrationDigest(array $version): string
+    {
+        $fields = array_intersect_key($version, array_flip([
+            'knowledge', 'question_type', 'difficulty', 'required_selection_count', 'shuffle_enabled',
+            'body', 'explanation', 'choices', 'sources', 'media',
+        ]));
+        usort($fields['sources'], static fn($a, $b) => strcmp($a['code'], $b['code'])
+            ?: strcmp($a['reference_location'], $b['reference_location']) ?: strcmp($a['purpose'], $b['purpose']));
+        sort($fields['media'], SORT_STRING);
+
+        return ImportPackage::digest($fields);
+    }
+
+    /** Calculate version 1 of the digest under the caller's transaction without changing its approval target. */
+    public static function hash(Connection $db, int $id): string
+    {
+        $content = self::read($db, $id, true);
+        $content['media_metadata'] = $db->execute('SELECT m.code,HEX(m.content_hash) AS digest,m.alt_text,
+            m.media_type,m.external_provider,m.external_media_id,m.rights_notes FROM question_version_media r
+            JOIN media_assets m ON m.id=r.media_asset_id WHERE r.question_version_id=?
+            ORDER BY BINARY m.code FOR SHARE', [$id])
+            ->fetchAll('assoc');
+
+        return ImportPackage::digest(['version' => 1, 'content' => $content]);
+    }
+
+    /** Called only on a new or locked unapproved draft in the writer transaction. */
+    public static function refresh(Connection $db, int $id): void
+    {
+        $hash = self::hash($db, $id);
+        $db->execute("UPDATE question_versions SET content_hash=UNHEX(?) WHERE id=? AND status='DRAFT'
+            AND approved_quality_review_id IS NULL", [$hash, $id]);
+    }
+}

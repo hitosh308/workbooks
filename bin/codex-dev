@@ -15,7 +15,7 @@ runtime=${WORKBOOKS_RUNTIME:-/workspace/.workbooks-opt001}
 [[ "$runtime" == /* ]] || fail 'WORKBOOKS_RUNTIME must be an absolute path.'
 export WORKBOOKS_MYSQL_ROOT="$runtime/mysql-8.4.13"
 export DEV008_CHROMIUM=${DEV008_CHROMIUM:-/usr/bin/chromium}
-export PATH="$runtime/python/bin:$runtime/php/bin:$runtime/bin:$PATH"
+export PATH="$runtime/python/bin:$runtime/php-gd-zip/bin:$runtime/php/bin:$runtime/bin:$PATH"
 
 if [[ "$action" == exec ]]; then
     exec "$@"
@@ -57,7 +57,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'echo "codex-dev: $action failed at line $LINENO. See the command output above." >&2' ERR
 
-extensions=(curl intl mbstring dom simplexml xml xmlwriter pdo_sqlite pdo_mysql pcntl posix)
+extensions=(curl intl mbstring dom simplexml xml xmlwriter pdo_sqlite pdo_mysql pcntl posix gd zip)
 check_php() {
     command -v php >/dev/null || { echo 'PHP CLI is missing.' >&2; return 1; }
     php -r '
@@ -79,7 +79,12 @@ if [[ "$action" == setup ]]; then
     export TMPDIR="$stage"
 
     if ! check_php; then
-        [[ ! -e "$runtime/php" ]] || fail "Cached PHP failed checks in $runtime/php. Select a fresh WORKBOOKS_RUNTIME."
+        php_target="$runtime/php"
+        # Preserve the previous cached runtime when upgrading a DEV-016 environment.
+        if [[ -e "$php_target" ]]; then
+            php_target="$runtime/php-gd-zip"
+        fi
+        [[ ! -e "$php_target" ]] || fail "Cached PHP failed checks in $php_target."
         [[ "$(uname -m)" == x86_64 && $(. /etc/os-release; printf %s "$VERSION_CODENAME") == trixie ]] ||
             fail 'Install PHP 8.4 with the CI extensions first. Automatic PHP provisioning targets Debian 13 x86-64.'
         command -v dpkg-deb >/dev/null || fail 'Missing dpkg-deb.'
@@ -99,7 +104,7 @@ APT
         apt-get "${apt_options[@]}" update -qq
         (
             cd "$stage/deb"
-            apt-get "${apt_options[@]}" download php8.4-{cli,common,curl,intl,mbstring,mysql,sqlite3,xml} libargon2-1
+            apt-get "${apt_options[@]}" download php8.4-{cli,common,curl,intl,mbstring,mysql,sqlite3,xml,gd,zip} libzip5 libgd3 libargon2-1
         )
         for package in "$stage"/deb/*.deb; do
             dpkg-deb --extract "$package" "$stage/php"
@@ -117,12 +122,12 @@ PHP_WRAPPER
         printf 'extension_dir="${WORKBOOKS_PHP_EXTENSION_DIR}"\ndate.timezone=UTC\nzend.assertions=1\n' >"$stage/php/php.ini"
         # Load PDO and mysqlnd before the driver modules.
         for extension in pdo mysqlnd pdo_mysql pdo_sqlite sqlite3 ctype curl dom fileinfo iconv intl \
-            mbstring phar posix simplexml tokenizer xml xmlreader xmlwriter; do
+            gd zip mbstring phar posix simplexml tokenizer xml xmlreader xmlwriter; do
             printf 'extension=%s\n' "$extension"
         done >"$stage/php/conf.d/20-workbooks.ini"
         chmod 700 "$stage/php/bin/php"
         PATH="$stage/php/bin:$PATH" check_php || fail 'Extracted PHP failed to load. See extensions or shared libraries above.'
-        mv -T "$stage/php" "$runtime/php"
+        mv -T "$stage/php" "$php_target"
         hash -r
     fi
 

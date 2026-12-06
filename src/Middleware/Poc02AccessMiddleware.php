@@ -37,7 +37,8 @@ final class Poc02AccessMiddleware implements MiddlewareInterface
      */
     public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
     {
-        if (in_array($request->getAttribute('params')['controller'] ?? null, ['AdminAuth', 'AdminContent'], true)) {
+        $controller = $request->getAttribute('params')['controller'] ?? null;
+        if (in_array($controller, ['AdminAuth', 'AdminContent', 'AdminImports'], true)) {
             return (new CsrfProtectionMiddleware([
                 'cookieName' => '__Host-workbooks-admin-csrf',
                 'secure' => true,

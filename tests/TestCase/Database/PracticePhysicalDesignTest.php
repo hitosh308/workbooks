@@ -174,8 +174,10 @@ final class PracticePhysicalDesignTest extends TestCase
             $db->execute('DELETE FROM operation_receipts WHERE admin_id IS NOT NULL');
             self::assertTrue($migrations->migrate($connection + ['target' => 20261206000001]));
             $this->assertTotals($db, [36, 315]);
-            self::assertTrue($migrations->migrate($connection));
+            self::assertTrue($migrations->migrate($connection + ['target' => 20261206000002]));
             $this->assertTotals($db, [38, 327]);
+            self::assertTrue($migrations->migrate($connection));
+            $this->assertTotals($db, [39, 338]);
             $this->verifyContentReferences($db);
             $this->rejectSql(fn() => $this->receipt($db, Text::uuid(), null, $owner), 1452, 'fk_receipts_admin');
         } finally {

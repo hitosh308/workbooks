@@ -118,6 +118,14 @@ return function (RouteBuilder $routes): void {
         $builder->post('/admin/accounts/actions/{operation}', 'AdminAuth::manage')
             ->setPatterns(['operation' => 'add|reset|disable'])->setPass(['operation']);
 
+        $builder->get('/admin/imports', 'AdminImports::index');
+        $builder->get('/admin/imports/export', 'AdminImports::export');
+        foreach (['/admin/imports', '/admin/api/v1/imports'] as $base) {
+            $builder->post($base . '/validate', 'AdminImports::validatePackage');
+            $builder->post($base . '/{id}/commit', 'AdminImports::commit')->setPass(['id']);
+            $builder->get($base . '/{id}', 'AdminImports::result')->setPass(['id']);
+        }
+
         $builder->get('/admin/questions/media/{version}/{code}', 'AdminContent::media')
             ->setPatterns(['version' => '[1-9][0-9]*', 'code' => '[A-Za-z0-9_-]{1,64}'])->setPass(['version', 'code']);
         $sections = 'certifications|exam-versions|questions';

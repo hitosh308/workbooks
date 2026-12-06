@@ -102,10 +102,11 @@ final class IsolatedBackupMedia
         )->fetch('num');
         $adminTables = array_intersect(['admins', 'admin_sessions', 'admin_audit_logs'], $tables);
         $contentTables = array_intersect(['exam_domain_knowledge_items', 'exam_version_sources'], $tables);
-        $expected = match ([count($adminTables), count($contentTables)]) {
-            [0, 0] => [33, 288],
-            [3, 0] => [36, 315],
-            [3, 2] => [38, 327],
+        $expected = match ([count($adminTables), count($contentTables), in_array('import_batches', $tables, true)]) {
+            [0, 0, false] => [33, 288],
+            [3, 0, false] => [36, 315],
+            [3, 2, false] => [38, 327],
+            [3, 2, true] => [39, 338],
             default => throw self::unavailable(),
         };
         if (

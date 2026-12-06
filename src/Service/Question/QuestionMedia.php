@@ -28,7 +28,7 @@ final class QuestionMedia
      * @param list<string> $explanationFields Authorized explanation fields.
      * @return array<string,Asset>
      */
-    public function visible(int $version, array $questionFields, array $explanationFields): array
+    public function visible(int $version, array $questionFields, array $explanationFields, bool $preview = false): array
     {
         $parser = new QuestionMarkdown();
         $public = array_merge(...array_map($parser->mediaCodes(...), $questionFields));
@@ -43,8 +43,9 @@ final class QuestionMedia
                     asset.content_hash, asset.external_provider, asset.external_media_id
              FROM question_version_media link JOIN media_assets asset ON asset.id = link.media_asset_id
              WHERE link.question_version_id = ? AND asset.code IN ($marks)
-                AND asset.status = 'PUBLISHED' AND TRIM(asset.rights_notes) <> ''",
-            [$version, ...$codes],
+                AND (asset.status = 'PUBLISHED' OR (?=1 AND asset.status = 'DRAFT'))
+                AND TRIM(asset.rights_notes) <> ''",
+            [$version, ...$codes, (int)$preview],
         )->fetchAll('assoc');
         $visible = [];
         foreach ($rows as $row) {
@@ -77,12 +78,23 @@ final class QuestionMedia
             return $response->withStatus(302)->withLocation($url);
         }
 
-        $storage = (string)$asset['storage_path'];
+        $file = self::imagePath($asset['storage_path'], $asset['mime_type'], $asset['content_hash']);
+        if ($file === null) {
+            throw new NotFoundException();
+        }
+
+        return $response->withFile($file)->withType((string)$asset['mime_type']);
+    }
+
+    /** Verify private path, real type and digest before serving or accepting a code reference. */
+    public static function imagePath(?string $storage, ?string $mimeType, ?string $digest): ?string
+    {
+        $storage = (string)$storage;
         if (
             !preg_match('~\Aimages/[A-Za-z0-9_-]+\.(?:png|jpe?g|webp)\z~', $storage)
-            || !in_array($asset['mime_type'], ['image/png', 'image/jpeg', 'image/webp'], true)
+            || !in_array($mimeType, ['image/png', 'image/jpeg', 'image/webp'], true)
         ) {
-            throw new NotFoundException();
+            return null;
         }
         $root = realpath((string)env('QUESTION_MEDIA_ROOT', ROOT . DS . 'storage' . DS . 'question-media'));
         $file = $root === false ? false : realpath($root . DS . $storage);
@@ -90,17 +102,17 @@ final class QuestionMedia
             $file === false || !str_starts_with($file, $root . DS)
             || str_starts_with($file, WWW_ROOT) || !is_file($file) || !is_readable($file)
         ) {
-            throw new NotFoundException();
+            return null;
         }
         $mime = (new finfo(FILEINFO_MIME_TYPE))->file($file);
         if (
-            $asset['mime_type'] !== $mime
-            || $asset['content_hash'] === null || $asset['content_hash'] !== hash_file('sha256', $file, true)
+            $mimeType !== $mime
+            || $digest === null || $digest !== hash_file('sha256', $file, true)
         ) {
-            throw new NotFoundException();
+            return null;
         }
 
-        return $response->withFile($file)->withType($mime);
+        return $file;
     }
 
     /** @param Asset $asset Video metadata. */

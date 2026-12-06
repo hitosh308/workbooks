@@ -96,7 +96,7 @@ def tls_proxy(directory, backend):
             try:
                 length = int(self.headers.get("Content-Length", 0))
                 headers = {key: value for key, value in self.headers.items()
-                           if key.lower() in {"cookie", "content-type", "content-length", "host"}}
+                           if key.lower() in {"cookie", "content-type", "content-length", "host", "x-csrf-token"}}
                 connection.request(self.command, self.path, self.rfile.read(length), headers)
                 response = connection.getresponse()
                 self.send_response(response.status)

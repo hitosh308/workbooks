@@ -51,3 +51,6 @@ nbproject/*
 yarn-debug.log
 yarn-error.log
 /.env
+
+# Private content uploads and managed media
+/storage/question-media/
