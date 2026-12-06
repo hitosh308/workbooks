@@ -38,6 +38,24 @@ final class QuestionContent
         return $q;
     }
 
+    /**
+     * Compare registration fields from a package or read(), independently of question identity and stored reviews.
+     *
+     * @param array<string,mixed> $version Question version with resolved management codes.
+     */
+    public static function registrationDigest(array $version): string
+    {
+        $fields = array_intersect_key($version, array_flip([
+            'knowledge', 'question_type', 'difficulty', 'required_selection_count', 'shuffle_enabled',
+            'body', 'explanation', 'choices', 'sources', 'media',
+        ]));
+        usort($fields['sources'], static fn($a, $b) => strcmp($a['code'], $b['code'])
+            ?: strcmp($a['reference_location'], $b['reference_location']) ?: strcmp($a['purpose'], $b['purpose']));
+        sort($fields['media'], SORT_STRING);
+
+        return ImportPackage::digest($fields);
+    }
+
     /** Calculate version 1 of the digest under the caller's transaction without changing its approval target. */
     public static function hash(Connection $db, int $id): string
     {

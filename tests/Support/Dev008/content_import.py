@@ -234,9 +234,75 @@ def verify(origin, container, directory, manager, other):
     assert upload(single("questions", [original | {"body": "別内容", "update": True}]))["status"] == "INVALID"
     new = original | {"body": "新版の本文", "version_no": 2, "update": True, "change_type": "SCORING",
                       "change_reason": "採点対象を変更"}
+    repeated_version = upload(single("questions", [new, new]))
+    assert repeated_version["status"] == "INVALID" and repeated_version["issues"][-1]["path"] == "questions/1"
     assert commit(upload(single("questions", [new])))["status"] == "COMMITTED"
     assert query(f"SELECT HEX(v.content_hash) FROM question_versions v JOIN questions q ON q.id=v.question_id "
                  f"WHERE q.code='{code}' AND v.version_no=1") == approved
+    # Distinct local IDs in one package and different packages must not create identical questions.
+    supplied = sample["questions"][0]
+    version_count = query("SELECT COUNT(*) FROM question_versions")
+    # Simulate an older approved hash format on the non-latest published version.
+    query(f"UPDATE question_versions v JOIN questions q ON q.id=v.question_id "
+          f"SET v.content_hash=UNHEX(REPEAT('42',32)) WHERE q.code='{code}' AND v.version_no=1")
+    duplicate = upload(single("questions", [supplied | {"local_id": "copy-existing"}]))
+    assert duplicate["status"] == "INVALID", duplicate
+    assert any(i["severity"] == "ERROR" and i["path"] == "questions/0" and code + "/1" in i["message"]
+               for i in duplicate["issues"])
+    commit(duplicate, expected=409)
+    assert query(f"SELECT HEX(v.content_hash) FROM question_versions v JOIN questions q ON q.id=v.question_id "
+                 f"WHERE q.code='{code}' AND v.version_no=1") == "42" * 32
+    query(f"UPDATE question_versions v JOIN questions q ON q.id=v.question_id "
+          f"SET v.content_hash=UNHEX('{approved}') WHERE q.code='{code}' AND v.version_no=1")
+    intra = supplied | {"local_id": "first", "body": "パッケージ内の別問題"}
+    pair = upload(single("questions", [intra, intra | {"local_id": "second"}]))
+    assert pair["status"] == "INVALID" and pair["issues"][-1]["path"] == "questions/1", pair
+    commit(pair, expected=409)
+    assert query("SELECT COUNT(*) FROM question_versions") == version_count
+
+    # Earlier planned versions produce warnings too. Versions of the same question are not their own candidates.
+    within = upload(single("questions", [intra, intra | {"local_id": "other", "explanation": "別の解説"}]))
+    assert within["status"] == "VALIDATED" and within["counts"]["warnings"] == 1
+    assert within["issues"][0]["path"] == "questions/1"
+    own = new | {"version_no": 3, "explanation": "新版の解説"}
+    own_preview = upload(single("questions", [own]))
+    assert own_preview["status"] == "VALIDATED" and own_preview["issues"] == []
+
+    # A same-body candidate may be saved as a draft after the warning is shown and revalidated.
+    changed_choice = dict(supplied["choices"][0], body="別の選択肢")
+    similar = supplied | {"local_id": "similar", "choices": [changed_choice, *supplied["choices"][1:]]}
+    similar_package = single("questions", [similar])
+    warned = upload(similar_package)
+    assert warned["status"] == "VALIDATED" and warned["counts"]["warnings"] == 1, warned
+    issue = warned["issues"][0]
+    assert issue["severity"] == "WARN" and issue["path"] == "questions/0" and code + "/1" in issue["message"]
+    manager.goto(origin + "/admin/imports/" + warned["batch_id"])
+    assert issue["message"] in manager.locator("main").inner_text()
+    saved = commit(warned)
+    assert saved["status"] == "COMMITTED" and saved["issues"] == warned["issues"]
+    seed = similar_package["manifest"]["package_id"] + "/similar"
+    similar_code = "Q-" + hashlib.sha256(seed.encode()).hexdigest()[:32]
+    assert query(f"SELECT v.status FROM question_versions v JOIN questions q ON q.id=v.question_id "
+                 f"WHERE q.code='{similar_code}'") == "DRAFT"
+    assert manager.request.get(base + "/" + saved["batch_id"]).json()["data"] == saved
+
+    # Two clean previews. A new match after validation must force a fresh preview even if only a warning.
+    fresh_body = "照合の再検証用"
+    fresh = supplied | {"body": fresh_body}
+    race = single("questions", [fresh])
+    would_warn = single("questions", [similar | {"body": fresh_body}])
+    exact_preview = upload(race)
+    similar_preview = upload(would_warn)
+    assert exact_preview["issues"] == similar_preview["issues"] == []
+    assert commit(upload(single("questions", [fresh | {"local_id": "other"}])))["status"] == "COMMITTED"
+    commit(exact_preview, expected=409)
+    commit(similar_preview, expected=409)
+    assert upload(race)["status"] == "INVALID"
+    reviewed = upload(would_warn)
+    assert reviewed["batch_id"] != similar_preview["batch_id"] and reviewed["counts"]["warnings"] == 1
+    commit(similar_preview, expected=404)
+    assert commit(reviewed)["status"] == "COMMITTED"
+
     orphan = root / "images" / ("import-" + "0" * 64 + ".png")
     orphan.write_bytes(image)
     assert manager.goto(origin + "/admin/imports").ok and not orphan.exists() and target.is_file()
@@ -248,4 +314,4 @@ def verify(origin, container, directory, manager, other):
         assert forbidden not in json.dumps(export)
     assert query("SELECT COUNT(*) FROM admin_audit_logs WHERE action='import-commit' AND result='OK' "
                  "AND target_type='import_batch'") != "0"
-    print("PASS DEV-017 JSON/ZIP, dry run, scoped API, rollback, replay, conflict, draft, recovery and export")
+    print("PASS DEV-017 JSON/ZIP, dry run, scoped API, rollback, replay, conflict, draft, recovery, export and cross-ID duplicates")

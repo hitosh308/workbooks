@@ -66,11 +66,16 @@ final class ImportPlan
      * @var array<string,bool> Verified package or stored image codes for this validation pass.
      */
     private array $checkedImages = [];
+    /**
+     * @var array<string,array<string,array{code:string,digest:string}>> Existing and planned versions by body and target.
+     */
+    private array $versionsByBody = [];
     private string $path = '';
 
     /** Build the same plan under locks for validation and commit. */
     public function __construct(private Connection $db, private ImportPackage $package)
     {
+        $this->loadMatchingBodies(array_column($package->data['questions'] ?? [], 'body'));
         foreach (ImportPackage::SECTIONS as $table) {
             foreach ($package->data[$table] ?? [] as $i => $input) {
                 $this->path = "$table/$i";
@@ -392,6 +397,51 @@ final class ImportPlan
     }
 
     /**
+     * Load same-body candidates once for the package. All versions participate, including legacy approval hashes.
+     *
+     * @param list<string> $bodies Submitted Markdown bodies.
+     */
+    private function loadMatchingBodies(array $bodies): void
+    {
+        if (!$bodies) {
+            return;
+        }
+        $bodies = array_values(array_unique($bodies));
+        $marks = implode(',', array_fill(0, count($bodies), '?'));
+        $rows = $this->db->execute("SELECT v.id, v.body, q.code, v.version_no
+            FROM question_versions v JOIN questions q ON q.id=v.question_id
+            WHERE CAST(v.body AS BINARY) IN ($marks) ORDER BY v.id FOR SHARE", $bodies)->fetchAll('assoc');
+        foreach ($rows as $row) {
+            $content = QuestionContent::read($this->db, (int)$row['id'], true);
+            $target = $row['code'] . '/' . $row['version_no'];
+            $this->versionsByBody[$row['body']][$target] = [
+                'code' => $row['code'], 'digest' => QuestionContent::registrationDigest($content),
+            ];
+        }
+    }
+
+    /** Compare other problem identities and retain the candidates the administrator must see before committing. */
+    private function checkQuestionMatches(string $body, string $code, string $target, string $digest): void
+    {
+        $matches = [];
+        foreach ($this->versionsByBody[$body] ?? [] as $otherTarget => $candidate) {
+            if ($candidate['code'] === $code) {
+                continue;
+            }
+            if ($candidate['digest'] === $digest) {
+                $this->invalid('別の問題 ' . $otherTarget . ' と登録内容が完全に重複しています。');
+            }
+            $matches[$otherTarget] = $candidate['digest'];
+        }
+        if ($matches) {
+            $this->observations[] = ['matching_questions', $target, ImportPackage::digest($matches)];
+            $this->issue('WARN', '別の問題と本文が一致しています。類似候補 ' . count($matches)
+                . '版。候補例 ' . array_key_first($matches) . ' を確認してください。');
+        }
+        $this->versionsByBody[$body][$target] = ['code' => $code, 'digest' => $digest];
+    }
+
+    /**
      * Validate a version and schedule its dependencies.
      *
      * @param array<string,mixed> $in Validated input record.
@@ -414,6 +464,9 @@ final class ImportPlan
         $qid = $this->save('questions', ['code' => $code], ['certification_id' => $cert], false, ['status' => 'DRAFT']);
         $keys = ['question_id' => $qid, 'version_no' => $in['version_no']];
         $target = "$code/" . $in['version_no'];
+        if (isset($this->targets[$target])) {
+            $this->invalid('パッケージ内で同じ問題版が重複しています。');
+        }
         $existing = $this->lookup('question_versions', $keys);
         $knowledge = $this->id('knowledge_items', ['code' => $in['knowledge']]);
         $choices = $in['choices'];
@@ -475,18 +528,14 @@ final class ImportPlan
         if (!$sourceRows) {
             $this->issue('WARN', '根拠資料が未登録です。公開前に確認してください。');
         }
+        $digest = QuestionContent::registrationDigest($in);
         if ($existing) {
-            $current = QuestionContent::read($this->db, (int)$existing['id'], true);
-            $submitted = array_intersect_key($in, $current);
-            usort($submitted['sources'], static fn($a, $b) => strcmp($a['code'], $b['code'])
-                ?: strcmp($a['reference_location'], $b['reference_location']) ?: strcmp($a['purpose'], $b['purpose']));
-            sort($submitted['media'], SORT_STRING);
             foreach (['change_type', 'change_reason'] as $field) {
                 if (isset($in[$field]) && $in[$field] !== $existing[$field]) {
                     $this->invalid('同じ問題版の修正区分・理由を変更できません。');
                 }
             }
-            if (ImportPackage::digest($submitted) !== ImportPackage::digest($current)) {
+            if ($digest !== ($this->versionsByBody[$in['body']][$target]['digest'] ?? null)) {
                 $this->invalid('同じ問題版に異なる内容を登録できません。');
             }
 
@@ -508,6 +557,7 @@ final class ImportPlan
         if ($q && (!($in['update'] ?? false) || !$predecessor || !isset($in['change_type'], $in['change_reason']))) {
             $this->invalid('新版は明示更新・直前版・修正区分・理由が必要です。');
         }
+        $this->checkQuestionMatches($in['body'], $code, $target, $digest);
         $values = array_intersect_key($in, array_flip(['body', 'explanation', 'difficulty', 'question_type',
             'required_selection_count', 'change_type', 'change_reason']));
         $id = $this->save('question_versions', $keys, $values + ['knowledge_item_id' => $knowledge,
