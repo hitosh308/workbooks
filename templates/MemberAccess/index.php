@@ -1,5 +1,6 @@
 <?php $this->assign('title', 'ログイン・会員登録'); ?>
-<div class="ui-reading">
+<div class="ui-reading account-page account-panel mx-auto">
+    <div class="account-brand"><?= $this->element('ui/brand') ?></div>
     <h1>ログイン・会員登録</h1>
     <?php if (!empty($notice)) : ?>
         <?= $this->element('ui/message', ['tone' => 'warning', 'message' => $notice]) ?>
@@ -23,7 +24,7 @@
         <?php endif; ?>
 
         <?php if ($policies) : ?>
-            <ul>
+            <ul class="account-policies">
                 <?php foreach ($policies as $type => $policy) : ?>
                     <li>
                         <?= $this->Html->link(
@@ -63,6 +64,6 @@
         <?php endif; ?>
     <?php endif; ?>
     <?php if (!$pending) : ?>
-        <p class="mt-3"><?= $this->Html->link($signedIn ? '学習を続ける' : 'ゲストで学習を続ける', $returnTo) ?></p>
+        <p class="account-return"><?= $this->Html->link($signedIn ? '学習を続ける' : 'ゲストで学習を続ける', $returnTo) ?></p>
     <?php endif; ?>
 </div>

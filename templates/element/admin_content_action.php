@@ -9,7 +9,8 @@ if ($action === 'stop-version' && $detail['versions'][$target]['status'] === 'SU
     $reasons = ContentChanges::stoppedVersionReasons($detail['versions'][$target]);
 }
 ?>
-<details class="my-2">
+<?php $destructive = str_starts_with($action, 'stop-') || $action === 'detach-material'; ?>
+<details class="admin-action<?= $destructive ? ' admin-caution' : '' ?>">
 <summary><?= h($label) ?></summary>
 <?= $this->Form->create(null, ['url' => '/admin/' . $section . '/actions/' . $action, 'autocomplete' => 'off']) ?>
 <?php foreach (compact('cert', 'id', 'target', 'exam', 'revision') as $key => $value) : ?>
@@ -76,6 +77,6 @@ if ($action === 'stop-version' && $detail['versions'][$target]['status'] === 'SU
 <?php foreach ($reasons as $key => $text) : ?><option value="<?= h($key) ?>"><?= h($text) ?></option><?php endforeach; ?>
 </select></label>
 <label class="d-block">本人のパスワード（再認証）<input type="password" name="current" required autocomplete="current-password"></label>
-<button class="btn btn-outline-primary my-2"><?= h($label) ?></button>
+<button class="btn <?= $destructive ? 'btn-outline-danger' : 'btn-outline-primary' ?> my-2"><?= h($label) ?></button>
 <?= $this->Form->end() ?>
 </details>

@@ -7,15 +7,15 @@
 <fieldset class="border rounded p-3 mb-3">
 <legend class="float-none w-auto"><?= h($record['question_code'] . ' 第' . $record['version_no'] . '版') ?></legend>
 <label><input type="checkbox" name="selected[]" value="<?= $id ?>"> レビュー #<?= $id ?> を選択</label>
-<p><?= h($r['status'] . ' · ' . $record['certification'] . ' / ' . $record['exam'] . ' · ' . $r['result'] . ' · ' . $record['score'] . '点') ?></p>
+<p><?= $this->element('admin_status', ['status' => $r['status']]) ?> · <?= h($record['certification'] . ' / ' . $record['exam'] . ' · ' . $r['result'] . ' · ' . $record['score'] . '点') ?></p>
 <p>検証日時 <?= h(gmdate('Y-m-d H:i:s', strtotime($r['reviewed_at'] . ' UTC') + 32400)) ?> JST · <?= h($r['rule_version']) ?></p>
-<?php if (!$r['configured']) : ?><p>この資格・試験版の評価基準は未設定です。承認・公開は保留です。</p><?php endif; ?>
-<code class="text-break"><?= h($record['content_hash']) ?></code>
+<?php if (!$r['configured']) : ?><p class="alert alert-warning">この資格・試験版の評価基準は未設定です。承認・公開は保留です。</p><?php endif; ?>
+<span>問題版ハッシュ</span> <code class="text-break"><?= h($record['content_hash']) ?></code>
 <p>モデル <?= h($r['model_name'] ?? '記録なし') ?> · 独立解答 <?= h(implode('、', $record['blind_answer_ids'])) ?></p>
 <p>収録適合性 <?= h($record['suitability_evidence'] ?? '未検証') ?></p>
 <p>重大不備 <?= h(implode('、', $record['major_defects']) ?: '記録なし') ?></p>
 <dl><?php foreach ($r['items'] as $item) : ?>
-<dt><?= h($item['check_code'] . ' · ' . $item['result']) ?></dt>
+<dt><?= h($item['check_code']) ?> · <?= $this->element('admin_status', ['status' => $item['result']]) ?></dt>
 <dd><?= h($item['findings']) ?> <?= h(implode('、', json_decode($item['evidence'], true) ?? [])) ?> <?= h($item['resolution']) ?>
 <?php if ($item['resolved_at']) : ?>
 管理者 #<?= (int)$item['resolved_by'] ?> · <?= h(gmdate('Y-m-d H:i:s', strtotime($item['resolved_at'] . ' UTC') + 32400)) ?> JST
@@ -43,8 +43,18 @@
 <?php endforeach; ?>
 <?= $this->Form->control('reason', ['label' => '確認内容・操作理由', 'required' => true, 'maxlength' => 500]) ?>
 <?= $this->Form->control('current', ['label' => '本人のパスワード', 'type' => 'password', 'required' => true]) ?>
-<?php foreach (['resolve' => '解消済みの警告を記録', 'accept-warn' => '理由を記録して警告を承認', 'verify' => '品質を検証', 'approve' => '選択セットを承認', 'draft' => '下書きに戻す', 'republish' => '再公開', 'archive' => 'アーカイブ'] as $op => $label) : ?>
-<button class="btn btn-outline-primary my-2" formaction="/admin/quality/actions/<?= h($op) ?>"><?= h($label) ?></button>
+<?php foreach ([
+    '警告の処理' => ['resolve' => '解消済みの警告を記録', 'accept-warn' => '理由を記録して警告を承認'],
+    '検証と承認' => ['verify' => '品質を検証', 'approve' => '選択セットを承認'],
+    '公開状態の変更' => ['draft' => '下書きに戻す', 'republish' => '再公開', 'archive' => 'アーカイブ'],
+] as $groupLabel => $actions) : ?>
+    <fieldset class="admin-quality-actions">
+        <legend><?= h($groupLabel) ?></legend>
+        <?php foreach ($actions as $op => $label) : ?>
+            <button class="btn <?= in_array($op, ['archive', 'draft'], true) ? 'btn-outline-danger' : 'btn-outline-primary' ?>"
+                formaction="/admin/quality/actions/<?= h($op) ?>"><?= h($label) ?></button>
+        <?php endforeach; ?>
+    </fieldset>
 <?php endforeach; ?>
 <?= $this->Form->end() ?>
 <?php if (count($reviews) === 100) : ?>

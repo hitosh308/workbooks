@@ -1,7 +1,7 @@
 <?php
 $this->assign('title', 'ゲストの学習履歴を引き継ぐ');
 ?>
-<div class="ui-reading" data-actor-context="<?= h($actorContext ?? '') ?>">
+<div class="ui-reading account-page account-panel mx-auto" data-actor-context="<?= h($actorContext ?? '') ?>">
     <h1>ゲストの学習履歴を引き継ぐ</h1>
     <?php if (isset($conflict)) : ?>
         <?= $this->element('ui/message', ['tone' => 'warning', 'message' => $conflict]) ?>
@@ -15,7 +15,7 @@ $this->assign('title', 'ゲストの学習履歴を引き継ぐ');
         <?= $this->element('ui/message', ['tone' => 'warning', 'message' => $retry]) ?>
     <?php else : ?>
         <p>このブラウザーに保存された学習履歴を、ログイン中のアカウントへ引き継げます。</p>
-        <dl>
+        <dl class="account-counts">
             <dt>回答履歴</dt><dd><?= h($preview['counts']['answers']) ?>件</dd>
             <dt>演習履歴</dt><dd><?= h($preview['counts']['sessions']) ?>件</dd>
             <?php if ($preview['counts']['tests'] > 0) : ?>

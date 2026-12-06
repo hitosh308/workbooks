@@ -3,8 +3,9 @@ $items = $adminNavigation ?? array_map(static fn ($label) => ['label' => $label]
     'ダッシュボード', '資格管理', '試験版管理', '問題管理', 'コンテンツ一括登録',
     '品質・公開管理', '誤り報告管理', '会員管理', '管理者アカウント管理',
 ]);
+$showSidebar = empty($adminAuthentication) || !empty($adminNavigation);
 ?>
-<?= $this->element('ui/document_start', ['bodyClass' => 'ui-admin']) ?>
+<?= $this->element('ui/document_start', ['bodyClass' => isset($adminAuthentication) ? 'ui-admin admin-workspace' : 'ui-admin']) ?>
 <header class="ui-admin-header">
     <div class="container-fluid px-3 px-lg-4 ui-header-row">
         <div class="d-flex flex-wrap align-items-center gap-2">
@@ -16,8 +17,8 @@ $items = $adminNavigation ?? array_map(static fn ($label) => ['label' => $label]
         <?php endif; ?>
     </div>
 </header>
-<div class="<?= !empty($adminAuthentication) ? 'container text-break' : 'ui-admin-grid' ?>">
-    <?php if (empty($adminAuthentication)) : ?>
+<div class="<?= $showSidebar ? 'ui-admin-grid' : 'container text-break admin-entry' ?>">
+    <?php if ($showSidebar) : ?>
     <aside class="ui-sidebar">
         <details class="d-lg-none">
             <summary>管理メニュー</summary>
@@ -30,7 +31,9 @@ $items = $adminNavigation ?? array_map(static fn ($label) => ['label' => $label]
     <?php endif; ?>
     <main id="main-content" class="p-3 p-lg-4" tabindex="-1">
         <?= empty($adminAuthentication) ? $this->Flash->render() : '' ?>
-        <?= $this->fetch('content') ?>
+        <div class="<?= isset($adminAuthentication) ? 'admin-sheet' : '' ?>">
+            <?= $this->fetch('content') ?>
+        </div>
     </main>
 </div>
 <?= $this->element('ui/document_end') ?>
