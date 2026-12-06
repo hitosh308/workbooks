@@ -45,6 +45,33 @@ final class ExplanationService
     }
 
     /**
+     * Check the explicit adoption target under the writer transaction.
+     *
+     * @param list<string> $requiredChecks Trusted mandatory check codes.
+     */
+    public function checkReview(int $version, int $review, string $ruleVersion, array $requiredChecks): void
+    {
+        if (!$requiredChecks || trim($ruleVersion) === '') {
+            throw new DomainException('承認済みの必須検証項目を確認してください。');
+        }
+        $record = $this->db->execute(
+            "SELECT r.reviewed_at FROM quality_reviews r JOIN question_versions v ON v.id = r.question_version_id
+             WHERE r.id = ? AND v.id = ? AND r.content_hash = v.content_hash AND r.rule_version = ?
+                AND r.review_type = 'INDEPENDENT_AI' AND r.result IN ('PASS', 'WARN')"
+            . $this->sharedLock(true),
+            [$review, $version, $ruleVersion],
+        )->fetch('assoc');
+        $items = $this->items([$review], true)[$review] ?? [];
+        if (
+            !$record || self::verifiedAt((string)$record['reviewed_at']) === null
+            || !self::checksPass($items) || array_diff($requiredChecks, array_column($items, 'check_code'))
+            || !self::hasEvidence($this->sources([$version], true)[$version] ?? [])
+        ) {
+            throw new DomainException('採用レビューまたは根拠資料が公開条件を満たしていません。');
+        }
+    }
+
+    /**
      * @param non-empty-list<int> $versions Fixed problem version IDs.
      * @param bool $lock Hold shared locks.
      * @return array<int, Metadata>
@@ -136,56 +163,6 @@ final class ExplanationService
         return $question->review($order) + [
             'sources' => $metadata['sources'], 'verified_date' => $metadata['verified_at'],
         ];
-    }
-
-    /**
-     * Commit the quality decision and question-version publication together.
-     * The approval workflow must authorize the actor and supply the applicable mandatory checks
-     * from its trusted ruleset, along with the explicit review selected at approval.
-     *
-     * @param int $version Version being approved.
-     * @param int $review Selected review ID.
-     * @param string $ruleVersion Applicable ruleset identifier.
-     * @param list<string> $requiredChecks Mandatory check codes from the ruleset.
-     * @return void
-     */
-    public function publish(int $version, int $review, string $ruleVersion, array $requiredChecks): void
-    {
-        if (!$requiredChecks || trim($ruleVersion) === '') {
-            throw new DomainException('公開承認には検証ルールと必須項目が必要です。');
-        }
-        $this->db->transactional(function () use ($version, $review, $ruleVersion, $requiredChecks): void {
-            $writeLock = $this->db->getDriver() instanceof Mysql ? ' FOR UPDATE' : '';
-            $row = $this->db->execute(
-                'SELECT status, approved_quality_review_id FROM question_versions WHERE id = ?' . $writeLock,
-                [$version],
-            )->fetch('assoc');
-            if (
-                !$row || $row['status'] !== 'DRAFT'
-                || $row['approved_quality_review_id'] !== null
-            ) {
-                throw new DomainException('公開承認できる問題版ではありません。');
-            }
-            $record = $this->db->execute(
-                "SELECT r.reviewed_at FROM quality_reviews r JOIN question_versions v ON v.id = r.question_version_id
-                 WHERE r.id = ? AND v.id = ? AND r.content_hash = v.content_hash AND r.rule_version = ?
-                    AND r.review_type = 'INDEPENDENT_AI' AND r.result IN ('PASS', 'WARN')"
-                . $this->sharedLock(true),
-                [$review, $version, $ruleVersion],
-            )->fetch('assoc');
-            $items = $this->items([$review], true)[$review] ?? [];
-            if (
-                !$record || self::verifiedAt((string)$record['reviewed_at']) === null
-                || !self::checksPass($items) || array_diff($requiredChecks, array_column($items, 'check_code'))
-                || !self::hasEvidence($this->sources([$version], true)[$version] ?? [])
-            ) {
-                throw new DomainException('採用レビューまたは根拠資料が公開条件を満たしていません。');
-            }
-            $this->db->update('question_versions', [
-                'approved_quality_review_id' => $review,
-                'status' => 'PUBLISHED',
-            ], ['id' => $version]);
-        });
     }
 
     /**

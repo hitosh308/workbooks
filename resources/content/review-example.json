@@ -1,0 +1,32 @@
+{
+  "schema_version": "review-1.0",
+  "package_id": "3e055c2a-80d5-4b3c-8f46-bd2a59d7b710",
+  "created_at": "2026-11-28T00:00:00Z",
+  "rule_version": "TEST_ONLY",
+  "reviews": [
+    {
+      "question_code": "Q_TEST",
+      "version_no": 1,
+      "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "reviewed_at": "2026-11-28T00:00:00Z",
+      "review_type": "INDEPENDENT_AI",
+      "model_name": null,
+      "blind_answer_ids": [],
+      "checks": [
+        {
+          "check_code": "ANSWER",
+          "result": "NOT_CHECKED",
+          "findings": "形式確認用。実際のレビューではない。",
+          "evidence": []
+        }
+      ],
+      "score": 0,
+      "major_defects": [],
+      "registration_package_id": "a1f0b594-6da7-4ff2-8000-000000000001",
+      "certification": "genai-example",
+      "exam": "example",
+      "blind_answered_at": "2026-11-28T00:00:00Z",
+      "suitability_evidence": null
+    }
+  ]
+}

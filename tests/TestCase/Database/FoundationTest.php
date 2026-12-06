@@ -177,7 +177,7 @@ final class FoundationTest extends TestCase
         );
         $reject = function (int $id) use ($service, $version, $db): void {
             try {
-                $service->publish($version, $id, 'REV02-FIXTURE', ['ANSWER', 'EXPLANATION']);
+                $service->checkReview($version, $id, 'REV02-FIXTURE', ['ANSWER', 'EXPLANATION']);
                 self::fail('Invalid approval accepted.');
             } catch (DomainException) {
                 self::assertSame('DRAFT', $db->execute(
@@ -214,7 +214,13 @@ final class FoundationTest extends TestCase
              SET r.content_hash=v.content_hash WHERE r.id=?',
             [$review],
         );
-        $service->publish($version, $review, 'REV02-FIXTURE', ['ANSWER', 'EXPLANATION']);
+        $service->checkReview($version, $review, 'REV02-FIXTURE', ['ANSWER', 'EXPLANATION']);
+        // Pin a fixture on the pre-DEV-018 schema to verify REV-02 learner metadata.
+        $db->update(
+            'question_versions',
+            ['approved_quality_review_id' => $review, 'status' => 'PUBLISHED'],
+            ['id' => $version],
+        );
         self::assertSame('2026-11-28T16:42:45.654321Z', $service->ready([$version])[$version]['verified_at']);
         self::assertSame('PUBLISHED', $db->execute(
             'SELECT status FROM question_versions WHERE id=?',
@@ -222,8 +228,10 @@ final class FoundationTest extends TestCase
         )->fetchColumn(0));
         $this->assertRejected($db, 'DELETE FROM quality_reviews WHERE id=?', [$review], 1451);
         $this->assertRejected($db, 'UPDATE quality_reviews SET id=id+100000 WHERE id=?', [$review], 1451);
-        $this->expectException(DomainException::class);
-        $service->publish($version, $review, 'REV02-FIXTURE', ['ANSWER', 'EXPLANATION']);
+        self::assertSame($review, (int)$db->execute(
+            'SELECT approved_quality_review_id FROM question_versions WHERE id=?',
+            [$version],
+        )->fetchColumn(0));
     }
 
     private function verifyCatalog(Connection $db): void
@@ -378,15 +386,15 @@ final class FoundationTest extends TestCase
         self::assertSame([], $db->getSchemaCollection()->listTables());
 
         self::assertTrue($migrations->migrate($options + ['target' => 20261130000003]));
-        self::assertSame([...array_fill(0, 3, 'up'), ...array_fill(0, 10, 'down')], array_column($migrations->status($options), 'status'));
+        self::assertSame([...array_fill(0, 3, 'up'), ...array_fill(0, 11, 'down')], array_column($migrations->status($options), 'status'));
         self::assertTrue($migrations->rollback($options + ['target' => 0]));
-        self::assertSame(array_fill(0, 13, 'down'), array_column($migrations->status($options), 'status'));
+        self::assertSame(array_fill(0, 14, 'down'), array_column($migrations->status($options), 'status'));
         self::assertSame([], array_intersect(self::TABLES, $db->getSchemaCollection()->listTables()));
 
         $db->execute('CREATE TABLE existing_data (id INT PRIMARY KEY, label VARCHAR(32)) ENGINE=InnoDB');
         $db->execute("INSERT INTO existing_data VALUES (1, 'preserve me')");
         self::assertTrue($migrations->migrate($options + ['target' => 20261130000003]));
-        self::assertSame([...array_fill(0, 3, 'up'), ...array_fill(0, 10, 'down')], array_column($migrations->status($options), 'status'));
+        self::assertSame([...array_fill(0, 3, 'up'), ...array_fill(0, 11, 'down')], array_column($migrations->status($options), 'status'));
         self::assertSame('preserve me', $db->execute('SELECT label FROM existing_data')->fetchColumn(0));
 
         self::assertTrue($migrations->seed($options + ['seed' => 'DevelopmentMastersSeed']));

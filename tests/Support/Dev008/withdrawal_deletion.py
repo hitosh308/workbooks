@@ -30,7 +30,7 @@ def run(origin, container, executable, fixtures):
         return sql(container, statement).strip()
 
     assert query("SELECT COUNT(DISTINCT table_name), COUNT(*) FROM information_schema.columns "
-                 "WHERE table_schema=DATABASE() AND table_name NOT IN ('cake_migrations','cake_seeds')") == "39\t338"
+                 "WHERE table_schema=DATABASE() AND table_name NOT IN ('cake_migrations','cake_seeds')") == "40\t349"
     member, generation = query(
         "SELECT id, incarnation_uuid FROM members WHERE email='changed@example.invalid'"
     ).split("\t")
@@ -47,7 +47,7 @@ def run(origin, container, executable, fixtures):
     shared = ("CHECKSUM TABLE categories,knowledge_items,sources,certifications,certification_categories,"
               "certification_aliases,exam_versions,exam_domains,questions,question_versions,question_choices,"
               "exam_questions,exam_question_domains,question_version_sources,quality_reviews,quality_review_items,"
-              "exam_domain_knowledge_items,exam_version_sources,media_assets,question_version_media,policy_versions,admins,admin_sessions,admin_audit_logs,import_batches EXTENDED")
+              "exam_domain_knowledge_items,exam_version_sources,media_assets,question_version_media,policy_versions,admins,admin_sessions,admin_audit_logs,import_batches,publication_events EXTENDED")
 
     # A member and an administrator may have the same numeric ID in separate identity domains.
     query(f"""
@@ -57,6 +57,9 @@ def run(origin, container, executable, fixtures):
         FROM exam_domains d CROSS JOIN sources s LIMIT 1;
         INSERT INTO admins (id,login_id,password_hash,role,status,password_changed_at,created,modified)
         VALUES ({member},'withdrawal-control','unusable','ADMIN','ACTIVE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+        INSERT INTO publication_events (target_type,target_id,action,previous_status,new_status,admin_id,reason,created)
+        SELECT 'question_versions',MIN(id),'stop-version','PUBLISHED','SUSPENDED',{member},'fixture',UTC_TIMESTAMP(6)
+        FROM question_versions;
         INSERT INTO import_batches (package_uuid,schema_version,package_hash,admin_id,status,created,modified)
         VALUES (UUID(),'1.0',RANDOM_BYTES(32),{member},'VALIDATED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
         INSERT INTO admin_sessions (admin_id,token_hash,authenticated_at,last_accessed_at,expires_at,created,modified)

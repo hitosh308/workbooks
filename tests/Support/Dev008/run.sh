@@ -201,6 +201,7 @@ if [[ "${GAP011_ADMISSION:-0}" == 1 ]]; then
         "$WITHDRAWAL_ADMISSION_OBJECTS" "$WITHDRAWAL_ADMISSION_WITNESS" >/dev/null
 fi
 if [[ "${DEV014_SETTINGS:-0}" == 1 ]]; then
+    export QUALITY_APPROVED_RULES='{"publication-test":{"first":{"version":"ISOLATED-TEST","required_checks":["ANSWER","SCOPE"]},"second":{"version":"ISOLATED-TEST","required_checks":["ANSWER","SCOPE"]}}}'
     server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/admin-https.php")
 fi
 PHP_CLI_SERVER_WORKERS=4 setsid php "${server_options[@]}" -S "127.0.0.1:$port" -t webroot > >(sed -u -E 's#(/account/login/callback)\?[^ ]*#\1?[redacted]#g' >"$sandbox/server.log") 2>&1 &

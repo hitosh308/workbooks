@@ -1,0 +1,86 @@
+<h2>問題版別レビュー</h2>
+<?= $this->Form->create(null, ['url' => '/admin/quality/actions/approve']) ?>
+<?php foreach ($reviews as $r) :
+    $id = (int)$r['id'];
+    $record = $r['record'];
+    ?>
+<fieldset class="border rounded p-3 mb-3">
+<legend class="float-none w-auto"><?= h($record['question_code'] . ' 第' . $record['version_no'] . '版') ?></legend>
+<label><input type="checkbox" name="selected[]" value="<?= $id ?>"> レビュー #<?= $id ?> を選択</label>
+<p><?= h($r['status'] . ' · ' . $record['certification'] . ' / ' . $record['exam'] . ' · ' . $r['result'] . ' · ' . $record['score'] . '点') ?></p>
+<p>検証日時 <?= h(gmdate('Y-m-d H:i:s', strtotime($r['reviewed_at'] . ' UTC') + 32400)) ?> JST · <?= h($r['rule_version']) ?></p>
+<?php if (!$r['configured']) : ?><p>この資格・試験版の評価基準は未設定です。承認・公開は保留です。</p><?php endif; ?>
+<code class="text-break"><?= h($record['content_hash']) ?></code>
+<p>モデル <?= h($r['model_name'] ?? '記録なし') ?> · 独立解答 <?= h(implode('、', $record['blind_answer_ids'])) ?></p>
+<p>収録適合性 <?= h($record['suitability_evidence'] ?? '未検証') ?></p>
+<p>重大不備 <?= h(implode('、', $record['major_defects']) ?: '記録なし') ?></p>
+<dl><?php foreach ($r['items'] as $item) : ?>
+<dt><?= h($item['check_code'] . ' · ' . $item['result']) ?></dt>
+<dd><?= h($item['findings']) ?> <?= h(implode('、', json_decode($item['evidence'], true) ?? [])) ?> <?= h($item['resolution']) ?>
+<?php if ($item['resolved_at']) : ?>
+管理者 #<?= (int)$item['resolved_by'] ?> · <?= h(gmdate('Y-m-d H:i:s', strtotime($item['resolved_at'] . ' UTC') + 32400)) ?> JST
+<?php endif; ?>
+<?php if ($item['result'] === 'WARN' && !$item['resolved_at']) : ?>
+<label><input type="radio" name="item[<?= $id ?>]" value="<?= (int)$item['id'] ?>"> この警告を処理</label>
+<?php endif; ?></dd>
+<?php endforeach; ?></dl>
+<input type="hidden" name="revision[<?= $id ?>]" value="<?= h($r['revision']) ?>">
+<?php if ($r['status'] === 'VERIFIED') : ?>
+<label><input type="checkbox" name="parents[<?= $id ?>]" value="1"> 記載の資格・試験版が下書きなら、このセットと一緒に初公開する</label><br>
+<?php if ($record['scope_only']) : ?>
+<label><input type="checkbox" name="change[<?= $id ?>]" value="ADD"> 同じ公開版をこの試験版に追加する。別の試験版の学習履歴は継承しない</label>
+<input type="hidden" name="prior[<?= $id ?>]" value="0"><input type="hidden" name="inherit[<?= $id ?>]" value="0">
+<?php else : ?>
+<?php if ($r['inclusion_state']['current_version']) : ?>
+<p>現在の有効収録は第<?= (int)$r['inclusion_state']['current_no'] ?>版（問題版ID <?= (int)$r['inclusion_state']['current_version'] ?>）です。<br><code class="text-break"><?= h($r['inclusion_state']['current_hash']) ?></code></p>
+<?php else : ?><p>この試験版での初回収録です。</p><?php endif; ?>
+<label>確認した置換前の問題版ID（初版は0） <input type="number" min="0" name="prior[<?= $id ?>]"></label>
+<label>修正区分 <select name="change[<?= $id ?>]"><option value="">選択</option><option value="INITIAL">初版</option><option value="MINOR">軽微</option><option value="SCORING">採点影響</option></select></label>
+<label>過去の学習履歴 <select name="inherit[<?= $id ?>]"><option value="">選択</option><option value="0">継承しない</option><option value="1">継承する</option></select></label>
+<?php endif; ?>
+<?php endif; ?>
+</fieldset>
+<?php endforeach; ?>
+<?= $this->Form->control('reason', ['label' => '確認内容・操作理由', 'required' => true, 'maxlength' => 500]) ?>
+<?= $this->Form->control('current', ['label' => '本人のパスワード', 'type' => 'password', 'required' => true]) ?>
+<?php foreach (['resolve' => '解消済みの警告を記録', 'accept-warn' => '理由を記録して警告を承認', 'verify' => '品質を検証', 'approve' => '選択セットを承認', 'draft' => '下書きに戻す', 'republish' => '再公開', 'archive' => 'アーカイブ'] as $op => $label) : ?>
+<button class="btn btn-outline-primary my-2" formaction="/admin/quality/actions/<?= h($op) ?>"><?= h($label) ?></button>
+<?php endforeach; ?>
+<?= $this->Form->end() ?>
+<?php if (count($reviews) === 100) : ?>
+<?= $this->Html->link('以前のレビュー', '/admin/quality?before_review=' . (int)end($reviews)['id']) ?>
+<?php endif; ?>
+<h2>承認セットの公開</h2>
+<?= $this->Form->create(null, ['url' => '/admin/quality', 'type' => 'get']) ?>
+<?= $this->Form->control('group', ['label' => '承認セットID', 'value' => $group, 'required' => true]) ?>
+<button class="btn btn-outline-primary">承認した内訳を表示</button>
+<?= $this->Form->end() ?>
+<?php if ($group && !$members) : ?><p>このIDの承認セットは見つかりません。</p><?php endif; ?>
+<?php if ($members) : ?>
+<ul><?php foreach ($members as $member) :
+    $decision = json_decode($member['reason'], true);
+    ?>
+<li><?= h($member['certification'] . ' / ' . $member['exam'] . ' · ' . $member['code'] . ' 第' . $member['version_no'] . '版') ?>
+ · レビュー #<?= (int)$member['review_id'] ?> · <?= h($decision['change']) ?> · <?= $decision['inherit'] === '1' ? '履歴継承あり' : '履歴継承なし' ?> · <?= h($decision['reason']) ?><br>
+<code class="text-break"><?= h($member['digest']) ?></code></li>
+<?php endforeach; ?></ul>
+<?= $this->Form->create(null, ['url' => '/admin/quality/actions/publish']) ?>
+<?= $this->Form->hidden('group', ['value' => $group]) ?>
+<?= $this->Form->control('reason', ['label' => '公開理由', 'required' => true, 'maxlength' => 500]) ?>
+<?= $this->Form->control('current', ['label' => '本人のパスワード', 'type' => 'password', 'required' => true]) ?>
+<button class="btn btn-primary my-2">承認セットを公開</button>
+<?= $this->Form->end() ?>
+<?php endif; ?>
+<h2>公開操作の監査履歴</h2>
+<ul><?php foreach ($events as $event) :
+    $details = json_decode((string)$event['reason'], true);
+    $reason = is_array($details) ? ($details['reason'] ?? '') : $event['reason'];
+    ?>
+<li><?= h(gmdate('Y-m-d H:i:s', strtotime($event['created'] . ' UTC') + 32400)) ?> JST ·
+<?= h($event['action'] . ' · ' . $event['target_type'] . ' #' . $event['target_id'] . ' · ' . $event['previous_status'] . ' → ' . $event['new_status']) ?> ·
+管理者 #<?= (int)$event['admin_id'] ?> <?php if ($event['approval_group_uuid']) : ?><?= $this->Html->link('承認セット ' . $event['approval_group_uuid'], '/admin/quality?group=' . $event['approval_group_uuid']) ?><?php endif; ?> <?= h($reason) ?></li>
+<?php endforeach; ?></ul>
+<?php if (count($events) === 100) : ?>
+<?= $this->Html->link('以前の監査履歴', '/admin/quality?before_event=' . (int)end($events)['id']) ?>
+<?php endif; ?>
+<?= $this->Html->link('問題・収録を停止', '/admin/questions') ?>

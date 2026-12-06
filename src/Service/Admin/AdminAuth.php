@@ -111,10 +111,20 @@ final class AdminAuth
     }
 
     /** Authorize the batch and commit its audit with the same writer transaction. */
-    public function importOperation(string $token, string $action, Closure $work, ?Closure $finish = null): mixed
-    {
-        return $this->operation(function () use ($token, $action, $work) {
-            $actor = (int)$this->session($token, $action, false)['id'];
+    public function importOperation(
+        string $token,
+        string $action,
+        Closure $work,
+        ?Closure $finish = null,
+        ?string $password = null,
+        string $targetType = 'import_batch',
+    ): mixed {
+        return $this->operation(function () use ($token, $action, $work, $password, $targetType) {
+            $session = $this->session($token, $action, false);
+            if ($password !== null) {
+                $this->verify($session, $password, $action);
+            }
+            $actor = (int)$session['id'];
             $this->db->createSavePoint('content_import');
             try {
                 $result = $work($actor);
@@ -130,7 +140,7 @@ final class AdminAuth
                 $action,
                 $target,
                 in_array($outcome, ['INVALID', 'FAILED'], true) ? 'DENIED' : 'OK',
-                targetType: 'import_batch',
+                targetType: $targetType,
             );
 
             return $result;
@@ -173,7 +183,7 @@ final class AdminAuth
             // The outer operation commits denials so that lockouts and rejection audits survive.
             $this->db->createSavePoint('content');
             try {
-                $affected = $changes->apply($screen, $action, $cert, $id, $target, $input);
+                $affected = $changes->apply($screen, $action, $cert, $id, $target, $input, $admin);
             } catch (AdminDenied $denied) {
                 $this->db->rollbackSavepoint('content');
                 $this->audit($admin, $action, $target, 'DENIED', $reason, $table);

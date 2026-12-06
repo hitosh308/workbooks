@@ -693,6 +693,10 @@ $adminTemp = $admin->provision('init', 'restore-control');
 $admin->change($admin->login('restore-control', $adminTemp), '', $adminPassword);
 $oldAdminToken = $admin->login('restore-control', $adminPassword);
 check($admin->screen($oldAdminToken)['role'] === 'OWNER', 'Source administrator session is valid');
+$db->execute("INSERT INTO publication_events (target_type,target_id,action,previous_status,new_status,
+    admin_id,reason,created) SELECT 'certifications',c.id,'stop-certification','PUBLISHED','SUSPENDED',
+    a.id,'restore fixture',UTC_TIMESTAMP(6) FROM certifications c JOIN admins a ON a.login_id='restore-control'
+    WHERE c.code='restore-control'");
 $oldAdminHash = $db->execute('SELECT HEX(token_hash) FROM admin_sessions WHERE revoked_at IS NULL')->fetchColumn(0);
 $db->execute(
     "INSERT INTO member_sessions
@@ -1536,7 +1540,14 @@ $restoredShape = $target->query(
     "SELECT COUNT(DISTINCT TABLE_NAME), COUNT(*) FROM information_schema.COLUMNS
      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT IN ('cake_migrations','cake_seeds')",
 )->fetch(PDO::FETCH_NUM);
-check(array_map('intval', $restoredShape) === [39, 338], 'Imported current application schema');
+check(array_map('intval', $restoredShape) === [40, 349], 'Imported current application schema');
+check(
+    (int)$target->query("SELECT COUNT(*) FROM publication_events e JOIN admins a ON a.id=e.admin_id
+        JOIN certifications c ON c.id=e.target_id WHERE a.login_id='restore-control' AND c.code='restore-control'
+        AND e.target_type='certifications' AND e.action='stop-certification' AND e.reason='restore fixture'")
+        ->fetchColumn() === 1,
+    'Publication event and original actor retained across restore',
+);
 check(file_get_contents($root . '/publication') === 'CLOSED', 'Verified import stays closed');
 check(
     (int)$target->query('SELECT COUNT(*) FROM members WHERE id = 9101')->fetchColumn() === 0,

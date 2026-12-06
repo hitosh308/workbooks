@@ -31,8 +31,15 @@ final class ContentChanges
      *
      * @param array<string,mixed> $input Submitted form.
      */
-    public function apply(string $screen, string $action, int $cert, int $id, int $target, array $input): int
-    {
+    public function apply(
+        string $screen,
+        string $action,
+        int $cert,
+        int $id,
+        int $target,
+        array $input,
+        int $admin,
+    ): int {
         $state = $this->catalog->detail($screen, $cert, $id, true);
         $exam = self::id($input['exam'] ?? '0');
         $reason = $input['reason'] ?? null;
@@ -105,6 +112,14 @@ final class ContentChanges
                 };
                 $this->db->execute("UPDATE $table SET status='SUSPENDED',modified=UTC_TIMESTAMP(6)$extra
                     WHERE id=?", [$target]);
+                $this->db->execute(
+                    "INSERT INTO publication_events
+                    (target_type,target_id,action,previous_status,new_status,admin_id,content_hash,reason,created)
+                    VALUES (?,?,?,?,'SUSPENDED',?,?,?,UTC_TIMESTAMP(6))",
+                    [$table, $target, $action, $row['status'], $admin,
+                    $table === 'question_versions' ? hex2bin($row['digest']) : null,
+                    $reason],
+                );
                 if ($action === 'stop-exam' && (int)$certification['default_exam_version_id'] === $target) {
                     $this->db->execute('UPDATE certifications SET default_exam_version_id=NULL,modified=UTC_TIMESTAMP(6)
                         WHERE id=?', [$cert]);
