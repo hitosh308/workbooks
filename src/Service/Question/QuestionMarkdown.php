@@ -127,6 +127,7 @@ final class QuestionMarkdown
             $image === null || trim($image['alt']) === ''
             || !preg_match(
                 '~\A(?:/img/questions/[a-zA-Z0-9_-]+\.(?:png|jpe?g|webp)'
+                . '|/admin/questions/media/[1-9][0-9]*/[A-Za-z0-9_-]{1,64}'
                 . '|/practice/[a-f0-9-]{36}/media/[1-9][0-9]?/[A-Za-z0-9_-]{1,64})\z~',
                 $image['url'],
             )

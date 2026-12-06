@@ -101,9 +101,15 @@ final class IsolatedBackupMedia
              WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT IN ('cake_migrations', 'cake_seeds')",
         )->fetch('num');
         $adminTables = array_intersect(['admins', 'admin_sessions', 'admin_audit_logs'], $tables);
-        $expected = $adminTables === [] ? [33, 288] : [36, 315];
+        $contentTables = array_intersect(['exam_domain_knowledge_items', 'exam_version_sources'], $tables);
+        $expected = match ([count($adminTables), count($contentTables)]) {
+            [0, 0] => [33, 288],
+            [3, 0] => [36, 315],
+            [3, 2] => [38, 327],
+            default => throw self::unavailable(),
+        };
         if (
-            !in_array(count($adminTables), [0, 3], true) || $this->tables($db) !== $tables
+            $this->tables($db) !== $tables
             || $totals === false || array_map('intval', $totals) !== $expected
         ) {
             throw self::unavailable();

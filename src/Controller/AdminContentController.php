@@ -1,0 +1,92 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Controller;
+
+use App\Service\Admin\AdminDenied;
+use App\Service\Admin\ContentCatalog;
+use App\Service\Admin\ContentChanges;
+use Cake\Datasource\ConnectionManager;
+use Cake\Http\Response;
+
+final class AdminContentController extends AdminController
+{
+    private ContentCatalog $catalog;
+    private ContentChanges $changes;
+
+    /** @inheritDoc */
+    public function initialize(): void
+    {
+        parent::initialize();
+        /** @var \Cake\Database\Connection $db */
+        $db = ConnectionManager::get('default');
+        $this->catalog = new ContentCatalog($db, $this->getTableLocator());
+        $this->changes = new ContentChanges($db, $this->catalog);
+    }
+
+    /** Search the selected collection or preview one scoped record. */
+    public function index(string $section): Response
+    {
+        try {
+            $data = $this->auth->contentScreen($this->token, function () use ($section): array {
+                if ($this->request->getQuery('id') !== null) {
+                    $cert = ContentChanges::id($this->request->getQuery('cert'));
+                    $id = ContentChanges::id($this->request->getQuery('id'));
+
+                    $detail = $this->catalog->detail($section, $cert, $id);
+                    $previews = [];
+                    foreach ($detail['versions'] ?? [] as $v) {
+                        $previews[$v['id']] = $this->catalog->preview(
+                            $v,
+                            [$v['body'], ...array_column($v['choices'], 'body')],
+                            [$v['explanation'], ...array_column($v['choices'], 'explanation')],
+                        );
+                    }
+
+                    return compact('id', 'cert', 'detail', 'previews');
+                }
+                $q = $this->request->getQuery('q', '');
+                $page = ContentChanges::id($this->request->getQuery('page', '1'));
+                if (!is_string($q) || mb_strlen($q) > 200 || $page < 1 || $page > 1000000) {
+                    throw new AdminDenied('検索条件を確認してください。', 422);
+                }
+                $rows = $this->catalog->search($section, $q, ($page - 1) * 50);
+                $more = count($rows) > 50;
+
+                return compact('page', 'q', 'more') + ['rows' => array_slice($rows, 0, 50)];
+            });
+            $this->set($data + ['section' => $section]);
+
+            return $this->render(isset($data['detail']) ? 'detail' : 'index');
+        } catch (AdminDenied $error) {
+            return $this->rejected($error);
+        }
+    }
+
+    /** Authorize preview media independently of a previous page load. */
+    public function media(string $version, string $code): Response
+    {
+        try {
+            return $this->auth->contentScreen(
+                $this->token,
+                fn() => $this->catalog->media(ContentChanges::id($version), $code, $this->response),
+            );
+        } catch (AdminDenied $error) {
+            return $this->rejected($error);
+        }
+    }
+
+    /** Apply one action to the record and revision displayed in its form. */
+    public function change(string $section, string $operation): Response
+    {
+        $input = $this->request->getData();
+        try {
+            $this->auth->changeContent($this->token, $this->changes, $section, $operation, $input);
+
+            return $this->response->withStatus(303)->withLocation('/admin/' . $section . '?' .
+                http_build_query(['id' => $input['id'], 'cert' => $input['cert']]));
+        } catch (AdminDenied $error) {
+            return $this->rejected($error);
+        }
+    }
+}

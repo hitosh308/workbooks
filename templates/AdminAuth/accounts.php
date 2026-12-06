@@ -1,5 +1,6 @@
 <?php $this->assign('title', '管理者アカウント管理'); ?>
 <h1>管理者アカウント管理</h1>
+<?= $this->element('admin_content_navigation') ?>
 <p><?= h($login) ?>（<?= h($role) ?>）</p>
 <h2>本人パスワード変更</h2>
 <?= $this->element('admin_password') ?>

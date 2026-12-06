@@ -37,14 +37,20 @@ final class Question
         $count = count($ids);
         $correct = count($this->correctIds);
         $required = $data['required'];
-        $valid = match ($data['type']) {
+        $valid = self::validSelection($data['type'], $correct, $required);
+        if (!$valid || $count < 2 || count(array_unique($ids)) !== $count || min($ids) < 1) {
+            throw new DomainException('問題データに不整合があります。');
+        }
+    }
+
+    /** Check the grading shape both when reading practice content and when saving a draft. */
+    public static function validSelection(string $type, int $correct, ?int $required): bool
+    {
+        return match ($type) {
             'SINGLE' => $correct === 1 && ($required === null || $required === 1),
             'MULTIPLE' => $correct > 0 && ($required === null || $required === $correct),
             default => false,
         };
-        if (!$valid || $count < 2 || count(array_unique($ids)) !== $count || min($ids) < 1) {
-            throw new DomainException('問題データに不整合があります。');
-        }
     }
 
     /**
