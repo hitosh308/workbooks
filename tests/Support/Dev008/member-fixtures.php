@@ -1,8 +1,11 @@
 <?php
 declare(strict_types=1);
 
+use App\Service\Account\MemberAuthException;
+use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
 use App\Service\Deletion\MemberAdmission;
+use App\Service\Operations\ReportNotifications;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Datasource\ConnectionManager;
@@ -18,6 +21,26 @@ if (
     throw new RuntimeException('Member fixtures require the isolated practice database.');
 }
 $command = $argv[1] ?? '';
+if ($command === 'operations-login') {
+    $sessions = new MemberSessions($db);
+    try {
+        $token = $sessions->signIn(
+            ['subject' => 'operations-control', 'email' => 'operations@example.invalid'],
+            array_column($sessions->policies(), 'id'),
+        );
+        exit($token !== null ? 0 : 1);
+    } catch (MemberAuthException $error) {
+        exit($error->status === MemberAuthStatus::AccountDisabled && str_contains($error->getMessage(), '運営窓口')
+            ? 3 : 1);
+    }
+}
+if ($command === 'deliver-fixture-notification') {
+    $delivered = false;
+    (new ReportNotifications($db))->next(static function (int $report) use (&$delivered): void {
+        $delivered = $report > 0;
+    });
+    exit($delivered ? 0 : 1);
+}
 if (in_array($command, ['operation-owner', 'operation-other'], true)) {
     $name = substr($command, strlen('operation-'));
     $members = new MemberSessions($db);

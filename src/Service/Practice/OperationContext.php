@@ -41,6 +41,13 @@ final class OperationContext
     public static function target(string $operation, array $input, mixed $id = null): array
     {
         return match ($operation) {
+            'certification-requests' => [],
+            'question-reports' => [
+                Practice::code($input['certification_code'] ?? null),
+                Practice::code($input['exam_version_code'] ?? null),
+                Practice::code($input['question_code'] ?? null),
+                Practice::number($input['question_version'] ?? null),
+            ],
             'start' => [
                 Practice::code($input['certification_code'] ?? null),
                 Practice::code($input['exam_version_code'] ?? null),

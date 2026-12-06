@@ -55,7 +55,10 @@ final class WithdrawalMaintenance
                         $candidate,
                     ): int {
                         $generation = $candidate['incarnation_uuid'];
-                        if ($candidate['member_id'] !== null) {
+                        if (!$migrations && $candidate['member_id'] === null) {
+                            $generation = self::managementGeneration($db, (int)$candidate['id']);
+                        }
+                        if ($generation !== null || $candidate['member_id'] !== null) {
                             if (!is_string($generation)) {
                                 throw new RuntimeException('Maintenance owner unavailable');
                             }
@@ -85,6 +88,28 @@ final class WithdrawalMaintenance
                 return $count;
             });
         });
+    }
+
+    /** Resolve the member subject of an administrator receipt before taking row locks. */
+    private static function managementGeneration(Connection $db, int $id): ?string
+    {
+        $receipt = $db->execute("SELECT operation_type,CAST(JSON_EXTRACT(result_reference,'$.target') AS UNSIGNED)
+            AS target FROM operation_receipts WHERE id=? AND admin_id IS NOT NULL", [$id])->fetch('assoc');
+        if (!$receipt) {
+            return null;
+        }
+        $query = match ($receipt['operation_type']) {
+            'MEMBER_MANAGEMENT' => 'SELECT incarnation_uuid FROM members WHERE id=?',
+            'REPORT_MANAGEMENT' => 'SELECT m.incarnation_uuid FROM question_reports r
+                JOIN members m ON m.id=r.member_id WHERE r.id=?',
+            default => null,
+        };
+        if ($query === null) {
+            return null;
+        }
+        $generation = $db->execute($query, [$receipt['target']])->fetchColumn(0);
+
+        return is_string($generation) ? $generation : null;
     }
 
     /** @param array<string,mixed> $candidate Previously resolved target and owner. */
@@ -127,7 +152,9 @@ final class WithdrawalMaintenance
                 return 0;
             }
         } elseif (
-            $owner === null || !MemberSessions::validDate($row['created']) || !$db->execute(
+            ($owner === null && ($row['admin_id'] === null
+                || !in_array($row['operation_type'], ['MEMBER_MANAGEMENT', 'REPORT_MANAGEMENT'], true)))
+            || !MemberSessions::validDate($row['created']) || !$db->execute(
                 'SELECT ? >= DATE_ADD(?, INTERVAL 30 DAY)',
                 [$row['expires_at'], $row['created']],
             )->fetchColumn(0)

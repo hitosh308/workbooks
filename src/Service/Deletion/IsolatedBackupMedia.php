@@ -109,6 +109,9 @@ final class IsolatedBackupMedia
             [3, 2, true] => in_array('publication_events', $tables, true) ? [40, 349] : [39, 338],
             default => throw self::unavailable(),
         };
+        if ($expected === [40, 349] && in_array('question_reports', $tables, true)) {
+            $expected = [44, 386];
+        }
         if (
             $this->tables($db) !== $tables
             || $totals === false || array_map('intval', $totals) !== $expected

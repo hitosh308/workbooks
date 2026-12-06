@@ -178,8 +178,27 @@ final class PracticePhysicalDesignTest extends TestCase
             $this->assertTotals($db, [38, 327]);
             self::assertTrue($migrations->migrate($connection + ['target' => 20261206000003]));
             $this->assertTotals($db, [39, 338]);
-            self::assertTrue($migrations->migrate($connection));
+            self::assertTrue($migrations->migrate($connection + ['target' => 20261206000004]));
             $this->assertTotals($db, [40, 349]);
+            self::assertTrue($migrations->migrate($connection));
+            $this->assertTotals($db, [44, 386]);
+            self::assertSame([
+                'certification_requests' => 7, 'notification_outbox' => 9,
+                'question_reports' => 13, 'rate_limit_counters' => 8,
+            ], array_map('intval', array_column($db->execute("SELECT TABLE_NAME,COUNT(*) AS n
+                FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN
+                ('question_reports','certification_requests','notification_outbox','rate_limit_counters')
+                GROUP BY TABLE_NAME ORDER BY TABLE_NAME")->fetchAll('assoc'), 'n', 'TABLE_NAME')));
+            self::assertSame([
+                ['certification_requests', 'member_id', 'members'],
+                ['question_reports', 'exam_version_id', 'exam_versions'],
+                ['question_reports', 'handled_by', 'admins'],
+                ['question_reports', 'member_id', 'members'],
+                ['question_reports', 'question_version_id', 'question_versions'],
+            ], $db->execute("SELECT TABLE_NAME,COLUMN_NAME,REFERENCED_TABLE_NAME
+                FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE()
+                AND TABLE_NAME IN ('question_reports','certification_requests') AND REFERENCED_TABLE_NAME IS NOT NULL
+                ORDER BY TABLE_NAME,COLUMN_NAME")->fetchAll('num'));
             self::assertSame([
                 ['publication_events', 'admin_id', 'admins'],
                 ['quality_review_items', 'resolved_by', 'admins'],

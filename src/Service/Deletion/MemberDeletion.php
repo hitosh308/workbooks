@@ -412,6 +412,23 @@ final class MemberDeletion
     /** @return array<int,?string> Exact minimized TB26 expiry values or confirmed expiry deletion. */
     private static function removeRows(Connection $db, int $id, string $generation): array
     {
+        if (self::operationsInstalled($db)) {
+            $db->execute('DELETE FROM certification_requests WHERE member_id=?', [$id]);
+            $db->execute("DELETE FROM operation_receipts WHERE admin_id IS NOT NULL AND
+                ((operation_type='MEMBER_MANAGEMENT'
+                AND CAST(JSON_EXTRACT(result_reference,'$.target') AS UNSIGNED)=?) OR
+                (operation_type='REPORT_MANAGEMENT' AND CAST(JSON_EXTRACT(result_reference,'$.target') AS UNSIGNED) IN
+                (SELECT id FROM question_reports WHERE member_id=?)))", [$id, $id]);
+            $db->execute("DELETE o FROM notification_outbox o JOIN question_reports r
+                ON r.id=JSON_EXTRACT(o.payload, '$.report_id')
+                WHERE o.notification_type='QUESTION_REPORT' AND r.member_id=?", [$id]);
+            $db->execute("DELETE FROM rate_limit_counters WHERE subject_hash=UNHEX(SHA2(?,256))
+                AND scope IN ('QUESTION_REPORT','CERTIFICATION_REQUEST')", [$generation]);
+            $db->execute('UPDATE question_reports SET member_id=NULL,description=NULL,resolution=NULL
+                WHERE member_id=?', [$id]);
+            $db->execute("UPDATE admin_audit_logs SET target_id=NULL,details=NULL
+                WHERE target_type='member' AND target_id=?", [$id]);
+        }
         $db->execute('DELETE FROM answers WHERE member_id = ? ORDER BY id', [$id]);
         $db->execute(
             'DELETE FROM test_draft_answers WHERE learning_session_item_id IN '
@@ -573,6 +590,21 @@ final class MemberDeletion
         self::verifyForeignKeys($target->connection());
     }
 
+    /** Older verified media predate the four operations tables. Reject partial installations. */
+    private static function operationsInstalled(Connection $db): bool
+    {
+        $count = (int)$db->execute("SELECT COUNT(*) FROM information_schema.TABLES
+            WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN
+            ('certification_requests','question_reports','notification_outbox','rate_limit_counters')")->fetchColumn(0);
+
+        $migrated = $db->execute('SELECT 1 FROM cake_migrations WHERE version=20261206000005')->fetchColumn(0);
+
+        return match ([$count, $migrated !== false]) {
+            [0, false] => false, [4, true] => true,
+            default => throw new RuntimeException('Incomplete operations schema'),
+        };
+    }
+
     /** Check the deployed FK boundary on an authorized connection. */
     private static function verifyForeignKeys(Connection $db): void
     {
@@ -601,6 +633,11 @@ final class MemberDeletion
             ['test_domain_results', 'test_results'], ['test_draft_answers', 'learning_session_items'],
             ['test_results', 'learning_sessions'],
         ];
+        if (self::operationsInstalled($db)) {
+            $expected[] = ['certification_requests', 'members'];
+            $expected[] = ['question_reports', 'members'];
+            sort($expected);
+        }
         $unsafe = $db->execute(
             "SELECT 1 FROM information_schema.REFERENTIAL_CONSTRAINTS
              WHERE CONSTRAINT_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME

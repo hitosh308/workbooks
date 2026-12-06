@@ -2296,6 +2296,7 @@ paths:
       security:
       - memberCookie: []
       parameters:
+      - $ref: '#/components/parameters/OperationContext'
       - name: X-Actor-Context
         in: header
         required: true
@@ -2432,6 +2433,7 @@ paths:
       security:
       - memberCookie: []
       parameters:
+      - $ref: '#/components/parameters/OperationContext'
       - name: X-Actor-Context
         in: header
         required: true
@@ -3286,7 +3288,7 @@ components:
       name: X-Operation-Context
       in: header
       required: true
-      description: API21で発行した署名文脈。欠落は400、署名・主体・操作・対象の不一致は403、期限切れは409。
+      description: 対象のSSRフォーム、またはAPI21が対応する操作について同APIが発行した署名文脈。API18・19はS018・S007のフォームで取得する。欠落は400、署名・主体・操作・対象の不一致は403、期限切れは409。
       schema:
         type: string
         minLength: 1
