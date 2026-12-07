@@ -1,0 +1,7 @@
+# Keep the new DocumentRoot closed through bootstrap. Preview requires a separate operator action.
+Header always set Cache-Control "no-store"
+ErrorDocument 503 "Service Unavailable"
+RewriteCond "@PRIVATE@/bootstrap-preview" !-f
+RewriteRule ^ - [R=503,END]
+RewriteCond %{REQUEST_METHOD} !^(GET|HEAD)$
+RewriteRule ^ - [R=503,END]

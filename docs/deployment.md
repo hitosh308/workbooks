@@ -1,6 +1,149 @@
 # シカクモの分離配置と更新
 
-現在の本番候補は `https://shikakumo.heibon-salaryman.com`。本番の復元ゲートは未実装のため、`apply` は本番パスと本番環境を拒否する。以下の変更コマンドは、オーナーが管理するアクセス制限済みの**検証用コピー**で実行する。公開判断、外部証跡、バックアップの保持条件は [DEV-021](dev-021.md) を参照。
+## 本番環境の公開前初期構築
+
+オーナー承認後の順序は **本番初期構築 → アクセス制限下の本番確認 → 検証環境 → 運用基盤 → 総合テスト → サービスイン**。初期構築は `APP_ENV=production` のまま行い、`apply --bootstrap` は完了後も全入口を閉じた状態で終了する。退会・復元・会員受付などの既存ゲート解除、通知送信、実利用者への公開は別工程。正式公開後の通常配備は復元ゲート完成まで保留する。
+
+正規originは `https://shikakumo.heibon-salaryman.com`、DBサーバーは `mysql3120.db.sakura.ne.jp`、DB名は `heibon-salaryman_workbooks`。オーナー報告では2026年12月7日のテストデータ削除後も、47業務表と `cake_migrations` の16履歴が残っている。初期構築はCakeのreader・writerで接続先、認証されたMySQLユーザー、UUID、UTC、48表の一覧とInnoDB、16履歴を照合し、各業務表を `SELECT 1 ... LIMIT 1` で検査する。欠落・追加・残存データ・未適用のmigrationがあれば停止する。DDL、データや履歴の削除、採番リセット、Seedは実行しない。既存のスキーマと制約はバックアップの復元先で照合する。
+
+### 1. 保全・全入口の閉鎖
+
+さくらのSSH端末で `sh` を使う。次は実施承認後に限る。既存コード、公開ファイル、DB、非公開媒体、`config/.env` と `config/app_local.php` を保全し、整合したバックアップを取得する。公開用 `index.php` と `.htaccess` は、既存の認証や事業者設定も含めて保存する。
+
+```sh
+umask 077
+cd /home/heibon-salaryman/workbooks
+PRIVATE=/home/heibon-salaryman/.workbooks-private
+PUBLIC=/home/heibon-salaryman/www/workbooks
+test -d "$PRIVATE" || mkdir -m 700 "$PRIVATE"
+mkdir -p "$PRIVATE/backups"
+CUTOVER="$PRIVATE/backups/$(date -u +%Y%m%dT%H%M%SZ)-bootstrap"
+mkdir -m 700 "$CUTOVER" &&
+  cp -p "$PUBLIC/index.php" "$PUBLIC/.htaccess" "$CUTOVER/" &&
+  git rev-parse HEAD > "$CUTOVER/previous-head"
+```
+
+現行ファイルのいずれかが存在しない場合はその事実を記録する。上位の独立した制限で、正規Host・初期ドメイン・別名・直IP／別経路・HTTP/HTTPSについて外部からのアクセスを閉じる。CDNやnginxの静的直配信・キャッシュ、既存のPHP入口、API、管理、OAuth callbackを含める。cron・ワーカー・メール送信・手動DB作業を停止し、実行中の要求と接続を排出する。**別回線から未認証で**トップ・静的資産・直接PHP・APIと旧入口を確認する。作業端末から正規TLSに到達する固定経路には、全メソッド・全パスで `503` と `Cache-Control: no-store` を返す。単一URLの応答だけでは全入口閉鎖の証拠にしない。
+
+さくらのアクセス制限機能、対象ディレクトリだけの上位Apache制御、提供元が実際に保証する許可IP制限を候補にできる。Apacheの `.htaccess` より先にnginx等がHTTPを完結させる構成は、その層にも閉鎖が必要。既存設定で成立するかは対象契約・vhost別に確認する。提供元の初期Hostや別名、静的直配信を閉じられない場合は適用を保留する。公衆回線側も検査し、リバースプロキシによって全クライアントが `Require local` を通ってしまわないことを確認する。
+
+整合点でDBを取得する。接続情報は許可済みアカウントの `$PRIVATE/client.cnf`（0600）に非記録端末のエディタで設定する。
+
+```sh
+( set -C; mysqldump --defaults-file="$PRIVATE/client.cnf" --single-transaction --no-tablespaces \
+    --set-gtid-purged=OFF heibon-salaryman_workbooks > "$CUTOVER/database.sql" ) &&
+  test -s "$CUTOVER/database.sql"
+```
+
+DB・公開設定・コード・非公開媒体を同じ整合点の暗号化アーカイブにまとめ、`$PRIVATE/backups` 直下へ0600で置く。隔離した復元先へ読戻し・復号・復元を行い、表・制約・履歴・公開設定と媒体の復元結果を記録する。外部確認に使った別回線・全Host/別経路・対象パスと応答、writer停止/排出、未公開と実利用履歴なしの根拠、取得物と復元結果を `$PRIVATE/bootstrap-evidence.txt`（0600）に保存する。コマンドは記録とバックアップの現物を照合する。さくら側の全経路や復元操作そのものを確認するのはオーナーの工程。
+
+### 2. 対象SHAと設定を準備
+
+```sh
+cd /home/heibon-salaryman/workbooks
+umask 077
+git fetch origin main
+TARGET=$(git rev-parse refs/remotes/origin/main)
+git log -1 --format='%H %s' "$TARGET"
+DEPLOY="$PRIVATE/deploy-$TARGET.php"
+( set -C; git show "${TARGET}:bin/deploy" > "$DEPLOY" ) &&
+  php "$DEPLOY" init --prepare
+vim -Nu NONE -n -i NONE "$PRIVATE/environment.next.json"
+```
+
+対象SHAをオーナーが承認してから、その版を私有領域に取り出す。`init --prepare` は新規の `environment.next.json` に既存の値を引き継ぎ、欠落する初期値を補う。`environment.json` と既存ドラフトを上書きしない。次を照合してから、閉鎖した作業窓で有効化する。Git checkout、Composer、公開側を先に変更する必要はない。
+
+配備用checkoutは `main` で変更・未追跡ファイルがないことが条件。過去のmigrationが生成した未追跡の `config/Migrations/schema-dump-default.lock` がある場合は、実行中の処理がないことと生成元を照合し、承認後に私有バックアップへ退避する。追跡中のmigrationやDB内の履歴は変更しない。
+
+| 必須項目 | 本番初期構築の入力 |
+|---|---|
+| `APP_ENV`、`DEBUG` | `production`、`false`。いずれもJSON文字列 |
+| `APP_FULL_BASE_URL`、`APP_WWW_ROOT` | 上記の正規HTTPS originと `/home/heibon-salaryman/www/workbooks` |
+| `SECURITY_SALT` | 来歴を確認した本番の64桁hex。露出済みの開発用saltは再利用しない |
+| `OPERATION_CONTEXT_KEYS`、`OPERATION_CONTEXT_ACTIVE_KEY`、`OPERATION_CONTEXT_EPOCH` | 未設定との報告。既存値が別の供給経路にあれば先に照合。新規の場合はドラフトの鍵リング・有効ID・epochを使用 |
+| `LEARNING_SESSION_EPOCH` | 署名epochと異なる値。旧ゲストCookieを失効させる切替はオーナー承認後に記録する |
+| `DEPLOY_DB_HOST`、`DEPLOY_DB_NAME` | 上記の実サーバー名とDB名 |
+| `DEPLOY_DB_PORT`、`DEPLOY_DB_USER`、`DEPLOY_DB_UUID` | 独立した管理記録で確認した `<ポート>`、`<ユーザー>`、`<server_uuid>` |
+
+DBパスワードは既存 `app_local.php` に維持し、値の重複供給を避ける。Cake MySQLのtimezoneは `UTC`。既存のローカルsalt設定は、一致を確認して `env('SECURITY_SALT')` を参照させる。Web・CLI・cronに残る同名設定や `config/.env` の読み込みと矛盾すると起動を拒否する。ファイルの内容・実値は端末表示・履歴・ログ・GitHubに転記しない。旧salt・鍵・epochの変更は既存Cookie・フォーム・Sessionの失効と同時に承認する。旧ゲストSessionは `tmp/sessions/guest-practice` など実際の私有保存先を確認し、全入口の停止・排出後に退避する。旧Cookieを失効させ、必要な記録の保存期間後に承認済みの整理を行う。配備CLIはSessionファイルやAUTO_INCREMENTを変更しない。
+
+```sh
+php -r '$v=json_decode(file_get_contents($argv[1]),false,flags:JSON_THROW_ON_ERROR);
+exit($v instanceof stdClass && !array_filter((array)$v,static fn($x)=>!is_string($x)) ? 0 : 1);' "$PRIVATE/environment.next.json" &&
+  mv "$PRIVATE/environment.next.json" "$PRIVATE/environment.json"
+```
+
+### 3. オーナー承認・検査・適用
+
+`$PRIVATE/bootstrap-approval.json` を非記録の端末で作成し、0600にする。承認は指定SHA・実パス・正規origin・DBの独立照合結果・バックアップ現物・証跡・作業窓に紐づく。以下の固定文言は、それぞれの確認を終えた場合に記入する。値はいずれもJSON文字列。期限は作成時から24時間以内のUTC `YYYY-MM-DDTHH:MM:SSZ`。バックアップと証跡は取得から24時間以内のものを使う。SHA-256は私有端末で `openssl dgst -sha256 < "$BACKUP"` 等で求めて記入する。
+
+```sh
+BACKUP="$PRIVATE/backups/<承認した暗号化アーカイブ名>"
+umask 077
+vim -Nu NONE -n -i NONE "$PRIVATE/bootstrap-approval.json"
+chmod 600 "$PRIVATE/bootstrap-approval.json"
+```
+
+```json
+{
+  "purpose": "pre-service-production-bootstrap",
+  "target": "<承認した40桁SHA>",
+  "checkout": "/home/heibon-salaryman/workbooks",
+  "document_root": "/home/heibon-salaryman/www/workbooks",
+  "origin": "https://shikakumo.heibon-salaryman.com",
+  "db_host": "mysql3120.db.sakura.ne.jp",
+  "db_name": "heibon-salaryman_workbooks",
+  "db_port": "<ポート>",
+  "db_user": "<承認したユーザー>",
+  "db_uuid": "<承認したserver_uuid>",
+  "site_state": "never-public-no-real-users",
+  "writers": "blocked-and-drained",
+  "backup_restore": "verified-in-isolation",
+  "backup": "/home/heibon-salaryman/.workbooks-private/backups/<暗号化アーカイブ名>",
+  "backup_sha256": "<アーカイブのSHA-256>",
+  "evidence_sha256": "<bootstrap-evidence.txtのSHA-256>",
+  "expires_at": "<作業窓終了のUTC日時>"
+}
+```
+
+既定のループバックで正規TLSに到達できない場合は、オーナーが独立に照合したIPv4/IPv6を任意項目 `probe_address` に記入する。接続先IPだけを固定し、SNI・Host・証明書を照合する。到達できる安全な経路がない場合は停止する。検査は私有の作業用ディレクトリに対象SHAのコードを展開し、現行の `vendor` と私有設定を使って起動する。現行checkoutに新しい検査コードがなくても、先にGitを更新せずに検査できる。
+
+```sh
+php "$DEPLOY" check --bootstrap "$TARGET" &&
+  php "$DEPLOY" dry-run --bootstrap "$TARGET" &&
+  php "$DEPLOY" review --bootstrap "$TARGET"
+```
+
+公開設定の差分を、端末に本文を流さず確認する。候補は `Require local`、正規Host／HTTPS、私有パス拒否を含む。既存の認証・Rewriteを無条件に差し替えず、両立できないときは適用を保留する。モジュールモードでApache/PHPが0700/0600の私有設定を読めるUIDか照合する。`Options`・`Require`・Rewrite・`Header`・`ErrorDocument` がさくらで有効か、上位の制限を保ったまま確認する。
+
+```sh
+# dry-runで差が出たファイルだけ実行する
+vim -Nu NONE -n -i NONE -d "$PRIVATE/review-bootstrap/index.php.before" "$PRIVATE/review-bootstrap/index.php.after"
+vim -Nu NONE -n -i NONE -d "$PRIVATE/review-bootstrap/.htaccess.before" "$PRIVATE/review-bootstrap/.htaccess.after"
+# 両方に差がある場合。実際に変わるファイルだけを列挙する
+php "$DEPLOY" apply --bootstrap "$TARGET" --window-confirmed --backup "$BACKUP" \
+  --approve-public index.php .htaccess &&
+  bin/deploy status
+```
+
+差がない場合は `--approve-public` を省く。開始後の `bootstrap-started.json` で同じ初期構築の再実行を拒否する。完了は `success.json` の `mode=bootstrap` とSHA、途中段階は `deployment.json` で確認する。異常時は全閉鎖を継続し、実行中の子処理がないこと、停止段階、Git、公開ファイル、設定、DB履歴を記録する。記録を退避して同じコマンドを再実行する手順は用意していない。オーナー承認のもとで前進修正または整合バックアップへの復旧を別途レビューする。完了後も開始・完了の両記録を外部に保全する。正式なサービスイン判断時は `$PRIVATE/service-in.json` を別工程で残し、データが空になっても初期構築に戻さない。
+
+### 4. アクセス制限下の確認
+
+適用完了直後は候補自身も閉鎖している。オーナーが独立した上位制限を保持し、**第三者・全別名から到達不能と確認した後**、作業担当の許可済み経路だけでGET/HEADを観測できる構成に変更する。候補側の `Require local` を満たせる場合に限り、SSHから以下で候補の閉鎖を切り替える。書込みメソッドは候補側で引き続き503になる。提供元のプロキシ経由で局所性を保証できない場合は閉鎖を維持する。
+
+```sh
+umask 077
+( set -C; : > "$PRIVATE/bootstrap-preview" )
+# 作業者の経路で確認後、閉鎖へ戻す
+rm "$PRIVATE/bootstrap-preview"
+```
+
+ロゴ・CSS・JavaScript、管理者ログイン画面、閉鎖入口と私有ファイル拒否を確認する。現行の本番admissionは匿名のトップ・資格検索も503にするため、初回確認ではその閉鎖応答を記録する。現行DBに問題・管理アカウントのデータはない。トップ・資格検索の表示、演習開始・回答・解説・結果、管理者の認証成功は独立した架空データ環境で試験する。実環境でデータを投入したり書込み制限を変更したりする必要があれば別のオーナー承認を得る。BUG-001/002の実配備判定は、そこでの実機確認まで保留する。
+
+## 検証環境の構築・更新
+
+検証用コピーは独立のHostとDBを用意する。`--bootstrap` を付けずに従来の6コマンドを使う。以下の分離配置と操作は検証用コピーが対象。
 
 | 用途 | 実配置 |
 |---|---|
@@ -88,7 +231,7 @@ Web・CLI・cronは同じファイルをゲート判定前に読み、`putenv()`
 2. 検証用コピーで `init` する。現行のsalt・鍵・epochが有効なら維持し、用途を確認したうえで未設定項目を生成値で補う。さくら実機で未設定の署名3項目は `OPERATION_CONTEXT_KEYS`、`OPERATION_CONTEXT_ACTIVE_KEY`、`OPERATION_CONTEXT_EPOCH`。既存の `config/.env` と `config/app_local.php` は0600のまま保全する。既存フォームやSessionへの影響を確認し、別作業として承認する。
 3. 候補の `environment.json` を完成させ、実体パス・権限・WebとCLIの実行UID・DB・UTCを確認する。既存の `app_local.php` の設定と照合し、WebのApacheモジュール、CLI、cron相当の環境で同じ値が読み込まれることを確認する。既存の認証やRewriteを差分レビューに含める。
 4. 検証用コピーで `check`、`dry-run`、`review`、`apply`、`status` をリハーサルし、正規Hostでトップ・静的資産・私有パス拒否・ゲスト演習の第1問を確認する。異常時は書込み停止を維持し、旧コードと旧公開設定を組で戻す。DBの互換性が崩れた場合は整合バックアップからの承認済み復元手順を使う。
-5. 実サイトの切替は復元ゲート完成後に別途承認する。停止窓で全入口を閉鎖・排出し、先に完成済み私有設定と権限を配備する。次に私有コード・依存・DBを同期し、候補が起動できる状態で公開側を切り替える。スモークと切戻し条件を確認してから入口を開く。
+5. 正式公開後の実サイトの切替は復元ゲート完成後に別途承認する。停止窓で全入口を閉鎖・排出し、先に完成済み私有設定と権限を配備する。次に私有コード・依存・DBを同期し、候補が起動できる状態で公開側を切り替える。スモークと切戻し条件を確認してから入口を開く。
 
 ## 共有サーバーでのHTTPS検査
 
@@ -159,3 +302,7 @@ rsyncの対象はGitにある `webroot/{css,img,js,vendor}` の許可形式の�
 - **BUG-001**　通常Safariで配備前後のロゴ・CSSのURL、HTTP状態、MIME、表示を比較する。`status` の資産差、実DocumentRoot、共有キャッシュのクエリ処理を確認する。
 - **BUG-002**　`check` のenvironment・signature・database、WebとCLIのPHP設定を照合する。GETで操作ID・文脈・CSRFの存在だけを確認し、そのフォームで演習第1問まで進める。Cookie・署名値を記録しない。実機原因は未確定。
 - **cron**　将来はWebと同じ非公開checkout・私有設定・実行UIDで `cd /home/heibon-salaryman/workbooks && /確認済みの絶対パス/php bin/cake.php purge_guest_sessions` を呼ぶ。これは件数照会。定期起動にはスケジューラ側の排他と復元許可の保持が必要。本番cronはゲート実装・周期承認後に設定する。[ジョブ別条件](dev-021.md#ジョブ一覧と閉鎖手順)
+
+## 正式公開後の通常デプロイ（未解禁）
+
+通常の本番 `check` と `apply` は復元ゲート未実装のため拒否する。公開前の開始・完了記録を維持し、本番で `--bootstrap` を通常更新に再利用しない。運用基盤、全入口の停止・復元、会員・退会・外部サービスの受入と、オーナーの公開承認を別工程で確認する。[DEV-021の公開条件](dev-021.md)

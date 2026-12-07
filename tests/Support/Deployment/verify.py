@@ -1,5 +1,6 @@
 """Black-box checks on the disposable checkout, HTTPS vhost and MySQL created by run.sh."""
 import fcntl
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -24,10 +25,11 @@ os.environ["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
 
 def run(*cmd, ok=True):
     p = subprocess.run(cmd, capture_output=True, text=True)
+    launcher = Path(cmd[0]).name in ("deploy", "approved-deploy")
     if (p.returncode == 0) != ok:
         # bin/deploy outputs only item names. Suppress all other programs' diagnostics.
-        raise AssertionError((cmd[0], p.returncode, p.stdout + p.stderr if Path(cmd[0]).name in ("deploy", "approved-deploy") else "failed"))
-    return p.stdout
+        raise AssertionError((cmd[0], p.returncode, p.stdout + p.stderr if launcher else "failed"))
+    return p.stdout + p.stderr if not ok and launcher else p.stdout
 
 
 def deploy(action, *extra, ok=True):
@@ -48,7 +50,7 @@ def snapshot(folder):
 def ci_response(conclusion="success", sha=None):
     result = {"status": "completed", "conclusion": conclusion, "event": "push", "head_branch": "main",
               "head_sha": sha or target, "path": ".github/workflows/ci.yml",
-              "head_repository": {"full_name": "hitosh308/workbooks"}}
+              "head_repository": {"full_name": "hitosh308/workbooks"}, "id": 123, "run_attempt": 1}
     (tools / "ci.json").write_text(json.dumps({"workflow_runs": [result]}))
 
 
@@ -61,8 +63,207 @@ def commit(message):
     ci_response()
 
 
+def bootstrap_fixture():
+    # Compile the production path into a throwaway Git revision with local-only identities.
+    replacements = {
+        "/home/heibon-salaryman/workbooks": str(root),
+        "https://shikakumo.heibon-salaryman.com": origin,
+        "mysql3120.db.sakura.ne.jp": "127.0.0.1",
+        "heibon-salaryman_workbooks": "dev004_sandbox",
+    }
+    paths = ["bin/deploy", "deployment/inspect.php", "config/environment.php"]
+    sources = {}
+    for name in paths:
+        content = (root / name).read_text()
+        for old, new in replacements.items():
+            content = content.replace(old, new)
+        sources[name] = content
+    run("git", "rm", "deployment/inspect.php", "config/environment.php")
+    commit("Legacy production checkout")
+    previous = target
+    for name, content in sources.items():
+        (root / name).write_text(content)
+    run("git", "add", *paths)
+    commit("Local production bootstrap fixture")
+    approved = private / "approved-deploy"
+    shutil.copy2(root / "bin/deploy", approved)
+    launcher = str(approved)
+
+    def bootstrap(action, *args, ok=True):
+        return run(launcher, action, "--bootstrap", target, *args, ok=ok)
+
+    def sql(query):
+        mysql = Path(os.environ["WORKBOOKS_MYSQL_ROOT"]) / "usr/bin/mysql"
+        return run(str(mysql), "--defaults-file=" + os.environ["DEPLOY_TEST_CLIENT"],
+                   "-NBe", query, "dev004_sandbox")
+
+    fake("curl", f'''case "$*" in
+  *"api.github.com/repos/hitosh308/workbooks/actions/workflows/ci.yml/runs?"*) cat "{tools}/ci.json" ;;
+  *"api.github.com/repos/hitosh308/workbooks/actions/runs/123/attempts/1/jobs?"*) cat "{tools}/jobs.json" ;;
+  *) exec {real_curl} "$@" ;;
+esac
+''')
+    jobs = tools / "jobs.json"
+
+    def job_results(full):
+        jobs.write_text(json.dumps({"jobs": [
+            {"name": "checks", "status": "completed", "conclusion": "success"},
+            {"name": "Full regression", "status": "completed", "conclusion": full},
+        ]}))
+
+    job_results("success")
+    local = root / "config/app_local.php"
+    local.write_text("<?php return ['Datasources' => ['default' => ['url' => getenv('DEPLOY_FIXTURE_DSN')]]];")
+    run(launcher, "init")
+    original = file.read_bytes()
+    run(launcher, "init", "--prepare")
+    run(launcher, "init", "--prepare", ok=False)
+    draft = private / "environment.next.json"
+    env = json.loads(draft.read_bytes())
+    assert all(env[key] == value for key, value in json.loads(original).items())
+    assert original == file.read_bytes()
+    env.update(APP_FULL_BASE_URL=origin, DEPLOY_DB_HOST="127.0.0.1", DEPLOY_DB_NAME="dev004_sandbox",
+               DEPLOY_DB_PORT=os.environ["DEPLOY_TEST_DB_PORT"], DEPLOY_DB_USER="dev004_sandbox",
+               DEPLOY_DB_UUID=os.environ.pop("DEPLOY_TEST_UUID"), DEPLOY_FIXTURE_DSN=os.environ.pop("DEPLOY_TEST_DSN"))
+    draft.write_text(json.dumps(env))
+    draft.replace(file)
+    # Provision the disposable schema only. The deployment under test may never do this.
+    run("php", "bin/cake.php", "migrations", "migrate")
+    # The one-off fixture provision stops before retiring its generated Cake schema lock.
+    (root / "config/Migrations/schema-dump-default.lock").rename(private / "fixture-schema.lock")
+    assert sql("SELECT COUNT(*) FROM information_schema.tables WHERE TABLE_SCHEMA=DATABASE()") == "48\n"
+    assert sql("SELECT COUNT(*) FROM cake_migrations") == "16\n"
+    run("git", "switch", "-q", "-C", "main", previous)
+    assert not (root / "deployment/inspect.php").exists()
+    dirty = run("git", "status", "--porcelain", "--untracked-files=all")
+    assert not dirty, dirty
+    (public / "index.php").write_text("<?php echo 'legacy fixture';")
+    (public / ".htaccess").write_text("# Existing fixture controls\n")
+    public_before = snapshot(public)
+    backup = private / "backups/fixture.sql"
+    with backup.open("wb") as dump:
+        mysql_dump = Path(os.environ["WORKBOOKS_MYSQL_ROOT"]) / "usr/bin/mysqldump"
+        subprocess.run([str(mysql_dump), "--defaults-file=" + os.environ["DEPLOY_TEST_CLIENT"],
+                        "--no-tablespaces", "--set-gtid-purged=OFF", "dev004_sandbox"],
+                       stdout=dump, stderr=subprocess.DEVNULL, check=True)
+    proof = private / "bootstrap-evidence.txt"
+    proof.write_text("Isolated fixture only. Outer access and all writers stopped. Restore rehearsal attested.\n")
+    approval = private / "bootstrap-approval.json"
+    record = dict(purpose="pre-service-production-bootstrap", target=target, origin=origin, checkout=str(root),
+                  document_root=str(public), db_host=env["DEPLOY_DB_HOST"], db_port=env["DEPLOY_DB_PORT"],
+                  db_name=env["DEPLOY_DB_NAME"], db_user=env["DEPLOY_DB_USER"], db_uuid=env["DEPLOY_DB_UUID"],
+                  site_state="never-public-no-real-users", writers="blocked-and-drained", backup_restore="verified-in-isolation",
+                  expires_at=(datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  backup=str(backup), backup_sha256=hashlib.sha256(backup.read_bytes()).hexdigest(),
+                  evidence_sha256=hashlib.sha256(proof.read_bytes()).hexdigest(), probe_address="127.0.0.2")
+    closed = sandbox / "closed"
+    closed.touch()
+    run(launcher, "check", target, ok=False)
+    run(launcher, "apply", target, ok=False)
+    bootstrap("check", ok=False)
+    approval.write_text(json.dumps(record | {"backup_sha256": "0" * 64}))
+    bootstrap("check", ok=False)
+    approval.write_text(json.dumps(record))
+    closed.unlink()
+    failure = bootstrap("check", ok=False)
+    assert "FAIL all-entry bootstrap HTTPS fence" in failure, failure
+    closed.touch()
+    job_results("failure")
+    failure = bootstrap("check", ok=False)
+    assert "FAIL target main full regression" in failure, failure
+    job_results("success")
+    file.write_text(json.dumps(env | {"DEPLOY_DB_UUID": "01234567-89ab-0123-4567-89abcdef0123"}))
+    bootstrap("check", ok=False)
+    file.write_text(json.dumps(env | {"DEPLOY_FIXTURE_DSN": env["DEPLOY_FIXTURE_DSN"].replace("127.0.0.1", "localhost")}))
+    assert "FAIL database" in bootstrap("check", ok=False)
+    file.write_text(json.dumps(env))
+    sql("INSERT INTO categories (code,name,status,created,modified) VALUES ('fixture','fixture','fixture',NOW(),NOW())")
+    assert "FAIL bootstrap-empty" in bootstrap("check", ok=False)
+    sql("DELETE FROM categories WHERE code='fixture'")
+    sql("UPDATE cake_migrations SET version=20261231000001 WHERE version=20261206000006")
+    assert "FAIL unknown applied migration" in bootstrap("check", ok=False)
+    sql("UPDATE cake_migrations SET version=20261206000006 WHERE version=20261231000001")
+    service_in = private / "service-in.json"
+    service_in.write_text("{}")
+    assert "FAIL production bootstrap already started or site in use" in bootstrap("check", ok=False)
+    service_in.unlink()
+    ledger = sql("SELECT * FROM cake_migrations ORDER BY version")
+    auto_increment = sql("SELECT AUTO_INCREMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
+                         "AND TABLE_NAME='categories'")
+    assert "OK bootstrap-empty" in bootstrap("check")
+    assert "Migrations: current" in bootstrap("dry-run")
+    bootstrap("review")
+    assert snapshot(public) == public_before and run("git", "rev-parse", "HEAD").strip() == previous
+    assert sql("SELECT * FROM cake_migrations ORDER BY version") == ledger
+    apply_args = ["--window-confirmed", "--backup", str(backup), "--approve-public", "index.php", ".htaccess"]
+    bootstrap("apply", *apply_args[:3], ok=False)
+    review = private / "review-bootstrap/.htaccess.after"
+    candidate = review.read_bytes()
+    review.write_bytes(candidate + b"# drift")
+    bootstrap("apply", *apply_args, ok=False)
+    review.write_bytes(candidate)
+    assert not (private / "bootstrap-started.json").exists()
+    if os.environ.get("DEPLOY_TEST_BOOTSTRAP_ABORT") == "1":
+        real_rsync = shutil.which("rsync")
+        fake("rsync", f'''case "$*" in
+  *--files-from=-*) touch "{sandbox}/bootstrap-entered"; sleep 2; exit 23 ;;
+  *) exec {real_rsync} "$@" ;;
+esac
+''')
+        process = subprocess.Popen([launcher, "apply", "--bootstrap", target, *apply_args],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(400):
+            if (sandbox / "bootstrap-entered").exists():
+                break
+            assert process.poll() is None
+            time.sleep(.05)
+        assert (sandbox / "bootstrap-entered").exists()
+        process.kill()
+        process.wait()
+        state = private / "deployment.json"
+        assert json.loads(state.read_bytes())["step"] == "assets"
+        run("bin/deploy", "status", ok=False)
+        bootstrap("apply", *apply_args, ok=False)
+        state.rename(private / "fixture-state.json")
+        bootstrap("apply", *apply_args, ok=False)
+        assert (private / "bootstrap-started.json").exists() and not (private / "success.json").exists()
+        print("PASS production bootstrap interrupted state and replay refusal")
+        return
+    with (private / "deploy.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        bootstrap("apply", *apply_args, ok=False)
+    bootstrap("apply", *apply_args)
+    assert "mode production-bootstrap" in run("bin/deploy", "status")
+    bootstrap("apply", *apply_args, ok=False)
+    assert sql("SELECT * FROM cake_migrations ORDER BY version") == ledger
+    assert sql("SELECT AUTO_INCREMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
+               "AND TABLE_NAME='categories'") == auto_increment
+    # The installed site retains its own deny-by-default gate when the outer test gate is lifted.
+    closed.unlink()
+    probe = ["curl", "-q", "--noproxy", "*", "--resolve", "deploy.test:" + origin.rsplit(":", 1)[1] + ":127.0.0.2",
+             "--silent", "--output", "/dev/null", "--write-out", "%{http_code}"]
+    assert run(*probe, origin + "/css/ui.css") == "503"
+    (private / "bootstrap-preview").touch()
+    for path in ["/css/ui.css", "/js/ui.js", "/img/brand/shikakumo.webp", "/admin/login"]:
+        status = run(*probe, origin + path)
+        assert status == "200", (path, status)
+    # Even anonymous catalog requests currently require the production admission gate.
+    for path in ["/", "/certifications/search?q=fixture", "/account/login", "/account/withdrawal"]:
+        status = run(*probe, origin + path)
+        assert status == "503", (path, status)
+    assert run(*probe, origin + "/config/app.php") == "403"
+    assert run(*probe, "--request", "POST", origin + "/admin/login") == "503"
+    assert run(*probe, "--request", "POST", origin + "/account/withdrawal/confirm") == "503"
+    assert run(*probe, "--request", "POST", origin + "/api/v1/certification-requests") == "503"
+    print("PASS production bootstrap, legacy preflight, empty MySQL, closure, rollback evidence and replay refusal")
+
+
 # The fixture itself is Python, but the deployed command and its children must work without it.
 fake("python3", "exit 127\n")
+if os.environ.get("DEPLOY_TEST_MODE") == "bootstrap":
+    bootstrap_fixture()
+    raise SystemExit(0)
+
 run("bin/deploy", "init")
 initial = file.read_bytes()
 run("bin/deploy", "init", ok=False)
@@ -77,6 +278,7 @@ assert env["OPERATION_CONTEXT_EPOCH"] != env["LEARNING_SESSION_EPOCH"]
 env.update(APP_ENV="dev004-isolated", APP_FULL_BASE_URL=origin, DATABASE_URL=os.environ.pop("DEPLOY_TEST_DSN"),
            DEV004_MYSQL_SOCKET=os.environ.pop("DEV004_MYSQL_SOCKET"), DEPLOY_DB_UUID=os.environ.pop("DEPLOY_TEST_UUID"))
 file.write_text(json.dumps(env))
+deploy("check", "--bootstrap", ok=False)
 # Preserve the existing app_local.php DB route when the private file has no DATABASE_URL.
 local = root / "config/app_local.php"
 local.write_text("<?php return ['Datasources' => ['default' => ['url' => getenv('DEV004_TEST_DSN')]]];")
