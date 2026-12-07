@@ -1,21 +1,30 @@
 <?php
 declare(strict_types=1);
 
+const WORKBOOKS_STAGING_ROOT = '/home/heibon-salaryman/staging.workbooks';
+const WORKBOOKS_STAGING_ORIGIN = 'https://staging-shikakumo.heibon-salaryman.com';
+const WORKBOOKS_STAGING_DATABASE = 'heibon-salaryman_workbooks_stg';
+
 // Loaded before both admission decisions and Cake bootstrap. No Composer dependencies.
 (static function (string $root): void {
     if (defined('WORKBOOKS_TEST_BOOTSTRAP')) {
         return;
     }
-    if (basename($root) !== 'workbooks' && !defined('WORKBOOKS_SPLIT_ENTRY')) {
+    $invalid = static fn () => new RuntimeException('Private application configuration unavailable.');
+    $staging = $root === WORKBOOKS_STAGING_ROOT;
+    if (!$staging && (basename($root) === 'staging.workbooks' || getenv('APP_ENV') === 'staging')) {
+        throw $invalid();
+    }
+    if (!$staging && basename($root) !== 'workbooks' && !defined('WORKBOOKS_SPLIT_ENTRY')) {
         return;
     }
-    $private = dirname($root) . '/.workbooks-private';
-    $split = is_dir(dirname($private) . '/www/workbooks');
-    if (!$split && !file_exists($private) && !is_link($private) && !defined('WORKBOOKS_SPLIT_ENTRY')) {
+    $site = $staging ? 'staging.workbooks' : 'workbooks';
+    $private = dirname($root) . "/.$site-private";
+    $public = dirname($root) . "/www/$site";
+    if (!$staging && !is_dir($public) && !file_exists($private) && !is_link($private) && !defined('WORKBOOKS_SPLIT_ENTRY')) {
         return;
     }
     $file = $private . '/environment.json';
-    $invalid = static fn () => new RuntimeException('Private application configuration unavailable.');
     if (
         realpath($private) !== $private || realpath($file) !== $file || !is_file($file)
         || (fileperms($private) & 0777) !== 0700 || (fileperms($file) & 0777) !== 0600
@@ -27,8 +36,12 @@ declare(strict_types=1);
     if (!is_array($values) || !isset($values['APP_ENV'], $values['DEBUG'], $values['APP_WWW_ROOT'])) {
         throw $invalid();
     }
-    if (!in_array($values['APP_ENV'], ['production', 'staging', 'dev004-isolated'], true)
-        || ($values['APP_ENV'] !== 'production' && $root === '/home/heibon-salaryman/workbooks')) {
+    if ($staging && ($values['APP_ENV'] !== 'staging' || $values['DEBUG'] !== 'false'
+        || ($values['APP_FULL_BASE_URL'] ?? null) !== WORKBOOKS_STAGING_ORIGIN || $values['APP_WWW_ROOT'] !== $public)) {
+        throw $invalid();
+    }
+    if (!$staging && (!in_array($values['APP_ENV'], ['production', 'dev004-isolated'], true)
+        || ($values['APP_ENV'] !== 'production' && $root === '/home/heibon-salaryman/workbooks'))) {
         throw $invalid();
     }
     foreach ($values as $key => $value) {

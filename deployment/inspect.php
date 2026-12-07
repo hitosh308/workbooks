@@ -56,14 +56,16 @@ try {
     }
     require_once $root . '/config/environment.php';
     $fixture = getenv('APP_ENV') === 'dev004-isolated';
+    $staging = !$live && $root === WORKBOOKS_STAGING_ROOT;
+    $private = dirname($live ? DEPLOY_LIVE_ROOT : $root) . ($staging ? '/.staging.workbooks-private' : '/.workbooks-private');
     $profile = null;
-    if (getenv('APP_ENV') === 'staging') {
-        $path = dirname($root) . '/.workbooks-private/verification.json';
-        $require(realpath($path) === $path && is_file($path) && (fileperms($path) & 0777) === 0600);
+    if ($staging) {
+        $path = $private . '/verification.json';
+        $require(realpath($path) === $path && is_file($path) && (fileperms($path) & 0777) === 0600
+            && stat($path)['nlink'] === 1);
         $profile = json_decode(file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
-        $require($profile['checkout'] === $root && $profile['origin'] === getenv('APP_FULL_BASE_URL')
-            && parse_url($profile['origin'], PHP_URL_SCHEME) === 'https'
-            && strtolower((string)parse_url($profile['origin'], PHP_URL_HOST)) !== 'shikakumo.heibon-salaryman.com');
+        $require(($profile['checkout'] ?? null) === $root && ($profile['origin'] ?? null) === WORKBOOKS_STAGING_ORIGIN
+            && ($profile['database'] ?? null) === WORKBOOKS_STAGING_DATABASE);
     }
     $require(getenv('DEBUG') === 'false' && ($live
         ? getenv('APP_ENV') === 'production' && getenv('APP_FULL_BASE_URL') === DEPLOY_LIVE_ORIGIN
@@ -71,8 +73,9 @@ try {
         : $fixture || is_array($profile)));
     require $root . '/vendor/autoload.php';
     require $root . '/config/bootstrap.php';
+    $site = $staging ? 'staging.workbooks' : 'workbooks';
     $require(Configure::read('debug') === false && Configure::read('App.wwwRoot') === WWW_ROOT
-        && WWW_ROOT === dirname($live ? DEPLOY_LIVE_ROOT : $root) . '/www/workbooks/'
+        && WWW_ROOT === dirname($live ? DEPLOY_LIVE_ROOT : $root) . "/www/$site/"
         && Configure::read('Asset.timestamp') === 'force'
         && Configure::read('App.fullBaseUrl') === getenv('APP_FULL_BASE_URL'));
     $require(preg_match('/\A[0-9a-f]{64}\z/i', (string)getenv('SECURITY_SALT')) === 1
@@ -220,12 +223,12 @@ try {
         $require(isset($argv[2]) && ctype_digit($argv[2]));
         $permit = fopen('php://fd/' . $argv[2], 'r');
         $held = $permit ? fstat($permit) : false;
-        $probe = fopen(dirname($root) . '/.workbooks-private/deploy.lock', 'r+b');
+        $probe = fopen($private . '/deploy.lock', 'r+b');
         $expected = $probe ? fstat($probe) : false;
         $require($held && $expected && $held['dev'] === $expected['dev'] && $held['ino'] === $expected['ino']
             && !flock($probe, LOCK_EX | LOCK_NB, $blocked) && $blocked === 1
             && flock($permit, LOCK_EX | LOCK_NB));
-        $state = json_decode(file_get_contents(dirname($root) . '/.workbooks-private/deployment.json'), true);
+        $state = json_decode(file_get_contents($private . '/deployment.json'), true);
         $require(($state['step'] ?? null) === 'migrations');
         $require(MemberAdmission::drainBoundary($db, static fn () => (new Migrations\Migrations())->migrate()));
         echo "OK migrations\n";

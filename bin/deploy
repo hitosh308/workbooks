@@ -14,6 +14,9 @@ final class Deploy
     private const LIVE_ORIGIN = 'https://shikakumo.heibon-salaryman.com';
     private const LIVE_DB_HOST = 'mysql3120.db.sakura.ne.jp';
     private const LIVE_DB_NAME = 'heibon-salaryman_workbooks';
+    private const STAGING_ROOT = '/home/heibon-salaryman/staging.workbooks';
+    private const STAGING_ORIGIN = 'https://staging-shikakumo.heibon-salaryman.com';
+    private const STAGING_DB_NAME = 'heibon-salaryman_workbooks_stg';
     private const BOOTSTRAP_MIGRATIONS = 'eb7725be38133f62f338dbbc22611d9f332e276e';
     private const REPOSITORY = 'hitosh308/workbooks';
     private const CONTROLS = ['index.php', '.htaccess'];
@@ -25,6 +28,7 @@ final class Deploy
 
     private readonly string $private;
     private readonly string $public;
+    private readonly bool $staging;
     private readonly int $uid;
     private string $origin;
     private string $probeAddress = '127.0.0.1';
@@ -37,8 +41,10 @@ final class Deploy
 
     public function __construct(private readonly string $root)
     {
-        $this->private = dirname($root) . '/.workbooks-private';
-        $this->public = dirname($root) . '/www/workbooks';
+        $this->staging = $root === self::STAGING_ROOT;
+        $site = $this->staging ? 'staging.workbooks' : 'workbooks';
+        $this->private = dirname($root) . "/.$site-private";
+        $this->public = dirname($root) . "/www/$site";
         // A file created by this process identifies its effective UID without ext-posix.
         $file = tmpfile();
         try {
@@ -186,9 +192,9 @@ final class Deploy
         $path = $prepare ? $this->private . '/environment.next.json' : $active;
         $hex = static fn (int $size): string => bin2hex(random_bytes($size));
         $values = [
-            'APP_ENV' => 'production',
+            'APP_ENV' => $this->staging ? 'staging' : 'production',
             'DEBUG' => 'false',
-            'APP_FULL_BASE_URL' => $prepare ? self::LIVE_ORIGIN : '',
+            'APP_FULL_BASE_URL' => $this->staging ? self::STAGING_ORIGIN : ($prepare ? self::LIVE_ORIGIN : ''),
             'APP_WWW_ROOT' => $this->public,
             'SECURITY_SALT' => $hex(32),
             'OPERATION_CONTEXT_KEYS' => json_encode(['k1' => $hex(32)], JSON_THROW_ON_ERROR),
@@ -214,7 +220,7 @@ final class Deploy
 
     private function splitPaths(): void
     {
-        self::need(basename($this->root) === 'workbooks' && self::exists($this->root . '/.git')
+        self::need(($this->staging || basename($this->root) === 'workbooks') && self::exists($this->root . '/.git')
             && trim($this->git('rev-parse', '--show-toplevel')) === $this->root, 'run in the workbooks checkout root');
         self::need((!self::exists($this->private) || realpath($this->private) === $this->private)
             && realpath($this->public) === $this->public && is_dir($this->public), 'split directory layout');
@@ -241,14 +247,14 @@ final class Deploy
         self::need(is_string($origin), 'HTTPS origin');
         if ($this->root === self::LIVE_ROOT) {
             self::need(($env['APP_ENV'] ?? null) === 'production' && $origin === self::LIVE_ORIGIN, 'production identity');
-        } elseif (($env['APP_ENV'] ?? null) === 'staging') {
+        } elseif ($this->staging) {
+            self::need(($env['APP_ENV'] ?? null) === 'staging' && ($env['DEBUG'] ?? null) === 'false'
+                && $origin === self::STAGING_ORIGIN, 'staging identity');
             $path = $this->private . '/verification.json';
             $this->privatePath($path, 0600);
             $profile = self::json($path);
-            self::need(preg_match('~\Ahttps://[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::[0-9]{1,5})?\z~', $origin) === 1
-                && parse_url($origin, PHP_URL_HOST) !== parse_url(self::LIVE_ORIGIN, PHP_URL_HOST)
-                && ($profile['origin'] ?? null) === $origin
-                && ($profile['checkout'] ?? null) === $this->root, 'approved verification site');
+            self::need(($profile['origin'] ?? null) === $origin && ($profile['checkout'] ?? null) === $this->root
+                && ($profile['database'] ?? null) === self::STAGING_DB_NAME, 'approved verification site');
             if (array_key_exists('probe_address', $profile)) {
                 $address = $profile['probe_address'];
                 self::need(is_string($address) && filter_var($address, FILTER_VALIDATE_IP) !== false,
@@ -432,7 +438,7 @@ final class Deploy
         // Match the escaping from the previous launcher so existing reviews stay valid.
         $hostRegex = strtr($authority, ['.' => '\\.', '-' => '\\-']);
         $desired = [
-            'index.php' => $this->blob($target, 'deployment/index.php'),
+            'index.php' => $this->blob($target, $this->staging ? 'deployment/staging-index.php' : 'deployment/index.php'),
             '.htaccess' => $this->bootstrap
                 ? $this->blob($target, 'deployment/bootstrap-fence.template')
                 : str_replace('@HOST_REGEX@', $hostRegex, $this->blob($target, 'deployment/htaccess.template')),

@@ -16,18 +16,30 @@ cleanup() {
     rm -rf -- "$sandbox"
 }
 trap cleanup EXIT
-mkdir "$sandbox/socket" "$sandbox/www" "$sandbox/www/workbooks" "$sandbox/tools"
+mode=${DEPLOY_TEST_MODE:-}
+site=workbooks
+host=deploy.test
+database=dev004_sandbox
+if [[ "$mode" == staging ]]; then
+    site=staging.workbooks
+    host=staging-shikakumo.heibon-salaryman.com
+    database=heibon-salaryman_workbooks_stg
+fi
+checkout="$sandbox/$site"
+public="$sandbox/www/$site"
+private="$sandbox/.$site-private"
+mkdir "$sandbox/socket" "$sandbox/www" "$public" "$sandbox/tools"
 export DEV004_MYSQL_SOCKET="$sandbox/socket/mysql.sock"
 DEV004_MYSQL_PASSWORD=$(openssl rand -hex 24)
 free_port() {
     python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
 }
 db_port=
-if [[ ${DEPLOY_TEST_MODE:-} == bootstrap ]]; then
+if [[ "$mode" == bootstrap ]]; then
     db_port=$(free_port)
 fi
-start_native_mysql "$sandbox" "${DEPLOY_TEST_MYSQL_VERSION:-8.4.13}" "${DEPLOY_TEST_MYSQL_ZONE:-+00:00}" "$db_port"
-export DEPLOY_TEST_DSN="mysql://dev004_sandbox:$DEV004_MYSQL_PASSWORD@localhost/dev004_sandbox?unix_socket=$DEV004_MYSQL_SOCKET&timezone=UTC"
+start_native_mysql "$sandbox" "${DEPLOY_TEST_MYSQL_VERSION:-8.4.13}" "${DEPLOY_TEST_MYSQL_ZONE:-+00:00}" "$db_port" "$database"
+export DEPLOY_TEST_DSN="mysql://dev004_sandbox:$DEV004_MYSQL_PASSWORD@localhost/$database?unix_socket=$DEV004_MYSQL_SOCKET&timezone=UTC"
 if [[ -n "$db_port" ]]; then
     export DEPLOY_TEST_DB_PORT="$db_port" DEPLOY_TEST_CLIENT="$native_mysql_client"
     export DEPLOY_TEST_DSN="mysql://dev004_sandbox:$DEV004_MYSQL_PASSWORD@127.0.0.1:$db_port/dev004_sandbox?timezone=UTC"
@@ -38,24 +50,24 @@ if [[ ${DEPLOY_TEST_MYSQL_ZONE:-} == SYSTEM ]]; then
     "$WORKBOOKS_MYSQL_ROOT/usr/bin/mysql" --defaults-file="$native_mysql_client" \
         -NBe 'SELECT TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW())' | grep -Fxq 32400
 fi
-git clone -q --no-local --single-branch "$root" "$sandbox/workbooks"
-cd "$sandbox/workbooks"
+git clone -q --no-local --single-branch "$root" "$checkout"
+cd "$checkout"
 git switch -q -C main
 git update-ref refs/remotes/origin/main HEAD
 mkdir -p logs tmp/cache/models tmp/cache/persistent tmp/sessions
 cp -R "$root/vendor" vendor
-mkdir -p "$sandbox/.workbooks-private/backups"
+mkdir -p "$private/backups"
 "$WORKBOOKS_MYSQL_ROOT/usr/bin/mysqldump" --defaults-file="$native_mysql_client" --no-tablespaces \
-    --set-gtid-purged=OFF dev004_sandbox >"$sandbox/.workbooks-private/backups/fixture.sql"
+    --set-gtid-purged=OFF "$database" >"$private/backups/fixture.sql"
 
 port=$(free_port)
-export DEPLOY_TEST_ORIGIN="https://deploy.test:$port"
+export DEPLOY_TEST_ORIGIN="https://$host:$port"
 export CURL_CA_BUNDLE="$sandbox/cert.pem"
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=deploy.test -addext subjectAltName=DNS:deploy.test \
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$host" -addext "subjectAltName=DNS:$host" \
     -keyout "$sandbox/key.pem" -out "$CURL_CA_BUNDLE" 2>/dev/null
 touch "$sandbox/window"
 fences=$(cat <<CONF
-<Directory "$sandbox/www/workbooks">
+<Directory "$public">
   Options FollowSymLinks
   AllowOverride All
   Require local
@@ -69,7 +81,7 @@ RewriteRule ^ - [R=503,L]
 Header always set Cache-Control "no-store"
 CONF
 )
-if [[ ${DEPLOY_TEST_MODE:-} == bootstrap ]]; then
+if [[ "$mode" == bootstrap ]]; then
     # Model a frontend forwarding a non-local client and a shared parent .htaccess.
     fences=$(cat <<CONF
 LoadModule remoteip_module "$DEPLOY_TEST_MODULES/mod_remoteip.so"
@@ -85,7 +97,7 @@ CONF
     cat >"$sandbox/www/.htaccess" <<CONF
 RewriteEngine On
 RewriteOptions InheritDownBefore
-RewriteCond %{DOCUMENT_ROOT} =$sandbox/www/workbooks
+RewriteCond %{DOCUMENT_ROOT} =$public
 RewriteCond "$sandbox/closed" -f
 RewriteRule ^ - [R=503,END]
 Header always set Cache-Control "no-store" "expr=-f '$sandbox/closed'"
@@ -93,7 +105,7 @@ CONF
 fi
 cat >"$sandbox/httpd.conf" <<CONF
 ServerRoot "$sandbox"
-ServerName deploy.test
+ServerName $host
 KeepAlive Off
 Timeout 5
 StartServers 3
@@ -113,9 +125,9 @@ LoadModule mime_module "$DEPLOY_TEST_MODULES/mod_mime.so"
 LoadModule rewrite_module "$DEPLOY_TEST_MODULES/mod_rewrite.so"
 LoadModule headers_module "$DEPLOY_TEST_MODULES/mod_headers.so"
 LoadModule php_module "${DEPLOY_TEST_PHP_MODULE:-$DEPLOY_TEST_MODULES/libphp8.4.so}"
-php_value session.save_path "$sandbox/workbooks/tmp/sessions"
+php_value session.save_path "$checkout/tmp/sessions"
 TypesConfig /etc/mime.types
-DocumentRoot "$sandbox/www/workbooks"
+DocumentRoot "$public"
 SSLEngine On
 SSLCertificateFile "$CURL_CA_BUNDLE"
 SSLCertificateKeyFile "$sandbox/key.pem"
@@ -129,7 +141,7 @@ CONF
 setsid env -u DEV004_MYSQL_SOCKET -u DEPLOY_TEST_DSN -u DEPLOY_TEST_UUID "$DEPLOY_TEST_HTTPD" -DFOREGROUND -f "$sandbox/httpd.conf" &
 httpd_pid=$!
 for attempt in {1..50}; do
-    curl -q -s --noproxy '*' --resolve "deploy.test:$port:127.0.0.1" "$DEPLOY_TEST_ORIGIN/" -o /dev/null && break
+    curl -q -s --noproxy '*' --resolve "$host:$port:127.0.0.1" "$DEPLOY_TEST_ORIGIN/" -o /dev/null && break
     kill -0 "$httpd_pid" || { echo 'Apache startup failed'; exit 1; }
     sleep .1
 done

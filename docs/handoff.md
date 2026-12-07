@@ -37,6 +37,7 @@
 - DEV-021-2AB-REV02（PR #62）は `3118a1b` で統合済み。[main CI #200](https://github.com/hitosh308/workbooks/actions/runs/47725199823) 成功。初期構築は `production` のまま `--bootstrap` を使い、公開を閉じたまま終了する。
 - DEV-021-2AB-REV03は `fix/dev-021-2ab-rev03`。さくら固定HTTPSで `Require local` が403を返したため、本番初期構築に専用の常時503・`no-store` の公開設定を採用。プレビューは無効。検証環境の `Require local` と通常の本番check/apply・会員・退会・復元のゲートを維持した。[さくらでの再開手順](deployment.md#dev-021-2ab-rev03からの再開) · [隔離試験](../tests/Support/Deployment/run.sh)
 - オーナー報告では本番checkoutは `cb2fbbd`、旧候補のcheck・dry-run・reviewと上位閉鎖下の正規HTTPS 14経路は成功、applyは未実施。既存 `environment.json`、48表・16履歴・全業務表が空のDBを使用する。上位閉鎖は継続する。Web側の実行UID、非公開設定の読込み権限、`tmp`・`logs` の書込み権限は実機未検証。
+- DEV-021-STG01の正規URL、検証専用のGit／Web公開／非公開領域とDBを配備CLI・Web・CLI／cronの起動に反映した。次回の実機準備は検証用TLS、専用DB・ユーザー、上位アクセス制限の照合から行う。[検証環境の構築・更新](deployment.md#検証環境の構築更新)
 
 ## 次回の再開位置
 

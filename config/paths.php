@@ -49,16 +49,17 @@ define('CONFIG', ROOT . DS . 'config' . DS);
 require_once __DIR__ . '/environment.php';
 $public = getenv('APP_WWW_ROOT');
 $deploymentRoot = PHP_SAPI === 'cli' && defined('WORKBOOKS_DEPLOY_PREFLIGHT_ROOT') ? WORKBOOKS_DEPLOY_PREFLIGHT_ROOT : ROOT;
+$site = $deploymentRoot === WORKBOOKS_STAGING_ROOT ? 'staging.workbooks' : 'workbooks';
 if ($public === false) {
     $public = ROOT . DS . 'webroot';
 } elseif (
-    $public !== dirname($deploymentRoot) . '/www/workbooks' || realpath($public) !== $public || !is_dir($public)
+    $public !== dirname($deploymentRoot) . "/www/$site" || realpath($public) !== $public || !is_dir($public)
     || str_starts_with($public . '/', ROOT . '/') || str_starts_with(ROOT . '/', $public . '/')
 ) {
     throw new RuntimeException('Invalid split public directory.');
 }
 define('WWW_ROOT', $public . DS);
-unset($public, $deploymentRoot);
+unset($public, $deploymentRoot, $site);
 
 /*
  * Path to the tests directory.

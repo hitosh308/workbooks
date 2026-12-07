@@ -8,15 +8,18 @@ from pathlib import Path
 import shutil
 import subprocess
 import time
+from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
 root = Path.cwd()
 sandbox = root.parent
-public = sandbox / "www/workbooks"
-private = sandbox / ".workbooks-private"
+public = sandbox / "www" / root.name
+private = sandbox / f".{root.name}-private"
 file = private / "environment.json"
 origin = os.environ["DEPLOY_TEST_ORIGIN"]
+staging = os.environ.get("DEPLOY_TEST_MODE") == "staging"
+database = "heibon-salaryman_workbooks_stg" if staging else "dev004_sandbox"
 target = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 tools = sandbox / "tools"
 real_curl = shutil.which("curl")
@@ -299,6 +302,22 @@ if os.environ.get("DEPLOY_TEST_MODE") == "bootstrap":
     bootstrap_fixture()
     raise SystemExit(0)
 
+if staging:
+    # Point the fixed staging identity at the disposable checkout and local TLS port.
+    for name in ("bin/deploy", "config/environment.php"):
+        path = root / name
+        path.write_text(path.read_text().replace("/home/heibon-salaryman/staging.workbooks", str(root))
+                        .replace("https://staging-shikakumo.heibon-salaryman.com", origin))
+    commit("Local staging deployment fixture")
+    legacy_public = sandbox / "www/workbooks"
+    legacy_private = sandbox / ".workbooks-private"
+    legacy_public.mkdir()
+    legacy_private.mkdir(mode=0o700)
+    (legacy_public / "index.php").write_text("legacy public fixture")
+    (legacy_private / "environment.json").write_text("{}")
+    legacy_before = snapshot(legacy_public), snapshot(legacy_private)
+    run("php", "-r", 'require "config/environment.php";', ok=False)
+
 run("bin/deploy", "init")
 initial = file.read_bytes()
 run("bin/deploy", "init", ok=False)
@@ -310,31 +329,42 @@ key = json.loads(env["OPERATION_CONTEXT_KEYS"])[env["OPERATION_CONTEXT_ACTIVE_KE
 assert len(bytes.fromhex(env["SECURITY_SALT"])) == len(bytes.fromhex(key)) == 32
 assert len(bytes.fromhex(env["OPERATION_CONTEXT_EPOCH"])) == len(bytes.fromhex(env["LEARNING_SESSION_EPOCH"])) == 16
 assert env["OPERATION_CONTEXT_EPOCH"] != env["LEARNING_SESSION_EPOCH"]
-env.update(APP_ENV="dev004-isolated", APP_FULL_BASE_URL=origin, DATABASE_URL=os.environ.pop("DEPLOY_TEST_DSN"),
-           DEV004_MYSQL_SOCKET=os.environ.pop("DEV004_MYSQL_SOCKET"), DEPLOY_DB_UUID=os.environ.pop("DEPLOY_TEST_UUID"))
+socket = os.environ.pop("DEV004_MYSQL_SOCKET")
+uuid = os.environ.pop("DEPLOY_TEST_UUID")
+assert env["DEBUG"] == "false" and env["APP_WWW_ROOT"] == str(public)
+if staging:
+    assert env["APP_ENV"] == "staging" and env["APP_FULL_BASE_URL"] == origin
+    env.update(DATABASE_URL=os.environ.pop("DEPLOY_TEST_DSN"))
+else:
+    env.update(APP_ENV="dev004-isolated", APP_FULL_BASE_URL=origin, DATABASE_URL=os.environ.pop("DEPLOY_TEST_DSN"),
+               DEV004_MYSQL_SOCKET=socket, DEPLOY_DB_UUID=uuid)
 file.write_text(json.dumps(env))
 deploy("check", "--bootstrap", ok=False)
+if staging:
+    deploy("check", ok=False)
+    profile = {"checkout": str(root), "origin": origin, "database": database, "user": "dev004_sandbox",
+               "host": "localhost", "port": "3306", "socket": socket, "uuid": uuid}
+    profile_path = private / "verification.json"
+    for key, bad in [("checkout", str(sandbox / "workbooks")), ("origin", "https://shikakumo.heibon-salaryman.com"),
+                     ("database", "heibon-salaryman_workbooks"), ("uuid", "other"),
+                     ("probe_address", "https://deploy.test"), ("probe_address", "127.0.0.3")]:
+        profile_path.write_text(json.dumps(profile | {key: bad}))
+        deploy("check", ok=False)
+    profile_path.write_text(json.dumps(profile | {"probe_address": "127.0.0.2"}))
+    deploy("check")
+    run("env", "CURL_CA_BUNDLE=/dev/null", "bin/deploy", "check", target, ok=False)
+    profile_path.write_text(json.dumps(profile))
 # Preserve the existing app_local.php DB route when the private file has no DATABASE_URL.
 local = root / "config/app_local.php"
 local.write_text("<?php return ['Datasources' => ['default' => ['url' => getenv('DEV004_TEST_DSN')]]];")
 file.write_text(json.dumps({k: v for k, v in env.items() if k != "DATABASE_URL"} | {"DEV004_TEST_DSN": env["DATABASE_URL"]}))
 deploy("check")
 local.unlink()
-# A non-fixture verification vhost requires an independent inventory pin.
-file.write_text(json.dumps(env | {"APP_ENV": "staging"}))
-deploy("check", ok=False)
-profile = {"checkout": str(root), "origin": origin, "database": "dev004_sandbox", "user": "dev004_sandbox",
-           "host": "localhost", "port": "3306", "socket": env["DEV004_MYSQL_SOCKET"], "uuid": env["DEPLOY_DB_UUID"]}
-profile_path = private / "verification.json"
-profile_path.write_text(json.dumps(profile))
-deploy("check")
-for address in ("https://deploy.test", "127.0.0.3"):
-    profile_path.write_text(json.dumps(profile | {"probe_address": address}))
+if not staging:
+    # The legacy layout can still run the isolated fixture, with staging reserved for its own checkout.
+    file.write_text(json.dumps(env | {"APP_ENV": "staging"}))
     deploy("check", ok=False)
-profile_path.write_text(json.dumps(profile | {"probe_address": "127.0.0.2"}))
-deploy("check")
-run("env", "CURL_CA_BUNDLE=/dev/null", "bin/deploy", "check", target, ok=False)
-profile_path.write_text(json.dumps(profile))
+    run("php", "-r", 'require "config/environment.php";', ok=False)
 file.write_text(json.dumps(env))
 # Only CI metadata is synthetic. HTTPS smoke requests still go to the local Apache server.
 fake("curl", f'''case "$*" in
@@ -343,10 +373,17 @@ fake("curl", f'''case "$*" in
 esac
 ''')
 ci_response()
-for key, bad in [("APP_ENV", "production"), ("APP_WWW_ROOT", str(root)), ("OPERATION_CONTEXT_KEYS", "{{"),
-                 ("DEPLOY_DB_UUID", "other"), ("DATABASE_URL", env["DATABASE_URL"].replace("/dev004_sandbox?", "/other?")),
-                 ("DATABASE_URL", env["DATABASE_URL"].replace("timezone=UTC", "timezone=%2B09%3A00")),
-                 ("SECURITY_SALT", None), ("WITHDRAWAL_ADMISSION", "isolated")]:
+invalid_settings = [("APP_ENV", "production"), ("APP_WWW_ROOT", str(root)), ("OPERATION_CONTEXT_KEYS", "{{"),
+                    ("DATABASE_URL", env["DATABASE_URL"].replace(f"/{database}?", "/heibon-salaryman_workbooks?")),
+                    ("DATABASE_URL", env["DATABASE_URL"].replace("timezone=UTC", "timezone=%2B09%3A00")),
+                    ("SECURITY_SALT", None), ("WITHDRAWAL_ADMISSION", "isolated")]
+if staging:
+    invalid_settings += [("APP_ENV", "dev004-isolated"), ("DEBUG", "true"),
+                         ("APP_FULL_BASE_URL", "https://shikakumo.heibon-salaryman.com"),
+                         ("APP_WWW_ROOT", str(legacy_public))]
+else:
+    invalid_settings.append(("DEPLOY_DB_UUID", "other"))
+for key, bad in invalid_settings:
     changed = env.copy()
     if bad is None:
         changed.pop(key)
@@ -355,6 +392,15 @@ for key, bad in [("APP_ENV", "production"), ("APP_WWW_ROOT", str(root)), ("OPERA
     file.write_text(json.dumps(changed))
     deploy("check", ok=False)
 file.write_text(json.dumps(env))
+if staging:
+    assert run("env", "-i", "PATH=" + os.environ["PATH"], "php", "-r",
+               'require "config/paths.php"; echo WWW_ROOT;') == str(public) + "/"
+    run("env", "DEBUG=true", "php", "bin/cake.php", "--help", ok=False)
+    for role in ("read", "write"):
+        local.write_text("<?php return ['Datasources' => ['default' => ['" + role + "' => "
+                         "['database' => 'heibon-salaryman_workbooks']]]];")
+        run("php", "bin/cake.php", "--help", ok=False)
+    local.unlink()
 (root / "untracked").touch()
 deploy("check", ok=False)
 (root / "untracked").unlink()
@@ -431,6 +477,16 @@ deploy("apply", *args, ok=False)
 (tools / "rsync").unlink()
 deploy("apply", *args)
 run("bin/deploy", "status")
+if staging:
+    assert (public / "index.php").read_bytes() == (root / "deployment/staging-index.php").read_bytes()
+    tls = urlsplit(origin)
+    request = [real_curl, "-q", "--noproxy", "*", "--silent", "--output", "/dev/null",
+               "--write-out", "%{http_code}", "--resolve", f"{tls.hostname}:{tls.port}:127.0.0.1"]
+    file.rename(private / "environment.saved")
+    assert run(*request, origin + "/") == "503"
+    (private / "environment.saved").rename(file)
+    assert run(*request, origin + "/") == "200"
+    assert run(*request, "--header", "Host: shikakumo.heibon-salaryman.com", origin + "/css/ui.css") == "403"
 assert (public / "old.txt").read_text() == "preserve" and not (public / "css/.env").exists()
 assert "OK signature" in run("env", "-i", "PATH=" + os.environ["PATH"], "php", "deployment/inspect.php")
 published = public / "css/ui.css"
@@ -445,12 +501,24 @@ assert not (public / "config").exists() and not (public / "vendor/autoload.php")
 # Web workers bootstrap exclusively from the private file. Close the synthetic write window
 # only after deployment, then seed the disposable DB for a real guest form submission.
 (sandbox / "window").unlink()
-for seed in ["DevelopmentMastersSeed", "DevelopmentCatalogSeed", "DevelopmentPracticeSeed", "DevelopmentQuestionMetadataSeed"]:
+seeds = ["DevelopmentMastersSeed", "DevelopmentCatalogSeed", "DevelopmentPracticeSeed", "DevelopmentQuestionMetadataSeed"]
+seed_source = "Seeds"
+if staging:
+    # Adapt private copies of the fictional seeds to the disposable staging database.
+    seed_source = "../tmp/staging-seeds"
+    seed_dir = root / "config" / seed_source
+    seed_dir.mkdir()
+    for seed in seeds:
+        fixture = (root / "config/Seeds" / f"{seed}.php").read_text()
+        (seed_dir / f"{seed}.php").write_text(fixture.replace("'dev004-isolated'", "'staging'")
+                                             .replace("'dev004_sandbox'", f"'{database}'"))
+for seed in seeds:
     run("php", "-r", 'require "vendor/autoload.php"; require "config/bootstrap.php"; '
-        'exit((new Migrations\\Migrations())->seed(["seed" => $argv[1]]) ? 0 : 1);', seed)
+        'exit((new Migrations\\Migrations())->seed(["seed" => $argv[1], "source" => $argv[2]]) ? 0 : 1);',
+        seed, seed_source)
 with sync_playwright() as playwright:
     browser = playwright.chromium.launch(executable_path=os.environ["DEV008_CHROMIUM"], args=[
-        "--no-sandbox", "--no-proxy-server", "--host-resolver-rules=MAP deploy.test 127.0.0.1"])
+        "--no-sandbox", "--no-proxy-server", f"--host-resolver-rules=MAP {urlsplit(origin).hostname} 127.0.0.1"])
     page = browser.new_page(ignore_https_errors=True)
     page.goto(origin + "/certifications/sample-ai")
     def versions():
@@ -484,10 +552,9 @@ with sync_playwright() as playwright:
     run("git", "switch", "-q", "-C", "main", previous)
     no_controls = args[:3]
     deploy("apply", *no_controls, ok=False)
-    profile_path.write_text(json.dumps(profile | {"probe_address": "127.0.0.2"}))
-    file.write_text(json.dumps(env | {"APP_ENV": "staging"}))
+    if staging:
+        profile_path.write_text(json.dumps(profile | {"probe_address": "127.0.0.2"}))
     run("php", str(approved_launcher), "apply", target, *no_controls)
-    file.write_text(json.dumps(env))
     page.reload()
     assert all(before != after for before, after in zip(urls, versions()))
     assert "fixture revision" in page.evaluate("(url) => fetch(url).then(r => r.text())", versions()[0])
@@ -517,6 +584,8 @@ with sync_playwright() as playwright:
     run("php", "bin/cake.php", "cache", "clear", "_cake_model_", ok=False)
     file.write_text(json.dumps(env))
     browser.close()
+if staging:
+    assert (snapshot(legacy_public), snapshot(legacy_private)) == legacy_before
 run("bin/deploy", "status")
 # Simulate termination while a child is in progress. Reconcile only in this disposable fixture.
 fake("rsync", f'touch "{sandbox}/entered"; sleep 1; touch "{sandbox}/child-finished"; exit 23\n')
