@@ -11,9 +11,13 @@ start_native_mysql() {
     local tcp_port=${4:-} skip_networking=1
     local database=${5:-dev004_sandbox}
     local db_user=${6:-dev004_sandbox}
+    local scope=${7:-strict} account_host=localhost
     [[ "$database" =~ ^[a-z0-9_-]+$ && "$db_user" =~ ^[a-z0-9_-]+$ ]] || return 1
     local grant_scope=$database
-    if [[ "$database" != dev004_sandbox ]]; then
+    if [[ "$scope" == shared ]]; then
+        [[ "$database" == heibon-salaryman_workbooks_stg && "$db_user" == "$database" && -n "$tcp_port" ]] || return 1
+        account_host=%
+    elif [[ "$database" != dev004_sandbox ]]; then
         grant_scope=${database//_/\\_}
     fi
     local mysql_root=$WORKBOOKS_MYSQL_ROOT version attempt
@@ -49,11 +53,21 @@ start_native_mysql() {
     cat >"$run_dir/accounts.sql" <<SQL
 ALTER USER 'root'@'localhost' IDENTIFIED BY '$root_password';
 CREATE DATABASE \`$database\`;
-CREATE USER '$db_user'@'localhost' IDENTIFIED BY '$DEV004_MYSQL_PASSWORD';
-GRANT ALL PRIVILEGES ON \`$grant_scope\`.* TO '$db_user'@'localhost';
+CREATE USER '$db_user'@'$account_host' IDENTIFIED BY '$DEV004_MYSQL_PASSWORD';
+GRANT ALL PRIVILEGES ON \`$grant_scope\`.* TO '$db_user'@'$account_host';
 SQL
     if [[ "$database" != dev004_sandbox ]]; then
         echo 'CREATE DATABASE `heibon-salaryman_workbooks`;' >>"$run_dir/accounts.sql"
+    fi
+    if [[ "$scope" == shared ]]; then
+        echo 'CREATE DATABASE `heibon-salaryman_workbooks_rst`;' >>"$run_dir/accounts.sql"
+        cat >"$run_dir/admin.cnf" <<CNF
+[client]
+user=root
+password=$root_password
+protocol=socket
+socket=$DEV004_MYSQL_SOCKET
+CNF
     fi
     native_mysql_client="$run_dir/client.cnf"
     cat >"$native_mysql_client" <<CNF

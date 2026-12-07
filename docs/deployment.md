@@ -262,7 +262,7 @@ df -Pk . ../www/staging.workbooks
 
 配備にはLinuxまたはFreeBSDのPHP 8.3以上のCLIと対象lockの全拡張、Composer 2、Git、rsync、curl、標準の `diff` を使う。PHP CLIで `proc_open` と、私有領域で `flock`・`fsync`・同一ファイルシステム内の `rename` が使えることを検証する。PHPのファイルAPI、FreeBSD標準の `diff -a`、引数配列での外部コマンド起動を使用する。さくらではWeb・CLIともPHP 8.3.37、Webはモジュールモード。Composer 2.11.3、rsync 3.2.3、curl 7.80.0、MySQLクライアント8.0.35、サーバー8.0.46を確認済み。配備時のPython実行や追加インストールは不要。PHPの場所が複数ある場合は、承認したPHPを最初に解決する `PATH` をCLI・Composer・cronそれぞれで確認する。
 
-初回はDEV-021-STG01を含む承認済みmainコミットを使う。管理画面で正規URLのDocumentRootとTLSを設定し、検証専用のDBとアカウントを準備する。既存サイトの切替準備は後述の手順に従う。[初回移行](#既存サイトの初回移行)
+初回は承認済みmainコミットを使う。さくらの共有MySQLを使う場合はDEV-021-STG02を含む版を選ぶ。管理画面で正規URLのDocumentRootとTLSを設定し、検証専用のDBとアカウントを準備する。既存サイトの切替準備は後述の手順に従う。[初回移行](#既存サイトの初回移行)
 
 ```sh
 umask 077
@@ -303,13 +303,44 @@ umask 077
 
 オーナーは上位アクセス制限と検証DBの接続情報を独立に確認する。`$PRIVATE/verification.json`（0600）に、文字列で `checkout`（`/home/heibon-salaryman/staging.workbooks`）、`origin`（`https://staging-shikakumo.heibon-salaryman.com`）、`database`（`heibon-salaryman_workbooks_stg`）、`user`、`host`、`port`、`uuid`（検証MySQLの `server_uuid`）を登録する。Unixソケットの場合は `socket` も指定する。
 
-DB管理者は検証専用の接続先とユーザーを用意し、本番DB、グローバル権限、ロール、権限委譲を付けずに検証スキーマだけに必要な操作権限を付ける。MySQL 8の `partial_revokes=OFF` ではDB名中の `_` をバックスラッシュでエスケープしてDB単位のGRANTに指定する。`partial_revokes=ON` ではDB名をそのまま指定する。必要なDDLは対象migrationの範囲で付与する。reader/writerでDB名・設定上の接続先・実サーバーUUID・認証済みユーザーを照合し、配備検査は `SHOW GRANTS` の付与範囲も検査する。現行本番DBホストへの設定は起動時に拒否する。事業者側の制約で独立した接続先・ユーザー・必要な権限境界を確保できない場合は検証環境の構築を保留する。
+既定は独立したMySQLへの接続と厳密なDB単位のGRANT。DB管理者は、検証スキーマだけに必要な操作権限を持つ専用ユーザーを用意する。グローバル権限、追加DBの権限、ロール、権限委譲は付与しない。MySQL 8の `partial_revokes=OFF` ではDB名中の `_` と `%` をバックスラッシュでエスケープする。`partial_revokes=ON` ではDB名をそのまま指定する。起動時にreader/writerそれぞれの接続設定を確認し、接続後にDB名・UUID・認証済みユーザーを照合する。配備時には付与範囲も検査する。既知の本番DBホスト、その別名、または本番UUIDを指定する構成には、以下の個別承認が必要。[MySQL 8.0 GRANT](https://dev.mysql.com/doc/refman/8.0/en/grant.html)
 
 既存の `environment.json` がある場合、鍵は保ったまま `mkdir -m 700` で不足する `media`、`policies`、`sessions`、`backups` を `$PRIVATE` 配下に作る。既存の `logs/` と `tmp/sessions/` の実体・所有者・0700を照合する。設定・鍵・媒体・規約・バックアップは検証専用に用意する。共有OSユーザーで本番と同居する場合は、ディレクトリ分離だけでは同一UIDからの読取りを防げないため、実行主体と管理権限の分離を受入で確認する。
 
 MySQLのグローバル既定値は `SYSTEM`（JST）のまま利用できる。Cakeの `Datasources.default.timezone` は `UTC` を維持する。DSNで上書きする場合も `timezone=UTC` を指定する。CakeのMySQLドライバは接続時にUTCオフセットを設定するため、名前付きタイムゾーン表の追加は不要。検査はreaderとwriterそれぞれでDB・サーバーUUID・セッションのUTC・時刻差（5秒以下）を確認する。グローバルな `SET GLOBAL time_zone` は不要。
 
 Web・CLI・cronは同じファイルをゲート判定前に読み、`putenv()` を通す。同名のプロセス設定とファイルの値が矛盾すれば起動を停止する。Cakeは `app.php`、続いて既存の `app_local.php` を読み込む。後者で設定済みの検証DB接続は使用できる。検証環境用の外部サービス停止とCookie・Session境界はCake設定の読込み後に適用する。PHPUnitは実設定から独立する。
+
+### さくら共有MySQLの個別承認
+
+対象はオーナー報告のMySQL 8.0.46、`mysql3120.db.sakura.ne.jp` または事業者提供の別名 `mysql80.heibon-salaryman.sakura.ne.jp`、UUID `a8cb78c3-e172-11f1-a547-5254008f6afc`。検証DBと接続ユーザーはともに `heibon-salaryman_workbooks_stg`、実認証アカウントは `heibon-salaryman_workbooks_stg@%`。本番DB `heibon-salaryman_workbooks` と復元試験DB `heibon-salaryman_workbooks_rst` は別スキーマ。オーナー報告では検証専用ユーザーから両DBへの `USE` はERROR 1044、検証DBの `USE` は成功し、表は0件だった。
+
+オーナーは接続設定と別の管理記録で、対象ホスト、TCPポート、UUID、実サーバーの `@@hostname`、検証専用アカウント、GRANT、可視スキーマを確認する。`@@hostname` にはMySQLが返した値を使う。接続用のDNS名と同じかどうかも確認する。承認したホストを `environment.json` または `app_local.php` と `verification.json` に同じ表記で設定し、`socket` は省略する。ホストかサーバーが変わった場合は、構成を再確認して改めて承認する。
+
+承認後、`$PRIVATE/sakura-shared-mysql.json` を0600の通常ファイルとして用意する。実測したポートと実サーバー名を入れ、別名を使う場合は `host` を承認済みの別名にする。運用記録には承認者、日時、照合した証跡、未エスケープのGRANTを許容する判断を残す。
+
+```json
+{
+  "host": "mysql3120.db.sakura.ne.jp",
+  "port": "<確認済みのTCPポート>",
+  "uuid": "a8cb78c3-e172-11f1-a547-5254008f6afc",
+  "database": "heibon-salaryman_workbooks_stg",
+  "account": "heibon-salaryman_workbooks_stg@%",
+  "server_hostname": "<実サーバーの@@hostname>",
+  "allow_unescaped_grant": false
+}
+```
+
+共有構成では起動時と配備検査時に、reader/writer双方の設定済みホスト・ポート・DB名・ユーザーを照合する。実接続でも `DATABASE()`、`@@server_uuid`、`@@hostname`、`@@port`、`CURRENT_USER()` を確認する。オーナー報告どおり `partial_revokes=0` で事業者が次の2行を返す場合、後述の衝突対策をオーナーが承認できたときに限り `allow_unescaped_grant` にJSONの真偽値 `true` を指定できる。行順は問わず、両行を全文照合する。グローバル実権限、追加GRANT、ロール、`GRANT OPTION` があれば拒否する。共有構成の `SHOW DATABASES` は、検証DBが存在し、ほかは `information_schema` と `performance_schema` の範囲に収まる場合に通る。
+
+```sql
+GRANT USAGE ON *.* TO `heibon-salaryman_workbooks_stg`@`%`
+GRANT ALL PRIVILEGES ON `heibon-salaryman_workbooks_stg`.* TO `heibon-salaryman_workbooks_stg`@`%`
+```
+
+MySQLは `partial_revokes=0` のDB単位GRANTにある未エスケープの `_` を任意の1文字として扱う。バッククォートで囲んでも、例えば将来 `heibon-salarymanXworkbooksYstg` を作ると、同じGRANTでそのDBへのアクセスが成立する。可視スキーマの検査で確認できるのは検査時点の状態であり、GRANT自体の権限範囲は変わらない。例外を使う間は同じMySQLサーバーで `heibon-salaryman?workbooks?stg` に一致する他のDB名を予約し、`?` を任意の1文字としてDBの新設・改名・復元の前に照合する。配備・投入・削除の作業窓ではDBの追加と権限変更を止め、許可された変更後は再検査してから検証環境を再開する。共有サーバー全体で衝突を管理できる根拠が必要になる。[MySQL 8.0 GRANT](https://dev.mysql.com/doc/refman/8.0/en/grant.html) · [SHOW DATABASES](https://dev.mysql.com/doc/refman/8.0/en/show-databases.html)
+
+承認情報の欠落、照合の失敗、追加スキーマの検知、または事業者側を含む権限境界の確認不能は **BLOCKED**。上位閉鎖を維持して配備・データ操作を停止する。強制配備の経路はない。事業者が厳密なGRANTを提供できるか確認し、境界を確認できる構成で再検査する。
 
 ### 検証用Basic認証と書込み停止
 
@@ -384,7 +415,7 @@ vim -Nu NONE -n -i NONE -d "$PRIVATE/review/.htaccess.before" "$PRIVATE/review/.
 
 検証用 `deployment/staging-index.php` は公開側の `index.php` として配備される。Apacheの認証済みユーザー、HTTPS、検証用DocumentRoot、非公開設定を照合してから検証checkoutの `webroot/index.php` を呼ぶ。Apacheは静的配信前にも認証・正規Host・HTTPSを確認し、私有パスと想定外の直接PHPを拒否する。
 
-隔離試験は専用DBの実物を用い、CI応答は架空SHAに対応するテストデータに置き換える。`DEPLOY_TEST_MODE=staging`、`DEPLOY_TEST_NGINX`、`DEPLOY_TEST_HTTPD`、`DEPLOY_TEST_MODULES` を指定して `bin/codex-dev exec tests/Support/Deployment/run.sh` を実行する。nginxでTLSを終端し、Apacheへ非ローカルのクライアントとして渡す。Apacheの通常のHTTPS判定と分け、信頼済みの内部経路だけで環境変数を設定する。MySQL 8.0.46とJSTの既定値を試す場合は、隔離MySQLの `WORKBOOKS_MYSQL_ROOT` を指定し、`DEPLOY_TEST_MYSQL_VERSION=8.0.46 DEPLOY_TEST_MYSQL_ZONE=SYSTEM TZ=Asia/Tokyo` を設定する。PHP 8.3では、同じ版のモジュールを `DEPLOY_TEST_PHP_MODULE` に指定する。[再現ランナー](../tests/Support/Deployment/run.sh)
+隔離試験は専用DBの実物を用い、CI応答は架空SHAに対応するテストデータに置き換える。`DEPLOY_TEST_MODE=staging`、`DEPLOY_TEST_NGINX`、`DEPLOY_TEST_HTTPD`、`DEPLOY_TEST_MODULES` を指定して `bin/codex-dev exec tests/Support/Deployment/run.sh` を実行する。nginxでTLSを終端し、Apacheへ非ローカルのクライアントとして渡す。Apacheの通常のHTTPS判定と分け、信頼済みの内部経路だけで環境変数を設定する。共有MySQLを再現する場合は `DEPLOY_TEST_DB_SCOPE=shared` を追加する。MySQL 8.0.46とJSTの既定値を試す場合は、`bin/codex-dev exec env WORKBOOKS_MYSQL_ROOT=<隔離MySQLのパス>` でランナーを起動し、`DEPLOY_TEST_MYSQL_VERSION=8.0.46 DEPLOY_TEST_MYSQL_ZONE=SYSTEM TZ=Asia/Tokyo` を設定する。PHP 8.3では、同じ版のモジュールを `DEPLOY_TEST_PHP_MODULE` に指定する。[再現ランナー](../tests/Support/Deployment/run.sh)
 
 以下はDEV-021-STG01の隔離MySQLでの取得例。実機は既定の暗号化・復元確認の手順で、DBとコード・設定・媒体を同じ整合点で保全する。配備で指定するバックアップは取得から24時間以内とする。`$PRIVATE/client.cnf`（0600）に対象の検証接続を設定し、秘密値やDSNはコマンド引数に出さない。[バックアップ手順](dev-021.md#step2の配備更新戻し方)
 
