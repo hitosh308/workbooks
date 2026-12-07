@@ -97,10 +97,37 @@ def bootstrap_fixture():
         return run(str(mysql), "--defaults-file=" + os.environ["DEPLOY_TEST_CLIENT"],
                    "-NBe", query, "dev004_sandbox")
 
+    def database_dump():
+        mysql_dump = Path(os.environ["WORKBOOKS_MYSQL_ROOT"]) / "usr/bin/mysqldump"
+        return subprocess.check_output([str(mysql_dump), "--defaults-file=" + os.environ["DEPLOY_TEST_CLIENT"],
+                                        "--no-tablespaces", "--set-gtid-purged=OFF", "--skip-dump-date",
+                                        "dev004_sandbox"], stderr=subprocess.DEVNULL)
+
+    proxy_header = "X-Deployment-Test-Client: 192.0.2.10"
+    probe = [real_curl, "-q", "--noproxy", "*", "--resolve", "deploy.test:" + origin.rsplit(":", 1)[1] + ":127.0.0.2",
+             "--header", proxy_header, "--silent", "--include", "--write-out", "\n%{http_code}"]
+    paths = {
+        "GET": ["/", "/index.php", "/css/ui.css", "/js/ui.js", "/img/brand/shikakumo.webp", "/certifications",
+                "/admin/login", "/account/login/callback", "/api/v1/history-migrations/preview", "/config/app.php"],
+        "POST": ["/learning", "/admin/login", "/account/withdrawal/confirm", "/api/v1/question-reports"],
+    }
+
+    def expect_closed():
+        requests = [(method, path, []) for method, entries in paths.items() for path in entries]
+        requests += [("GET", "/legacy-probe.php", []), ("HEAD", "/css/ui.css", []),
+                     ("GET", "/legacy-probe.php", ["--header", "Host: initial.test"]),
+                     ("GET", "/css/ui.css", ["--header", "Host: 127.0.0.2"])]
+        for method, path, options in requests:
+            response = run(*probe, "--request", method, *options, origin + path)
+            headers, _, body = response.partition("\n\n")
+            assert response.endswith("\n503"), (method, path, response.rsplit("\n", 1)[-1])
+            assert "cache-control: no-store" in headers.lower().splitlines(), (method, path)
+            assert "legacy fixture" not in body, (method, path)
+
     fake("curl", f'''case "$*" in
   *"api.github.com/repos/hitosh308/workbooks/actions/workflows/ci.yml/runs?"*) cat "{tools}/ci.json" ;;
   *"api.github.com/repos/hitosh308/workbooks/actions/runs/123/attempts/1/jobs?"*) cat "{tools}/jobs.json" ;;
-  *) exec {real_curl} "$@" ;;
+  *) exec {real_curl} -q --header "{proxy_header}" "$@" ;;
 esac
 ''')
     jobs = tools / "jobs.json"
@@ -138,14 +165,12 @@ esac
     dirty = run("git", "status", "--porcelain", "--untracked-files=all")
     assert not dirty, dirty
     (public / "index.php").write_text("<?php echo 'legacy fixture';")
-    (public / ".htaccess").write_text("# Existing fixture controls\n")
-    public_before = snapshot(public)
+    (public / "legacy-probe.php").write_text("<?php echo 'legacy fixture';")
+    controls = public / ".htaccess"
+    original_controls = "# Existing fixture controls\n"
+    controls.write_text(original_controls)
     backup = private / "backups/fixture.sql"
-    with backup.open("wb") as dump:
-        mysql_dump = Path(os.environ["WORKBOOKS_MYSQL_ROOT"]) / "usr/bin/mysqldump"
-        subprocess.run([str(mysql_dump), "--defaults-file=" + os.environ["DEPLOY_TEST_CLIENT"],
-                        "--no-tablespaces", "--set-gtid-purged=OFF", "dev004_sandbox"],
-                       stdout=dump, stderr=subprocess.DEVNULL, check=True)
+    backup.write_bytes(database_dump())
     proof = private / "bootstrap-evidence.txt"
     proof.write_text("Isolated fixture only. Outer access and all writers stopped. Restore rehearsal attested.\n")
     approval = private / "bootstrap-approval.json"
@@ -163,11 +188,20 @@ esac
     bootstrap("check", ok=False)
     approval.write_text(json.dumps(record | {"backup_sha256": "0" * 64}))
     bootstrap("check", ok=False)
+    approval.write_text(json.dumps(record | {"target": previous}))
+    assert "FAIL production bootstrap approval" in bootstrap("check", ok=False)
     approval.write_text(json.dumps(record))
     closed.unlink()
     failure = bootstrap("check", ok=False)
     assert "FAIL all-entry bootstrap HTTPS fence" in failure, failure
     closed.touch()
+    controls.write_text("Require local\n")
+    assert run(*probe, origin + "/index.php").endswith("\n403")
+    assert "FAIL all-entry bootstrap HTTPS fence" in bootstrap("check", ok=False)
+    controls.write_text(original_controls)
+    expect_closed()
+    public_before = snapshot(public)
+    run("env", "CURL_CA_BUNDLE=/dev/null", launcher, "check", "--bootstrap", target, ok=False)
     job_results("failure")
     failure = bootstrap("check", ok=False)
     assert "FAIL target main full regression" in failure, failure
@@ -187,6 +221,13 @@ esac
     service_in.write_text("{}")
     assert "FAIL production bootstrap already started or site in use" in bootstrap("check", ok=False)
     service_in.unlink()
+    marker = private / "bootstrap-preview"
+    marker.touch()
+    assert "FAIL production bootstrap already started or site in use" in bootstrap("check", ok=False)
+    marker.unlink()
+    settings_before = file.read_bytes(), local.read_bytes()
+    # Capture the database after the fixture's own nonempty-table and history mutations.
+    database_before = database_dump()
     ledger = sql("SELECT * FROM cake_migrations ORDER BY version")
     auto_increment = sql("SELECT AUTO_INCREMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
                          "AND TABLE_NAME='categories'")
@@ -199,6 +240,7 @@ esac
     bootstrap("apply", *apply_args[:3], ok=False)
     review = private / "review-bootstrap/.htaccess.after"
     candidate = review.read_bytes()
+    assert candidate == (root / "deployment/bootstrap-fence.template").read_bytes()
     review.write_bytes(candidate + b"# drift")
     bootstrap("apply", *apply_args, ok=False)
     review.write_bytes(candidate)
@@ -218,8 +260,10 @@ esac
             assert process.poll() is None
             time.sleep(.05)
         assert (sandbox / "bootstrap-entered").exists()
+        expect_closed()
         process.kill()
         process.wait()
+        expect_closed()
         state = private / "deployment.json"
         assert json.loads(state.read_bytes())["step"] == "assets"
         run("bin/deploy", "status", ok=False)
@@ -235,26 +279,17 @@ esac
     bootstrap("apply", *apply_args)
     assert "mode production-bootstrap" in run("bin/deploy", "status")
     bootstrap("apply", *apply_args, ok=False)
+    assert (file.read_bytes(), local.read_bytes()) == settings_before
+    assert database_dump() == database_before
     assert sql("SELECT * FROM cake_migrations ORDER BY version") == ledger
     assert sql("SELECT AUTO_INCREMENT FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
                "AND TABLE_NAME='categories'") == auto_increment
-    # The installed site retains its own deny-by-default gate when the outer test gate is lifted.
+    expect_closed()
+    # Only the isolated fixture lifts its parent fence to prove the installed rules work on their own.
     closed.unlink()
-    probe = ["curl", "-q", "--noproxy", "*", "--resolve", "deploy.test:" + origin.rsplit(":", 1)[1] + ":127.0.0.2",
-             "--silent", "--output", "/dev/null", "--write-out", "%{http_code}"]
-    assert run(*probe, origin + "/css/ui.css") == "503"
-    (private / "bootstrap-preview").touch()
-    for path in ["/css/ui.css", "/js/ui.js", "/img/brand/shikakumo.webp", "/admin/login"]:
-        status = run(*probe, origin + path)
-        assert status == "200", (path, status)
-    # Even anonymous catalog requests currently require the production admission gate.
-    for path in ["/", "/certifications/search?q=fixture", "/account/login", "/account/withdrawal"]:
-        status = run(*probe, origin + path)
-        assert status == "503", (path, status)
-    assert run(*probe, origin + "/config/app.php") == "403"
-    assert run(*probe, "--request", "POST", origin + "/admin/login") == "503"
-    assert run(*probe, "--request", "POST", origin + "/account/withdrawal/confirm") == "503"
-    assert run(*probe, "--request", "POST", origin + "/api/v1/certification-requests") == "503"
+    expect_closed()
+    marker.touch()
+    expect_closed()
     print("PASS production bootstrap, legacy preflight, empty MySQL, closure, rollback evidence and replay refusal")
 
 

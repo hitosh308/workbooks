@@ -6,6 +6,16 @@
 
 正規originは `https://shikakumo.heibon-salaryman.com`、DBサーバーは `mysql3120.db.sakura.ne.jp`、DB名は `heibon-salaryman_workbooks`。オーナー報告では2026年12月7日のテストデータ削除後も、47業務表と `cake_migrations` の16履歴が残っている。初期構築はCakeのreader・writerで接続先、認証されたMySQLユーザー、UUID、UTC、48表の一覧とInnoDB、16履歴を照合し、各業務表を `SELECT 1 ... LIMIT 1` で検査する。欠落・追加・残存データ・未適用のmigrationがあれば停止する。DDL、データや履歴の削除、採番リセット、Seedは実行しない。既存のスキーマと制約はバックアップの復元先で照合する。
 
+### DEV-021-2AB-REV03からの再開
+
+オーナー報告では本番checkoutは `cb2fbbd`。旧候補の `check`、`dry-run`、`review` は完了し、`apply` は未実施。さくらの固定HTTPS接続先 `49.212.198.208` では証明書検証が成功し、ループバック経由は接続不可。候補の一時試験は `Require local` ありで403、なしで503、キャッシュヘッダーは `no-store`。正規HTTPSの14経路は上位閉鎖下で成功した。Apacheの認可が先に403を返す経路では、初期構築の503検査が停止する。
+
+本番初期構築専用の `.htaccess` はApacheに届く全Host・パス・メソッドを常時503と `Cache-Control: no-store` で閉鎖する。エラー本文は固定で、PHP・静的配信・プレビューへの分岐を持たない。`bin/deploy` は正規HTTPSのHost・SNI・証明書検証と14経路の503・`no-store` 検査を前検査・適用中・適用完了前に行う。`/home/heibon-salaryman/www/.htaccess` にある対象限定の `RewriteOptions InheritDownBefore` と既存の上位閉鎖を保持し、nginx側の静的配信・キャッシュも含めて再照合する。
+
+既存の `environment.json` とDBを使い、手順2の `init --prepare` と設定切替は省く。既存の暗号化アーカイブ・隔離復元証跡は、同じ整合点、閉鎖・writer停止の継続、ハッシュと取得日時を照合し、取得から24時間以内であれば再利用できる。期限外または整合性を確認できない場合は、手順1で取得と隔離復元をやり直す。mtimeだけの更新で期限を延ばさない。
+
+新しいmain SHAの全回帰成功後、手順2でその版の `bin/deploy` を取り出し、手順3で旧承認と差分を保全して再承認する。新しい候補をレビューし、手順3のさくら互換性試験と全入口の閉鎖再確認を終えてから、オーナー承認済みの作業窓で適用する。
+
 ### 1. 保全・全入口の閉鎖
 
 さくらのSSH端末で `sh` を使う。次は実施承認後に限る。既存コード、公開ファイル、DB、非公開媒体、`config/.env` と `config/app_local.php` を保全し、整合したバックアップを取得する。公開用 `index.php` と `.htaccess` は、既存の認証や事業者設定も含めて保存する。
@@ -25,7 +35,7 @@ mkdir -m 700 "$CUTOVER" &&
 
 現行ファイルのいずれかが存在しない場合はその事実を記録する。上位の独立した制限で、正規Host・初期ドメイン・別名・直IP／別経路・HTTP/HTTPSについて外部からのアクセスを閉じる。CDNやnginxの静的直配信・キャッシュ、既存のPHP入口、API、管理、OAuth callbackを含める。cron・ワーカー・メール送信・手動DB作業を停止し、実行中の要求と接続を排出する。**別回線から未認証で**トップ・静的資産・直接PHP・APIと旧入口を確認する。作業端末から正規TLSに到達する固定経路には、全メソッド・全パスで `503` と `Cache-Control: no-store` を返す。単一URLの応答だけでは全入口閉鎖の証拠にしない。
 
-さくらのアクセス制限機能、対象ディレクトリだけの上位Apache制御、提供元が実際に保証する許可IP制限を候補にできる。Apacheの `.htaccess` より先にnginx等がHTTPを完結させる構成は、その層にも閉鎖が必要。既存設定で成立するかは対象契約・vhost別に確認する。提供元の初期Hostや別名、静的直配信を閉じられない場合は適用を保留する。公衆回線側も検査し、リバースプロキシによって全クライアントが `Require local` を通ってしまわないことを確認する。
+さくらのアクセス制限機能、対象ディレクトリだけの上位Apache制御、提供元が実際に保証する許可IP制限を候補にできる。Apacheの `.htaccess` より先にnginx等がHTTPを完結させる構成は、その層にも閉鎖が必要。既存設定で成立するかは対象契約・vhost別に確認する。提供元の初期Hostや別名、静的直配信を閉じられない場合は適用を保留する。公衆回線側も検査する。
 
 整合点でDBを取得する。接続情報は許可済みアカウントの `$PRIVATE/client.cnf`（0600）に非記録端末のエディタで設定する。
 
@@ -42,16 +52,25 @@ DB・公開設定・コード・非公開媒体を同じ整合点の暗号化ア
 ```sh
 cd /home/heibon-salaryman/workbooks
 umask 077
+PRIVATE=/home/heibon-salaryman/.workbooks-private
 git fetch origin main
 TARGET=$(git rev-parse refs/remotes/origin/main)
 git log -1 --format='%H %s' "$TARGET"
 DEPLOY="$PRIVATE/deploy-$TARGET.php"
-( set -C; git show "${TARGET}:bin/deploy" > "$DEPLOY" ) &&
-  php "$DEPLOY" init --prepare
-vim -Nu NONE -n -i NONE "$PRIVATE/environment.next.json"
 ```
 
-対象SHAをオーナーが承認してから、その版を私有領域に取り出す。`init --prepare` は新規の `environment.next.json` に既存の値を引き継ぎ、欠落する初期値を補う。`environment.json` と既存ドラフトを上書きしない。次を照合してから、閉鎖した作業窓で有効化する。Git checkout、Composer、公開側を先に変更する必要はない。
+対象SHAと同一SHAのmain push CI（`checks`、`Full regression`）の成功をオーナーが確認し、その版を私有領域に取り出す。Git checkout、Composer、公開側を先に変更する必要はない。同一の配備CLIを取得済みなら `cmp` だけで照合する。
+
+```sh
+( set -C; git show "${TARGET}:bin/deploy" > "$DEPLOY" )
+git show "${TARGET}:bin/deploy" | cmp -s - "$DEPLOY"
+```
+
+設定が未作成の場合のみ、次でドラフトを開く。`init --prepare` は既存値を引き継ぎ、欠落する初期値を補う。照合したドラフトは閉鎖した作業窓で有効化する。
+
+```sh
+php "$DEPLOY" init --prepare && vim -Nu NONE -n -i NONE "$PRIVATE/environment.next.json"
+```
 
 配備用checkoutは `main` で変更・未追跡ファイルがないことが条件。過去のmigrationが生成した未追跡の `config/Migrations/schema-dump-default.lock` がある場合は、実行中の処理がないことと生成元を照合し、承認後に私有バックアップへ退避する。追跡中のmigrationやDB内の履歴は変更しない。
 
@@ -75,13 +94,35 @@ exit($v instanceof stdClass && !array_filter((array)$v,static fn($x)=>!is_string
 
 ### 3. オーナー承認・検査・適用
 
-`$PRIVATE/bootstrap-approval.json` を非記録の端末で作成し、0600にする。承認は指定SHA・実パス・正規origin・DBの独立照合結果・バックアップ現物・証跡・作業窓に紐づく。以下の固定文言は、それぞれの確認を終えた場合に記入する。値はいずれもJSON文字列。期限は作成時から24時間以内のUTC `YYYY-MM-DDTHH:MM:SSZ`。バックアップと証跡は取得から24時間以内のものを使う。SHA-256は私有端末で `openssl dgst -sha256 < "$BACKUP"` 等で求めて記入する。
+新しい承認を作る前に旧SHAの承認、差分とmanifest、旧証跡を私有領域に保全する。`bootstrap-started.json`、`deployment.json`、`success.json`、`service-in.json`、旧 `bootstrap-preview` のいずれかがある場合は、閉鎖したまま来歴と作業状態を照合する。開始済み記録のある作業は障害時の手順に従う。
+
+```sh
+(
+  set -eu
+  umask 077
+  for record in bootstrap-started.json deployment.json success.json service-in.json bootstrap-preview; do
+    if [ -e "$PRIVATE/$record" ] || [ -L "$PRIVATE/$record" ]; then
+      printf '作業を保留して確認: %s\n' "$record" >&2
+      exit 1
+    fi
+  done
+  archive=$(mktemp -d "$PRIVATE/backups/bootstrap-before-$TARGET.XXXXXXXX")
+  for item in bootstrap-approval.json review-bootstrap bootstrap-evidence.txt; do
+    if [ -e "$PRIVATE/$item" ]; then
+      cp -pR "$PRIVATE/$item" "$archive/"
+    fi
+  done
+  printf '%s\n' "$archive"
+)
+```
+
+保全後、`$PRIVATE/bootstrap-approval-$TARGET.next.json` を非記録の端末で新規作成する。承認は新しいSHA・実パス・正規origin・DBの独立照合結果・バックアップ現物・証跡・作業窓に紐づく。以下の固定文言は、それぞれの確認を終えた場合に記入する。値はいずれもJSON文字列。期限は作成時から24時間以内のUTC `YYYY-MM-DDTHH:MM:SSZ`。バックアップと証跡は取得から24時間以内のものを使う。SHA-256は私有端末で `openssl dgst -sha256 < "$BACKUP"` と同様に求めて記入する。
 
 ```sh
 BACKUP="$PRIVATE/backups/<承認した暗号化アーカイブ名>"
 umask 077
-vim -Nu NONE -n -i NONE "$PRIVATE/bootstrap-approval.json"
-chmod 600 "$PRIVATE/bootstrap-approval.json"
+NEXT_APPROVAL="$PRIVATE/bootstrap-approval-$TARGET.next.json"
+( set -C; : > "$NEXT_APPROVAL" ) && vim -Nu NONE -n -i NONE "$NEXT_APPROVAL"
 ```
 
 ```json
@@ -106,7 +147,7 @@ chmod 600 "$PRIVATE/bootstrap-approval.json"
 }
 ```
 
-既定のループバックで正規TLSに到達できない場合は、オーナーが独立に照合したIPv4/IPv6を任意項目 `probe_address` に記入する。接続先IPだけを固定し、SNI・Host・証明書を照合する。到達できる安全な経路がない場合は停止する。検査は私有の作業用ディレクトリに対象SHAのコードを展開し、現行の `vendor` と私有設定を使って起動する。現行checkoutに新しい検査コードがなくても、先にGitを更新せずに検査できる。
+さくらの承認には任意項目 `probe_address` を追加し、独立に照合した文字列 `49.212.198.208` を記入する。一般には既定のループバックで正規TLSに到達できない場合に、照合済みのIPv4/IPv6を指定できる。接続先IPだけを固定し、SNI・Host・証明書を照合する。到達できる安全な経路がない場合は停止する。旧承認の保全と新JSONの内容を確認した後に `chmod 600 "$NEXT_APPROVAL" && mv "$NEXT_APPROVAL" "$PRIVATE/bootstrap-approval.json"` で有効化する。検査は私有の作業用ディレクトリに対象SHAのコードを展開し、現行の `vendor` と私有設定を使って起動する。現行checkoutに新しい検査コードがなくても、先にGitを更新せずに検査できる。
 
 ```sh
 php "$DEPLOY" check --bootstrap "$TARGET" &&
@@ -114,12 +155,60 @@ php "$DEPLOY" check --bootstrap "$TARGET" &&
   php "$DEPLOY" review --bootstrap "$TARGET"
 ```
 
-公開設定の差分を、端末に本文を流さず確認する。候補は `Require local`、正規Host／HTTPS、私有パス拒否を含む。既存の認証・Rewriteを無条件に差し替えず、両立できないときは適用を保留する。モジュールモードでApache/PHPが0700/0600の私有設定を読めるUIDか照合する。`Options`・`Require`・Rewrite・`Header`・`ErrorDocument` がさくらで有効か、上位の制限を保ったまま確認する。
+公開設定の差分を、端末に本文を流さず確認する。新しい `.htaccess` は常時閉鎖を構成する `Rewrite`・`Header`・`ErrorDocument` のみを設定する。既存の認証・Rewriteの役割を照合し、シカクモの閉鎖と他サイトへの影響を確認してから承認する。
 
 ```sh
 # dry-runで差が出たファイルだけ実行する
 vim -Nu NONE -n -i NONE -d "$PRIVATE/review-bootstrap/index.php.before" "$PRIVATE/review-bootstrap/index.php.after"
 vim -Nu NONE -n -i NONE -d "$PRIVATE/review-bootstrap/.htaccess.before" "$PRIVATE/review-bootstrap/.htaccess.after"
+```
+
+#### さくらでの互換性再確認
+
+`review --bootstrap` の直後に、同じSSH端末の `sh` で実行する。上位閉鎖と稼働中の公開設定を維持し、シカクモ配下の一時ディレクトリだけを使う。配置するのは無害なテキストと検査用 `.htaccess`。正規HTTPSで上位単独503、旧 `Require local` 相当の403、レビュー済み新候補のGET/POST 503と `no-store` を照合する。この試験は上位との共存を確認する。新候補単独の閉鎖は上位を無効にした隔離試験で検証する。試験フォルダの片付けを確認してから配備コマンドに進む。
+
+```sh
+(
+  set -eu
+  host=shikakumo.heibon-salaryman.com
+  ip=49.212.198.208
+  public=/home/heibon-salaryman/www/workbooks
+  candidate="$PRIVATE/review-bootstrap/.htaccess.after"
+  git show "${TARGET}:deployment/bootstrap-fence.template" | cmp -s - "$candidate"
+
+  dir=$(mktemp -d "$public/rev03-probe.XXXXXXXX")
+  trap 'rm -f "$dir/.htaccess" "$dir/check.txt"; rmdir "$dir"' EXIT
+  trap 'exit 1' HUP INT TERM
+  umask 022
+  printf 'bootstrap compatibility probe\n' > "$dir/check.txt"
+  chmod 755 "$dir"
+  url="https://$host/${dir##*/}/check.txt"
+
+  probe() {
+    method=$1 expected=$2 phase=$3
+    headers=$(curl -q --silent --show-error --max-time 15 --noproxy '*' \
+      --resolve "$host:443:$ip" --request "$method" --header 'Cache-Control: no-cache' \
+      --dump-header - --output /dev/null --write-out '\n%{http_code}' "$url?rev03=$phase-$method")
+    code=$(printf '%s\n' "$headers" | tail -n 1)
+    printf '%s %s HTTP %s\n' "$phase" "$method" "$code"
+    test "$code" = "$expected"
+    if [ "$expected" = 503 ]; then
+      printf '%s\n' "$headers" | grep -Eiq '^Cache-Control:[[:space:]]*([^,]*,[[:space:]]*)*no-store([,[:space:]]|$)'
+    fi
+  }
+
+  probe GET 503 parent
+  printf 'Require local\n' > "$dir/.htaccess"
+  probe GET 403 legacy
+  cat "$candidate" > "$dir/.htaccess"
+  probe GET 503 candidate
+  probe POST 503 candidate
+)
+```
+
+別回線から正規・初期・別名Host、HTTP/HTTPS、直IP、直接PHP、静的ファイル、APIの閉鎖と、既存ブログのトップが200であることも確認する。正規HTTPSの14経路は `check --bootstrap` で再確認する。その他のHostや層も、閉鎖と実データを返さないことをそれぞれ照合する。未一致や500があれば上位閉鎖を維持して適用を保留する。
+
+```sh
 # 両方に差がある場合。実際に変わるファイルだけを列挙する
 php "$DEPLOY" apply --bootstrap "$TARGET" --window-confirmed --backup "$BACKUP" \
   --approve-public index.php .htaccess &&
@@ -130,16 +219,9 @@ php "$DEPLOY" apply --bootstrap "$TARGET" --window-confirmed --backup "$BACKUP" 
 
 ### 4. アクセス制限下の確認
 
-適用完了直後は候補自身も閉鎖している。オーナーが独立した上位制限を保持し、**第三者・全別名から到達不能と確認した後**、作業担当の許可済み経路だけでGET/HEADを観測できる構成に変更する。候補側の `Require local` を満たせる場合に限り、SSHから以下で候補の閉鎖を切り替える。書込みメソッドは候補側で引き続き503になる。提供元のプロキシ経由で局所性を保証できない場合は閉鎖を維持する。
+初期構築後も独立した上位閉鎖と候補側の常時閉鎖を保持する。プレビューは無効。アクセス制限下の本番確認は、許可された担当者を識別できる方式と、全別名・静的直配信・直接PHP・APIを含む閉鎖の検証を別工程で承認してから行う。Web側の実行UID、0700/0600の非公開設定の読込み権限、`tmp`・`logs` の書込み権限は実機未検証として残す。CLIの `check` や `status` の成功はPHPモジュール側の権限を保証しない。
 
-```sh
-umask 077
-( set -C; : > "$PRIVATE/bootstrap-preview" )
-# 作業者の経路で確認後、閉鎖へ戻す
-rm "$PRIVATE/bootstrap-preview"
-```
-
-ロゴ・CSS・JavaScript、管理者ログイン画面、閉鎖入口と私有ファイル拒否を確認する。現行の本番admissionは匿名のトップ・資格検索も503にするため、初回確認ではその閉鎖応答を記録する。現行DBに問題・管理アカウントのデータはない。トップ・資格検索の表示、演習開始・回答・解説・結果、管理者の認証成功は独立した架空データ環境で試験する。実環境でデータを投入したり書込み制限を変更したりする必要があれば別のオーナー承認を得る。BUG-001/002の実配備判定は、そこでの実機確認まで保留する。
+現行DBに問題・管理アカウントのデータはない。トップ・資格検索の表示、演習開始・回答・解説・結果、管理者の認証成功は独立した架空データ環境で試験する。実環境でデータを投入したり書込み制限を変更したりする必要があれば別のオーナー承認を得る。BUG-001/002の実配備判定は、そこでの実機確認まで保留する。
 
 ## 検証環境の構築・更新
 

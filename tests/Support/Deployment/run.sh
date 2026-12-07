@@ -54,6 +54,43 @@ export CURL_CA_BUNDLE="$sandbox/cert.pem"
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=deploy.test -addext subjectAltName=DNS:deploy.test \
     -keyout "$sandbox/key.pem" -out "$CURL_CA_BUNDLE" 2>/dev/null
 touch "$sandbox/window"
+fences=$(cat <<CONF
+<Directory "$sandbox/www/workbooks">
+  Options FollowSymLinks
+  AllowOverride All
+  Require local
+</Directory>
+RewriteEngine On
+RewriteCond "$sandbox/closed" -f
+RewriteRule ^ - [R=503,L]
+RewriteCond "$sandbox/window" -f
+RewriteCond %{REQUEST_METHOD} !^(GET|HEAD)$
+RewriteRule ^ - [R=503,L]
+Header always set Cache-Control "no-store"
+CONF
+)
+if [[ ${DEPLOY_TEST_MODE:-} == bootstrap ]]; then
+    # Model a frontend forwarding a non-local client and a shared parent .htaccess.
+    fences=$(cat <<CONF
+LoadModule remoteip_module "$DEPLOY_TEST_MODULES/mod_remoteip.so"
+RemoteIPHeader X-Deployment-Test-Client
+RemoteIPInternalProxy 127.0.0.1
+<Directory "$sandbox/www">
+  Options FollowSymLinks
+  AllowOverride All
+  Require all granted
+</Directory>
+CONF
+    )
+    cat >"$sandbox/www/.htaccess" <<CONF
+RewriteEngine On
+RewriteOptions InheritDownBefore
+RewriteCond %{DOCUMENT_ROOT} =$sandbox/www/workbooks
+RewriteCond "$sandbox/closed" -f
+RewriteRule ^ - [R=503,END]
+Header always set Cache-Control "no-store" "expr=-f '$sandbox/closed'"
+CONF
+fi
 cat >"$sandbox/httpd.conf" <<CONF
 ServerRoot "$sandbox"
 ServerName deploy.test
@@ -82,22 +119,11 @@ DocumentRoot "$sandbox/www/workbooks"
 SSLEngine On
 SSLCertificateFile "$CURL_CA_BUNDLE"
 SSLCertificateKeyFile "$sandbox/key.pem"
-<Directory "$sandbox/www/workbooks">
-  Options FollowSymLinks
-  AllowOverride All
-  Require local
-</Directory>
-<Files "index.php">
+<FilesMatch "^(index|legacy-probe)\.php$">
   SetHandler application/x-httpd-php
-</Files>
-RewriteEngine On
-RewriteCond "$sandbox/closed" -f
-RewriteRule ^ - [R=503,L]
-RewriteCond "$sandbox/window" -f
-RewriteCond %{REQUEST_METHOD} !^(GET|HEAD)$
-RewriteRule ^ - [R=503,L]
+</FilesMatch>
+$fences
 Header always set Content-Security-Policy "default-src 'self'; style-src 'self'; object-src 'none'"
-Header always set Cache-Control "no-store"
 CONF
 # Start with neither DB credentials nor signing keys exported to Apache.
 setsid env -u DEV004_MYSQL_SOCKET -u DEPLOY_TEST_DSN -u DEPLOY_TEST_UUID "$DEPLOY_TEST_HTTPD" -DFOREGROUND -f "$sandbox/httpd.conf" &

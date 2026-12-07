@@ -431,14 +431,11 @@ final class Deploy
         $authority = substr($this->origin, strlen('https://'));
         // Match the escaping from the previous launcher so existing reviews stay valid.
         $hostRegex = strtr($authority, ['.' => '\\.', '-' => '\\-']);
-        $rules = $this->blob($target, 'deployment/htaccess.template');
-        if ($this->bootstrap) {
-            $rules = str_replace('RewriteEngine On', "RewriteEngine On\n"
-                . str_replace('@PRIVATE@', $this->private, $this->blob($target, 'deployment/bootstrap-fence.template')), $rules);
-        }
         $desired = [
             'index.php' => $this->blob($target, 'deployment/index.php'),
-            '.htaccess' => str_replace('@HOST_REGEX@', $hostRegex, $rules),
+            '.htaccess' => $this->bootstrap
+                ? $this->blob($target, 'deployment/bootstrap-fence.template')
+                : str_replace('@HOST_REGEX@', $hostRegex, $this->blob($target, 'deployment/htaccess.template')),
         ];
         $changes = [];
         foreach ($desired as $name => $new) {
@@ -545,6 +542,7 @@ final class Deploy
 
     private function loadBootstrapApproval(string $target): void
     {
+        // The previous public controls may still recognize a legacy preview marker.
         foreach (['bootstrap-started.json', 'success.json', 'service-in.json', 'bootstrap-preview'] as $file) {
             self::need(!self::exists($this->private . '/' . $file), 'production bootstrap already started or site in use');
         }
