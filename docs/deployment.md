@@ -597,6 +597,97 @@ STG01時点で実機確認に残った項目の進捗は、以下の実機証跡
 5. ログ秘匿、停止と排出、配備経路、DB再照合・個別承認の各条件を満たした後、現行の整合バックアップを取得し、暗号化・読戻し・復元可能性を確認する。上位の書込み停止を維持して `check` → `dry-run` → 差分の `review`・承認 → `apply` → `status` の既存手順を使う。初回Basic認証の先行設定に必要な `review` は `check` の前に実施する。配備・投入・削除の都度DBと閉鎖を再検査し、未達があれば操作を停止する。[Basic認証の先行設定](#検証用basic認証と書込み停止) · [初回配備・日常更新](#初回配備日常更新)
 6. 配備後も閉鎖したままスモーク結果を保全する。オーナーが検証利用を承認してから、検証側の書込み停止だけを解除し、Basic認証・非公開パス拒否・主要アプリ動作を架空データで検証する。CSP、通常Safari、承認後のcronを確認する。本番の閉鎖・公開・復元ゲートは既存の本番手順で管理する。
 
+## 日次バックアップ
+
+DEV-021-BKP01は、検証・本番のDB、公開画像、質問の非公開画像、規約文書を、D21-02Aで承認した環境別のサーバー内resticリポジトリへ暗号化保存する。検証から受け入れる。本番での実行・cron有効化は本番の復元ゲート、全入口の排出と運用条件の確認、オーナー承認まで保留する。現行の本番構成ではCLIも復元ゲートで停止する。[D21-02Aと残存リスク](dev-021.md#d21-02a-日次バックアップのサーバー内保管)
+
+### 初回設定
+
+| 環境 | checkout | 非公開領域 | DB照合 |
+|---|---|---|---|
+| 検証 `staging` | `$HOME/staging.workbooks` | `$HOME/.staging.workbooks-private` | 既存の `verification.json` と該当時の `sakura-shared-mysql.json`。DB名、接続先、UUID、認証アカウント、GRANTを検査 |
+| 本番 `production` | `$HOME/workbooks` | `$HOME/.workbooks-private` | 既存の `DEPLOY_DB_*` 設定と本番の固定DB名・ホスト。DB名、接続先、UUID、認証ユーザーを検査 |
+
+既存の `environment.json` とCakeのDB設定を読み、配備完了記録 `success.json` とクリーンなcheckoutの完全SHAを照合する。PHP CLIは配備と同じPHP 8.3系と `pdo_mysql`・`proc_open` を使用する。FreeBSDのカーネルロックはPHPの `flock()` から使い、`bin/deploy` と同じ `deploy.lock` を取得する。コマンドの解決先は配備と同様に確認する。
+
+以下は承認済みの検証環境で使う。対象のPHP CLI、Git、MySQL版 `mysqldump` が `PATH` から解決されることを先に確認する。
+
+```sh
+umask 077
+cd "$HOME/staging.workbooks" || exit 1
+PRIVATE="$HOME/.staging.workbooks-private"
+RESTIC="$HOME/.shikakumo-tools/bin/restic"
+backup_repo() {
+    "$RESTIC" --repo "$PRIVATE/restic-repository" \
+        --password-file "$PRIVATE/restic-password" --no-cache "$@"
+}
+```
+
+`PRIVATE` とリポジトリは0700、パスワードファイルは0600。検証・本番は別のパスワードで独立に初期化する。すでに初期化済みの検証リポジトリは `backup_repo snapshots` で照合して再利用する。新規の場合だけ次を実行し、鍵を別途保全する。
+
+```sh
+( set -C; openssl rand -hex 32 > "$PRIVATE/restic-password" ) &&
+    backup_repo init
+```
+
+日次スナップショットに公開 `img/`、非公開媒体の `images/` にあるPNG/JPEG/WebP、規約のSHA-256名のテキスト、DB SQL、配備SHAを記録した `manifest.json` を含める。復旧時のコード・追跡済み資産は記録したSHAでGitHubから入手する。復元先を特定できるよう、DBとmanifestの元パスは非公開領域の `backup-work/` に固定する。
+
+リポジトリ、復号鍵、ログ、作業コピー、取込途中のファイル、ファイルSession、認証設定は対象外。DB内の `admin_sessions` と `member_sessions` は定義のみ保存する。復旧用の `environment.json`、`config/app_local.php`、必要な公開設定と接続承認記録は、変更時に権限と来歴を確認し、環境別に暗号化して復旧担当の別保全領域で管理する。DB資格情報、外部サービスの秘密値、salt、署名鍵を履歴やログへ転記しない。resticの復号用パスワードは日次リポジトリと別のオーナー管理の鍵保管先にも保管し、別の担当経路から取り出せることを確認する。復元時は新しい失効epochと新しい署名鍵を用意し、独立台帳と最新証跡を照合する。[復元ゲート](gap-005-011.md#本番公開前の必須ゲート)
+
+### 手動取得・一覧・読戻し
+
+承認済み版を配備したcheckoutで次を実行する。CLIを先に受け入れる場合は、レビュー済みの `bin/backup` を既存 `bin/deploy` と同様にGitから私有領域へ取り出し、checkoutを作業ディレクトリとしてそのファイルをPHPで実行する。
+
+```sh
+php bin/backup staging manual
+backup_repo snapshots
+# 日次経路と保持処理を検証する場合
+php bin/backup staging daily
+backup_repo snapshots --host workbooks-staging --tag staging,workbooks-daily
+```
+
+日次処理は取得成功後、ホストと環境・日次の両タグで限定して `forget --keep-within 30d --prune` を実行する。30日の起点は対象の最新の日次スナップショット。前回の失敗で新しい取得がないときは保持期限の整理も次回成功まで延期する。手動取得は `workbooks-manual`、配備前取得は既存の承認済み手順・タグを使う。`staging-smoke` とこれらの世代は日次削除の対象外。配備前の書込み停止・排出、同じ整合点の暗号化・復元確認と `bin/deploy --backup` の承認条件を適用する。
+
+```sh
+SNAPSHOT=<成功記録のスナップショットID>
+READBACK=$(mktemp -d "$PRIVATE/restore.XXXXXXXX") || exit 1
+backup_repo restore "$SNAPSHOT" --target "$READBACK" --verify
+```
+
+新CLIの復元結果は `READBACK` 以下に、元の `$HOME` からの相対階層で展開される。取得時に記録したファイルのハッシュ、または内容が変わっていない元ファイルとの `cmp -s` で照合し、SQL・manifestと画像・規約の件数と来歴を確認する。検証実機では2026年12月8日08:36:28 JSTに、restic 0.20.0で既存の `staging-smoke`（`2c816de3`、取得元79.149 KiB、保存容量13.767 KiB）のmysqldump・取得・ファイル読戻し・diffが成功した。新CLIの実機と専用DBへの実SQL復元は別途受け入れる。
+
+### 専用DBへのSQL復元試験
+
+検証から取得した架空データを使う。復元DBは承認済みの空の専用スキーマ `heibon-salaryman_workbooks_rst` とし、アプリ・ワーカーから切り離す。復元専用アカウントの実接続先・UUID・認証アカウントを独立した承認記録と照合し、権限が専用DBのみに限定され、本番・検証の稼働DBを操作できないことを先に確認する。MySQLオプションは0600の `$PRIVATE/restore-client.cnf` に設定する。
+
+```sh
+RESTORE_DB=heibon-salaryman_workbooks_rst
+SQL="$READBACK/${PRIVATE##*/}/backup-work/database.sql"
+MYSQL_TEST_LOGIN_FILE="$READBACK/.mylogin.cnf"
+export MYSQL_TEST_LOGIN_FILE
+mysql --defaults-file="$PRIVATE/restore-client.cnf" --database="$RESTORE_DB" \
+    --batch -e 'SELECT DATABASE(), @@server_uuid, @@hostname, @@port, CURRENT_USER(); SHOW GRANTS; SHOW TABLES;'
+# 承認記録との一致、専用DBの権限範囲、空のスキーマを確認した後に実行
+mysql --defaults-file="$PRIVATE/restore-client.cnf" --database="$RESTORE_DB" --binary-mode < "$SQL"
+```
+
+表・外部キー・migration履歴・架空データの代表件数と、両認証Sessionテーブルが空であることを照合する。画像と規約をDBの参照・ハッシュと突き合わせ、所要時間と判定を記録する。承認済みの手順で試験用DBと平文読戻し領域を消去する。本番障害復旧では、全入口を閉鎖・排出し、独立台帳に基づく再削除、Session・旧操作文脈の失効、既存の復元ゲートの検証と明示承認を経て再開する。
+
+### cronと障害時の確認
+
+検証環境で手動取得、読戻し、専用DBへの復元、保持と失敗時の挙動を確認してから、承認された検証用cronへ登録する。cronのスケジューラがJSTなら `0 3 * * *`、UTCなら前日18時の `0 18 * * *` を使う。以下はJSTの例。`PATH` は承認済みのPHP CLI・Git・MySQLコマンドの実パスに合わせる。
+
+```cron
+PATH=/usr/local/bin:/usr/bin:/bin
+0 3 * * * umask 077 && cd /home/heibon-salaryman/staging.workbooks && php -d display_errors=0 -d log_errors=0 bin/backup staging daily >> /home/heibon-salaryman/.staging.workbooks-private/backup-cron.log 2>/dev/null
+```
+
+stdoutと `backup-status.json` は対象環境、モード、開始・終了（JST）、結果、失敗工程、取得できた場合のスナップショットID、日次の最終成功日時、終了コードを記録する。モニターは環境別の `backup-status.json` の `last_success_at` を読み、未記録・期待した実行窓を越えた欠測・失敗を確認する。手動取得では日次の最終成功日時を更新しない。排他を取れなかった実行はcronの要約に記録される。ログを0600で保持し、保存期間に従ってローテーションする。
+
+異常時は結果の工程、DBの照合記録、配備の進行、媒体の存在と権限、空き容量、resticのスナップショット一覧を順に確認する。失敗後の復元候補は成功記録のIDに照合する。resticの保持工程だけが失敗した場合も、新規IDと失敗を記録し、日次の最終成功日時は前回値を維持する。原因解消後に再実行する。作業領域の平文は終了時に削除する。強制終了・電源断で残った場合は、配備ロックと子プロセスの停止を確認し、次回実行で残存物を清掃する。PHPにpcntlがある場合はSIGTERM・SIGINTでも後始末を行う。
+
+DB内の業務行はInnoDBの `--single-transaction` の整合点から取得する。媒体は別時点で読み取るため、更新・削除が重なるとDBとファイルの対応がずれる場合がある。日次処理は公開状態や書込み停止を切り替えない。全媒体を揃えた整合バックアップが必要な配備・復元では、既存の承認済み停止窓と排出手順を適用する。
+
 ## 正式公開後の通常デプロイ（未解禁）
 
 通常の本番 `check` と `apply` は復元ゲート未完成のため拒否する。公開前の開始・完了記録を維持し、本番で `--bootstrap` を通常更新に再利用しない。運用基盤、全入口の停止・復元、会員・退会・外部サービスの受入と、オーナーの公開承認を別工程で確認する。[DEV-021の公開条件](dev-021.md)
