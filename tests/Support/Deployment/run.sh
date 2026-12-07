@@ -22,6 +22,7 @@ cleanup() {
 }
 trap cleanup EXIT
 mode=${DEPLOY_TEST_MODE:-}
+db_scope=${DEPLOY_TEST_DB_SCOPE:-strict}
 site=workbooks
 host=deploy.test
 database=dev004_sandbox
@@ -33,6 +34,10 @@ if [[ "$mode" == staging ]]; then
     database=heibon-salaryman_workbooks_stg
     db_user=workbooks_stage_fixture
 fi
+if [[ "$db_scope" == shared ]]; then
+    [[ "$mode" == staging ]] || exit 1
+    db_user=$database
+fi
 checkout="$sandbox/$site"
 public="$sandbox/www/$site"
 private="$sandbox/.$site-private"
@@ -43,22 +48,29 @@ free_port() {
     python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
 }
 db_port=
-if [[ "$mode" == bootstrap ]]; then
+if [[ "$mode" == bootstrap || "$db_scope" == shared ]]; then
     db_port=$(free_port)
 fi
-start_native_mysql "$sandbox" "${DEPLOY_TEST_MYSQL_VERSION:-8.4.13}" "${DEPLOY_TEST_MYSQL_ZONE:-+00:00}" "$db_port" "$database" "$db_user"
+start_native_mysql "$sandbox" "${DEPLOY_TEST_MYSQL_VERSION:-8.4.13}" "${DEPLOY_TEST_MYSQL_ZONE:-+00:00}" \
+    "$db_port" "$database" "$db_user" "$db_scope"
 export DEPLOY_TEST_DSN="mysql://$db_user:$DEV004_MYSQL_PASSWORD@localhost/$database?unix_socket=$DEV004_MYSQL_SOCKET&timezone=UTC"
 if [[ "$mode" == staging ]]; then
     mysql="$WORKBOOKS_MYSQL_ROOT/usr/bin/mysql"
-    if "$mysql" --defaults-file="$native_mysql_client" -NBe 'SELECT DATABASE()' heibon-salaryman_workbooks \
-        >"$sandbox/grant-test.log" 2>&1 || ! rg -q 'ERROR 1044' "$sandbox/grant-test.log"; then
-        echo 'The staging account must be denied access to the second schema.'
-        exit 1
+    excluded_databases=(heibon-salaryman_workbooks)
+    if [[ "$db_scope" == shared ]]; then
+        excluded_databases+=(heibon-salaryman_workbooks_rst)
     fi
+    for excluded in "${excluded_databases[@]}"; do
+        if "$mysql" --defaults-file="$native_mysql_client" -NBe 'SELECT DATABASE()' "$excluded" \
+            >"$sandbox/grant-test.log" 2>&1 || ! rg -q 'ERROR 1044' "$sandbox/grant-test.log"; then
+            echo "The staging account must be denied access to $excluded."
+            exit 1
+        fi
+    done
 fi
 if [[ -n "$db_port" ]]; then
     export DEPLOY_TEST_DB_PORT="$db_port" DEPLOY_TEST_CLIENT="$native_mysql_client"
-    export DEPLOY_TEST_DSN="mysql://dev004_sandbox:$DEV004_MYSQL_PASSWORD@127.0.0.1:$db_port/dev004_sandbox?timezone=UTC"
+    export DEPLOY_TEST_DSN="mysql://$db_user:$DEV004_MYSQL_PASSWORD@127.0.0.1:$db_port/$database?timezone=UTC"
 fi
 export DEPLOY_TEST_UUID
 DEPLOY_TEST_UUID=$("$WORKBOOKS_MYSQL_ROOT/usr/bin/mysql" --defaults-file="$native_mysql_client" -NBe 'SELECT @@server_uuid')

@@ -20,6 +20,7 @@ private = sandbox / f".{root.name}-private"
 file = private / "environment.json"
 origin = os.environ["DEPLOY_TEST_ORIGIN"]
 staging = os.environ.get("DEPLOY_TEST_MODE") == "staging"
+shared_mysql = os.environ.get("DEPLOY_TEST_DB_SCOPE") == "shared"
 database = "heibon-salaryman_workbooks_stg" if staging else "dev004_sandbox"
 target = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 tools = sandbox / "tools"
@@ -328,6 +329,10 @@ if staging:
         path = root / name
         path.write_text(path.read_text().replace("/home/heibon-salaryman/staging.workbooks", str(root))
                         .replace("https://staging-shikakumo.heibon-salaryman.com", origin))
+    if shared_mysql:
+        path = root / "config/staging.php"
+        path.write_text(path.read_text().replace("mysql3120.db.sakura.ne.jp", "127.0.0.1")
+                        .replace("a8cb78c3-e172-11f1-a547-5254008f6afc", os.environ["DEPLOY_TEST_UUID"]))
     commit("Local staging deployment fixture")
     legacy_public = sandbox / "www/workbooks"
     legacy_private = sandbox / ".workbooks-private"
@@ -364,8 +369,19 @@ if staging:
     deploy("check", ok=False)
     profile = {"checkout": str(root), "origin": origin, "database": database, "user": "workbooks_stage_fixture",
                "host": "localhost", "port": "3306", "socket": socket, "uuid": uuid}
+    if shared_mysql:
+        profile.update(user=database, host="127.0.0.1", port=os.environ["DEPLOY_TEST_DB_PORT"])
+        del profile["socket"]
+        mysql = Path(os.environ["WORKBOOKS_MYSQL_ROOT"]) / "usr/bin/mysql"
+        server_hostname = run(str(mysql), f"--defaults-file={sandbox / 'client.cnf'}", "-NBe",
+                              "SELECT @@hostname").strip()
+        approval_path = private / "sakura-shared-mysql.json"
+        approval = {key: profile[key] for key in ("host", "port", "uuid", "database")}
+        approval.update(account=database + "@%", server_hostname=server_hostname, allow_unescaped_grant=True)
     profile_path = private / "verification.json"
     profile_path.write_text(json.dumps(profile))
+    if shared_mysql:
+        approval_path.write_text(json.dumps(approval))
     deploy("review", ok=False)
     htpasswd = private / "basic.htpasswd"
     login = private / "deploy-basic.json"
@@ -386,8 +402,10 @@ if staging:
     active.write_bytes((private / "review/.htaccess.after").read_bytes() + b"\n# existing site comment\n")
     assert stage_request("/__deployment_access_probe__", authenticated=True).endswith("\n204")
     for key, bad in [("checkout", str(sandbox / "workbooks")), ("origin", "https://shikakumo.heibon-salaryman.com"),
-                     ("database", "heibon-salaryman_workbooks"), ("uuid", "00000000-0000-0000-0000-000000000000"),
-                     ("user", "dev004_sandbox"), ("host", "mysql3120.db.sakura.ne.jp"), ("port", "3307"),
+                     ("database", "heibon-salaryman_workbooks"), ("database", "heibon-salaryman_workbooks_rst"),
+                     ("uuid", "00000000-0000-0000-0000-000000000000"),
+                     ("user", "heibon-salaryman_workbooks"), ("user", "root"), ("host", "mysql3120.db.sakura.ne.jp"),
+                     ("port", "3307"),
                      ("probe_address", "https://deploy.test"), ("probe_address", "127.0.0.3")]:
         profile_path.write_text(json.dumps(profile | {key: bad}))
         deploy("check", ok=False)
@@ -421,6 +439,68 @@ fake("curl", f'''case "$*" in
 esac
 ''')
 ci_response()
+if shared_mysql:
+    def admin_sql(sql):
+        return run(str(mysql), f"--defaults-file={sandbox / 'admin.cnf'}", "-NBe", sql)
+
+    def denied():
+        assert "FAIL application preflight" in deploy("check", ok=False)
+        run("php", "bin/cake.php", "--help", ok=False)
+
+    approval_path.unlink()
+    denied()
+    for key, value in [("allow_unescaped_grant", False), ("allow_unescaped_grant", "true"),
+                       ("server_hostname", "another-server"), ("account", database + "@localhost")]:
+        approval_path.write_text(json.dumps(approval | {key: value}))
+        denied()
+    approval_path.write_text(json.dumps(approval))
+    approval_path.chmod(0o644)
+    denied()
+    approval_path.chmod(0o600)
+    deploy("check")
+
+    # These account and schema changes occur only through the disposable server's private socket.
+    recipient = f"`{database}`@`%`"
+    local_account = f"`{database}`@`localhost`"
+    admin_sql(f"RENAME USER {recipient} TO {local_account}")
+    assert run(str(mysql), f"--defaults-file={sandbox / 'client.cnf'}", "--protocol=TCP", "--host=127.0.0.1",
+               f"--port={profile['port']}", "-NBe", "SELECT CURRENT_USER()").strip() == database + "@localhost"
+    denied()
+    admin_sql(f"RENAME USER {local_account} TO {recipient}")
+
+    escaped = database.replace("_", r"\_")
+    admin_sql(f"REVOKE ALL ON `{database}`.* FROM {recipient}; GRANT ALL ON `{escaped}`.* TO {recipient}")
+    approval_path.write_text(json.dumps(approval | {"allow_unescaped_grant": False}))
+    deploy("check")
+    admin_sql(f"REVOKE ALL ON `{escaped}`.* FROM {recipient}; GRANT ALL ON `{database}`.* TO {recipient}")
+    approval_path.write_text(json.dumps(approval))
+
+    admin_sql("CREATE ROLE 'stage_extra'")
+    for grant, revoke in [
+        (f"GRANT SELECT ON *.* TO {recipient}", f"REVOKE SELECT ON *.* FROM {recipient}"),
+        (f"GRANT SELECT ON `heibon-salaryman_workbooks_rst`.* TO {recipient}",
+         f"REVOKE SELECT ON `heibon-salaryman_workbooks_rst`.* FROM {recipient}"),
+        (f"GRANT ALL ON `{database}`.* TO {recipient} WITH GRANT OPTION",
+         f"REVOKE GRANT OPTION ON `{database}`.* FROM {recipient}"),
+        (f"GRANT 'stage_extra' TO {recipient}", f"REVOKE 'stage_extra' FROM {recipient}"),
+        ("SET GLOBAL mandatory_roles = 'stage_extra'", "SET GLOBAL mandatory_roles = ''"),
+    ]:
+        admin_sql(grant)
+        denied()
+        admin_sql(revoke)
+
+    collision = "heibon-salarymanXworkbooksYstg"
+    admin_sql(f"CREATE DATABASE `{collision}`")
+    assert collision in run(str(mysql), f"--defaults-file={sandbox / 'client.cnf'}", "-NBe", "SHOW DATABASES")
+    denied()
+    assert "FAIL application preflight" in deploy(
+        "apply", "--window-confirmed", "--backup", str(private / "backups/fixture.sql"),
+        "--approve-public", "index.php", ".htaccess", ok=False)
+    assert not (private / "deployment.json").exists()
+    admin_sql(f"DROP DATABASE `{collision}`")
+    deploy("check")
+    print("PASS shared MySQL approval, effective grants, roles, schema collision and apply refusal")
+
 invalid_settings = [("APP_ENV", "production"), ("APP_WWW_ROOT", str(root)), ("OPERATION_CONTEXT_KEYS", "{{"),
                     ("DATABASE_URL", env["DATABASE_URL"].replace(f"/{database}?", "/heibon-salaryman_workbooks?")),
                     ("DATABASE_URL", env["DATABASE_URL"].replace("timezone=UTC", "timezone=%2B09%3A00")),
@@ -450,10 +530,16 @@ if staging:
     assert run("env", "-i", "PATH=" + os.environ["PATH"], "php", "-r",
                'require "config/paths.php"; echo WWW_ROOT;') == str(public) + "/"
     run("env", "DEBUG=true", "php", "bin/cake.php", "--help", ok=False)
+    local.write_text("<?php return ['Datasources' => ['default' => ['read' => [], 'write' => []]]];")
+    assert run("php", "-r", 'require "vendor/autoload.php"; require "config/bootstrap.php"; '
+               '$db = Cake\\Datasource\\ConnectionManager::get("default"); '
+               'echo $db->getReadDriver() !== $db->getWriteDriver() ? "separate" : "shared";') == "separate"
     for role in ("read", "write"):
-        local.write_text("<?php return ['Datasources' => ['default' => ['" + role + "' => "
-                         "['database' => 'heibon-salaryman_workbooks']]]];")
-        run("php", "bin/cake.php", "--help", ok=False)
+        for field, bad in [("database", "heibon-salaryman_workbooks"), ("database", "heibon-salaryman_workbooks_rst"),
+                           ("username", "root"), ("host", "127.0.0.2")]:
+            local.write_text(f"<?php return ['Datasources' => ['default' => ['{role}' => "
+                             f"['{field}' => '{bad}']]]];")
+            run("php", "bin/cake.php", "--help", ok=False)
     local.unlink()
 (root / "untracked").touch()
 deploy("check", ok=False)
