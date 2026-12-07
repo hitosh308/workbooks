@@ -36,7 +36,6 @@ use Cake\Cache\Cache;
 use Cake\Core\Configure;
 use Cake\Core\Configure\Engine\PhpConfig;
 use Cake\Database\Connection;
-use Cake\Database\Driver\Mysql;
 use Cake\Database\Driver\Sqlite;
 use Cake\Datasource\ConnectionManager;
 use Cake\Error\ErrorTrap;
@@ -91,11 +90,12 @@ if (getenv('APP_WWW_ROOT') !== false && Configure::read('App.wwwRoot') !== WWW_R
     throw new RuntimeException('Split public directory conflicts with local CakePHP configuration.');
 }
 
-$stagingRuntime = ROOT === WORKBOOKS_STAGING_ROOT;
-if ($stagingRuntime && Configure::read('App.fullBaseUrl') !== WORKBOOKS_STAGING_ORIGIN) {
-    throw new RuntimeException('Invalid staging application origin.');
-}
-if ($stagingRuntime || env('APP_ENV') === 'production') {
+$stagingRuntime = ROOT === WORKBOOKS_STAGING_ROOT
+    || (defined('WORKBOOKS_DEPLOY_PREFLIGHT_ROOT') && WORKBOOKS_DEPLOY_PREFLIGHT_ROOT === WORKBOOKS_STAGING_ROOT);
+if ($stagingRuntime) {
+    require_once __DIR__ . '/staging.php';
+    WorkbooksStaging::configuration();
+} elseif (env('APP_ENV') === 'production') {
     Configure::write('debug', false);
 }
 
@@ -189,13 +189,7 @@ unset($fullBaseUrl);
 Cache::setConfig(Configure::consume('Cache'));
 ConnectionManager::setConfig(Configure::consume('Datasources'));
 if ($stagingRuntime) {
-    $connection = ConnectionManager::get('default');
-    foreach ([$connection->getReadDriver(), $connection->getWriteDriver()] as $driver) {
-        if (!$driver instanceof Mysql || ($driver->config()['database'] ?? null) !== WORKBOOKS_STAGING_DATABASE) {
-            throw new RuntimeException('Invalid staging database configuration.');
-        }
-    }
-    unset($connection, $driver);
+    WorkbooksStaging::database(ConnectionManager::get('default'), WorkbooksStaging::profile());
 }
 unset($stagingRuntime);
 TransportFactory::setConfig(Configure::consume('EmailTransport'));

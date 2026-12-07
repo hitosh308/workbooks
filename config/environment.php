@@ -44,6 +44,26 @@ const WORKBOOKS_STAGING_DATABASE = 'heibon-salaryman_workbooks_stg';
         || ($values['APP_ENV'] !== 'production' && $root === '/home/heibon-salaryman/workbooks'))) {
         throw $invalid();
     }
+    if ($staging) {
+        $fixed = [
+            'QUESTION_MEDIA_ROOT' => $private . '/media',
+            'MEMBER_POLICY_ROOT' => $private . '/policies',
+            'MEMBER_LOGIN_SESSION_BASE' => $private . '/sessions',
+            'POC_GOOGLE_OIDC_ENABLED' => '0',
+        ];
+        foreach (['MEMBER_GOOGLE_CLIENT_ID', 'MEMBER_GOOGLE_CLIENT_SECRET', 'MEMBER_GOOGLE_CALLBACK_URL',
+            'POC_GOOGLE_CLIENT_ID', 'POC_GOOGLE_CLIENT_SECRET', 'POC_GOOGLE_CALLBACK_URL',
+            'EMAIL_TRANSPORT_DEFAULT_URL', 'OPERATIONS_NOTIFICATION_TO', 'OPERATIONS_NOTIFICATION_FROM',
+            'GA4_MEASUREMENT_ID', 'MATERIAL_CAMPAIGNS', 'LOG_DEBUG_URL', 'LOG_ERROR_URL', 'LOG_QUERIES_URL'] as $key) {
+            $fixed[$key] = '';
+        }
+        foreach ($fixed as $key => $expected) {
+            if (array_key_exists($key, $values) && $values[$key] !== $expected) {
+                throw $invalid();
+            }
+            $values[$key] = $expected;
+        }
+    }
     foreach ($values as $key => $value) {
         if (
             !is_string($key) || !preg_match('/\A(?:APP_|SECURITY_|OPERATION_|LEARNING_|MEMBER_|EMAIL_|'

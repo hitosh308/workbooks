@@ -1,0 +1,28 @@
+# The provider supplies HTTPS in the request environment after TLS termination.
+Options -Indexes -MultiViews
+DirectoryIndex index.php
+AuthType Basic
+AuthName "Workbooks staging"
+AuthBasicProvider file
+AuthUserFile "@AUTH_FILE@"
+<RequireAll>
+    Require expr "reqenv('HTTPS') == 'on' && req('Host') =~ m#^@HOST_REGEX@$#i"
+    Require valid-user
+</RequireAll>
+Header onsuccess unset Cache-Control
+Header always set Cache-Control "private, no-store"
+Header always set X-Robots-Tag "noindex, nofollow, noarchive"
+
+RewriteEngine On
+RewriteRule (^|/)\. - [F,END]
+RewriteRule ^(?:config|src|templates|logs|tmp|storage|bin|tests|deployment)(?:/|$) - [F,END,NC]
+RewriteCond %{REQUEST_METHOD} ^(?:GET|HEAD)$
+RewriteRule ^__deployment_access_probe__$ - [R=204,END]
+RewriteRule ^$ index.php [END]
+RewriteRule ^index\.php$ - [END]
+RewriteCond %{REQUEST_FILENAME} -f
+RewriteRule ^(?:css/[a-zA-Z0-9_/-]+\.css|js/[a-zA-Z0-9_/-]+\.js|img/[a-zA-Z0-9_/-]+\.(?:png|webp|jpe?g)|vendor/[a-zA-Z0-9_-]+-[0-9.]+/(?:[a-zA-Z0-9_-]+(?:\.min)?\.(?:css|js)|LICENSE))$ - [END]
+RewriteCond %{REQUEST_FILENAME} -f [OR]
+RewriteCond %{REQUEST_FILENAME} -d
+RewriteRule ^ - [F,END]
+RewriteRule ^ index.php [END]

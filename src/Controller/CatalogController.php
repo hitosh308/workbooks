@@ -24,6 +24,9 @@ final class CatalogController extends AppController
     /** Advertise the sitemap, leaving private routes protected by their own authorization. */
     public function robots(): Response
     {
+        if (getenv('APP_ENV') === 'staging') {
+            return $this->response->withType('text')->withStringBody("User-agent: *\nDisallow: /\n");
+        }
         $body = "User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /admin/\n"
             . 'Sitemap: ' . Router::url('/sitemap.xml', true) . "\n";
 
@@ -33,6 +36,9 @@ final class CatalogController extends AppController
     /** List canonical public discovery URLs, independent of request parameters. */
     public function sitemap(): Response
     {
+        if (getenv('APP_ENV') === 'staging') {
+            throw new NotFoundException();
+        }
         $catalog = new CertificationCatalog($this->getTableLocator());
         $urls = ['/', '/certifications'];
         foreach ($catalog->listing('', [])->all() as $row) {

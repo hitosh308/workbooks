@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import subprocess
 import time
@@ -23,11 +24,17 @@ database = "heibon-salaryman_workbooks_stg" if staging else "dev004_sandbox"
 target = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 tools = sandbox / "tools"
 real_curl = shutil.which("curl")
+real_rsync = shutil.which("rsync")
+probe_user = "stage-probe"
+probe_password = secrets.token_hex(24) if staging else None
+window = private / "write-window" if staging else sandbox / "window"
 os.environ["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
 
 
 def run(*cmd, ok=True):
     p = subprocess.run(cmd, capture_output=True, text=True)
+    if staging:
+        assert probe_password not in p.stdout and probe_password not in p.stderr
     launcher = Path(cmd[0]).name in ("deploy", "approved-deploy")
     if (p.returncode == 0) != ok:
         # bin/deploy outputs only item names. Suppress all other programs' diagnostics.
@@ -37,6 +44,19 @@ def run(*cmd, ok=True):
 
 def deploy(action, *extra, ok=True):
     return run("bin/deploy", action, target, *extra, ok=ok)
+
+
+def stage_request(path, *options, authenticated=False, port=None):
+    url = urlsplit(origin)
+    address = origin if port is None else f"http://{url.hostname}:{port}"
+    args = [real_curl, "-q", "--noproxy", "*", "--silent", "--include", "--write-out", "\n%{http_code}",
+            "--resolve", f"{url.hostname}:{port or url.port}:127.0.0.1"]
+    config = None
+    if authenticated:
+        args += ["--basic", "--config", "-"]
+        config = f'user = "{probe_user}:{probe_password}"\n'
+    return subprocess.run([*args, *options, address + path], input=config, capture_output=True, text=True,
+                          check=True).stdout
 
 
 def fake(name, body):
@@ -304,7 +324,7 @@ if os.environ.get("DEPLOY_TEST_MODE") == "bootstrap":
 
 if staging:
     # Point the fixed staging identity at the disposable checkout and local TLS port.
-    for name in ("bin/deploy", "config/environment.php"):
+    for name in ("bin/deploy", "config/environment.php", "deployment/inspect.php"):
         path = root / name
         path.write_text(path.read_text().replace("/home/heibon-salaryman/staging.workbooks", str(root))
                         .replace("https://staging-shikakumo.heibon-salaryman.com", origin))
@@ -342,11 +362,32 @@ file.write_text(json.dumps(env))
 deploy("check", "--bootstrap", ok=False)
 if staging:
     deploy("check", ok=False)
-    profile = {"checkout": str(root), "origin": origin, "database": database, "user": "dev004_sandbox",
+    profile = {"checkout": str(root), "origin": origin, "database": database, "user": "workbooks_stage_fixture",
                "host": "localhost", "port": "3306", "socket": socket, "uuid": uuid}
     profile_path = private / "verification.json"
+    profile_path.write_text(json.dumps(profile))
+    deploy("review", ok=False)
+    htpasswd = private / "basic.htpasswd"
+    login = private / "deploy-basic.json"
+    digest = subprocess.check_output(["php", "-r", 'echo password_hash(stream_get_contents(STDIN), PASSWORD_BCRYPT);'],
+                                     input=probe_password, text=True)
+    htpasswd.write_text(f"{probe_user}:{digest}\n")
+    login.write_text(json.dumps({"user": probe_user, "password": probe_password}))
+    htpasswd.chmod(0o644)
+    deploy("review", ok=False)
+    htpasswd.chmod(0o600)
+    # A forwarded nonlocal request reaches Apache's old local-only policy and gets 403.
+    active = public / ".htaccess"
+    active.write_text("Require local\n")
+    assert stage_request("/__deployment_access_probe__").endswith("\n403")
+    active.write_text("RewriteEngine On\nRewriteCond %{HTTPS} !=on\nRewriteRule ^ - [F,END]\n")
+    assert stage_request("/__deployment_access_probe__").endswith("\n403")
+    deploy("review")
+    active.write_bytes((private / "review/.htaccess.after").read_bytes() + b"\n# existing site comment\n")
+    assert stage_request("/__deployment_access_probe__", authenticated=True).endswith("\n204")
     for key, bad in [("checkout", str(sandbox / "workbooks")), ("origin", "https://shikakumo.heibon-salaryman.com"),
-                     ("database", "heibon-salaryman_workbooks"), ("uuid", "other"),
+                     ("database", "heibon-salaryman_workbooks"), ("uuid", "00000000-0000-0000-0000-000000000000"),
+                     ("user", "dev004_sandbox"), ("host", "mysql3120.db.sakura.ne.jp"), ("port", "3307"),
                      ("probe_address", "https://deploy.test"), ("probe_address", "127.0.0.3")]:
         profile_path.write_text(json.dumps(profile | {key: bad}))
         deploy("check", ok=False)
@@ -354,6 +395,13 @@ if staging:
     deploy("check")
     run("env", "CURL_CA_BUNDLE=/dev/null", "bin/deploy", "check", target, ok=False)
     profile_path.write_text(json.dumps(profile))
+    login.write_text(json.dumps({"user": probe_user, "password": "invalid".ljust(24, "-")}))
+    deploy("check", ok=False)
+    login.write_text(json.dumps({"user": probe_user, "password": probe_password}))
+    window.unlink()
+    deploy("check", ok=False)
+    run("bin/deploy", "data-load", "--window-confirmed", "--backup", str(private / "backups/fixture.sql"), ok=False)
+    window.touch()
 # Preserve the existing app_local.php DB route when the private file has no DATABASE_URL.
 local = root / "config/app_local.php"
 local.write_text("<?php return ['Datasources' => ['default' => ['url' => getenv('DEV004_TEST_DSN')]]];")
@@ -380,7 +428,13 @@ invalid_settings = [("APP_ENV", "production"), ("APP_WWW_ROOT", str(root)), ("OP
 if staging:
     invalid_settings += [("APP_ENV", "dev004-isolated"), ("DEBUG", "true"),
                          ("APP_FULL_BASE_URL", "https://shikakumo.heibon-salaryman.com"),
-                         ("APP_WWW_ROOT", str(legacy_public))]
+                         ("APP_WWW_ROOT", str(legacy_public)), ("MEMBER_LOGIN_SESSION_BASE", str(legacy_private)),
+                         ("QUESTION_MEDIA_ROOT", str(public)), ("MEMBER_POLICY_ROOT", str(legacy_private)),
+                         ("MEMBER_GOOGLE_CLIENT_ID", "fixture"), ("POC_GOOGLE_OIDC_ENABLED", "1"),
+                         ("OPERATIONS_NOTIFICATION_TO", "fixture@example.invalid"),
+                         ("EMAIL_TRANSPORT_DEFAULT_URL", "smtp://invalid.example"),
+                         ("GA4_MEASUREMENT_ID", "G-FIXTURE"), ("MATERIAL_CAMPAIGNS", '{"test":{}}'),
+                         ("LOG_ERROR_URL", "file:///invalid")]
 else:
     invalid_settings.append(("DEPLOY_DB_UUID", "other"))
 for key, bad in invalid_settings:
@@ -467,7 +521,11 @@ for conclusion, sha in [("failure", target), ("success", "a" * 40)]:
     deploy("apply", *args, ok=False)
     assert not (private / "deployment.json").exists()
 ci_response()
-fake("rsync", "exit 23\n")
+fake("rsync", f'''case "$*" in
+  *--files-from=-*) exit 23 ;;
+  *) exec {real_rsync} "$@" ;;
+esac
+''')
 deploy("apply", *args, ok=False)
 assert json.loads((private / "deployment.json").read_bytes())["step"] == "assets"
 assert not (public / "index.php").exists()
@@ -480,13 +538,35 @@ run("bin/deploy", "status")
 if staging:
     assert (public / "index.php").read_bytes() == (root / "deployment/staging-index.php").read_bytes()
     tls = urlsplit(origin)
-    request = [real_curl, "-q", "--noproxy", "*", "--silent", "--output", "/dev/null",
-               "--write-out", "%{http_code}", "--resolve", f"{tls.hostname}:{tls.port}:127.0.0.1"]
     file.rename(private / "environment.saved")
-    assert run(*request, origin + "/") == "503"
+    assert stage_request("/", authenticated=True).endswith("\n503")
     (private / "environment.saved").rename(file)
-    assert run(*request, origin + "/") == "200"
-    assert run(*request, "--header", "Host: shikakumo.heibon-salaryman.com", origin + "/css/ui.css") == "403"
+    for path in ("/", "/index.php", "/css/ui.css"):
+        assert stage_request(path).endswith("\n401")
+        response = stage_request(path, authenticated=True)
+        status = response.rsplit("\n", 1)[-1]
+        # Direct dispatch can reach Cake's normal missing-route response.
+        assert status == "200" or (path == "/index.php" and status == "404"), (path, status)
+        assert "x-robots-tag: noindex, nofollow, noarchive" in response.lower()
+        assert "private, no-store" in response.lower()
+        assert stage_request(path, "--header", "Host: shikakumo.heibon-salaryman.com",
+                             authenticated=True).endswith("\n403")
+        assert stage_request(path, "--header", f"Host: {tls.netloc}", "--header", "X-Forwarded-Proto: https",
+                             "--header", "HTTPS: on", port=os.environ["DEPLOY_TEST_HTTP_PORT"]).endswith("\n403")
+        assert stage_request(path, "--request", "POST", authenticated=True).endswith("\n503")
+    assert stage_request("/config/app.php", authenticated=True).endswith("\n403")
+    (public / "legacy-probe.php").write_text('<?php echo "legacy probe";')
+    assert stage_request("/legacy-probe.php").rsplit("\n", 1)[-1] in ("401", "503")
+    assert stage_request("/legacy-probe.php", authenticated=True).endswith("\n503")
+    assert stage_request("/", "--header", "Cookie: cw_guest=fake", authenticated=True).endswith("\n503")
+    window.unlink()
+    assert stage_request("/legacy-probe.php", authenticated=True).endswith("\n403")
+    (public / "legacy-probe.php").unlink()
+    assert stage_request("/").endswith("\n401")
+    assert "Disallow: /" in stage_request("/robots.txt", authenticated=True)
+    assert stage_request("/sitemap.xml", authenticated=True).endswith("\n404")
+    assert not stage_request("/index.php", "--request", "POST", authenticated=True).endswith("\n503")
+    window.touch()
 assert (public / "old.txt").read_text() == "preserve" and not (public / "css/.env").exists()
 assert "OK signature" in run("env", "-i", "PATH=" + os.environ["PATH"], "php", "deployment/inspect.php")
 published = public / "css/ui.css"
@@ -498,28 +578,40 @@ published.write_bytes(original)
 os.utime(published, ns=(mtime, mtime))
 assert not (public / "config").exists() and not (public / "vendor/autoload.php").exists()
 
-# Web workers bootstrap exclusively from the private file. Close the synthetic write window
-# only after deployment, then seed the disposable DB for a real guest form submission.
-(sandbox / "window").unlink()
-seeds = ["DevelopmentMastersSeed", "DevelopmentCatalogSeed", "DevelopmentPracticeSeed", "DevelopmentQuestionMetadataSeed"]
-seed_source = "Seeds"
+# Populate the disposable DB through the same staging command documented for an operator.
 if staging:
-    # Adapt private copies of the fictional seeds to the disposable staging database.
-    seed_source = "../tmp/staging-seeds"
-    seed_dir = root / "config" / seed_source
-    seed_dir.mkdir()
-    for seed in seeds:
-        fixture = (root / "config/Seeds" / f"{seed}.php").read_text()
-        (seed_dir / f"{seed}.php").write_text(fixture.replace("'dev004-isolated'", "'staging'")
-                                             .replace("'dev004_sandbox'", f"'{database}'"))
-for seed in seeds:
-    run("php", "-r", 'require "vendor/autoload.php"; require "config/bootstrap.php"; '
-        'exit((new Migrations\\Migrations())->seed(["seed" => $argv[1], "source" => $argv[2]]) ? 0 : 1);',
-        seed, seed_source)
+    fixture_flags = args[:3]
+    run("sh", "-c", 'php deployment/inspect.php data-load 3 3<"$1"', "sh", str(private / "deploy.lock"), ok=False)
+    run("bin/deploy", "data-load", *fixture_flags)
+    run("bin/deploy", "data-load", *fixture_flags, ok=False)
+    assert (private / "fictional-data.sha256").is_file()
+    query = ('require "vendor/autoload.php"; require "config/bootstrap.php"; '
+             'Cake\\Datasource\\ConnectionManager::get("default")->execute($argv[1]);')
+    run("php", "-r", query, "UPDATE categories SET name='edited' WHERE code='sample-it'")
+    run("bin/deploy", "data-remove", *fixture_flags, ok=False)
+    run("php", "-r", query, "UPDATE categories SET name='検証IT' WHERE code='sample-it'")
+    run("bin/deploy", "data-remove", *fixture_flags)
+    assert not (private / "fictional-data.sha256").exists()
+    run("bin/deploy", "data-load", *fixture_flags)
+    local.write_text("<?php return ['Analytics' => ['measurementId' => 'FAIL'], 'Materials' => ['campaigns' => ['bad']],"
+                     " 'EmailTransport' => ['default' => ['className' => 'Smtp']]];")
+    assert run("php", "-r", 'require "vendor/autoload.php"; require "config/bootstrap.php"; '
+               'echo Cake\\Core\\Configure::read("Analytics.measurementId"); '
+               'echo json_encode(Cake\\Core\\Configure::read("Materials.campaigns")); '
+               'echo get_class(Cake\\Mailer\\TransportFactory::get("default"));') == "[]Cake\\Mailer\\Transport\\DebugTransport"
+    local.unlink()
+else:
+    run("bin/deploy", "data-load", *args[:3], ok=False)
+    for seed in ["DevelopmentMastersSeed", "DevelopmentCatalogSeed", "DevelopmentPracticeSeed",
+                 "DevelopmentQuestionMetadataSeed"]:
+        run("php", "-r", 'require "vendor/autoload.php"; require "config/bootstrap.php"; '
+            'exit((new Migrations\\Migrations())->seed(["seed" => $argv[1]]) ? 0 : 1);', seed)
+window.unlink()
 with sync_playwright() as playwright:
     browser = playwright.chromium.launch(executable_path=os.environ["DEV008_CHROMIUM"], args=[
         "--no-sandbox", "--no-proxy-server", f"--host-resolver-rules=MAP {urlsplit(origin).hostname} 127.0.0.1"])
-    page = browser.new_page(ignore_https_errors=True)
+    http_credentials = {"username": probe_user, "password": probe_password} if staging else None
+    page = browser.new_page(ignore_https_errors=True, http_credentials=http_credentials)
     page.goto(origin + "/certifications/sample-ai")
     def versions():
         return [page.locator(selector).first.get_attribute(attr) for selector, attr in [
@@ -534,10 +626,13 @@ with sync_playwright() as playwright:
     assert page.locator('input[name="operation_context"]').first.input_value()
     page.get_by_role("button", name="演習を開始").click()
     expect(page.get_by_role("heading", name="問題演習")).to_be_visible()
+    if staging:
+        cookie = next(cookie for cookie in page.context.cookies() if cookie["name"] == "cw_guest")
+        assert cookie["domain"] == urlsplit(origin).hostname and cookie["secure"] and cookie["httpOnly"]
     assert page.goto(origin + "/config/app.php").status == 403
     page.goto(origin)
     assert versions() == urls
-    (sandbox / "window").touch()
+    window.touch()
     previous = target
     css = root / "webroot/css/ui.css"
     css.write_text(css.read_text() + "\n/* fixture revision */\n")
@@ -555,6 +650,9 @@ with sync_playwright() as playwright:
     if staging:
         profile_path.write_text(json.dumps(profile | {"probe_address": "127.0.0.2"}))
     run("php", str(approved_launcher), "apply", target, *no_controls)
+    if staging:
+        assert stage_request("/", "--request", "POST", authenticated=True).endswith("\n503")
+        window.unlink()
     page.reload()
     assert all(before != after for before, after in zip(urls, versions()))
     assert "fixture revision" in page.evaluate("(url) => fetch(url).then(r => r.text())", versions()[0])
@@ -575,20 +673,32 @@ with sync_playwright() as playwright:
         assert ring.evaluate("el => getComputedStyle(el).strokeDasharray").startswith(amount + "px")
         assert ring.evaluate("el => getComputedStyle(el).stroke") != "none"
     # Apache closes every public response at the outer restore fence, including direct static files.
-    (sandbox / "closed").touch()
-    for path in ["/", "/css/ui.css", "/admin"]:
-        assert page.goto(origin + path).status == 503
-    (sandbox / "closed").unlink()
+    if not staging:
+        (sandbox / "closed").touch()
+        for path in ["/", "/css/ui.css", "/admin"]:
+            assert page.goto(origin + path).status == 503
+        (sandbox / "closed").unlink()
     file.write_text(json.dumps(env | {"WITHDRAWAL_ADMISSION": "isolated"}))
-    assert page.goto(origin + "/").status == 503
+    if staging:
+        assert stage_request("/", authenticated=True).endswith("\n503")
+    else:
+        assert page.goto(origin + "/").status == 503
     run("php", "bin/cake.php", "cache", "clear", "_cake_model_", ok=False)
     file.write_text(json.dumps(env))
     browser.close()
 if staging:
     assert (snapshot(legacy_public), snapshot(legacy_private)) == legacy_before
+    for log in (sandbox / "nginx.log", sandbox / "apache.log"):
+        contents = log.read_text()
+        assert probe_password not in contents and probe_user not in contents
+    window.touch()
 run("bin/deploy", "status")
 # Simulate termination while a child is in progress. Reconcile only in this disposable fixture.
-fake("rsync", f'touch "{sandbox}/entered"; sleep 1; touch "{sandbox}/child-finished"; exit 23\n')
+fake("rsync", f'''case "$*" in
+  *--files-from=-*) touch "{sandbox}/entered"; sleep 1; touch "{sandbox}/child-finished"; exit 23 ;;
+  *) exec {real_rsync} "$@" ;;
+esac
+''')
 process = subprocess.Popen(["bin/deploy", "apply", target, *no_controls],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 for _ in range(400):
@@ -616,4 +726,6 @@ commit("Fail a synthetic migration")
 deploy("apply", *no_controls, ok=False)
 assert json.loads((private / "deployment.json").read_bytes())["step"] == "migrations"
 assert json.loads((private / "success.json").read_bytes())["commit"] != target
+if staging:
+    print("PASS staging nginx/Apache TLS, Basic auth, write fence, DB separation, fictional data and guest exercise")
 print("PASS split deployment, fenced fast-forward, signing, dry-run, drift and fail-stop recovery")

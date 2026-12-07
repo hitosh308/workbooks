@@ -10,7 +10,12 @@ start_native_mysql() {
     local run_dir=$1 expected_version=${2:-8.4.13} zone=${3:-+00:00}
     local tcp_port=${4:-} skip_networking=1
     local database=${5:-dev004_sandbox}
-    [[ "$database" =~ ^[a-z0-9_-]+$ ]] || return 1
+    local db_user=${6:-dev004_sandbox}
+    [[ "$database" =~ ^[a-z0-9_-]+$ && "$db_user" =~ ^[a-z0-9_-]+$ ]] || return 1
+    local grant_scope=$database
+    if [[ "$database" != dev004_sandbox ]]; then
+        grant_scope=${database//_/\\_}
+    fi
     local mysql_root=$WORKBOOKS_MYSQL_ROOT version attempt
     # The 8.0 client lacks --no-login-paths. Keep both clients off the user's login file.
     export MYSQL_TEST_LOGIN_FILE="$run_dir/.mylogin.cnf"
@@ -44,13 +49,16 @@ start_native_mysql() {
     cat >"$run_dir/accounts.sql" <<SQL
 ALTER USER 'root'@'localhost' IDENTIFIED BY '$root_password';
 CREATE DATABASE \`$database\`;
-CREATE USER 'dev004_sandbox'@'localhost' IDENTIFIED BY '$DEV004_MYSQL_PASSWORD';
-GRANT ALL PRIVILEGES ON \`$database\`.* TO 'dev004_sandbox'@'localhost';
+CREATE USER '$db_user'@'localhost' IDENTIFIED BY '$DEV004_MYSQL_PASSWORD';
+GRANT ALL PRIVILEGES ON \`$grant_scope\`.* TO '$db_user'@'localhost';
 SQL
+    if [[ "$database" != dev004_sandbox ]]; then
+        echo 'CREATE DATABASE `heibon-salaryman_workbooks`;' >>"$run_dir/accounts.sql"
+    fi
     native_mysql_client="$run_dir/client.cnf"
     cat >"$native_mysql_client" <<CNF
 [client]
-user=dev004_sandbox
+user=$db_user
 password=$DEV004_MYSQL_PASSWORD
 protocol=socket
 socket=$DEV004_MYSQL_SOCKET

@@ -14,6 +14,7 @@ const DEPLOY_LIVE_ROOT = '/home/heibon-salaryman/workbooks';
 const DEPLOY_LIVE_ORIGIN = 'https://shikakumo.heibon-salaryman.com';
 const DEPLOY_LIVE_DB_HOST = 'mysql3120.db.sakura.ne.jp';
 const DEPLOY_LIVE_DB_NAME = 'heibon-salaryman_workbooks';
+const DEPLOY_STAGING_ROOT = '/home/heibon-salaryman/staging.workbooks';
 
 // The production bootstrap is scoped to the existing REV02 schema.
 const DEPLOY_BOOTSTRAP_TABLES = [
@@ -54,18 +55,22 @@ try {
         define('WORKBOOKS_DEPLOY_PREFLIGHT_ROOT', DEPLOY_LIVE_ROOT);
         $live = true;
     }
+    if ($mode === 'staging-preflight') {
+        $base = dirname(DEPLOY_STAGING_ROOT) . '/.staging.workbooks-private';
+        $require(realpath($root) === $root
+            && preg_match('~\A' . preg_quote($base, '~') . '/\.deploy-[0-9a-f]{32}/checkout\z~', $root) === 1);
+        define('WORKBOOKS_DEPLOY_PREFLIGHT_ROOT', DEPLOY_STAGING_ROOT);
+    }
+    $deployment = defined('WORKBOOKS_DEPLOY_PREFLIGHT_ROOT') ? WORKBOOKS_DEPLOY_PREFLIGHT_ROOT : $root;
+    $staging = $deployment === DEPLOY_STAGING_ROOT;
+    $require(!in_array($mode, ['data-load', 'data-remove'], true) || ($staging && $root === DEPLOY_STAGING_ROOT));
     require_once $root . '/config/environment.php';
     $fixture = getenv('APP_ENV') === 'dev004-isolated';
-    $staging = !$live && $root === WORKBOOKS_STAGING_ROOT;
-    $private = dirname($live ? DEPLOY_LIVE_ROOT : $root) . ($staging ? '/.staging.workbooks-private' : '/.workbooks-private');
+    $private = dirname($deployment) . ($staging ? '/.staging.workbooks-private' : '/.workbooks-private');
     $profile = null;
     if ($staging) {
-        $path = $private . '/verification.json';
-        $require(realpath($path) === $path && is_file($path) && (fileperms($path) & 0777) === 0600
-            && stat($path)['nlink'] === 1);
-        $profile = json_decode(file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
-        $require(($profile['checkout'] ?? null) === $root && ($profile['origin'] ?? null) === WORKBOOKS_STAGING_ORIGIN
-            && ($profile['database'] ?? null) === WORKBOOKS_STAGING_DATABASE);
+        require_once $root . '/config/staging.php';
+        $profile = WorkbooksStaging::profile();
     }
     $require(getenv('DEBUG') === 'false' && ($live
         ? getenv('APP_ENV') === 'production' && getenv('APP_FULL_BASE_URL') === DEPLOY_LIVE_ORIGIN
@@ -75,7 +80,7 @@ try {
     require $root . '/config/bootstrap.php';
     $site = $staging ? 'staging.workbooks' : 'workbooks';
     $require(Configure::read('debug') === false && Configure::read('App.wwwRoot') === WWW_ROOT
-        && WWW_ROOT === dirname($live ? DEPLOY_LIVE_ROOT : $root) . "/www/$site/"
+        && WWW_ROOT === dirname($deployment) . "/www/$site/"
         && Configure::read('Asset.timestamp') === 'force'
         && Configure::read('App.fullBaseUrl') === getenv('APP_FULL_BASE_URL'));
     $require(preg_match('/\A[0-9a-f]{64}\z/i', (string)getenv('SECURITY_SALT')) === 1
@@ -88,7 +93,8 @@ try {
             && getenv('MEMBER_GOOGLE_CALLBACK_URL') === getenv('APP_FULL_BASE_URL') . '/account/login/callback');
     }
     foreach (['OPERATIONS_NOTIFICATION_TO', 'OPERATIONS_NOTIFICATION_FROM'] as $key) {
-        $require(getenv($key) === false || filter_var(getenv($key), FILTER_VALIDATE_EMAIL) !== false);
+        $value = getenv($key);
+        $require($value === false || ($staging && $value === '') || filter_var($value, FILTER_VALIDATE_EMAIL) !== false);
     }
     // The deployment clears only these two private caches, never a shared store.
     foreach (['_cake_model_' => 'models', '_cake_translations_' => 'persistent'] as $name => $subdir) {
@@ -132,6 +138,9 @@ try {
     $step = 'database';
     if ($fixture) {
         $require(MemberAdmission::isolatedDatabase($db));
+    }
+    if ($staging) {
+        WorkbooksStaging::database($db, $profile, checkGrants: true);
     }
     $database = $fixture ? 'dev004_sandbox' : ($profile['database'] ?? getenv('DEPLOY_DB_NAME'));
     $user = $fixture ? 'dev004_sandbox' : ($profile['user'] ?? getenv('DEPLOY_DB_USER'));
@@ -217,8 +226,8 @@ try {
         echo "UP $id\n";
     }
     echo "OK migration-ledger\n";
-    if (($argv[1] ?? null) === 'migrate') {
-        // Keep the validated ConnectionManager instance through the first DDL statement.
+    if (in_array($mode, ['migrate', 'data-load', 'data-remove'], true)) {
+        // Keep the validated writer and the launcher's lock through the first write.
         $step = 'migrations';
         $require(isset($argv[2]) && ctype_digit($argv[2]));
         $permit = fopen('php://fd/' . $argv[2], 'r');
@@ -228,6 +237,14 @@ try {
         $require($held && $expected && $held['dev'] === $expected['dev'] && $held['ino'] === $expected['ino']
             && !flock($probe, LOCK_EX | LOCK_NB, $blocked) && $blocked === 1
             && flock($permit, LOCK_EX | LOCK_NB));
+        if ($mode !== 'migrate') {
+            $step = 'fixtures';
+            $require($staging && $root === DEPLOY_STAGING_ROOT && is_file($private . '/write-window'));
+            require $root . '/deployment/staging-data.php';
+            WorkbooksStagingData::run($db, $private, $mode);
+            echo "OK fixtures\n";
+            exit(0);
+        }
         $state = json_decode(file_get_contents($private . '/deployment.json'), true);
         $require(($state['step'] ?? null) === 'migrations');
         $require(MemberAdmission::drainBoundary($db, static fn () => (new Migrations\Migrations())->migrate()));
