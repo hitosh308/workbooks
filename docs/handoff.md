@@ -37,7 +37,7 @@
 - DEV-021-2AB-REV02（PR #62）は `3118a1b` で統合済み。[main CI #200](https://github.com/hitosh308/workbooks/actions/runs/47725199823) 成功。初期構築は `production` のまま `--bootstrap` を使い、公開を閉じたまま終了する。
 - DEV-021-2AB-REV03は `fix/dev-021-2ab-rev03`。さくら固定HTTPSで `Require local` が403を返したため、本番初期構築に専用の常時503・`no-store` の公開設定を採用。プレビューは無効。検証環境の `Require local` と通常の本番check/apply・会員・退会・復元のゲートを維持した。[さくらでの再開手順](deployment.md#dev-021-2ab-rev03からの再開) · [隔離試験](../tests/Support/Deployment/run.sh)
 - オーナー報告では本番checkoutは `cb2fbbd`、旧候補のcheck・dry-run・reviewと上位閉鎖下の正規HTTPS 14経路は成功、applyは未実施。既存 `environment.json`、48表・16履歴・全業務表が空のDBを使用する。上位閉鎖は継続する。Web側の実行UID、非公開設定の読込み権限、`tmp`・`logs` の書込み権限は実機未検証。
-- DEV-021-STG01（PR #64）のレビュー対応で、Basic認証・さくらのHTTPS環境変数、認証付き配備検査、独立した書込み停止、DB接続と権限の照合、外部連携の停止、架空データ操作を追加した。旧HEAD `1f0d15d` の全回帰は4分で成功。受入確認には最新HEADの全回帰を使う。実機はTLS・親階層のアクセス制御、専用DB・実行UID、ログ秘匿の確認から再開する。AC原文の照合は未完。[旧HEADのCI](https://github.com/hitosh308/workbooks/actions/runs/47756812125) · [構築手順と受入記録](deployment.md#dev-021-stg01の受入記録)
+- DEV-021-STG01（PR #64）のコード `75fcf4f` はオーナーの再レビューで合格。全回帰CI #204は4分35秒で全13ジョブ成功。正式判定はPASSがAC02・08・09・10、隔離PASSがAC01・03・04・05・06・07。実機はTLS・親階層のアクセス制御、専用DB、ログ秘匿と実行主体の照合から再開する。同一OSアカウントでは同一UIDによる両環境のファイルアクセスを防げない。[全回帰CI #204](https://github.com/hitosh308/workbooks/actions/runs/47760625557) · [構築手順と受入記録](deployment.md#dev-021-stg01の受入記録)
 
 ## 次回の再開位置
 
