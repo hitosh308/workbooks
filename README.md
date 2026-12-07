@@ -51,7 +51,7 @@ DEV-021でアプリと同じ非公開Session領域、実行ユーザー、復元
 | --- | --- |
 | 開発 | `APP_ENV=development`。必要に応じて `DEBUG=true`、開発専用のDBとソルトを使用する。 |
 | テスト | PHPUnitでは `config/app_local.php` を読み込まず、CakePHPの `default` を `test` にエイリアスする。接続先はプロセスごとのインメモリSQLiteで固定。MySQLのPoCは専用の使い捨てコンテナを使用する。 |
-| 検証 | 検証専用のWebホスト・DBスキーマ・DB認証情報に架空データを用意する。さくらでのOSアカウント・MySQLサーバー共用には [STG03の承認条件](docs/dev-021.md#dev-021-stg03の設計判断) を適用する。PoCの有効化条件と再現手順は [PoC検証記録](docs/poc-results.md) を参照する。 |
+| 検証 | 検証専用のWebホスト・DBスキーマ・DB認証情報に架空データを用意する。さくらでのOSアカウント・MySQLサーバー共用にはSTG-J04を反映した承認条件を適用する。[共有構成の承認条件](docs/dev-021.md#dev-021-stg04の設計判断) · [PoCの有効化条件と再現手順](docs/poc-results.md) |
 | 本番 | `APP_ENV=production`、`DEBUG=false`、正規のHTTPS `APP_FULL_BASE_URL` を設定し、PoCフラグはすべて無効にする。DB接続情報や `SECURITY_SALT` は実行環境から供給する。 |
 
 `config/app.php` を共通設定に使い、環境差分は環境変数またはGit管理外の `config/app_local.php` で指定する。`config/.env` もGit管理外とし、設定例にはダミー値のみを記載する。内部日時はUTC、画面表示はJSTとする。
