@@ -35,8 +35,14 @@ def verify(origin, container, executable, directory, pin):
             assert re.fullmatch(r"[0-9a-f]{48}", secret)
             return secret
 
-    root_pw = token_hex(24)
+    bcrypt_only = subprocess.check_output(
+        ["php", "-r", "echo in_array('argon2id', password_algos(), true) ? 'argon2id' : 'bcrypt';"], text=True
+    ) == "bcrypt"
+    hash_prefix = "$2y$12$" if bcrypt_only else "$argon2id$"
+    boundary = "春夏秋冬" * 2 + token_hex(24)
+    root_pw = boundary if bcrypt_only else boundary + "雪"
     root_temp = cli("init", "root")
+    assert sql(container, f"SELECT password_hash LIKE '{hash_prefix}%' FROM admins WHERE login_id='root'").strip() == "1"
     cli("init", "second", False)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=executable,
@@ -112,6 +118,10 @@ def verify(origin, container, executable, directory, pin):
         owner.get_by_role("button", name="変更して再ログイン").click()
         expect(owner.get_by_role("alert")).to_be_focused()
         assert show(owner, "/admin/login") == 200
+        if bcrypt_only:
+            expect(owner.get_by_label("新しいパスワード", exact=False)).to_have_accessible_name(re.compile("72バイト以内"))
+            rejected = post(owner, "/admin/password/change", csrf(owner), password=boundary + "x")
+            assert rejected.status == 422 and "72バイト以内" in rejected.text()
         owner.get_by_label("新しいパスワード", exact=False).fill(root_pw)
         owner.get_by_role("button", name="変更して再ログイン").click()
         assert login(owner, "root", root_pw) == 303
@@ -243,7 +253,10 @@ def verify(origin, container, executable, directory, pin):
         old = owner if active == "root" else second
         recovery = cli("recover", active)
         assert show(old, "/admin/accounts") == 401
-        activate(old, active, recovery, token_hex(24))
+        recovered_pw = "花鳥風月" * 2 + token_hex(24)
+        activate(old, active, recovery, recovered_pw)
+        assert login(page(), active, recovered_pw + "x") == 401
+        assert action(old, "add", recovered_pw + "x", "overlong").status == 401
         assert sql(container, "SELECT COUNT(*) FROM admin_sessions WHERE expires_at>authenticated_at+INTERVAL 8 HOUR").strip() == "0"
         audit = sql(container, "SELECT action,result,admin_id,target_id,details FROM admin_audit_logs")
         for operation in ("init", "login", "logout", "add", "disable", "reset", "change", "recover"):

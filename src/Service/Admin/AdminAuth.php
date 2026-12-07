@@ -224,14 +224,15 @@ final class AdminAuth
             }
             if (
                 !AdminPassword::allowed($password, $actor['login_id'])
-                || password_verify($password, $actor['password_hash'])
+                || AdminPassword::verify($password, $actor['password_hash'])
             ) {
-                $this->deny($id, 'change', 422, message: '15〜128文字で、推測されにくい別のパスワードを入力してください。');
+                $this->deny($id, 'change', 422, message: AdminPassword::lengthRequirement()
+                    . 'で、推測されにくい別のパスワードを入力してください。');
             }
             $this->db->execute(
                 "UPDATE admins SET password_hash=?,status='ACTIVE',password_changed_at=UTC_TIMESTAMP(6),
                 temporary_password_expires_at=NULL,locked_until=NULL,modified=UTC_TIMESTAMP(6) WHERE id=?",
-                [password_hash($password, PASSWORD_ARGON2ID), $id],
+                [AdminPassword::hash($password), $id],
             );
             $this->revokeAll($id);
             $this->audit($id, 'change', $id);
@@ -352,7 +353,7 @@ final class AdminAuth
         string $type = 'admin',
         ?string $reason = null,
     ): void {
-        if (strlen($password) <= 512 && password_verify($password, $actor['password_hash'])) {
+        if (AdminPassword::verify($password, $actor['password_hash'])) {
             return;
         }
         $id = (int)$actor['id'];
@@ -382,7 +383,7 @@ final class AdminAuth
             $this->deny($actor, $action, 422, message: '管理者IDは半角英数字・ピリオド・ハイフン・下線の1〜64文字です。');
         }
         $temporary = bin2hex(random_bytes(24));
-        $hash = password_hash($temporary, PASSWORD_ARGON2ID);
+        $hash = AdminPassword::hash($temporary);
         if ($target === null) {
             $this->db->execute(
                 "INSERT INTO admins (id,login_id,password_hash,role,status,temporary_password_expires_at,
