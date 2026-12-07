@@ -225,7 +225,7 @@ php "$DEPLOY" apply --bootstrap "$TARGET" --window-confirmed --backup "$BACKUP" 
 
 ## 検証環境の構築・更新
 
-DEV-021-STG01 は次の構成で運用する。通常の配備には `init`、`check`、`dry-run`、`review`、`apply`、`status` を使う。
+DEV-021-STG01〜03の検証構成を示す。実機配備の可否は[次回の実機作業](#dev-021-stg03の次回実機作業)で判定する。配備には `init`、`check`、`dry-run`、`review`、`apply`、`status` を使う。
 
 | 用途 | 実配置 |
 |---|---|
@@ -262,7 +262,7 @@ df -Pk . ../www/staging.workbooks
 
 配備にはLinuxまたはFreeBSDのPHP 8.3以上のCLIと対象lockの全拡張、Composer 2、Git、rsync、curl、標準の `diff` を使う。PHP CLIで `proc_open` と、私有領域で `flock`・`fsync`・同一ファイルシステム内の `rename` が使えることを検証する。PHPのファイルAPI、FreeBSD標準の `diff -a`、引数配列での外部コマンド起動を使用する。さくらではWeb・CLIともPHP 8.3.37、Webはモジュールモード。Composer 2.11.3、rsync 3.2.3、curl 7.80.0、MySQLクライアント8.0.35、サーバー8.0.46を確認済み。配備時のPython実行や追加インストールは不要。PHPの場所が複数ある場合は、承認したPHPを最初に解決する `PATH` をCLI・Composer・cronそれぞれで確認する。
 
-初回は承認済みmainコミットを使う。さくらの共有MySQLを使う場合はDEV-021-STG02を含む版を選ぶ。管理画面で正規URLのDocumentRootとTLSを設定し、検証専用のDBとアカウントを準備する。既存サイトの切替準備は後述の手順に従う。[初回移行](#既存サイトの初回移行)
+初回は全回帰が成功した承認済みmainコミットを使う。さくらの共有MySQLを使う場合はDEV-021-STG02を含む版を選ぶ。管理画面で正規URLのDocumentRootとTLSを設定し、検証専用のDBとアカウントを準備する。実機作業の再開順と配備前の停止条件を確認する。[次回の実機作業](#dev-021-stg03の次回実機作業) · [初回移行](#既存サイトの初回移行)
 
 ```sh
 umask 077
@@ -305,7 +305,7 @@ umask 077
 
 既定は独立したMySQLへの接続と厳密なDB単位のGRANT。DB管理者は、検証スキーマだけに必要な操作権限を持つ専用ユーザーを用意する。グローバル権限、追加DBの権限、ロール、権限委譲は付与しない。MySQL 8の `partial_revokes=OFF` ではDB名中の `_` と `%` をバックスラッシュでエスケープする。`partial_revokes=ON` ではDB名をそのまま指定する。起動時にreader/writerそれぞれの接続設定を確認し、接続後にDB名・UUID・認証済みユーザーを照合する。配備時には付与範囲も検査する。既知の本番DBホスト、その別名、または本番UUIDを指定する構成には、以下の個別承認が必要。[MySQL 8.0 GRANT](https://dev.mysql.com/doc/refman/8.0/en/grant.html)
 
-既存の `environment.json` がある場合、鍵は保ったまま `mkdir -m 700` で不足する `media`、`policies`、`sessions`、`backups` を `$PRIVATE` 配下に作る。既存の `logs/` と `tmp/sessions/` の実体・所有者・0700を照合する。設定・鍵・媒体・規約・バックアップは検証専用に用意する。共有OSユーザーで本番と同居する場合は、ディレクトリ分離だけでは同一UIDからの読取りを防げないため、実行主体と管理権限の分離を受入で確認する。
+既存の `environment.json` がある場合、鍵は保ったまま `mkdir -m 700` で不足する `media`、`policies`、`sessions`、`backups` を `$PRIVATE` 配下に作る。既存の `logs/` と `tmp/sessions/` の実体・所有者・0700を照合する。STG-J02により本番・検証のOSアカウント共用を許容する。checkout・公開先・非公開領域、設定、DB認証情報、署名鍵・salt・epoch、Session、媒体、規約、ログ、バックアップを環境別に管理する。非公開ディレクトリは0700、非公開ファイルは0600とし、検証は原則として架空データを使用する。外部サービスの本番接続は検証で無効にし、接続試験には承認済みの検証専用先を使う。実機ではWeb・CLI・cronのUIDと管理権限、必要な読取り・書込み権限を照合する。同一UIDのプロセスには両環境の所有者権限が及ぶため、環境をまたぐ読取り・変更を防ぎ切れない残存リスクがある。
 
 MySQLのグローバル既定値は `SYSTEM`（JST）のまま利用できる。Cakeの `Datasources.default.timezone` は `UTC` を維持する。DSNで上書きする場合も `timezone=UTC` を指定する。CakeのMySQLドライバは接続時にUTCオフセットを設定するため、名前付きタイムゾーン表の追加は不要。検査はreaderとwriterそれぞれでDB・サーバーUUID・セッションのUTC・時刻差（5秒以下）を確認する。グローバルな `SET GLOBAL time_zone` は不要。
 
@@ -313,16 +313,16 @@ Web・CLI・cronは同じファイルをゲート判定前に読み、`putenv()`
 
 ### さくら共有MySQLの個別承認
 
-対象はオーナー報告のMySQL 8.0.46、`mysql3120.db.sakura.ne.jp` または事業者提供の別名 `mysql80.heibon-salaryman.sakura.ne.jp`、UUID `a8cb78c3-e172-11f1-a547-5254008f6afc`。検証DBと接続ユーザーはともに `heibon-salaryman_workbooks_stg`、実認証アカウントは `heibon-salaryman_workbooks_stg@%`。本番DB `heibon-salaryman_workbooks` と復元試験DB `heibon-salaryman_workbooks_rst` は別スキーマ。オーナー報告では検証専用ユーザーから両DBへの `USE` はERROR 1044、検証DBの `USE` は成功し、表は0件だった。
+STG-J03により本番・検証のMySQLサーバー共用を条件付きで許容する。対象はオーナー報告のMySQL 8.0.46、`mysql3120.db.sakura.ne.jp` または事業者提供の別名 `mysql80.heibon-salaryman.sakura.ne.jp`、TCP 3306、STG02で固定したUUID `a8cb78c3-e172-11f1-a547-5254008f6afc`。検証DBと接続ユーザーはともに `heibon-salaryman_workbooks_stg`、実認証アカウントは `heibon-salaryman_workbooks_stg@%`。本番DB `heibon-salaryman_workbooks` と復元試験DB `heibon-salaryman_workbooks_rst` は別スキーマ。2026年12月7日の[オーナー報告](#dev-021-stg03の実機証跡と判定)に、検証専用ユーザーでの確認結果を記録する。
 
-オーナーは接続設定と別の管理記録で、対象ホスト、TCPポート、UUID、実サーバーの `@@hostname`、検証専用アカウント、GRANT、可視スキーマを確認する。`@@hostname` にはMySQLが返した値を使う。接続用のDNS名と同じかどうかも確認する。承認したホストを `environment.json` または `app_local.php` と `verification.json` に同じ表記で設定し、`socket` は省略する。ホストかサーバーが変わった場合は、構成を再確認して改めて承認する。
+オーナーは接続設定とは独立した証跡で、対象ホスト、TCPポート、UUID、実サーバーの `@@hostname`、検証専用アカウント、GRANT、可視スキーマを照合する。`@@hostname` の実測値は今回の報告に含まれていないため、MySQLが返した値を次回確認する。承認したホストを `environment.json` または `app_local.php` と `verification.json` に同じ表記で設定し、`socket` は省略する。ホストかサーバーが変わった場合は、構成を再確認して改めて承認する。
 
-承認後、`$PRIVATE/sakura-shared-mysql.json` を0600の通常ファイルとして用意する。実測したポートと実サーバー名を入れ、別名を使う場合は `host` を承認済みの別名にする。運用記録には承認者、日時、照合した証跡、未エスケープのGRANTを許容する判断を残す。
+権限境界を確認し、当該構成の個別承認を得てから `$PRIVATE/sakura-shared-mysql.json` を0600の通常ファイルとして用意する。実測したポートと実サーバー名を入れ、別名を使う場合は `host` を承認済みの別名にする。運用記録には承認者、日時、照合した証跡、未エスケープのGRANTの使用可否を残す。STG-J03の方針承認から実機用の個別承認は発行しない。
 
 ```json
 {
   "host": "mysql3120.db.sakura.ne.jp",
-  "port": "<確認済みのTCPポート>",
+  "port": "3306",
   "uuid": "a8cb78c3-e172-11f1-a547-5254008f6afc",
   "database": "heibon-salaryman_workbooks_stg",
   "account": "heibon-salaryman_workbooks_stg@%",
@@ -331,16 +331,20 @@ Web・CLI・cronは同じファイルをゲート判定前に読み、`putenv()`
 }
 ```
 
-共有構成では起動時と配備検査時に、reader/writer双方の設定済みホスト・ポート・DB名・ユーザーを照合する。実接続でも `DATABASE()`、`@@server_uuid`、`@@hostname`、`@@port`、`CURRENT_USER()` を確認する。オーナー報告どおり `partial_revokes=0` で事業者が次の2行を返す場合、後述の衝突対策をオーナーが承認できたときに限り `allow_unescaped_grant` にJSONの真偽値 `true` を指定できる。行順は問わず、両行を全文照合する。グローバル実権限、追加GRANT、ロール、`GRANT OPTION` があれば拒否する。共有構成の `SHOW DATABASES` は、検証DBが存在し、ほかは `information_schema` と `performance_schema` の範囲に収まる場合に通る。
+共有構成では起動時と配備検査時に、reader/writer双方の設定済みホスト・ポート・DB名・ユーザーを厳密に照合する。実接続でも `DATABASE()`、`@@server_uuid`、`@@hostname`、`@@port`、`CURRENT_USER()` を厳密に照合する。オーナー報告どおり `partial_revokes=0` で事業者が次の2行を返す場合、後述の権限境界と衝突対策の確認に基づく個別承認があるときに限り `allow_unescaped_grant` にJSONの真偽値 `true` を指定できる。この例外は行順を問わず両行を全文照合する。グローバル実権限、追加GRANT、ロール、`GRANT OPTION` があれば拒否する。共有構成の `SHOW DATABASES` は、検証DBが存在し、ほかは `information_schema` と `performance_schema` の範囲に収まる場合に通る。
 
 ```sql
 GRANT USAGE ON *.* TO `heibon-salaryman_workbooks_stg`@`%`
 GRANT ALL PRIVILEGES ON `heibon-salaryman_workbooks_stg`.* TO `heibon-salaryman_workbooks_stg`@`%`
 ```
 
-MySQLは `partial_revokes=0` のDB単位GRANTにある未エスケープの `_` を任意の1文字として扱う。バッククォートで囲んでも、例えば将来 `heibon-salarymanXworkbooksYstg` を作ると、同じGRANTでそのDBへのアクセスが成立する。可視スキーマの検査で確認できるのは検査時点の状態であり、GRANT自体の権限範囲は変わらない。例外を使う間は同じMySQLサーバーで `heibon-salaryman?workbooks?stg` に一致する他のDB名を予約し、`?` を任意の1文字としてDBの新設・改名・復元の前に照合する。配備・投入・削除の作業窓ではDBの追加と権限変更を止め、許可された変更後は再検査してから検証環境を再開する。共有サーバー全体で衝突を管理できる根拠が必要になる。[MySQL 8.0 GRANT](https://dev.mysql.com/doc/refman/8.0/en/grant.html) · [SHOW DATABASES](https://dev.mysql.com/doc/refman/8.0/en/show-databases.html)
+#### DB名の衝突と権限境界
 
-承認情報の欠落、照合の失敗、追加スキーマの検知、または事業者側を含む権限境界の確認不能は **BLOCKED**。上位閉鎖を維持して配備・データ操作を停止する。強制配備の経路はない。事業者が厳密なGRANTを提供できるか確認し、境界を確認できる構成で再検査する。
+- MySQLは `partial_revokes=0` のDB単位GRANTにある未エスケープの `_` を、バッククォート内でも任意の1文字として扱う。検証DBと別の名前が `heibon-salaryman?workbooks?stg`（`?` は任意の1文字）に一致すれば、現行のGRANTの範囲に入る。可視スキーマの検査はその時点の証跡であり、将来のDB作成や権限の変化を防げない。[MySQL 8.0 GRANT](https://dev.mysql.com/doc/refman/8.0/en/grant.html) · [MySQL 8.0.46の権限照合実装](https://github.com/mysql/mysql-server/blob/mysql-8.0.46/sql/auth/sql_auth_cache.cc#L1387-L1405)
+- 自契約では検証DB以外にパターンに一致する名前の作成・改名・復元を禁止する。対象MySQLサーバーの管理台帳で変更前に名前を照合し、DB追加・改名・復元・権限変更後に接続情報、GRANT、可視スキーマを再検査する。配備・投入・削除の各作業窓でも操作前に再検査し、その間のDB構成・権限変更を止める。想定外のGRANT・権限・可視スキーマを検知したら操作を停止し、閉鎖したまま原因と影響を確認する。
+- 事業者側は、公開資料で契約ごとの接頭辞と区切りの生成・一意性、使用可能文字、作成・改名・復元の全経路での強制、または衝突時にも権限を遮断する仕組みを確認する。既存の基本仕様の調査記録から確認できるのは接続元の制限までで、DB名前空間の保証は確認できない。オーナー報告の3スキーマは同じ接頭部を持つが、命名規則や他契約者への権限境界を証明するものではない。STG03では公開マニュアルの直接取得がCloudのネットワーク制限でできず、事業者への問い合わせや他契約者のDBに対する調査は実施していない。[さくらの基本仕様](https://help.sakura.ad.jp/rs/2251/) · [既存の公式仕様調査](dev-021.md#さくらスタンダード適合表)
+
+他契約者を含む境界は未確認のため、現行の共有構成での実機配備・投入・削除は **BLOCKED**。承認情報の欠落、設定値・実接続の不一致、想定外の権限・可視スキーマ、権限境界の確認不能のいずれかがあれば上位閉鎖を維持する。事業者への問い合わせを伴わずに検討できる代替は、厳密なDB単位GRANTが設定でき、他契約への権限が及ばないと確認できる構成、または専用のDBインスタンスを持つ独立した検証環境（例として検証専用VPS）とする。別契約を選ぶ場合も同じMySQLを割り当てられる可能性があるため、実サーバーと権限境界を確認する。切替は別途オーナー承認を得て、検証専用認証情報で再検査する。
 
 ### 検証用Basic認証と書込み停止
 
@@ -363,7 +367,7 @@ umask 077
 )
 ```
 
-3. プロキシ・Apache・アプリのログからAuthorizationとBasicユーザー名を除外する。認証エラーのログも照合する。管理できるApacheでは検証vhostだけで `LogLevel warn auth_basic:crit authn_file:crit` を使い、アクセスログ書式から認証関連項目を外す。さくらで同等の秘匿と0700／0600の読取りを確認できるまで窓を開けない。
+3. STG-J01により、検証用Basic認証のユーザー名はアクセスログに記録してよい。パスワード、`Authorization` ヘッダーの認証情報、認証トークン、Cookie内の秘密情報、その他の秘密情報は全ログと転送先で記録・漏洩を禁止する。管理できるApacheでは検証vhostのアクセスログ書式から秘密を含む項目を除き、必要に応じて `LogLevel warn auth_basic:crit authn_file:crit` を使う。さくらでは2026年12月8日以降に取得するログで実測する。秘密情報の非記録と非公開設定の読取り権限が確認できるまで、配備および検証利用への切替は保留する。[次回の実機作業](#dev-021-stg03の次回実機作業)
 4. 検証専用の上位制御をオーナーが設定し、cron・ワーカーを停止して排出する。共有Apacheの例は `deployment/staging-window.template`。検証DocumentRootまたはその実体への別経路だけを対象にし、`$PRIVATE/write-window`（0600）で閉鎖する。窓中は全書込みメソッド、OAuth callback等のGET、Cookie付きのアクセスに503を返し、Cookieのない固定スモーク経路のGET/HEADだけを通す。管理画面の設定や既存の親ルールと共存することを実測する。供用中の本番側閉鎖制御は既存の手順で管理する。
 5. 初回や旧 `Require local` からの切替では、上位制御を有効にしたまま、承認したSHAの `review` が出した `.htaccess.after` を照合し、Basic認証を先行して設定する。公開側 `index.php` は通常の `apply` で反映する。既存の認証やRewriteを変えた場合は `review` を取り直す。匿名401・認証済みプローブ204・私有パス403・書込み503を `check` で確認してから進む。`status` は通常利用時にも実行できる。
 6. `apply` 後も窓を保持して結果を保全する。オーナーが別途承認した後、上位の検証用書込み停止だけを解除し、認証なしでは401、認証済みなら試験用の書込みが可能であることを確認する。
@@ -386,7 +390,7 @@ curl 7.80.0の `-q`、`--resolve`、`--noproxy`、`--max-time`、`--request`、`
 
 ## 初回配備・日常更新
 
-検証vhostを外部から隔離し、**上位の設定**で全書込みメソッドに503を返す。全Host・静的資産も含めて閉鎖できることを確認し、cron・ワーカーを停止、実行中処理を排出する。ここで整合バックアップを取得し、復元可能性を照合する。ゲートを閉じる主体と解除する主体は運用側。SSH越しの検証TLSには信頼済みの検証CAを用いる。
+検証vhostを外部から隔離し、**上位の設定**で全書込みメソッドに503を返す。全Host・静的資産も含めて閉鎖できることを確認し、cron・ワーカーを停止、実行中処理を排出する。STG03の配備前条件を照合し、整合バックアップを取得して復元可能性を照合する。ゲートを閉じる主体と解除する主体は運用側。SSH越しの検証TLSには信頼済みの検証CAを用いる。[次回の実機作業](#dev-021-stg03の次回実機作業)
 
 ```sh
 cd /home/heibon-salaryman/staging.workbooks
@@ -442,7 +446,7 @@ rsyncの対象はGitにある `webroot/{css,img,js,vendor}` の許可形式の�
 
 ## 架空データの投入と削除
 
-検証環境に成功記録のあるSHAを配備し、migration済みで業務データが空であることを確認する。オーナー承認の窓でWebの書込みとcron・ワーカーを停止・排出し、検証DBの新しい整合バックアップを保全する。対象は架空の資格・問題・品質記録に限る。
+検証環境に成功記録のあるSHAを配備し、migration済みで業務データが空であることを確認する。投入・削除の都度、オーナー承認の窓でWebの書込みとcron・ワーカーを停止・排出し、共有MySQLの個別承認と権限境界を再確認して検証DBの新しい整合バックアップを保全する。対象は架空の資格・問題・品質記録に限る。[共有MySQLの停止条件](#db名の衝突と権限境界)
 
 ```sh
 cd /home/heibon-salaryman/staging.workbooks
@@ -480,18 +484,29 @@ bin/deploy data-remove --window-confirmed --backup "$BACKUP"
 | AC09 | さくらでの初回構築手順が明確である。 | PASS | 分離配置、専用DB、Basic認証の先行設定、上位閉鎖、初回配備・切戻しの手順を記載した。 |
 | AC10 | 関連試験と全回帰CIが成功する。 | PASS | 関連するローカル試験と `75fcf4f` の全回帰CI #204が成功。CIは全13ジョブ成功、経過4分35秒。[全回帰CI #204](https://github.com/hitosh308/workbooks/actions/runs/47760625557) |
 
-### 実機未確認事項
+STG01時点で実機確認に残った項目の最新状態は、下のSTG03実機証跡と再開手順で管理する。
 
-| 対応する受入条件 | さくらで確認する項目 |
-|---|---|
-| AC01・AC09 | 指定ディレクトリでの初回配備、実DocumentRoot、Web・CLIの実行UIDと必要な読取り・書込み権限。 |
-| AC03・AC04 | 正規HostのTLS・SNI・固定IP経路、初期ドメインや別名、直接PHPと静的資産、ApacheのAuthConfigと認証ファイルの読取り、認証情報のログ秘匿。 |
-| AC05 | 既存の親ルールとの共存、全書込み入口の閉鎖、cron・ワーカーの停止と排出、オーナー承認後の通常利用への切替。 |
-| AC06 | 検証DBの実接続先・UUID・専用ユーザー、本番DBへの権限が付与されていないこと。 |
-| AC07 | 実行主体と管理権限の分離、各非公開保存領域、暗号化バックアップの読戻し。 |
-| AC08・AC09 | さくらでのCSP、通常Safariでの動作、cronの動作。 |
+## DEV-021-STG03の実機証跡と判定
 
-本番と検証が同一OSアカウントで動く場合、ディレクトリと認証情報を分けても、同一UIDで動くプロセスには両環境の所有者権限が及ぶ。ディレクトリ0700・ファイル0600で制限できるのは別UIDからのアクセスであり、同一UID間の秘密値・Session・媒体等の読取りや変更は防げない。実機確認ではWeb・CLI・cronの実行主体と管理権限を照合する。
+2026年12月7日の実機記録は事業オーナーによる報告。今回のCodex作業では実機への接続・操作を実施していない。[承認した運用条件](dev-021.md#dev-021-stg03の設計判断)
+
+| 項目 | 判定 | 証跡・残件 |
+|---|---|---|
+| Basic認証 | 実機PASS | 診断中、未認証GET 401、認証済みGET 200、認証済みHEAD 200。 |
+| HTTPの書込み停止と閉鎖復元 | 実機PASS | 書込み停止マーカー作成、親 `.htaccess` への停止制御追加が成功。認証済みPOST、Cookie付きGET、許可対象外URIは503。診断後に閉鎖設定を復元し、検証・本番は503、既存ブログは200。 |
+| 検証専用DBユーザーの観測範囲 | 実機PASS | `partial_revokes=0` と上記のGRANT 2行を確認。本番DB・復元試験DBへの `USE` は各ERROR 1044、検証DBへの `USE` は成功し、テーブル数は0。可視DBは検証DB、`information_schema`、`performance_schema`。 |
+| 配備・DB照合・拒否の既存回帰 | 隔離PASS | STG01の配備試験とSTG02のMySQL 8.0.46共有構成試験で確認済み。接続・個別承認の不一致、過剰GRANT、追加可視DBの拒否、初回配備・更新、架空データ投入・削除、本番保護を含む。[STG01受入](#dev-021-stg01の受入記録) · [STG02試験記録](https://github.com/hitosh308/workbooks/pull/65) |
+| 認証ログ、実行主体、アプリケーション | 未確認 | 秘密情報の非記録、cron・ワーカーの停止と排出、実DocumentRoot・Web/CLI/cronのUIDと非公開領域の権限、固定TLS経路を含む全入口の確認、暗号化バックアップの読戻し、正式配備後のアプリ動作は未完了。診断GET/HEAD 200の記録は、配備用プローブ204やアプリのスモークとは別の経路。 |
+| 実機の共有MySQL配備 | BLOCKED | 他契約者を含む権限境界が未確認。現行構成の個別承認は保留。`@@hostname` とreader/writer双方の実接続照合も次回に残る。 |
+
+### DEV-021-STG03の次回実機作業
+
+1. 最新mainの完全SHAと同SHAのmain push全回帰成功を照合し、対象SHA・検証Host・作業窓のオーナー承認を得る。本番と検証の上位閉鎖を維持し、既存ブログへの影響を確認する。検証のcron・ワーカーの新規起動を止め、実行中の処理と接続を排出してから、書込み停止を確認する。
+2. 正規HostのDocumentRoot、TLS・SNI・固定IP経路、初期ドメインと別名、静的・直接PHP・APIを含む上位閉鎖を照合する。ApacheのAuthConfigと認証ファイルの読取り、Web・CLI・cronの実行主体、環境別の保存先、0700／0600、各実行主体による必要な読取り・書込み、外部連携の停止または検証専用先を確認する。
+3. 2026年12月8日以降に取得するログで、制限した診断経路の認証成功・失敗とCookie付き要求に対応するアクセス・エラー・プロキシ・PHP／アプリのログおよび転送先を照合する。使い捨ての検証専用資格と架空の目印を非記録の方法で使用し、パスワードやヘッダー等の実値を出さず、対象ログ・時刻・確認結果だけを保全する。診断終了後は上位閉鎖を復元し、検証・本番503とブログ200を照合する。対象ログの欠落や証跡不足は未確認のまま記録する。秘密の記録を検知した場合は閉鎖を維持し、影響確認と該当資格の失効・ログ設定修正後に再検査する。
+4. 公開資料と既存のオーナー証跡でDB名衝突と権限境界を評価する。現在の共有構成では境界を確認できるまで **BLOCKED** とし、上位閉鎖を維持する。解決できなければ前述の代替構成を選定する。境界が確認できた構成で、オーナーが実サーバー名を含む接続条件・GRANT・可視スキーマを記録し、共有構成なら既存STG02の個別承認を発行する。
+5. ログ秘匿、停止と排出、配備経路、DB境界の全条件を満たした後、現行の整合バックアップを取得し、暗号化と読戻しを確認する。上位の書込み停止を維持して `check` → `dry-run` → 差分の `review`・承認 → `apply` → `status` の既存手順を使う。初回Basic認証の先行設定に必要な `review` は `check` の前に実施する。配備・投入・削除の都度DBと閉鎖を再検査し、未達があれば操作を停止する。[Basic認証の先行設定](#検証用basic認証と書込み停止) · [初回配備・日常更新](#初回配備日常更新)
+6. 配備後も閉鎖したままスモーク結果を保全する。オーナーが検証利用を承認してから、検証側の書込み停止だけを解除し、Basic認証・非公開パス拒否・主要アプリ動作を架空データで検証する。CSP、通常Safari、承認後のcronを確認する。本番の閉鎖・公開・復元ゲートは既存の本番手順で管理する。
 
 ## 正式公開後の通常デプロイ（未解禁）
 
