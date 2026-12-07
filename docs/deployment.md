@@ -225,13 +225,16 @@ php "$DEPLOY" apply --bootstrap "$TARGET" --window-confirmed --backup "$BACKUP" 
 
 ## 検証環境の構築・更新
 
-検証用コピーは独立のHostとDBを用意する。`--bootstrap` を付けずに従来の6コマンドを使う。以下の分離配置と操作は検証用コピーが対象。
+DEV-021-STG01 は次の構成で運用する。通常の配備には `init`、`check`、`dry-run`、`review`、`apply`、`status` を使う。
 
 | 用途 | 実配置 |
 |---|---|
-| Git・Cake・Composer | `/home/heibon-salaryman/workbooks` |
-| HTTPSのDocumentRoot | `/home/heibon-salaryman/www/workbooks` |
-| 共通設定・配備記録 | `/home/heibon-salaryman/.workbooks-private` |
+| 正規URL | `https://staging-shikakumo.heibon-salaryman.com` |
+| Git・Cake・Composer | `/home/heibon-salaryman/staging.workbooks` |
+| HTTPSのDocumentRoot | `/home/heibon-salaryman/www/staging.workbooks` |
+| 非公開設定・配備記録 | `/home/heibon-salaryman/.staging.workbooks-private` |
+| DB | `heibon-salaryman_workbooks_stg` |
+| 環境設定 | `APP_ENV=staging`、`DEBUG=false` |
 | 手元の開発 | 環境指定省略で `ROOT/webroot/` |
 
 ## 実機を調べる
@@ -239,10 +242,10 @@ php "$DEPLOY" apply --bootstrap "$TARGET" --window-confirmed --backup "$BACKUP" 
 次は参照のみ。SSHでPOSIXシェル（さくらで必要なら最初に `sh`）を使う。ブラウザのphpinfoや設定ファイルの一括表示は使わない。
 
 ```sh
-cd /home/heibon-salaryman/workbooks
+cd /home/heibon-salaryman/staging.workbooks
 pwd -P
 git status --short --branch
-ls -ld . ../www/workbooks ../www/workbooks/index.php ../www/workbooks/.htaccess
+ls -ld . ../www/staging.workbooks ../www/staging.workbooks/index.php ../www/staging.workbooks/.htaccess
 command -v php composer rsync curl git diff
 php -v
 php -m
@@ -250,37 +253,36 @@ composer --version
 composer check-platform-reqs --no-dev --no-plugins
 mysql --version
 curl --version
-df -Pk . ../www/workbooks
+df -Pk . ../www/staging.workbooks
 ```
 
-管理画面で正規Host・追加Hostの実DocumentRoot、TLS、PHP版・SAPIを突き合わせる。検証HostでApache 2.4のRewrite、Options、Require、DirectoryIndexと上位階層のアクセス制限を確認する。実機でCLIとWebに必要な拡張、同一私有ファイルの読取、Session設定変更・flock・rename・fsyncの可否を確かめる。特に `session.save_path` の変更不能な固定はゲストSession切替を妨げる。既存の `index.php` や `.htaccess` は非記録のSSH端末でローカルエディタを使って確認する。認証・事業者指定ディレクティブの移設先を確定してから候補を承認する。
+管理画面で正規Host・追加Hostの実DocumentRoot、TLS、PHP版・SAPIを突き合わせる。検証HostでApache 2.4のRewrite、Options、AuthConfig、Headersと親階層の継承を確認する。実機でCLIとWebに必要な拡張、同一私有ファイルの読取、Session設定変更・flock・rename・fsyncの可否を確かめる。特に `session.save_path` の変更不能な固定はゲストSession切替を妨げる。既存の `index.php` や `.htaccess` は非記録のSSH端末でローカルエディタを使って確認する。
 
 ## 検証環境の初回設定
 
 配備にはLinuxまたはFreeBSDのPHP 8.3以上のCLIと対象lockの全拡張、Composer 2、Git、rsync、curl、標準の `diff` を使う。PHP CLIで `proc_open` と、私有領域で `flock`・`fsync`・同一ファイルシステム内の `rename` が使えることを検証する。PHPのファイルAPI、FreeBSD標準の `diff -a`、引数配列での外部コマンド起動を使用する。さくらではWeb・CLIともPHP 8.3.37、Webはモジュールモード。Composer 2.11.3、rsync 3.2.3、curl 7.80.0、MySQLクライアント8.0.35、サーバー8.0.46を確認済み。配備時のPython実行や追加インストールは不要。PHPの場所が複数ある場合は、承認したPHPを最初に解決する `PATH` をCLI・Composer・cronそれぞれで確認する。
 
-初回はこの機能を含む承認済みmainコミットを使う。次の `BASE` は空の検証領域の例。既存サイトの切替準備は[初回移行](#既存サイトの初回移行)に従う。
+初回はDEV-021-STG01を含む承認済みmainコミットを使う。管理画面で正規URLのDocumentRootとTLSを設定し、検証専用のDBとアカウントを準備する。既存サイトの切替準備は後述の手順に従う。[初回移行](#既存サイトの初回移行)
 
 ```sh
 umask 077
-BASE="$HOME/dev021-verify"
-mkdir -p "$BASE/www/workbooks"
-git clone --branch main https://github.com/hitosh308/workbooks.git "$BASE/workbooks"
-cd "$BASE/workbooks"
+mkdir -p /home/heibon-salaryman/www/staging.workbooks
+git clone --branch main https://github.com/hitosh308/workbooks.git /home/heibon-salaryman/staging.workbooks
+cd /home/heibon-salaryman/staging.workbooks
 mkdir -p logs tmp/cache/models tmp/cache/persistent tmp/cache/views tmp/sessions
 composer install --no-dev --prefer-dist --no-interaction --no-scripts
 bin/deploy init
-PRIVATE="$BASE/.workbooks-private"
+PRIVATE=/home/heibon-salaryman/.staging.workbooks-private
 ls -ld "$PRIVATE" "$PRIVATE/environment.json"
 ```
 
 `init` は所有者専用のディレクトリ（0700）と新規ファイル（0600）を作る。saltと鍵を各32バイト、独立した2つのepochを各16バイトの暗号学的乱数から生成し、直接ファイルへ保存する。既存ファイルがあれば停止する。既存データのある環境では既存鍵の来歴と移行・失効範囲を先に確認する。STEP1で露出した開発用saltの廃止・影響範囲・他環境での再利用有無はオーナー確認事項とし、実値の採取・転記を行わない。
 
-`environment.json` は**文字列から文字列へのJSONオブジェクト**。シェル展開は行わない。初期状態は `production`、`DEBUG=false`、originは空。更新時はコピーを私有領域で編集し、形式を確認して同じディレクトリ内でrenameする。作業中はWebとcronの書込みを停止する。
+`environment.json` は**文字列から文字列へのJSONオブジェクト**。初回の `init` は `staging`、`DEBUG=false`、正規URL、DocumentRootを設定する。接続情報は非公開で追記する。更新時はコピーを私有領域で編集し、形式を確認して同じディレクトリ内でrenameする。作業中はWebとcronの書込みを停止する。
 
 ```sh
-cd "$BASE/workbooks"
-PRIVATE="$BASE/.workbooks-private"
+cd /home/heibon-salaryman/staging.workbooks
+PRIVATE=/home/heibon-salaryman/.staging.workbooks-private
 umask 077
 ( set -C; cat "$PRIVATE/environment.json" > "$PRIVATE/environment.next" ) &&
   vim -Nu NONE -n -i NONE "$PRIVATE/environment.next" &&
@@ -290,20 +292,50 @@ umask 077
 
 | 項目 | 内容 |
 |---|---|
-| APP_ENV、DEBUG、APP_FULL_BASE_URL | 本番は `production`、`false`、上記の正規HTTPS origin。独立した検証Hostは `staging`、`false`、承認したHTTPS origin。Cloud隔離試験は既存の `dev004-isolated`、`false`、ループバックのTLS vhost（例 `https://deploy.test:8443`）。役割を変更する目的で本番の環境名を書き換えない。 |
-| APP_WWW_ROOT | 末尾スラッシュなしの絶対実体パス `$BASE/www/workbooks`。環境設定には変数を展開した文字列を記入する。Cakeの `App.wwwRoot` と非公開媒体の判定もこのディレクトリを使う。 |
+| APP_ENV、DEBUG、APP_FULL_BASE_URL | `staging`、`false`、`https://staging-shikakumo.heibon-salaryman.com`。 |
+| APP_WWW_ROOT | `/home/heibon-salaryman/www/staging.workbooks`。Cakeの `App.wwwRoot` と非公開媒体の判定もこのディレクトリを使う。 |
 | SECURITY_SALT | 生成済み64桁hex。検査は実際にCakeが採用したsaltとの一致も見る。 |
 | OPERATION_CONTEXT_KEYS、OPERATION_CONTEXT_ACTIVE_KEY | 鍵リングの**JSONを表す文字列**と、その中にあるID。IDは英字開始・英数字と `_-` で32文字以内、各鍵は64桁hex。初期IDは `k1`。署名実装自身で全キーを検査する。 |
 | OPERATION_CONTEXT_EPOCH、LEARNING_SESSION_EPOCH | 別々の16〜128文字の英数字・`_-`。通常更新で維持する。鍵ローテーション時は新旧鍵を全ワーカーに配布後にactiveを切り替え、有効な旧署名の期限を過ぎてから旧鍵を外す。復元時のepoch切替は復元手順の承認下で行う。 |
-| DATABASE_URL | CakeのMySQL DSN。資格情報の予約文字をpercent encodeする。DBを `app_local.php` で管理する場合はこの項目を省略できる。deployはCakeが実際に構成したreader/writerを調べる。 |
-| DB照合 | Cloud隔離試験は専用のMySQL 8、`dev004_sandbox` DB／ユーザー、TCP無効、`DEV004_MYSQL_SOCKET` に専用ソケット、DSNの `unix_socket` に同じパスを指定。`DEPLOY_DB_UUID` は管理者が承認したサーバーUUID。本番の読取検査には加えて `DEPLOY_DB_HOST`、`DEPLOY_DB_PORT`、`DEPLOY_DB_NAME`、`DEPLOY_DB_USER` を別途確認した構成台帳から記入する。UTCと5秒以内の時差も検査する。 |
-| Google・メール・媒体など | Googleを使う環境だけ `MEMBER_GOOGLE_CLIENT_ID`、`MEMBER_GOOGLE_CLIENT_SECRET`、`MEMBER_GOOGLE_CALLBACK_URL`（正規origin＋`/account/login/callback`）を組で設定。通知には `EMAIL_TRANSPORT_DEFAULT_URL`、`OPERATIONS_NOTIFICATION_TO/FROM`、検証では受け口専用transport。媒体・規約・Session領域は `QUESTION_MEDIA_ROOT`、`MEMBER_POLICY_ROOT`、`MEMBER_LOGIN_SESSION_BASE` に公開外のパスを指定。機能別の残りの項目は [設定台帳](dev-021.md) を参照。 |
+| DATABASE_URL | `heibon-salaryman_workbooks_stg` を指定したCakeのMySQL DSN。資格情報の予約文字をpercent encodeする。DBを非公開checkoutの `config/app_local.php` で管理する場合はこの項目を省略できる。Cakeはreader/writer両方のDB名を起動時に照合する。 |
+| ログ・媒体・規約・Session | Cakeのログは検証checkoutの `logs/`、ゲストと標準Sessionは `tmp/sessions/`、媒体・規約・ログインSessionは `$PRIVATE/media`、`$PRIVATE/policies`、`$PRIVATE/sessions` に限定する。各ディレクトリは実体パスで0700。標準SessionのCookie名は `workbooks_staging`、アプリのCookieは各Hostに限定する。 |
+| 外部サービス | Google SSO、通知の実送信、GA4、アフィリエイトの実案件は無効。メールはCakeのDebug transportに固定する。接続試験はオーナーが専用クライアント、受け口、計測先、架空案件を承認した別の隔離試験で行う。 |
 
-実サーバーの検証用コピーで `staging` を使う場合、オーナーは独立に確認した検証対象を `$PRIVATE/verification.json`（0600）に登録する。文字列項目は `checkout`（私有Git絶対パス）、`origin`（検証HTTPS）、`database`、`user`、`host`、`port`、`uuid`（検証MySQLのserver_uuid）。Unixソケットの場合だけ `socket` も指定する。本番用パス・正規Hostは拒否される。専用のDB・ユーザーと上位アクセス制限の実在を確認してから使用する。アプリの接続設定のコピーを承認記録にしない。
+オーナーは上位アクセス制限と検証DBの接続情報を独立に確認する。`$PRIVATE/verification.json`（0600）に、文字列で `checkout`（`/home/heibon-salaryman/staging.workbooks`）、`origin`（`https://staging-shikakumo.heibon-salaryman.com`）、`database`（`heibon-salaryman_workbooks_stg`）、`user`、`host`、`port`、`uuid`（検証MySQLの `server_uuid`）を登録する。Unixソケットの場合は `socket` も指定する。
+
+DB管理者は検証専用の接続先とユーザーを用意し、本番DB、グローバル権限、ロール、権限委譲を付けずに検証スキーマだけに必要な操作権限を付ける。MySQL 8の `partial_revokes=OFF` ではDB名中の `_` をバックスラッシュでエスケープしてDB単位のGRANTに指定する。`partial_revokes=ON` ではDB名をそのまま指定する。必要なDDLは対象migrationの範囲で付与する。reader/writerでDB名・設定上の接続先・実サーバーUUID・認証済みユーザーを照合し、配備検査は `SHOW GRANTS` の付与範囲も検査する。現行本番DBホストへの設定は起動時に拒否する。事業者側の制約で独立した接続先・ユーザー・必要な権限境界を確保できない場合は検証環境の構築を保留する。
+
+既存の `environment.json` がある場合、鍵は保ったまま `mkdir -m 700` で不足する `media`、`policies`、`sessions`、`backups` を `$PRIVATE` 配下に作る。既存の `logs/` と `tmp/sessions/` の実体・所有者・0700を照合する。設定・鍵・媒体・規約・バックアップは検証専用に用意する。共有OSユーザーで本番と同居する場合は、ディレクトリ分離だけでは同一UIDからの読取りを防げないため、実行主体と管理権限の分離を受入で確認する。
 
 MySQLのグローバル既定値は `SYSTEM`（JST）のまま利用できる。Cakeの `Datasources.default.timezone` は `UTC` を維持する。DSNで上書きする場合も `timezone=UTC` を指定する。CakeのMySQLドライバは接続時にUTCオフセットを設定するため、名前付きタイムゾーン表の追加は不要。検査はreaderとwriterそれぞれでDB・サーバーUUID・セッションのUTC・時刻差（5秒以下）を確認する。グローバルな `SET GLOBAL time_zone` は不要。
 
-Web・CLI・cronは同じファイルをゲート判定前に読み、`putenv()` を通す。同名のプロセス設定とファイルの値が矛盾すれば起動を停止する。Cakeは `app.php`、続いて既存の `app_local.php` を読み込む。後者のDBやメール設定を温存し、二重指定する項目は環境変数を参照させる。PHPUnitは実設定から独立する。従来の開発用 `config/.env` はシェル用。配備にはdotenvやComposer Installerを使わない。
+Web・CLI・cronは同じファイルをゲート判定前に読み、`putenv()` を通す。同名のプロセス設定とファイルの値が矛盾すれば起動を停止する。Cakeは `app.php`、続いて既存の `app_local.php` を読み込む。後者で設定済みの検証DB接続は使用できる。検証環境用の外部サービス停止とCookie・Session境界はCake設定の読込み後に適用する。PHPUnitは実設定から独立する。
+
+### 検証用Basic認証と書込み停止
+
+検証専用の `deployment/staging-htaccess.template` は、Basic認証と正規Hostを必須にする。HTTPSはさくらで確認済みの `Require expr` の `reqenv('HTTPS') == 'on'` を使う。`X-Forwarded-Proto` や `HTTPS` リクエストヘッダーで判定を上書きしない。認証は静的ファイルと直接PHPにも適用する。`X-Robots-Tag` と `robots.txt` は検索掲載を抑止する。アクセス制御は常時Basic認証が担う。
+
+1. `$PRIVATE/deploy-basic.json`（0600）に配備検査専用の `user` と `password` を文字列で登録する。ユーザー名は英数字・`_`・`-` の1〜64文字、パスワードは同じ文字集合の24〜72文字で新規生成する。利用者用認証も検証専用に用意する。非記録の端末でエディタの履歴・スワップを無効にして設定し、値をコマンドラインに入れない。
+2. `$PRIVATE/basic.htpasswd`（0600）にはbcryptハッシュを格納する。作成時は `umask 077` と排他作成を使い、配備検査専用の値をJSONから標準入力で読み込む。稼働中の追加・更新は私有領域で編集し、同じディレクトリ内で置換する。
+
+```sh
+umask 077
+( set -C
+  php -r '
+    $record = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
+    if (!preg_match("/^[A-Za-z0-9_-]{1,64}$/D", $record["user"] ?? "")
+        || !preg_match("/^[A-Za-z0-9_-]{24,72}$/D", $record["password"] ?? "")) {
+        exit(1);
+    }
+    echo $record["user"], ":", password_hash($record["password"], PASSWORD_BCRYPT), PHP_EOL;
+  ' < "$PRIVATE/deploy-basic.json" > "$PRIVATE/basic.htpasswd"
+)
+```
+
+3. プロキシ・Apache・アプリのログからAuthorizationとBasicユーザー名を除外する。認証エラーのログも照合する。管理できるApacheでは検証vhostだけで `LogLevel warn auth_basic:crit authn_file:crit` を使い、アクセスログ書式から認証関連項目を外す。さくらで同等の秘匿と0700／0600の読取りを確認できるまで窓を開けない。
+4. 検証専用の上位制御をオーナーが設定し、cron・ワーカーを停止して排出する。共有Apacheの例は `deployment/staging-window.template`。検証DocumentRootまたはその実体への別経路だけを対象にし、`$PRIVATE/write-window`（0600）で閉鎖する。窓中は全書込みメソッド、OAuth callback等のGET、Cookie付きのアクセスに503を返し、Cookieのない固定スモーク経路のGET/HEADだけを通す。管理画面の設定や既存の親ルールと共存することを実測する。供用中の本番側閉鎖制御は既存の手順で管理する。
+5. 初回や旧 `Require local` からの切替では、上位制御を有効にしたまま、承認したSHAの `review` が出した `.htaccess.after` を照合し、Basic認証を先行して設定する。公開側 `index.php` は通常の `apply` で反映する。既存の認証やRewriteを変えた場合は `review` を取り直す。匿名401・認証済みプローブ204・私有パス403・書込み503を `check` で確認してから進む。`status` は通常利用時にも実行できる。
+6. `apply` 後も窓を保持して結果を保全する。オーナーが別途承認した後、上位の検証用書込み停止だけを解除し、認証なしでは401、認証済みなら試験用の書込みが可能であることを確認する。
 
 ## 既存サイトの初回移行
 
@@ -317,7 +349,7 @@ Web・CLI・cronは同じファイルをゲート判定前に読み、`putenv()`
 
 ## 共有サーバーでのHTTPS検査
 
-既定は `--resolve 正規検証Host:ポート:127.0.0.1`。さくらの共有サーバーでループバックが対象TLS vhostに到達しない場合は、オーナーが当該検証Hostの承認済み接続先を調べ、`staging` の `verification.json` に文字列 `probe_address` としてIPv4またはIPv6を固定できる。接続先だけを変更し、URL・SNI・Host・証明書検証・書込み503・私有パス403の条件は維持する。候補の `Require local` と上位のアクセス制限を満たす経路で `check` からやり直す。
+既定は `--resolve 正規検証Host:ポート:127.0.0.1`。さくらの共有サーバーでループバックが対象TLS vhostに到達しない場合は、オーナーが当該検証Hostの承認済み接続先を調べ、`verification.json` に文字列 `probe_address` としてIPv4またはIPv6を固定できる。接続先だけを変え、URL・SNI・Host・証明書検証を維持する。`bin/deploy` は認証が必要なHTTPSリクエストだけに `curl --config -` で認証情報を渡す。認証情報は標準入力に限定し、スモーク結果はステータスと検査項目だけを表示する。
 
 curl 7.80.0の `-q`、`--resolve`、`--noproxy`、`--max-time`、`--request`、`--output`、`--write-out`、`--fail`、`--silent`、`--show-error` を使う。リダイレクト追従、DNSへの自動フォールバック、証明書検証の無効化は行わない。共有サーバー内で制限を保った到達経路を提供できない場合は `apply` を保留し、ローカルTLS vhostを提供できる独立した検証環境で回帰試験を行う。
 
@@ -326,19 +358,20 @@ curl 7.80.0の `-q`、`--resolve`、`--noproxy`、`--max-time`、`--request`、`
 検証vhostを外部から隔離し、**上位の設定**で全書込みメソッドに503を返す。全Host・静的資産も含めて閉鎖できることを確認し、cron・ワーカーを停止、実行中処理を排出する。ここで整合バックアップを取得し、復元可能性を照合する。ゲートを閉じる主体と解除する主体は運用側。SSH越しの検証TLSには信頼済みの検証CAを用いる。
 
 ```sh
-cd "$BASE/workbooks"
+cd /home/heibon-salaryman/staging.workbooks
 git fetch origin main
 TARGET=$(git rev-parse refs/remotes/origin/main)
 git log -1 --format='%H %s' "$TARGET"
-PRIVATE="$BASE/.workbooks-private"
+PRIVATE=/home/heibon-salaryman/.staging.workbooks-private
 # オーナーが上の完全SHAを承認してから、その版のスクリプトを使用する
 umask 077
 git show "${TARGET}:bin/deploy" > "$PRIVATE/deploy-$TARGET.php"
+# 初回や旧Require localからの切替では、先にreviewとBasic認証の設定手順を実施する
 php "$PRIVATE/deploy-$TARGET.php" check "$TARGET"
 php "$PRIVATE/deploy-$TARGET.php" dry-run "$TARGET"
 ```
 
-配備専用checkoutは `main`、未コミット変更なし、fetch済みmain先端へのfast-forwardが条件。上の私有コピーはスクリプト自体が更新されるリリースにも使える。最初の管理版以降は、更新前のアプリで事前検査し、Git・依存反映後に更新済みアプリでDBと署名を再検査する。
+配備専用checkoutは `main`、未コミット変更なし、fetch済みmain先端へのfast-forwardが条件。上の私有コピーはスクリプト自体が更新されるリリースにも使える。検証環境の事前検査は対象SHAを私有領域の一時ディレクトリに展開して行い、Git・依存反映後に更新済みのアプリでDBと署名を再検査する。
 
 `dry-run` はGitの旧・新SHA、実際の導入済み依存と対象lockの差、未適用migration ID、資産名、公開設定の追加・削除行数、対象キャッシュを表示する。既存の公開設定の本文は表示しない。DB履歴はSELECT、静的計画は `rsync --dry-run` を使う。初回と公開設定が変わる回だけ次を実行する。
 
@@ -349,22 +382,22 @@ vim -Nu NONE -n -i NONE -d "$PRIVATE/review/index.php.before" "$PRIVATE/review/i
 vim -Nu NONE -n -i NONE -d "$PRIVATE/review/.htaccess.before" "$PRIVATE/review/.htaccess.after"
 ```
 
-候補のindexは非公開checkoutの既存フロントコントローラーを呼び、Composer・Cakeと復元時の排出を共有する。Rewriteは正規HostとHTTPSを静的配信前に検査し、私有パスを拒否する。既存設定が担う機能と候補が両立しない場合は停止し、上位の制限と候補を修正して再レビューする。
+検証用 `deployment/staging-index.php` は公開側の `index.php` として配備される。Apacheの認証済みユーザー、HTTPS、検証用DocumentRoot、非公開設定を照合してから検証checkoutの `webroot/index.php` を呼ぶ。Apacheは静的配信前にも認証・正規Host・HTTPSを確認し、私有パスと想定外の直接PHPを拒否する。
 
-隔離試験は専用DBの実物を用い、CI応答のみを架空SHAに対応するテストデータに置き換える。[再現ランナー](../tests/Support/Deployment/run.sh) はCloudの既存MySQLランナーとApache 2.4 prefork／mod_phpを使用する。MySQL 8.0.46とJSTの既定値を試す場合は、隔離MySQLの `WORKBOOKS_MYSQL_ROOT` を指定し、`DEPLOY_TEST_MYSQL_VERSION=8.0.46 DEPLOY_TEST_MYSQL_ZONE=SYSTEM TZ=Asia/Tokyo` を設定する。PHP 8.3では、同じ版のモジュールを `DEPLOY_TEST_PHP_MODULE` に指定する。
+隔離試験は専用DBの実物を用い、CI応答は架空SHAに対応するテストデータに置き換える。`DEPLOY_TEST_MODE=staging`、`DEPLOY_TEST_NGINX`、`DEPLOY_TEST_HTTPD`、`DEPLOY_TEST_MODULES` を指定して `bin/codex-dev exec tests/Support/Deployment/run.sh` を実行する。nginxでTLSを終端し、Apacheへ非ローカルのクライアントとして渡す。Apacheの通常のHTTPS判定と分け、信頼済みの内部経路だけで環境変数を設定する。MySQL 8.0.46とJSTの既定値を試す場合は、隔離MySQLの `WORKBOOKS_MYSQL_ROOT` を指定し、`DEPLOY_TEST_MYSQL_VERSION=8.0.46 DEPLOY_TEST_MYSQL_ZONE=SYSTEM TZ=Asia/Tokyo` を設定する。PHP 8.3では、同じ版のモジュールを `DEPLOY_TEST_PHP_MODULE` に指定する。[再現ランナー](../tests/Support/Deployment/run.sh)
 
-以下のDB取得例は隔離MySQL専用。`$PRIVATE/client.cnf` には承認済み検証接続をエディタで設定し0600にする。コード・設定・媒体等も同じ整合点で保全し、読戻しを確認する。指定するSQLファイルは直近24時間以内の今回のバックアップ。秘密値やDSNをコマンド引数に入れない。
+以下はDEV-021-STG01の隔離MySQLでの取得例。実機は既定の暗号化・復元確認の手順で、DBとコード・設定・媒体を同じ整合点で保全する。配備で指定するバックアップは取得から24時間以内とする。`$PRIVATE/client.cnf`（0600）に対象の検証接続を設定し、秘密値やDSNはコマンド引数に出さない。[バックアップ手順](dev-021.md#step2の配備更新戻し方)
 
 ```sh
 umask 077
 mkdir -p "$PRIVATE/backups"
-BACKUP="$PRIVATE/backups/$(date -u +%Y%m%dT%H%M%SZ)-dev004.sql"
+BACKUP="$PRIVATE/backups/$(date -u +%Y%m%dT%H%M%SZ)-staging.sql"
 ( set -C; mysqldump --defaults-file="$PRIVATE/client.cnf" --single-transaction --no-tablespaces \
-    --set-gtid-purged=OFF dev004_sandbox > "$BACKUP" ) && test -s "$BACKUP"
+    --set-gtid-purged=OFF heibon-salaryman_workbooks_stg > "$BACKUP" ) && test -s "$BACKUP"
 ```
 
 ```sh
-# 初回の例。変更する公開ファイル名を過不足なく明示する
+# 公開設定が両方変わる例。変更する公開ファイル名を過不足なく明示する
 php "$PRIVATE/deploy-$TARGET.php" apply "$TARGET" --window-confirmed --backup "$BACKUP" \
   --approve-public index.php .htaccess
 # 通常回（公開設定差分なし）の実行形式
@@ -376,6 +409,20 @@ bin/deploy status
 
 rsyncの対象はGitにある `webroot/{css,img,js,vendor}` の許可形式のみ。シンボリックリンクや未知の形式は停止する。既存ファイルの削除は別途、対象と影響を特定してオーナーの承認を受ける。内容差のある資産だけを同期し、更新前と同じ秒でもmtimeを進める。Cakeの `Asset.timestamp=force` でCSS・JS・ブランド画像のURLが変わる。成功記録と処理中の段階は私有領域のJSONに残る。
 
+## 架空データの投入と削除
+
+検証環境に成功記録のあるSHAを配備し、migration済みで業務データが空であることを確認する。オーナー承認の窓でWebの書込みとcron・ワーカーを停止・排出し、検証DBの新しい整合バックアップを保全する。対象は架空の資格・問題・品質記録に限る。
+
+```sh
+cd /home/heibon-salaryman/staging.workbooks
+bin/deploy data-load --window-confirmed --backup "$BACKUP"
+# 検証利用の承認後に窓を開け、架空資格からゲスト演習を確認する
+# 削除時は窓を閉じ直し、排出後に今回のバックアップを指定する
+bin/deploy data-remove --window-confirmed --backup "$BACKUP"
+```
+
+実行時は配備済みの検証checkout、上位閉鎖、配備ロック、実DBの接続先・UUID・現在ユーザー・権限を照合する。投入は1トランザクションで行う。削除は投入時のダイジェストと一致するデータだけを対象とし、スキーマ・migration履歴・採番を初期化しない。利用中に業務表へ行が増えたり投入行を編集したりした場合は削除を拒否する。異常終了やダイジェストの不整合では閉鎖を維持し、記録とDBを照合して承認済みの投入前バックアップへの復元を判断する。
+
 ## 確認、切戻し、cron
 
 - **配備後**　`bin/deploy status` で最終成功UTC・SHA、DB履歴、資産と設定の差を確認する。書込み・ジョブの再開はオーナーが別途承認する。
@@ -383,8 +430,40 @@ rsyncの対象はGitにある `webroot/{css,img,js,vendor}` の許可形式の�
 - **切戻し**　静的ファイルだけの不整合も、承認した修正またはrevertコミットをmainでCIに通し、新たなfast-forwardとして配備する。DB・媒体復元が必要なら全入口を閉鎖し、整合バックアップと独立証跡を用いる [復元手順](dev-021.md)。旧版が新スキーマに対応することを確認する。
 - **BUG-001**　通常Safariで配備前後のロゴ・CSSのURL、HTTP状態、MIME、表示を比較する。`status` の資産差、実DocumentRoot、共有キャッシュのクエリ処理を確認する。
 - **BUG-002**　`check` のenvironment・signature・database、WebとCLIのPHP設定を照合する。GETで操作ID・文脈・CSRFの存在だけを確認し、そのフォームで演習第1問まで進める。Cookie・署名値を記録しない。実機原因は未確定。
-- **cron**　将来はWebと同じ非公開checkout・私有設定・実行UIDで `cd /home/heibon-salaryman/workbooks && /確認済みの絶対パス/php bin/cake.php purge_guest_sessions` を呼ぶ。これは件数照会。定期起動にはスケジューラ側の排他と復元許可の保持が必要。本番cronはゲート実装・周期承認後に設定する。[ジョブ別条件](dev-021.md#ジョブ一覧と閉鎖手順)
+- **検証環境のcron**　Webと同じ非公開設定・実行UIDで `cd /home/heibon-salaryman/staging.workbooks && /確認済みの絶対パス/php bin/cake.php purge_guest_sessions` を呼ぶ。これは件数照会。定期起動にはスケジューラ側の排他と復元許可の保持が必要。[ジョブ別条件](dev-021.md#ジョブ一覧と閉鎖手順)
+
+## DEV-021-STG01の受入記録
+
+オーナーによる再レビューで、PR #64のコード `75fcf4f` は合格。以下は正式な受入条件に対する実装・隔離試験段階の判定。隔離試験は nginx 1.26.3、Apache 2.4.71、PHP 8.4.28、MySQL 8.4.13、Chromium 156で実行した。[PR #64](https://github.com/hitosh308/workbooks/pull/64)
+
+| 受入ID | 正式な受入条件 | 判定 | 確認結果 |
+|---|---|---|---|
+| AC01 | 提案した分離ディレクトリ構成で起動・配備できる。 | 隔離PASS | 指定構成に対応する隔離配置で初回配備・更新とWeb・CLIの起動に成功。旧配置からの起動・配備を拒否した。 |
+| AC02 | 本番の設定やDBを変更しない。 | PASS | 変更対象を検証環境に限定し、本番初期構築は既存設定で隔離回帰試験を実施した。 |
+| AC03 | HTTPSかつ認証済みの利用者のみ検証環境にアクセスできる。 | 隔離PASS | 非ローカルのnginx→Apache経路で、HTTPSの匿名アクセスは401、認証済みアクセスは200。Apacheの信頼済みリクエスト環境変数でHTTPSを判定した。 |
+| AC04 | HTTP、別Host、直接PHP、静的資産などによる認証回避を拒否する。 | 隔離PASS | HTTP・別Host・HTTPS偽装ヘッダーを拒否し、直接PHPと静的資産にBasic認証を適用。私有パスと想定外のPHPを拒否した。 |
+| AC05 | 配備中の書込み停止と認証付きスモークテストが成功する。 | 隔離PASS | 上位ルールによる書込み503、認証付きトップ・CSS・私有パスの検査、配備後の停止継続を確認した。窓の解除後は認証付きゲスト演習が成功した。 |
+| AC06 | 本番DBへの誤接続を拒否する。 | 隔離PASS | DB名・接続先・実UUID・認証済みユーザーの不一致を拒否。検証専用ユーザーが本番相当の別スキーマにアクセスできないことを隔離MySQLで確認した。 |
+| AC07 | 秘密値・Session・媒体等が環境ごとに分離される。 | 隔離PASS | 専用salt・署名鍵・epochの生成、Host限定のSecure Cookie、Session・ログ・媒体・規約・バックアップ・Basic認証の保存先分離を確認した。 |
+| AC08 | 既存の本番初期構築・検証配備・隔離試験に回帰がない。 | PASS | 本番初期構築、検証配備、既存の隔離配備の各回帰試験に成功した。 |
+| AC09 | さくらでの初回構築手順が明確である。 | PASS | 分離配置、専用DB、Basic認証の先行設定、上位閉鎖、初回配備・切戻しの手順を記載した。 |
+| AC10 | 関連試験と全回帰CIが成功する。 | PASS | 関連するローカル試験と `75fcf4f` の全回帰CI #204が成功。CIは全13ジョブ成功、経過4分35秒。[全回帰CI #204](https://github.com/hitosh308/workbooks/actions/runs/47760625557) |
+
+### 実機未確認事項
+
+| 対応する受入条件 | さくらで確認する項目 |
+|---|---|
+| AC01・AC09 | 指定ディレクトリでの初回配備、実DocumentRoot、Web・CLIの実行UIDと必要な読取り・書込み権限。 |
+| AC03・AC04 | 正規HostのTLS・SNI・固定IP経路、初期ドメインや別名、直接PHPと静的資産、ApacheのAuthConfigと認証ファイルの読取り、認証情報のログ秘匿。 |
+| AC05 | 既存の親ルールとの共存、全書込み入口の閉鎖、cron・ワーカーの停止と排出、オーナー承認後の通常利用への切替。 |
+| AC06 | 検証DBの実接続先・UUID・専用ユーザー、本番DBへの権限が付与されていないこと。 |
+| AC07 | 実行主体と管理権限の分離、各非公開保存領域、暗号化バックアップの読戻し。 |
+| AC08・AC09 | さくらでのCSP、通常Safariでの動作、cronの動作。 |
+
+本番と検証が同一OSアカウントで動く場合、ディレクトリと認証情報を分けても、同一UIDで動くプロセスには両環境の所有者権限が及ぶ。ディレクトリ0700・ファイル0600で制限できるのは別UIDからのアクセスであり、同一UID間の秘密値・Session・媒体等の読取りや変更は防げない。実機確認ではWeb・CLI・cronの実行主体と管理権限を照合する。
 
 ## 正式公開後の通常デプロイ（未解禁）
 
 通常の本番 `check` と `apply` は復元ゲート未実装のため拒否する。公開前の開始・完了記録を維持し、本番で `--bootstrap` を通常更新に再利用しない。運用基盤、全入口の停止・復元、会員・退会・外部サービスの受入と、オーナーの公開承認を別工程で確認する。[DEV-021の公開条件](dev-021.md)
+
+本番cronはゲート実装・周期承認後に設定する。件数照会にはWebと同じ非公開checkout・私有設定・実行UIDで `cd /home/heibon-salaryman/workbooks && /確認済みの絶対パス/php bin/cake.php purge_guest_sessions` を呼ぶ。[ジョブ別条件](dev-021.md#ジョブ一覧と閉鎖手順)

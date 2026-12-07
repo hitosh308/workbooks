@@ -10,12 +10,17 @@ final class DevelopmentPracticeSeed extends BaseSeed
     /** Add fictional practice questions in the isolated development database. */
     public function run(): void
     {
-        $db = $this->getAdapter()->getConnection();
-        if (
-            getenv('APP_ENV') !== 'dev004-isolated' || !$db->getDriver() instanceof Mysql
-            || $db->config()['database'] !== 'dev004_sandbox' || empty($db->config()['unix_socket'])
-        ) {
-            throw new RuntimeException('This seed requires the isolated development MySQL database.');
+        $this->populate($this->getAdapter()->getConnection());
+    }
+
+    /** Populate the fictional catalog on a verified connection. */
+    public function populate(Connection $db): void
+    {
+        $staging = class_exists('WorkbooksStagingData', false) && WorkbooksStagingData::allowsSeed($db);
+        $isolated = getenv('APP_ENV') === 'dev004-isolated' && $db->getDriver() instanceof Mysql
+            && $db->config()['database'] === 'dev004_sandbox' && !empty($db->config()['unix_socket']);
+        if (!$staging && !$isolated) {
+            throw new RuntimeException('This seed requires a verified fictional-data database.');
         }
         $db->transactional(function (Connection $db): void {
             $cert = (int)$db->execute("SELECT id FROM certifications WHERE code = 'sample-ai'")->fetchColumn(0);

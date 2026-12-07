@@ -14,16 +14,18 @@ final class DevelopmentMastersSeed extends BaseSeed
      */
     public function run(): void
     {
-        $connection = $this->getAdapter()->getConnection();
-        if (
-            getenv('APP_ENV') !== 'dev004-isolated'
-            || !$connection->getDriver() instanceof Mysql
-            || $connection->config()['database'] !== 'dev004_sandbox'
-            || empty($connection->config()['unix_socket'])
-        ) {
-            throw new RuntimeException('This seed requires the isolated DEV-004 MySQL database.');
-        }
+        $this->populate($this->getAdapter()->getConnection());
+    }
 
+    /** Populate the fictional catalog on a verified connection. */
+    public function populate(Connection $connection): void
+    {
+        $staging = class_exists('WorkbooksStagingData', false) && WorkbooksStagingData::allowsSeed($connection);
+        $isolated = getenv('APP_ENV') === 'dev004-isolated' && $connection->getDriver() instanceof Mysql
+            && $connection->config()['database'] === 'dev004_sandbox' && !empty($connection->config()['unix_socket']);
+        if (!$staging && !$isolated) {
+            throw new RuntimeException('This seed requires a verified fictional-data database.');
+        }
         $connection->transactional(static function (Connection $connection): void {
             $common = [
                 'status' => 'DRAFT',

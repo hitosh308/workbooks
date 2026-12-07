@@ -90,7 +90,12 @@ if (getenv('APP_WWW_ROOT') !== false && Configure::read('App.wwwRoot') !== WWW_R
     throw new RuntimeException('Split public directory conflicts with local CakePHP configuration.');
 }
 
-if (env('APP_ENV') === 'production') {
+$stagingRuntime = ROOT === WORKBOOKS_STAGING_ROOT
+    || (defined('WORKBOOKS_DEPLOY_PREFLIGHT_ROOT') && WORKBOOKS_DEPLOY_PREFLIGHT_ROOT === WORKBOOKS_STAGING_ROOT);
+if ($stagingRuntime) {
+    require_once __DIR__ . '/staging.php';
+    WorkbooksStaging::configuration();
+} elseif (env('APP_ENV') === 'production') {
     Configure::write('debug', false);
 }
 
@@ -183,6 +188,10 @@ unset($fullBaseUrl);
  */
 Cache::setConfig(Configure::consume('Cache'));
 ConnectionManager::setConfig(Configure::consume('Datasources'));
+if ($stagingRuntime) {
+    WorkbooksStaging::database(ConnectionManager::get('default'), WorkbooksStaging::profile());
+}
+unset($stagingRuntime);
 TransportFactory::setConfig(Configure::consume('EmailTransport'));
 Mailer::setConfig(Configure::consume('Email'));
 Log::setConfig(Configure::consume('Log'));

@@ -9,6 +9,13 @@ stop_native_mysql() {
 start_native_mysql() {
     local run_dir=$1 expected_version=${2:-8.4.13} zone=${3:-+00:00}
     local tcp_port=${4:-} skip_networking=1
+    local database=${5:-dev004_sandbox}
+    local db_user=${6:-dev004_sandbox}
+    [[ "$database" =~ ^[a-z0-9_-]+$ && "$db_user" =~ ^[a-z0-9_-]+$ ]] || return 1
+    local grant_scope=$database
+    if [[ "$database" != dev004_sandbox ]]; then
+        grant_scope=${database//_/\\_}
+    fi
     local mysql_root=$WORKBOOKS_MYSQL_ROOT version attempt
     # The 8.0 client lacks --no-login-paths. Keep both clients off the user's login file.
     export MYSQL_TEST_LOGIN_FILE="$run_dir/.mylogin.cnf"
@@ -41,14 +48,17 @@ start_native_mysql() {
     root_password=$(php -r 'echo bin2hex(random_bytes(20));')
     cat >"$run_dir/accounts.sql" <<SQL
 ALTER USER 'root'@'localhost' IDENTIFIED BY '$root_password';
-CREATE DATABASE dev004_sandbox;
-CREATE USER 'dev004_sandbox'@'localhost' IDENTIFIED BY '$DEV004_MYSQL_PASSWORD';
-GRANT ALL PRIVILEGES ON dev004_sandbox.* TO 'dev004_sandbox'@'localhost';
+CREATE DATABASE \`$database\`;
+CREATE USER '$db_user'@'localhost' IDENTIFIED BY '$DEV004_MYSQL_PASSWORD';
+GRANT ALL PRIVILEGES ON \`$grant_scope\`.* TO '$db_user'@'localhost';
 SQL
+    if [[ "$database" != dev004_sandbox ]]; then
+        echo 'CREATE DATABASE `heibon-salaryman_workbooks`;' >>"$run_dir/accounts.sql"
+    fi
     native_mysql_client="$run_dir/client.cnf"
     cat >"$native_mysql_client" <<CNF
 [client]
-user=dev004_sandbox
+user=$db_user
 password=$DEV004_MYSQL_PASSWORD
 protocol=socket
 socket=$DEV004_MYSQL_SOCKET
@@ -60,7 +70,7 @@ CNF
     native_mysql_pid=$!
     for ((attempt = 0; attempt < 150; attempt++)); do
         if "$mysql_root/usr/bin/mysql" --defaults-file="$native_mysql_client" \
-            -NBe "SELECT @@skip_networking, @@GLOBAL.time_zone" dev004_sandbox 2>/dev/null |
+            -NBe "SELECT @@skip_networking, @@GLOBAL.time_zone" "$database" 2>/dev/null |
             grep -Fxq "$skip_networking"$'\t'"$zone"; then
             rm "$run_dir/accounts.sql"
             return 0

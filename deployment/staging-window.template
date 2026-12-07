@@ -1,0 +1,11 @@
+# Install in the parent under the provider's independent maintenance control.
+# The owner enables the private marker after stopping and draining cron/workers.
+RewriteEngine On
+RewriteOptions InheritDownBefore
+RewriteCond %{DOCUMENT_ROOT} =/home/heibon-salaryman/www/staging.workbooks [OR]
+RewriteCond %{REQUEST_FILENAME} ^/home/heibon-salaryman/www/staging\.workbooks(?:/|$)
+RewriteCond /home/heibon-salaryman/.staging.workbooks-private/write-window -f
+RewriteCond %{REQUEST_METHOD} !^(GET|HEAD)$ [OR]
+RewriteCond %{REQUEST_URI} !^/(?:index\.php|css/ui\.css|config/app\.php|__deployment_access_probe__)?$ [OR]
+RewriteCond %{HTTP:Cookie} !^$
+RewriteRule ^ - [R=503,END]
