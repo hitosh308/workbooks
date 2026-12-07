@@ -107,10 +107,11 @@ try {
             $require($host && $cfg['host'] === $host && (string)$cfg['port'] === $port
                 && ($cfg['unix_socket'] ?? '') === ($profile['socket'] ?? ''));
         }
-        $row = $driver->execute('SELECT DATABASE(), @@server_uuid, @@skip_networking, '
+        $row = $driver->execute('SELECT DATABASE(), @@server_uuid, @@skip_networking, @@session.time_zone, '
             . 'TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW()), UNIX_TIMESTAMP()')->fetch('num');
         $require($row && $row[0] === $database && $row[1] === $uuid
-            && (!$fixture || (int)$row[2] === 1) && (int)$row[3] === 0 && abs(time() - (int)$row[4]) <= 5);
+            && (!$fixture || (int)$row[2] === 1) && in_array($row[3], ['+00:00', 'UTC'], true)
+            && (int)$row[4] === 0 && abs(time() - (int)$row[5]) <= 5);
     }
     echo "OK database\n";
     $step = 'migration-ledger';
@@ -138,8 +139,11 @@ try {
         $require(isset($argv[2]) && ctype_digit($argv[2]));
         $permit = fopen('php://fd/' . $argv[2], 'r');
         $held = $permit ? fstat($permit) : false;
-        $expected = stat(dirname($root) . '/.workbooks-private/deploy.lock');
-        $require($held && $expected && $held['dev'] === $expected['dev'] && $held['ino'] === $expected['ino']);
+        $probe = fopen(dirname($root) . '/.workbooks-private/deploy.lock', 'r+b');
+        $expected = $probe ? fstat($probe) : false;
+        $require($held && $expected && $held['dev'] === $expected['dev'] && $held['ino'] === $expected['ino']
+            && !flock($probe, LOCK_EX | LOCK_NB, $blocked) && $blocked === 1
+            && flock($permit, LOCK_EX | LOCK_NB));
         $state = json_decode(file_get_contents(dirname($root) . '/.workbooks-private/deployment.json'), true);
         $require(($state['step'] ?? null) === 'migrations');
         $require(MemberAdmission::drainBoundary($db, static fn () => (new Migrations\Migrations())->migrate()));

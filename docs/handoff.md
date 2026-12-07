@@ -32,9 +32,9 @@
 - UI-006（PR #58）はmain統合済み。[統合後CI #192](https://github.com/hitosh308/workbooks/actions/runs/47663286284)成功。管理ナビと長い分野名の折返しを修正。隔離環境の画面・状態別結果、受入判定、画像、配備前の残件は[最終レビュー](ui-design/final-review.md)を参照。
 
 - DEV-021 STEP1（PR #59）のマージコミット `cb2fbbd` と [main CI #194](https://github.com/hitosh308/workbooks/actions/runs/47705554059) の全13ジョブ成功を照合。
-- DEV-021-2ABは `feature/dev-021-deployment`。非公開共通設定、WWW_ROOT、公開設定の差分承認、`bin/deploy`、キャッシュバスティング、CSP対応を実装。[初回・通常更新・障害時の操作](deployment.md)
-- Cloud内の別Git／DocumentRoot、Apache 2.4＋TLS・MySQL 8.4・Chromiumで演習開始、更新URL、厳格CSP、静的配信と閉鎖を確認。CI照会応答だけをテストデータに置換。設定／DB／宛先不正、汚れたGit、差分承認失効、排他、migration・rsync失敗、強制終了後の再実行拒否を確認した。[隔離試験](../tests/Support/Deployment/run.sh)
-- 本番applyは拒否。実機のPHP版・SAPIとSession設定可変性、UID、既存index／Rewrite、実DB、通常Safari、上位の全入口閉鎖はオーナー確認待ち。STEP1の露出済み開発用saltは廃止・再利用有無と影響範囲を実値抜きで確認する。
+- DEV-021-2AB（PR #60）は `a55a897` でmain統合済み。分離配置、共通設定、公開設定の差分承認、`bin/deploy`、キャッシュバスティング、CSP対応を実装。[初回・通常更新・障害時の操作](deployment.md)
+- DEV-021-2AB-REV01は `fix/dev-021-deploy-compatibility`。さくら実機のWeb・CLIのPHP 8.3.37とモジュールモードに合わせ、`bin/deploy` をPHPに移植。配備時のPythonは不要。既存のJSONと配備ゲートを維持し、承認済み検証用IPを指定できるTLS検査とCakeのDB接続単位のUTC検査を追加した。[HTTPS検査](deployment.md#共有サーバーでのhttps検査) · [隔離試験](../tests/Support/Deployment/run.sh)
+- 実機のMySQL 8.0.46は既定 `SYSTEM`（JST）。`config/.env` と `config/app_local.php` は既存・0600、操作文脈の署名3項目は未設定との報告。復元ゲート未実装のため本番applyは拒否。次回は検証用コピーの到達経路、実行UID・Session、既存index／Rewrite、独立DB、通常Safari、上位の全入口閉鎖を照合する。STEP1の露出済み開発用saltは廃止・再利用有無と影響範囲を実値抜きで確認する。[起動前の設定準備と切替順序](deployment.md#既存サイトの初回移行)
 
 ## 次回の再開位置
 

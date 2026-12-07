@@ -61,11 +61,19 @@ def commit(message):
     ci_response()
 
 
+# The fixture itself is Python, but the deployed command and its children must work without it.
+fake("python3", "exit 127\n")
 run("bin/deploy", "init")
 initial = file.read_bytes()
 run("bin/deploy", "init", ok=False)
 assert initial == file.read_bytes()
 env = json.loads(initial)
+assert private.stat().st_mode & 0o777 == 0o700 and file.stat().st_mode & 0o777 == 0o600
+assert all(isinstance(value, str) for value in env.values())
+key = json.loads(env["OPERATION_CONTEXT_KEYS"])[env["OPERATION_CONTEXT_ACTIVE_KEY"]]
+assert len(bytes.fromhex(env["SECURITY_SALT"])) == len(bytes.fromhex(key)) == 32
+assert len(bytes.fromhex(env["OPERATION_CONTEXT_EPOCH"])) == len(bytes.fromhex(env["LEARNING_SESSION_EPOCH"])) == 16
+assert env["OPERATION_CONTEXT_EPOCH"] != env["LEARNING_SESSION_EPOCH"]
 env.update(APP_ENV="dev004-isolated", APP_FULL_BASE_URL=origin, DATABASE_URL=os.environ.pop("DEPLOY_TEST_DSN"),
            DEV004_MYSQL_SOCKET=os.environ.pop("DEV004_MYSQL_SOCKET"), DEPLOY_DB_UUID=os.environ.pop("DEPLOY_TEST_UUID"))
 file.write_text(json.dumps(env))
@@ -80,8 +88,16 @@ file.write_text(json.dumps(env | {"APP_ENV": "staging"}))
 deploy("check", ok=False)
 profile = {"checkout": str(root), "origin": origin, "database": "dev004_sandbox", "user": "dev004_sandbox",
            "host": "localhost", "port": "3306", "socket": env["DEV004_MYSQL_SOCKET"], "uuid": env["DEPLOY_DB_UUID"]}
-(private / "verification.json").write_text(json.dumps(profile))
+profile_path = private / "verification.json"
+profile_path.write_text(json.dumps(profile))
 deploy("check")
+for address in ("https://deploy.test", "127.0.0.3"):
+    profile_path.write_text(json.dumps(profile | {"probe_address": address}))
+    deploy("check", ok=False)
+profile_path.write_text(json.dumps(profile | {"probe_address": "127.0.0.2"}))
+deploy("check")
+run("env", "CURL_CA_BUNDLE=/dev/null", "bin/deploy", "check", target, ok=False)
+profile_path.write_text(json.dumps(profile))
 file.write_text(json.dumps(env))
 # Only CI metadata is synthetic. HTTPS smoke requests still go to the local Apache server.
 fake("curl", f'''case "$*" in
@@ -91,7 +107,9 @@ esac
 ''')
 ci_response()
 for key, bad in [("APP_ENV", "production"), ("APP_WWW_ROOT", str(root)), ("OPERATION_CONTEXT_KEYS", "{{"),
-                 ("DEPLOY_DB_UUID", "other"), ("DATABASE_URL", env["DATABASE_URL"].replace("/dev004_sandbox?", "/other?")), ("SECURITY_SALT", None), ("WITHDRAWAL_ADMISSION", "isolated")]:
+                 ("DEPLOY_DB_UUID", "other"), ("DATABASE_URL", env["DATABASE_URL"].replace("/dev004_sandbox?", "/other?")),
+                 ("DATABASE_URL", env["DATABASE_URL"].replace("timezone=UTC", "timezone=%2B09%3A00")),
+                 ("SECURITY_SALT", None), ("WITHDRAWAL_ADMISSION", "isolated")]:
     changed = env.copy()
     if bad is None:
         changed.pop(key)
@@ -106,6 +124,9 @@ deploy("check", ok=False)
 (public / "img").symlink_to(private)
 deploy("check", ok=False)
 (public / "img").unlink()
+(public / "css").touch()
+deploy("check", ok=False)
+(public / "css").unlink()
 (public / "old.txt").write_text("preserve")
 (root / "webroot/css/.env").write_text("private fixture")
 # Ignored files never enter a release, and untracked work rejects deployment.
@@ -134,10 +155,19 @@ for key in ("SECURITY_SALT", "OPERATION_CONTEXT_EPOCH", "LEARNING_SESSION_EPOCH"
 deploy("review")
 args = ["--backup", str(private / "backups/fixture.sql"), "--window-confirmed",
         "--approve-public", "index.php", ".htaccess"]
+file.write_text(json.dumps(env | {"APP_ENV": "production"}))
+deploy("apply", *args, ok=False)
+assert not (private / "deployment.json").exists()
+file.write_text(json.dumps(env))
 with (private / "deploy.lock").open("a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     deploy("apply", *args, ok=False)
 assert not (private / "deployment.json").exists()
+state = private / "deployment.json"
+state.write_text(json.dumps({"target": target, "step": "migrations", "at": "2026-12-01T00:00:00+00:00"}))
+run("sh", "-c", 'php deployment/inspect.php migrate 3 3<"$1"', "sh", str(private / "deploy.lock"), ok=False)
+assert table_count() == "0"
+state.unlink()
 (public / "index.php").write_text("changed after review")
 deploy("apply", *args, ok=False)
 assert not (private / "deployment.json").exists()
@@ -217,7 +247,10 @@ with sync_playwright() as playwright:
     run("git", "switch", "-q", "-C", "main", previous)
     no_controls = args[:3]
     deploy("apply", *no_controls, ok=False)
-    run(str(approved_launcher), "apply", target, *no_controls)
+    profile_path.write_text(json.dumps(profile | {"probe_address": "127.0.0.2"}))
+    file.write_text(json.dumps(env | {"APP_ENV": "staging"}))
+    run("php", str(approved_launcher), "apply", target, *no_controls)
+    file.write_text(json.dumps(env))
     page.reload()
     assert all(before != after for before, after in zip(urls, versions()))
     assert "fixture revision" in page.evaluate("(url) => fetch(url).then(r => r.text())", versions()[0])

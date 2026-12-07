@@ -1,460 +1,784 @@
-#!/usr/bin/env python3
-"""Deploy only to a fenced verification installation. Run in the Git root."""
-import argparse
-import difflib
-import fcntl
-import hashlib
-import json
-import os
-from pathlib import Path
-import re
-import secrets
-import shutil
-import subprocess
-import sys
-import tempfile
-import time
-from datetime import datetime, timezone
-from urllib.parse import urlsplit
+#!/usr/bin/env php
+<?php
+declare(strict_types=1);
 
-ROOT = Path.cwd()
-PRIVATE = ROOT.parent / ".workbooks-private"
-PUBLIC = ROOT.parent / "www/workbooks"
-REPOSITORY = "hitosh308/workbooks"
-LIVE_ROOT = Path("/home/heibon-salaryman/workbooks")
-LIVE_ORIGIN = "https://shikakumo.heibon-salaryman.com"
-CONTROLS = ("index.php", ".htaccess")
-ASSET = re.compile(r"(?:css/[\w/-]+\.css|js/[\w/-]+\.js|img/[\w/-]+\.(?:png|webp|jpe?g)|"
-                   r"vendor/[\w-]+-[0-9.]+/(?:[\w-]+(?:\.min)?\.(?:css|js)|LICENSE))", re.ASCII)
+// Run from the private Git root. Keep this launcher self-contained so the
+// approved version can be copied out of Git before updating the checkout.
+final class DeployFailure extends RuntimeException
+{
+}
 
+final class Deploy
+{
+    private const LIVE_ROOT = '/home/heibon-salaryman/workbooks';
+    private const LIVE_ORIGIN = 'https://shikakumo.heibon-salaryman.com';
+    private const REPOSITORY = 'hitosh308/workbooks';
+    private const CONTROLS = ['index.php', '.htaccess'];
+    private const CACHES = ['_cake_model_', '_cake_translations_'];
+    private const STEPS = ['git', 'composer', 'migrations', 'assets', 'public-controls', 'cache', 'smoke'];
+    private const SHA = '~\A[0-9a-f]{40}\z~';
+    private const ASSET = '~\A(?:css/[a-zA-Z0-9_/-]+\.css|js/[a-zA-Z0-9_/-]+\.js|img/[a-zA-Z0-9_/-]+\.(?:png|webp|jpe?g)|'
+        . 'vendor/[a-zA-Z0-9_-]+-[0-9.]+/(?:[a-zA-Z0-9_-]+(?:\.min)?\.(?:css|js)|LICENSE))\z~';
 
-class Failure(Exception):
-    pass
+    private readonly string $private;
+    private readonly string $public;
+    private readonly int $uid;
+    private string $origin;
+    private string $probeAddress = '127.0.0.1';
+    /** @var resource|null */
+    private $lock = null;
 
-
-def need(condition, label):
-    if not condition:
-        raise Failure(label)
-
-
-def command(*args, input_data=None, directory=ROOT, umask=-1):
-    result = subprocess.run(args, cwd=directory, input=input_data or b"", stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, check=False, umask=umask)
-    need(result.returncode == 0, Path(args[0]).name)
-    return result.stdout
-
-
-def git(*args):
-    return command("git", "--no-optional-locks", "-c", "core.hooksPath=/dev/null", *args)
-
-
-def blob(target, path):
-    return git("show", f"{target}:{path}")
-
-
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
-
-
-def now():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def private_path(path, mode):
-    need(path.resolve() == path and path.stat().st_uid == os.getuid()
-         and path.stat().st_mode & 0o777 == mode, "private ownership or mode")
-
-
-def atomic(path, data, mode=0o600):
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
-        tmp = Path(out.name)
-        try:
-            out.write(data)
-            out.flush()
-            os.fchmod(out.fileno(), mode)
-            os.fsync(out.fileno())
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
-
-
-def save(path, data):
-    atomic(path, (json.dumps(data, indent=2) + "\n").encode())
-
-
-def initialize():
-    PRIVATE.mkdir(mode=0o700, exist_ok=True)
-    private_path(PRIVATE, 0o700)
-    need(not (PRIVATE / "environment.json").exists(), "private configuration already exists")
-    values = {
-        "APP_ENV": "production", "DEBUG": "false", "APP_FULL_BASE_URL": "",
-        "APP_WWW_ROOT": str(PUBLIC), "SECURITY_SALT": secrets.token_hex(32),
-        "OPERATION_CONTEXT_KEYS": json.dumps({"k1": secrets.token_hex(32)}),
-        "OPERATION_CONTEXT_ACTIVE_KEY": "k1", "OPERATION_CONTEXT_EPOCH": secrets.token_hex(16),
-        "LEARNING_SESSION_EPOCH": secrets.token_hex(16),
+    public function __construct(private readonly string $root)
+    {
+        $this->private = dirname($root) . '/.workbooks-private';
+        $this->public = dirname($root) . '/www/workbooks';
+        // A file created by this process identifies its effective UID without ext-posix.
+        $file = tmpfile();
+        try {
+            $this->uid = fstat($file)['uid'];
+        } finally {
+            fclose($file);
+        }
     }
-    # Exclusive creation. Even an interrupted initialization never replaces old keys.
-    with (PRIVATE / "environment.json").open("x") as out:
-        json.dump(values, out, indent=2)
-        out.write("\n")
-    print("OK private configuration created")
 
+    private static function need(bool $condition, string $label): void
+    {
+        if (!$condition) {
+            throw new DeployFailure($label);
+        }
+    }
 
-def split_paths():
-    need(ROOT.name == "workbooks" and git("rev-parse", "--show-toplevel").decode().strip() == str(ROOT),
-         "run in the workbooks checkout root")
-    need(PRIVATE.resolve() == PRIVATE and PUBLIC.resolve() == PUBLIC and PUBLIC.is_dir()
-         and ROOT not in PUBLIC.parents and PUBLIC not in ROOT.parents, "split directory layout")
-    need("www" not in ROOT.parent.parts and "public_html" not in ROOT.parent.parts
-         and (ROOT / "webroot").resolve() == ROOT / "webroot", "private checkout and source directory")
+    private function command(
+        array $args,
+        string $input = '',
+        ?string $directory = null,
+        array $codes = [0],
+        ?int $mask = null,
+        bool $migration = false,
+        ?int &$status = null,
+    ): string {
+        // File-backed I/O allows large rsync lists and Git blobs without pipe deadlocks.
+        $stdin = tmpfile();
+        $stdout = tmpfile();
+        try {
+            self::need(fwrite($stdin, $input) === strlen($input) && rewind($stdin), 'command input');
+            $fds = [$stdin, $stdout, ['file', '/dev/null', 'w']];
+            if ($migration) {
+                $fds[3] = $this->lock;
+            }
+            $originalMask = $mask === null ? null : umask($mask);
+            try {
+                $process = proc_open($args, $fds, $pipes, $directory ?? $this->root);
+            } finally {
+                if ($originalMask !== null) {
+                    umask($originalMask);
+                }
+            }
+            self::need(is_resource($process), basename($args[0]));
+            $status = proc_close($process);
+            self::need(in_array($status, $codes, true), basename($args[0]));
+            self::need(rewind($stdout), 'command output');
+            return stream_get_contents($stdout);
+        } finally {
+            fclose($stdout);
+            fclose($stdin);
+        }
+    }
 
+    private function git(string ...$args): string
+    {
+        return $this->command(['git', '--no-optional-locks', '-c', 'core.hooksPath=/dev/null', ...$args]);
+    }
 
-def layout():
-    file = PRIVATE / "environment.json"
-    private_path(file, 0o600)
-    need(file.is_file() and file.stat().st_nlink == 1 and file.stat().st_size <= 65536, "private configuration")
-    env = json.loads(file.read_bytes())
-    need(isinstance(env, dict) and env.get("APP_WWW_ROOT") == str(PUBLIC), "public destination")
-    origin = env.get("APP_FULL_BASE_URL", "")
-    if ROOT == LIVE_ROOT:
-        need(env.get("APP_ENV") == "production" and env.get("APP_FULL_BASE_URL") == LIVE_ORIGIN,
-             "production identity")
-    elif env.get("APP_ENV") == "staging":
-        profile = PRIVATE / "verification.json"
-        private_path(profile, 0o600)
-        approved = json.loads(profile.read_bytes())
-        need(re.fullmatch(r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::[0-9]{1,5})?", origin)
-             and urlsplit(origin).hostname != urlsplit(LIVE_ORIGIN).hostname
-             and approved["origin"] == origin and approved["checkout"] == str(ROOT), "approved verification site")
-    else:
-        need(env.get("APP_ENV") == "dev004-isolated"
-             and re.fullmatch(r"https://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.test(?::[0-9]{1,5})?",
-                              env.get("APP_FULL_BASE_URL", "")), "restricted verification site")
-    for directory, dirs, files in os.walk(PUBLIC):
-        for name in dirs + files:
-            item = Path(directory) / name
-            need(not item.is_symlink() and (name != ".htaccess" or item.parent == PUBLIC),
-                 "link or nested public control")
-    print("OK split directories and private configuration")
-    return urlsplit(env["APP_FULL_BASE_URL"])
+    private function blob(string $target, string $path): string
+    {
+        return $this->git('show', "$target:$path");
+    }
 
+    private static function exists(string $path): bool
+    {
+        return file_exists($path) || is_link($path);
+    }
 
-def revision(target):
-    need(re.fullmatch("[0-9a-f]{40}", target), "full approved commit required")
-    head = git("rev-parse", "HEAD").decode().strip()
-    need(git("symbolic-ref", "--short", "HEAD").strip() == b"main", "deployment branch")
-    need(not git("status", "--porcelain", "--untracked-files=all"), "dirty worktree")
-    need(git("rev-parse", "refs/remotes/origin/main").decode().strip() == target, "fetched origin/main")
-    git("merge-base", "--is-ancestor", head, target)
-    need(Path(__file__).read_bytes() == blob(target, "bin/deploy"), "use the target bin/deploy")
-    print(f"OK Git {head} -> {target}")
+    private function privatePath(string $path, int $mode): void
+    {
+        clearstatcache(true, $path);
+        self::need(realpath($path) === $path, 'private ownership or mode');
+        $stat = stat($path);
+        self::need($stat['uid'] === $this->uid && ($stat['mode'] & 0777) === $mode, 'private ownership or mode');
+        self::need($mode === 0700 ? is_dir($path) : (is_file($path) && $stat['nlink'] === 1), 'private file type');
+    }
 
+    private static function json(string $path): array
+    {
+        $value = json_decode(file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
+        self::need(is_array($value), 'invalid JSON configuration or record');
+        return $value;
+    }
 
-def inspect(lock=None):
-    args = ["php", "-d", "display_errors=0", "deployment/inspect.php"]
-    inherited = ()
-    if lock is not None:
-        inherited = (lock.fileno(),)
-        args.extend(["migrate", str(lock.fileno())])
-    result = subprocess.run(args, capture_output=True, check=False, pass_fds=inherited)
-    applied = set()
-    last = ""
-    for line in result.stdout.decode(errors="replace").splitlines():
-        if re.fullmatch(r"(?:OK|FAIL) (?:PHP|environment|admission|signature|database|migration-ledger|migrations)", line):
-            print(line)
-            last = line
-        elif re.fullmatch(r"UP [0-9]{14}", line):
-            applied.add(line[3:])
-    need(result.returncode == 0 and last == ("OK migrations" if lock else "OK migration-ledger"), "application preflight")
-    return applied
+    private static function encode(array $data): string
+    {
+        return json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n";
+    }
 
+    private static function write($file, string $data): void
+    {
+        self::need(fwrite($file, $data) === strlen($data) && fflush($file) && fsync($file), 'write file');
+    }
 
-def migration_plan(target, applied):
-    names = git("ls-tree", "--name-only", "-r", target, "config/Migrations").decode().splitlines()
-    ids = set()
-    for name in names:
-        match = re.fullmatch(r"config/Migrations/([0-9]{14})_[A-Za-z0-9_]+\.php", name)
-        need(match and match[1] not in ids, "migration filename")
-        ids.add(match[1])
-    need(applied <= ids, "unknown applied migration")
-    pending = sorted(ids - applied)
-    print("Migrations:", " ".join(pending) or "current")
-    return pending
+    private static function atomic(string $path, string $data, int $mode = 0600): void
+    {
+        $directory = dirname($path);
+        $temp = tempnam($directory, '.deploy-');
+        try {
+            self::need(dirname($temp) === $directory, 'temporary file location');
+            $file = fopen($temp, 'wb');
+            try {
+                self::need(chmod($temp, $mode), 'file mode');
+                self::write($file, $data);
+            } finally {
+                fclose($file);
+            }
+            self::need(rename($temp, $path), 'replace file');
+        } finally {
+            if (file_exists($temp)) {
+                unlink($temp);
+            }
+        }
+    }
 
+    private function scratch(callable $work): mixed
+    {
+        $directory = $this->private . '/.deploy-' . bin2hex(random_bytes(16));
+        self::need(mkdir($directory, 0700), 'temporary directory');
+        try {
+            return $work($directory);
+        } finally {
+            $files = new RecursiveIteratorIterator(
+                new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS),
+                RecursiveIteratorIterator::CHILD_FIRST,
+            );
+            foreach ($files as $path => $file) {
+                if ($file->isDir() && !$file->isLink()) {
+                    rmdir($path);
+                } else {
+                    unlink($path);
+                }
+            }
+            rmdir($directory);
+        }
+    }
 
-def dependencies(target):
-    with tempfile.TemporaryDirectory(dir=PRIVATE) as stage:
-        for filename in ["composer.json", "composer.lock"]:
-            (Path(stage) / filename).write_bytes(blob(target, filename))
-        command("composer", "validate", "--no-plugins", "--no-check-publish", directory=stage)
-        command("composer", "check-platform-reqs", "--lock", "--no-dev", "--no-plugins", directory=stage)
-        locked = json.loads((Path(stage) / "composer.lock").read_bytes())["packages"]
-    installed = json.loads((ROOT / "vendor/composer/installed.json").read_bytes())["packages"]
+    private function initialize(): void
+    {
+        if (!self::exists($this->private)) {
+            @mkdir($this->private, 0700);
+        }
+        $this->privatePath($this->private, 0700);
+        $path = $this->private . '/environment.json';
+        $hex = static fn (int $size): string => bin2hex(random_bytes($size));
+        $data = self::encode([
+            'APP_ENV' => 'production',
+            'DEBUG' => 'false',
+            'APP_FULL_BASE_URL' => '',
+            'APP_WWW_ROOT' => $this->public,
+            'SECURITY_SALT' => $hex(32),
+            'OPERATION_CONTEXT_KEYS' => json_encode(['k1' => $hex(32)], JSON_THROW_ON_ERROR),
+            'OPERATION_CONTEXT_ACTIVE_KEY' => 'k1',
+            'OPERATION_CONTEXT_EPOCH' => $hex(16),
+            'LEARNING_SESSION_EPOCH' => $hex(16),
+        ]);
+        // The exclusive open preserves existing keys even with simultaneous init calls.
+        $file = @fopen($path, 'xb');
+        self::need($file !== false, 'private configuration already exists or cannot be created');
+        try {
+            self::write($file, $data);
+        } finally {
+            fclose($file);
+        }
+        echo "OK private configuration created\n";
+    }
 
-    def versions(packages):
-        return {p["name"]: (p["version"], p.get("source", {}).get("reference")) for p in packages}
+    private function splitPaths(): void
+    {
+        self::need(basename($this->root) === 'workbooks' && self::exists($this->root . '/.git')
+            && trim($this->git('rev-parse', '--show-toplevel')) === $this->root, 'run in the workbooks checkout root');
+        self::need((!self::exists($this->private) || realpath($this->private) === $this->private)
+            && realpath($this->public) === $this->public && is_dir($this->public), 'split directory layout');
+        self::need(!array_intersect(['www', 'public_html'], explode('/', dirname($this->root)))
+            && realpath($this->root . '/webroot') === $this->root . '/webroot', 'private checkout and source directory');
+    }
 
-    wanted, current = versions(locked), versions(installed)
-    changes = [name for name in sorted(wanted.keys() | current.keys()) if wanted.get(name) != current.get(name)]
-    for name in changes:
-        need(re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+", name), "package name")
-        print("Composer", "remove" if name not in wanted else "install" if name not in current else "update", name)
-    print("OK locked dependencies and PHP platform")
-    return changes
+    private function publicFiles(): RecursiveIteratorIterator
+    {
+        return new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($this->public, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::SELF_FIRST,
+        );
+    }
 
+    private function layout(): void
+    {
+        $file = $this->private . '/environment.json';
+        $this->privatePath($file, 0600);
+        self::need(filesize($file) <= 65536, 'private configuration');
+        $env = self::json($file);
+        self::need(($env['APP_WWW_ROOT'] ?? null) === $this->public, 'public destination');
+        $origin = $env['APP_FULL_BASE_URL'] ?? '';
+        self::need(is_string($origin), 'HTTPS origin');
+        if ($this->root === self::LIVE_ROOT) {
+            self::need(($env['APP_ENV'] ?? null) === 'production' && $origin === self::LIVE_ORIGIN, 'production identity');
+        } elseif (($env['APP_ENV'] ?? null) === 'staging') {
+            $path = $this->private . '/verification.json';
+            $this->privatePath($path, 0600);
+            $profile = self::json($path);
+            self::need(preg_match('~\Ahttps://[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::[0-9]{1,5})?\z~', $origin) === 1
+                && parse_url($origin, PHP_URL_HOST) !== parse_url(self::LIVE_ORIGIN, PHP_URL_HOST)
+                && ($profile['origin'] ?? null) === $origin
+                && ($profile['checkout'] ?? null) === $this->root, 'approved verification site');
+            if (array_key_exists('probe_address', $profile)) {
+                $address = $profile['probe_address'];
+                self::need(is_string($address) && filter_var($address, FILTER_VALIDATE_IP) !== false,
+                    'approved verification probe address');
+                $this->probeAddress = $address;
+            }
+        } else {
+            self::need(($env['APP_ENV'] ?? null) === 'dev004-isolated'
+                && preg_match('~\Ahttps://[a-z0-9-]+(?:\.[a-z0-9-]+)*\.test(?::[0-9]{1,5})?\z~', $origin) === 1,
+                'restricted verification site');
+        }
+        $port = parse_url($origin, PHP_URL_PORT);
+        self::need($port === null || (is_int($port) && $port > 0), 'HTTPS port');
+        $this->origin = $origin;
+        foreach ($this->publicFiles() as $file) {
+            self::need(!$file->isLink() && ($file->getFilename() !== '.htaccess' || $file->getPath() === $this->public),
+                'link or nested public control');
+        }
+        echo "OK split directories and private configuration\n";
+    }
 
-def asset_plan(target):
-    changes = {}
-    records = git("ls-tree", "-rz", target, "webroot").split(b"\0")
-    tracked = set()
-    for record in filter(None, records):
-        meta, path = record.decode().split("\t", 1)
-        if path == "webroot/index.php":
-            continue
-        relative = path.removeprefix("webroot/")
-        need(meta.startswith("100644 blob ") and ASSET.fullmatch(relative), "unapproved public asset")
-        src, dest = ROOT / path, PUBLIC / relative
-        need(src.resolve() == src and dest.resolve() == dest and (not dest.exists() or dest.is_file()),
-             "unsafe asset path")
-        tracked.add(relative)
-        content = blob(target, path)
-        if not dest.exists() or dest.read_bytes() != content:
-            changes[relative] = content
-            print("Asset", "update" if dest.exists() else "add", relative)
-    for dest in PUBLIC.rglob("*"):
-        relative = dest.relative_to(PUBLIC).as_posix()
-        if dest.is_file() and ASSET.fullmatch(relative) and relative not in tracked:
-            print("Asset retain (outside release)", relative)
-    print("OK public asset inventory")
-    return changes
+    private function revision(string $target): void
+    {
+        self::need(preg_match(self::SHA, $target) === 1, 'full approved commit required');
+        $head = trim($this->git('rev-parse', 'HEAD'));
+        self::need(trim($this->git('symbolic-ref', '--short', 'HEAD')) === 'main', 'deployment branch');
+        self::need($this->git('status', '--porcelain', '--untracked-files=all') === '', 'dirty worktree');
+        self::need(trim($this->git('rev-parse', 'refs/remotes/origin/main')) === $target, 'fetched origin/main');
+        $this->git('merge-base', '--is-ancestor', $head, $target);
+        self::need(file_get_contents(__FILE__) === $this->blob($target, 'bin/deploy'), 'use the target bin/deploy');
+        echo "OK Git $head -> $target\n";
+    }
 
+    private function inspect(bool $migrate = false): array
+    {
+        $args = [PHP_BINARY, '-d', 'display_errors=0', '-d', 'log_errors=0', 'deployment/inspect.php'];
+        if ($migrate) {
+            $args = [...$args, 'migrate', '3'];
+        }
+        $output = $this->command($args, codes: [0, 1], migration: $migrate, status: $status);
+        $applied = [];
+        $last = '';
+        foreach (explode("\n", $output) as $line) {
+            if (preg_match('~\A(?:OK|FAIL) (?:PHP|environment|admission|signature|database|migration-ledger|migrations)\z~', $line)) {
+                echo "$line\n";
+                $last = $line;
+            } elseif (preg_match('~\AUP [0-9]{14}\z~', $line)) {
+                $applied[] = substr($line, 3);
+            }
+        }
+        self::need($status === 0 && $last === ($migrate ? 'OK migrations' : 'OK migration-ledger'), 'application preflight');
+        return $applied;
+    }
 
-def control_plan(target, origin):
-    desired = {"index.php": blob(target, "deployment/index.php"),
-               ".htaccess": blob(target, "deployment/htaccess.template").replace(
-                   b"@HOST_REGEX@", re.escape(origin.netloc).encode("ascii"))}
-    changes = {}
-    for name, new in desired.items():
-        path = PUBLIC / name
-        need(path.resolve() == path and (not path.exists() or path.is_file()), "unsafe public control")
-        old = path.read_bytes() if path.exists() else None
-        if old != new:
-            changes[name] = (old, new)
-            # Existing controls may contain credentials. Only line counts leave the private review.
-            matcher = difflib.SequenceMatcher(None, (old or b"").splitlines(), new.splitlines(), autojunk=False)
-            plus = minus = 0
-            for tag, i, j, k, end in matcher.get_opcodes():
-                if tag != "equal":
-                    minus += j - i
-                    plus += end - k
-            print(f"Control {name}: +{plus} -{minus} lines")
-    return changes
+    private function migrationPlan(string $target, array $applied): array
+    {
+        $names = explode("\0", $this->git('ls-tree', '-rz', '--name-only', $target, 'config/Migrations'));
+        $ids = [];
+        foreach (array_filter($names, 'strlen') as $name) {
+            self::need(preg_match('~\Aconfig/Migrations/([0-9]{14})_[a-zA-Z0-9_]+\.php\z~', $name, $matches) === 1
+                && !in_array($matches[1], $ids, true), 'migration filename');
+            $ids[] = $matches[1];
+        }
+        self::need(!array_diff($applied, $ids), 'unknown applied migration');
+        $pending = array_diff($ids, $applied);
+        sort($pending, SORT_STRING);
+        echo 'Migrations: ' . ($pending ? implode(' ', $pending) : 'current') . "\n";
+        return $pending;
+    }
 
+    private function dependencies(string $target): array
+    {
+        $locked = $this->scratch(function (string $stage) use ($target): array {
+            foreach (['composer.json', 'composer.lock'] as $name) {
+                $data = $this->blob($target, $name);
+                self::need(file_put_contents("$stage/$name", $data) === strlen($data), 'stage Composer inputs');
+            }
+            $this->command(['composer', 'validate', '--no-plugins', '--no-check-publish'], directory: $stage);
+            $this->command(['composer', 'check-platform-reqs', '--lock', '--no-dev', '--no-plugins'], directory: $stage);
+            return self::json("$stage/composer.lock")['packages'];
+        });
+        $installed = self::json($this->root . '/vendor/composer/installed.json')['packages'];
+        $versions = static function (array $packages): array {
+            $result = [];
+            foreach ($packages as $package) {
+                $result[$package['name']] = [$package['version'], $package['source']['reference'] ?? null];
+            }
+            return $result;
+        };
+        $wanted = $versions($locked);
+        $current = $versions($installed);
+        $names = array_unique(array_merge(array_keys($wanted), array_keys($current)));
+        sort($names, SORT_STRING);
+        $changes = [];
+        foreach ($names as $name) {
+            if (($wanted[$name] ?? null) !== ($current[$name] ?? null)) {
+                self::need(preg_match('~\A[a-z0-9_.-]+/[a-z0-9_.-]+\z~', $name) === 1, 'package name');
+                $action = !isset($wanted[$name]) ? 'remove' : (isset($current[$name]) ? 'update' : 'install');
+                $changes[] = $name;
+                echo "Composer $action $name\n";
+            }
+        }
+        echo "OK locked dependencies and PHP platform\n";
+        return $changes;
+    }
 
-def reviewed(target, controls):
-    return {"target": target, "files": {name: [digest(old) if old is not None else None, digest(new)]
-                                        for name, (old, new) in controls.items()}}
+    private static function safePath(string $path): bool
+    {
+        if (self::exists($path)) {
+            return realpath($path) === $path;
+        }
+        // A new asset needs a real directory as its nearest existing ancestor.
+        do {
+            $path = dirname($path);
+        } while (!self::exists($path));
 
+        return is_dir($path) && realpath($path) === $path;
+    }
 
-def review(target, changes):
-    directory = PRIVATE / "review"
-    directory.mkdir(mode=0o700, exist_ok=True)
-    private_path(directory, 0o700)
-    for name, (old, new) in changes.items():
-        atomic(directory / (name + ".before"), old or b"")
-        atomic(directory / (name + ".after"), new)
-    save(directory / "manifest.json", reviewed(target, changes))
-    print("OK private review prepared")
+    private function assetPlan(string $target): array
+    {
+        clearstatcache(true);
+        $changes = [];
+        $tracked = [];
+        $records = explode("\0", $this->git('ls-tree', '-rz', $target, 'webroot'));
+        foreach (array_filter($records, 'strlen') as $record) {
+            [$meta, $path] = explode("\t", $record, 2);
+            if ($path === 'webroot/index.php') {
+                continue;
+            }
+            $name = substr($path, strlen('webroot/'));
+            self::need(str_starts_with($path, 'webroot/') && str_starts_with($meta, '100644 blob ')
+                && preg_match(self::ASSET, $name) === 1, 'unapproved public asset');
+            $dest = $this->public . '/' . $name;
+            self::need(self::safePath($this->root . '/' . $path) && self::safePath($dest)
+                && (!self::exists($dest) || is_file($dest)), 'unsafe asset path');
+            $tracked[$name] = true;
+            $data = $this->blob($target, $path);
+            $exists = is_file($dest);
+            if (!$exists || file_get_contents($dest) !== $data) {
+                $changes[$name] = $data;
+                echo 'Asset ' . ($exists ? 'update' : 'add') . " $name\n";
+            }
+        }
+        foreach ($this->publicFiles() as $file) {
+            $name = substr($file->getPathname(), strlen($this->public) + 1);
+            if ($file->isFile() && !isset($tracked[$name]) && preg_match(self::ASSET, $name)) {
+                echo "Asset retain (outside release) $name\n";
+            }
+        }
+        echo "OK public asset inventory\n";
+        return $changes;
+    }
 
+    private function controlPlan(string $target): array
+    {
+        clearstatcache(true);
+        $authority = substr($this->origin, strlen('https://'));
+        // Match the escaping from the previous launcher so existing reviews stay valid.
+        $hostRegex = strtr($authority, ['.' => '\\.', '-' => '\\-']);
+        $desired = [
+            'index.php' => $this->blob($target, 'deployment/index.php'),
+            '.htaccess' => str_replace('@HOST_REGEX@', $hostRegex, $this->blob($target, 'deployment/htaccess.template')),
+        ];
+        $changes = [];
+        foreach ($desired as $name => $new) {
+            $path = $this->public . '/' . $name;
+            self::need(self::safePath($path) && (!self::exists($path) || is_file($path)), 'unsafe public control');
+            $old = is_file($path) ? file_get_contents($path) : null;
+            if ($old === $new) {
+                continue;
+            }
+            $changes[$name] = [$old, $new];
+            // Only line counts leave the private review. diff keeps contents in private files.
+            $this->scratch(function (string $stage) use ($name, $old, $new): void {
+                self::atomic("$stage/before", $old ?? '');
+                self::atomic("$stage/after", $new);
+                $diff = $this->command(['diff', '-a', "$stage/before", "$stage/after"], codes: [0, 1]);
+                $plus = preg_match_all('/^> /m', $diff);
+                $minus = preg_match_all('/^< /m', $diff);
+                echo "Control $name: +$plus -$minus lines\n";
+            });
+        }
+        return $changes;
+    }
 
-def verify_ci(target):
-    api = (f"https://api.github.com/repos/{REPOSITORY}/actions/workflows/ci.yml/runs"
-           f"?event=push&branch=main&head_sha={target}&per_page=10")
-    response = json.loads(command("curl", "-q", "--fail", "--silent", "--max-time", "30", api))
-    runs = response["workflow_runs"]
-    need(runs and runs[0]["status"] == "completed" and runs[0]["conclusion"] == "success"
-         and runs[0]["event"] == "push" and runs[0]["head_branch"] == "main"
-         and runs[0]["head_sha"] == target and runs[0]["path"] == ".github/workflows/ci.yml"
-         and runs[0]["head_repository"]["full_name"] == REPOSITORY, "target main CI")
-    print("OK target main CI")
+    private static function reviewed(string $target, array $controls): array
+    {
+        $files = [];
+        foreach ($controls as $name => [$old, $new]) {
+            $files[$name] = [$old === null ? null : hash('sha256', $old), hash('sha256', $new)];
+        }
+        return ['target' => $target, 'files' => $files];
+    }
 
+    private function review(string $target, array $changes): void
+    {
+        $directory = $this->private . '/review';
+        if (!self::exists($directory)) {
+            @mkdir($directory, 0700);
+        }
+        $this->privatePath($directory, 0700);
+        foreach ($changes as $name => [$old, $new]) {
+            self::atomic("$directory/$name.before", $old ?? '');
+            self::atomic("$directory/$name.after", $new);
+        }
+        $record = self::reviewed($target, $changes);
+        $record['files'] = (object)$record['files'];
+        self::atomic("$directory/manifest.json", self::encode($record));
+        echo "OK private review prepared\n";
+    }
 
-def https(origin, path, *options):
-    port = origin.port or 443
-    return command("curl", "-q", "--silent", "--show-error", "--max-time", "15", "--noproxy", "*",
-                   "--resolve", f"{origin.hostname}:{port}:127.0.0.1", *options, origin.geturl() + path)
+    private function verifyCi(string $target): void
+    {
+        $api = 'https://api.github.com/repos/' . self::REPOSITORY . '/actions/workflows/ci.yml/runs'
+            . "?event=push&branch=main&head_sha=$target&per_page=10";
+        $response = json_decode(
+            $this->command(['curl', '-q', '--fail', '--silent', '--max-time', '30', $api]),
+            true,
+            flags: JSON_THROW_ON_ERROR,
+        );
+        $run = $response['workflow_runs'][0] ?? [];
+        self::need(($run['status'] ?? null) === 'completed' && ($run['conclusion'] ?? null) === 'success'
+            && ($run['event'] ?? null) === 'push' && ($run['head_branch'] ?? null) === 'main'
+            && ($run['head_sha'] ?? null) === $target && ($run['path'] ?? null) === '.github/workflows/ci.yml'
+            && ($run['head_repository']['full_name'] ?? null) === self::REPOSITORY, 'target main CI');
+        echo "OK target main CI\n";
+    }
 
+    private function https(string $path, string ...$options): string
+    {
+        $host = parse_url($this->origin, PHP_URL_HOST);
+        $port = parse_url($this->origin, PHP_URL_PORT) ?? 443;
+        $address = str_contains($this->probeAddress, ':') ? '[' . $this->probeAddress . ']' : $this->probeAddress;
+        return $this->command(['curl', '-q', '--silent', '--show-error', '--max-time', '15', '--noproxy', '*',
+            '--resolve', "$host:$port:$address", ...$options, $this->origin . $path]);
+    }
 
-def write_fence(origin):
-    code = https(origin, "/__deployment_write_probe__", "--request", "POST", "--output", "/dev/null",
-                 "--write-out", "%{http_code}")
-    need(code == b"503", "upstream write fence")
-    print("OK upstream write fence")
+    private function writeFence(): void
+    {
+        $code = $this->https('/__deployment_write_probe__', '--request', 'POST', '--output', '/dev/null',
+            '--write-out', '%{http_code}');
+        self::need($code === '503', 'upstream write fence');
+        echo "OK upstream write fence\n";
+    }
 
+    private function httpsBody(string $path): string
+    {
+        $response = $this->https($path, '--fail', '--write-out', "\n%{http_code}");
+        self::need(str_ends_with($response, "\n200"), 'HTTP smoke response');
+        return substr($response, 0, -4);
+    }
 
-def conditions(args, controls, origin):
-    need(args.window_confirmed and args.backup, "confirm upstream access restriction, drained writers and backup")
-    backup = Path(args.backup)
-    need(backup.is_absolute() and backup.parent == PRIVATE / "backups" and backup.is_file()
-         and backup.stat().st_size and 0 <= time.time() - backup.stat().st_mtime <= 86400, "recent private backup")
-    private_path(backup, 0o600)
-    need(set(args.approve_public) == set(controls), "explicit public control approval")
-    if controls:
-        manifest = PRIVATE / "review/manifest.json"
-        private_path(manifest, 0o600)
-        need(json.loads(manifest.read_bytes()) == reviewed(args.target, controls), "review changed; review again")
-        for name, (old, new) in controls.items():
-            for suffix, expected in [(".before", old or b""), (".after", new)]:
-                copy = manifest.parent / (name + suffix)
-                private_path(copy, 0o600)
-                need(copy.read_bytes() == expected, "review copy changed; review again")
-    write_fence(origin)
-    print("OK maintenance window, backup and approvals")
+    private function conditions(string $target, array $controls, array $options): void
+    {
+        $backup = $options['backup'];
+        self::need($options['window'] && $backup !== null,
+            'confirm upstream access restriction, drained writers and backup');
+        self::need(dirname($backup) === $this->private . '/backups' && is_file($backup), 'recent private backup');
+        $this->privatePath($backup, 0600);
+        $age = time() - filemtime($backup);
+        self::need(filesize($backup) > 0 && $age >= 0 && $age <= 86400, 'recent private backup');
+        $approved = array_unique($options['approve']);
+        self::need(!array_diff($approved, array_keys($controls)) && count($approved) === count($controls),
+            'explicit public control approval');
+        if ($controls) {
+            $directory = $this->private . '/review';
+            $manifest = "$directory/manifest.json";
+            $this->privatePath($directory, 0700);
+            $this->privatePath($manifest, 0600);
+            $actual = self::json($manifest);
+            $expected = self::reviewed($target, $controls);
+            self::need(count($actual) === 2 && ($actual['target'] ?? null) === $expected['target']
+                && is_array($actual['files'] ?? null) && count($actual['files']) === count($expected['files']),
+                'review changed; review again');
+            foreach ($controls as $name => [$old, $new]) {
+                self::need(($actual['files'][$name] ?? null) === $expected['files'][$name], 'review changed; review again');
+                foreach (['before' => $old ?? '', 'after' => $new] as $suffix => $contents) {
+                    $copy = "$directory/$name.$suffix";
+                    $this->privatePath($copy, 0600);
+                    self::need(file_get_contents($copy) === $contents, 'review copy changed; review again');
+                }
+            }
+        }
+        $this->writeFence();
+        echo "OK maintenance window, backup and approvals\n";
+    }
 
+    private function syncAssets(string $target, array $changes, bool $dry = false): void
+    {
+        $this->scratch(function (string $stage) use ($changes, $dry): void {
+            foreach ($changes as $name => $data) {
+                $dest = $this->public . '/' . $name;
+                if (!$dry) {
+                    $src = $this->root . '/webroot/' . $name;
+                    self::need(realpath($src) === $src && file_get_contents($src) === $data, 'checkout asset mismatch');
+                }
+                $file = "$stage/$name";
+                $directory = dirname($file);
+                if (!is_dir($directory)) {
+                    self::need(mkdir($directory, 0700, true), 'stage asset directory');
+                }
+                self::need(file_put_contents($file, $data) === strlen($data), 'stage asset');
+                clearstatcache(true, $dest);
+                // Cake uses seconds. A second release within the same second needs a distinct URL.
+                $stamp = max(time(), is_file($dest) ? filemtime($dest) + 1 : 0);
+                self::need(touch($file, $stamp, $stamp), 'stage asset timestamp');
+            }
+            $args = ['rsync', '-rpt', '--no-implied-dirs', '--checksum', '--chmod=F644', '--files-from=-'];
+            if ($dry) {
+                $args[] = '--dry-run';
+            }
+            $list = $changes ? implode("\n", array_keys($changes)) . "\n" : '';
+            $this->command([...$args, "$stage/", $this->public . '/'], $list, mask: 0022);
+        });
+        if (!$dry) {
+            clearstatcache(true);
+            self::need(!$this->assetPlan($target), 'published asset mismatch');
+        }
+    }
 
-def sync_assets(target, changes, dry=False):
-    with tempfile.TemporaryDirectory(dir=PRIVATE) as temp:
-        source = Path(temp)
-        for name, data in changes.items():
-            dest = PUBLIC / name
-            if not dry:
-                src = ROOT / "webroot" / name
-                need(src.resolve() == src and src.read_bytes() == data, "checkout asset mismatch")
-            file = source / name
-            file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_bytes(data)
-            # Cake uses seconds. A second release within the same second needs a distinct URL.
-            stamp = max(int(time.time()), int(dest.stat().st_mtime) + 1 if dest.exists() else 0)
-            os.utime(file, (stamp, stamp))
-        command("rsync", "-rpt", "--no-implied-dirs", "--checksum", "--chmod=F644", "--files-from=-",
-                *(["--dry-run"] if dry else []), str(source) + "/", str(PUBLIC) + "/",
-                input_data="".join(name + "\n" for name in changes).encode(), umask=0o022)
-    if not dry:
-        need(not asset_plan(target), "published asset mismatch")
+    private function stage(string $target, string $step): void
+    {
+        self::atomic($this->private . '/deployment.json', self::encode([
+            'target' => $target, 'step' => $step, 'at' => gmdate('c'),
+        ]));
+        echo "Apply $step\n";
+        fflush(STDOUT);
+    }
 
+    private function apply(string $target, array $controls, array $options): void
+    {
+        $this->verifyCi($target);
+        $this->conditions($target, $controls, $options);
+        $this->stage($target, 'git');
+        $this->git('merge', '--ff-only', '--no-overwrite-ignore', $target);
+        self::need(trim($this->git('rev-parse', 'HEAD')) === $target, 'updated commit');
+        $this->stage($target, 'composer');
+        $this->command(['composer', 'install', '--no-dev', '--no-scripts', '--no-interaction', '--prefer-dist',
+            '--optimize-autoloader']);
+        self::need(!$this->dependencies($target), 'installed dependencies');
+        $this->stage($target, 'migrations');
+        if ($this->migrationPlan($target, $this->inspect())) {
+            $this->inspect(true);
+            self::need(!$this->migrationPlan($target, $this->inspect()), 'unapplied migrations');
+        }
+        $this->stage($target, 'assets');
+        $this->syncAssets($target, $this->assetPlan($target));
+        $this->stage($target, 'public-controls');
+        self::need($this->controlPlan($target) === $controls, 'public controls changed during deployment');
+        foreach ($controls as $name => [, $new]) {
+            $dest = $this->public . '/' . $name;
+            self::atomic($dest, $new, is_file($dest) ? fileperms($dest) & 0777 : 0644);
+        }
+        $this->stage($target, 'cache');
+        foreach (self::CACHES as $cache) {
+            $this->command([PHP_BINARY, 'bin/cake.php', 'cache', 'clear', $cache]);
+        }
+        $this->stage($target, 'smoke');
+        self::need(str_contains(strtolower($this->httpsBody('/')), '<!doctype html'), 'HTTP application');
+        self::need($this->httpsBody('/css/ui.css') === $this->blob($target, 'webroot/css/ui.css'), 'HTTP asset');
+        self::need($this->https('/config/app.php', '--output', '/dev/null', '--write-out', '%{http_code}') === '403',
+            'HTTP private boundary');
+        $this->cleanCheckout($target, 'checkout changed during deployment');
+        self::atomic($this->private . '/success.json', self::encode(['commit' => $target, 'at' => gmdate('c')]));
+        self::need(unlink($this->private . '/deployment.json'), 'clear deployment state');
+        echo "OK deployed $target\n";
+    }
 
-def apply(args, origin, controls, lock):
-    state_file = PRIVATE / "deployment.json"
+    private function acquireLock(): void
+    {
+        $path = $this->private . '/deploy.lock';
+        if (!self::exists($path)) {
+            $created = @fopen($path, 'xb');
+            if ($created !== false) {
+                fclose($created);
+            }
+        }
+        $this->privatePath($path, 0600);
+        $this->lock = fopen($path, 'r+b');
+        self::need(flock($this->lock, LOCK_EX | LOCK_NB), 'deployment already in progress');
+    }
 
-    def stage(label):
-        save(state_file, {"target": args.target, "step": label, "at": now()})
-        print("Apply", label, flush=True)
+    private function records(): string
+    {
+        $target = null;
+        foreach (['success' => 'commit', 'deployment' => 'target'] as $name => $key) {
+            $path = $this->private . '/' . $name . '.json';
+            if (!self::exists($path)) {
+                continue;
+            }
+            $this->privatePath($path, 0600);
+            $record = self::json($path);
+            self::need(preg_match(self::SHA, $record[$key] ?? '') === 1
+                && preg_match('~\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\+00:00\z~',
+                    $record['at'] ?? '') === 1, 'invalid deployment record');
+            if ($name === 'deployment') {
+                self::need(in_array($record['step'] ?? null, self::STEPS, true), 'invalid deployment step');
+                echo "deployment {$record['target']} {$record['step']} {$record['at']}\n";
+                throw new DeployFailure('unfinished deployment; inspect last step');
+            }
+            $target = $record['commit'];
+            echo "success $target {$record['at']}\n";
+        }
+        self::need($target !== null, 'no successful deployment recorded');
+        return $target;
+    }
 
-    verify_ci(args.target)
-    conditions(args, controls, origin)
-    stage("git")
-    git("merge", "--ff-only", "--no-overwrite-ignore", args.target)
-    need(git("rev-parse", "HEAD").decode().strip() == args.target, "updated commit")
-    stage("composer")
-    command("composer", "install", "--no-dev", "--no-scripts", "--no-interaction", "--prefer-dist",
-            "--optimize-autoloader")
-    need(not dependencies(args.target), "installed dependencies")
-    stage("migrations")
-    pending = migration_plan(args.target, inspect())
-    if pending:
-        inspect(lock)
-        need(not migration_plan(args.target, inspect()), "unapplied migrations")
-    stage("assets")
-    sync_assets(args.target, asset_plan(args.target))
-    stage("public-controls")
-    need(control_plan(args.target, origin) == controls, "public controls changed during deployment")
-    for name, (_, new) in controls.items():
-        dest = PUBLIC / name
-        atomic(dest, new, dest.stat().st_mode & 0o777 if dest.exists() else 0o644)
-    stage("cache")
-    for cache in ["_cake_model_", "_cake_translations_"]:
-        command("php", "bin/cake.php", "cache", "clear", cache)
-    stage("smoke")
-    need(b"<!doctype html" in https(origin, "/", "--fail").lower(), "HTTP application")
-    need(https(origin, "/css/ui.css", "--fail") == blob(args.target, "webroot/css/ui.css"), "HTTP asset")
-    need(https(origin, "/config/app.php", "--output", "/dev/null", "--write-out", "%{http_code}") == b"403",
-         "HTTP private boundary")
-    need(git("rev-parse", "HEAD").decode().strip() == args.target and not git("status", "--porcelain"),
-         "checkout changed during deployment")
-    save(PRIVATE / "success.json", {"commit": args.target, "at": now()})
-    state_file.unlink()
-    print("OK deployed", args.target)
+    private function cleanCheckout(string $target, string $reason): void
+    {
+        self::need(trim($this->git('rev-parse', 'HEAD')) === $target && $this->git('status', '--porcelain') === '', $reason);
+    }
 
+    public function run(string $action, ?string $target, array $options): void
+    {
+        if ($action === 'apply') {
+            self::need($this->root !== self::LIVE_ROOT, 'production restore gate unavailable');
+        }
+        $this->splitPaths();
+        if ($action === 'init') {
+            $this->initialize();
+            return;
+        }
+        $this->privatePath($this->private, 0700);
+        if ($action === 'status') {
+            $target = $this->records();
+        } else {
+            self::need($target !== null, 'approved commit required');
+        }
 
-def main():
-    args = argparse.ArgumentParser(description=__doc__)
-    args.add_argument("action", choices=["init", "check", "dry-run", "review", "apply", "status"])
-    args.add_argument("target", nargs="?")
-    args.add_argument("--window-confirmed", action="store_true")
-    args.add_argument("--backup")
-    args.add_argument("--approve-public", nargs="+", choices=CONTROLS, default=[])
-    opts = args.parse_args()
-    need(ROOT.name == "workbooks" and (ROOT / ".git").exists(), "run in the private Git checkout")
-    os.umask(0o077)
-    if opts.action == "init":
-        split_paths()
-        initialize()
-        return
-    split_paths()
-    private_path(PRIVATE, 0o700)
-    state = PRIVATE / "deployment.json"
-    success = PRIVATE / "success.json"
-    if opts.action == "status":
-        for file, fields in [(success, ("commit", "at")), (state, ("target", "step", "at"))]:
-            if file.exists():
-                private_path(file, 0o600)
-                record = json.loads(file.read_bytes())
-                need(re.fullmatch("[0-9a-f]{40}", record[fields[0]]) and
-                     re.fullmatch(r"[0-9]{4}-[0-9T:+-]{20}", record["at"]), "invalid deployment record")
-                if file == state:
-                    need(record["step"] in {"git", "composer", "migrations", "assets", "public-controls",
-                                            "cache", "smoke"}, "invalid deployment step")
-                print(file.stem, *(record[key] for key in fields))
-        need(not state.exists(), "unfinished deployment; inspect last step")
-        need(success.exists(), "no successful deployment recorded")
-        opts.target = json.loads(success.read_bytes())["commit"]
-    else:
-        need(opts.target, "approved commit required")
-    if opts.action == "apply":
-        need(ROOT != LIVE_ROOT, "production restore gate unavailable")
-    origin = layout()
-    lock = None
-    if opts.action == "apply":
-        lock = (PRIVATE / "deploy.lock").open("a")
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    need(not state.exists(), "unfinished deployment")
-    if opts.action == "status":
-        need(git("rev-parse", "HEAD").decode().strip() == opts.target and not git("status", "--porcelain"),
-             "deployed checkout drift")
-    else:
-        revision(opts.target)
-    if opts.action == "review":
-        review(opts.target, control_plan(opts.target, origin))
-        return
-    for directory in (ROOT, ROOT / "tmp", ROOT / "logs", PUBLIC, PRIVATE):
-        need(directory.resolve() == directory and directory.is_dir() and os.access(directory, os.W_OK)
-             and directory.stat().st_mode & 0o022 == 0
-             and shutil.disk_usage(directory).free >= 64 * 1024**2, "directory permissions or free space")
-    need(shutil.which("rsync"), "rsync unavailable")
-    print("OK directory permissions and free space")
-    packages = dependencies(opts.target)
-    pending = migration_plan(opts.target, inspect())
-    changes = asset_plan(opts.target)
-    controls = control_plan(opts.target, origin)
-    if opts.action == "check":
-        need(ROOT != LIVE_ROOT, "production restore gate unavailable")
-        write_fence(origin)
-    elif opts.action == "dry-run":
-        sync_assets(opts.target, changes, dry=True)
-        print("Cache: _cake_model_, _cake_translations_")
-    elif opts.action == "apply":
-        apply(opts, origin, controls, lock)
-    elif opts.action == "status":
-        need(not (pending or changes or controls or packages), "deployment drift")
-        print("OK deployed state")
+        $this->layout();
+        if ($action === 'apply') {
+            $this->acquireLock();
+        }
+        self::need(!self::exists($this->private . '/deployment.json'), 'unfinished deployment');
+        if ($action === 'status') {
+            $this->cleanCheckout($target, 'deployed checkout drift');
+        } else {
+            $this->revision($target);
+        }
+        if ($action === 'review') {
+            $this->review($target, $this->controlPlan($target));
+            return;
+        }
 
+        foreach ([$this->root, $this->root . '/tmp', $this->root . '/logs', $this->public, $this->private] as $path) {
+            self::need(realpath($path) === $path && is_dir($path) && is_writable($path)
+                && (fileperms($path) & 0022) === 0 && disk_free_space($path) >= 64 * 1024 ** 2,
+                'directory permissions or free space');
+        }
+        $path = explode(PATH_SEPARATOR, (string)getenv('PATH'));
+        self::need((bool)array_filter($path, static function (string $directory): bool {
+            $executable = ($directory === '' ? '.' : $directory) . '/rsync';
+            return is_file($executable) && is_executable($executable);
+        }), 'rsync unavailable');
+        echo "OK directory permissions and free space\n";
+        $packages = $this->dependencies($target);
+        $pending = $this->migrationPlan($target, $this->inspect());
+        $changes = $this->assetPlan($target);
+        $controls = $this->controlPlan($target);
+        switch ($action) {
+            case 'check':
+                self::need($this->root !== self::LIVE_ROOT, 'production restore gate unavailable');
+                $this->writeFence();
+                break;
+            case 'dry-run':
+                $this->syncAssets($target, $changes, dry: true);
+                echo 'Cache: ' . implode(', ', self::CACHES) . "\n";
+                break;
+            case 'apply':
+                $this->apply($target, $controls, $options);
+                break;
+            case 'status':
+                self::need(!$pending && !$changes && !$controls && !$packages, 'deployment drift');
+                echo "OK deployed state\n";
+                break;
+        }
+    }
 
-if __name__ == "__main__":
-    try:
-        main()
-    except Failure as error:
-        sys.exit("FAIL " + str(error))
-    except BlockingIOError:
-        sys.exit("FAIL deployment already in progress")
-    except (OSError, ValueError, KeyError, TypeError):
-        sys.exit("FAIL file, tool or configuration unavailable")
+    public static function main(array $args): void
+    {
+        $positionals = [];
+        $options = ['window' => false, 'backup' => null, 'approve' => []];
+        $count = count($args);
+        for ($i = 1; $i < $count; $i++) {
+            [$option, $value] = array_pad(explode('=', $args[$i], 2), 2, null);
+            switch ($option) {
+                case '-h':
+                case '--help':
+                    echo "Usage: bin/deploy {init|check|dry-run|review|apply|status} [target]\n"
+                        . "       [--window-confirmed] [--backup PATH] [--approve-public index.php .htaccess]\n";
+                    return;
+                case '--window-confirmed':
+                    self::need($value === null, 'invalid window confirmation');
+                    $options['window'] = true;
+                    break;
+                case '--backup':
+                    $value ??= $args[++$i] ?? '';
+                    self::need($value !== '' && !str_starts_with($value, '-'), 'backup path required');
+                    $options['backup'] = $value;
+                    break;
+                case '--approve-public':
+                    $names = $value === null ? [] : [$value];
+                    if ($value === null) {
+                        while (isset($args[$i + 1]) && !str_starts_with($args[$i + 1], '-')) {
+                            $names[] = $args[++$i];
+                        }
+                    }
+                    self::need($names && !array_diff($names, self::CONTROLS), 'invalid public control approval');
+                    $options['approve'] = $names;
+                    break;
+                default:
+                    self::need(!str_starts_with($option, '-'), 'unknown option; see --help');
+                    $positionals[] = $args[$i];
+            }
+        }
+        $action = $positionals[0] ?? '';
+        self::need(count($positionals) <= 2 && in_array($action, ['init', 'check', 'dry-run', 'review', 'apply', 'status'], true),
+            'invalid command; see --help');
+        umask(0077);
+        (new self(getcwd()))->run($action, $positionals[1] ?? null, $options);
+    }
+}
+
+// Only fixed error labels may leave this process. Keep tool diagnostics and
+// configuration contents out of both the terminal and the PHP error log.
+ini_set('display_errors', '0');
+ini_set('log_errors', '0');
+set_error_handler(static function (int $severity): bool {
+    if (error_reporting() & $severity) {
+        throw new RuntimeException();
+    }
+    return true;
+});
+try {
+    if (PHP_SAPI !== 'cli' || PHP_VERSION_ID < 80300) {
+        throw new DeployFailure('PHP 8.3 or newer CLI required');
+    }
+    Deploy::main($argv);
+} catch (DeployFailure $error) {
+    fwrite(STDERR, 'FAIL ' . $error->getMessage() . "\n");
+    exit(1);
+} catch (Throwable) {
+    fwrite(STDERR, "FAIL file, tool or configuration unavailable\n");
+    exit(1);
+}
