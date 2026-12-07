@@ -7,18 +7,21 @@ stop_native_mysql() {
 }
 
 start_native_mysql() {
-    local run_dir=$1 mysql_root=$WORKBOOKS_MYSQL_ROOT version attempt
+    local run_dir=$1 expected_version=${2:-8.4.13} zone=${3:-+00:00}
+    local mysql_root=$WORKBOOKS_MYSQL_ROOT version attempt
+    # The 8.0 client lacks --no-login-paths. Keep both clients off the user's login file.
+    export MYSQL_TEST_LOGIN_FILE="$run_dir/.mylogin.cnf"
     local server="$mysql_root/usr/sbin/mysqld"
     local library_path="$mysql_root/usr/lib64"
     local options=(--no-defaults "--basedir=$mysql_root/usr" "--datadir=$run_dir/data"
-        "--lc-messages-dir=$mysql_root/usr/share/mysql-8.4" "--plugin-dir=$mysql_root/usr/lib64/mysql/plugin"
+        "--lc-messages-dir=$mysql_root/usr/share/mysql-${expected_version%.*}" "--plugin-dir=$mysql_root/usr/lib64/mysql/plugin"
         "--socket=$DEV004_MYSQL_SOCKET" "--pid-file=$run_dir/mysql.pid" "--tmpdir=$run_dir"
-        --skip-networking --mysqlx=OFF --skip-log-bin --event-scheduler=OFF --default-time-zone=+00:00
+        --skip-networking --mysqlx=OFF --skip-log-bin --event-scheduler=OFF "--default-time-zone=$zone"
         --innodb-buffer-pool-size=32M --secure-file-priv=NULL)
 
     if ! version=$(LD_LIBRARY_PATH="$library_path" "$server" --no-defaults --version) ||
-        [[ "$version" != *"Ver 8.4.13 for "* ]]; then
-        echo 'Native tests require the MySQL 8.4.13 server and libraries. Run bin/codex-dev setup.' >&2
+        [[ "$version" != *"Ver $expected_version for "* ]]; then
+        echo "Native tests require the MySQL $expected_version server and libraries." >&2
         return 1
     fi
     if ! LD_LIBRARY_PATH="$library_path" "$server" "${options[@]}" --initialize-insecure >"$run_dir/mysql-init.log" 2>&1; then
@@ -48,15 +51,15 @@ CNF
         >"$run_dir/mysql.log" 2>&1 &
     native_mysql_pid=$!
     for ((attempt = 0; attempt < 150; attempt++)); do
-        if "$mysql_root/usr/bin/mysql" --defaults-file="$native_mysql_client" --no-login-paths \
-            -NBe "SELECT @@skip_networking, @@GLOBAL.time_zone" dev004_sandbox 2>/dev/null | grep -Fxq $'1\t+00:00'; then
+        if "$mysql_root/usr/bin/mysql" --defaults-file="$native_mysql_client" \
+            -NBe "SELECT @@skip_networking, @@GLOBAL.time_zone" dev004_sandbox 2>/dev/null | grep -Fxq "1"$'\t'"$zone"; then
             rm "$run_dir/accounts.sql"
             return 0
         fi
         kill -0 "$native_mysql_pid" 2>/dev/null || break
         sleep 0.2
     done
-    echo 'The disposable MySQL 8.4.13 server did not start in socket-only UTC mode.' >&2
+    echo "The disposable MySQL $expected_version server did not start in socket-only mode ($zone)." >&2
     # The startup SQL contains temporary passwords. Print diagnostics without their values.
     sed -E 's/[a-f0-9]{40}/[redacted]/g' "$run_dir/mysql.log" >&2
     return 1

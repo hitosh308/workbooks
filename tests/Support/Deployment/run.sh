@@ -19,10 +19,14 @@ trap cleanup EXIT
 mkdir "$sandbox/socket" "$sandbox/www" "$sandbox/www/workbooks" "$sandbox/tools"
 export DEV004_MYSQL_SOCKET="$sandbox/socket/mysql.sock"
 DEV004_MYSQL_PASSWORD=$(openssl rand -hex 24)
-start_native_mysql "$sandbox"
+start_native_mysql "$sandbox" "${DEPLOY_TEST_MYSQL_VERSION:-8.4.13}" "${DEPLOY_TEST_MYSQL_ZONE:-+00:00}"
 export DEPLOY_TEST_DSN="mysql://dev004_sandbox:$DEV004_MYSQL_PASSWORD@localhost/dev004_sandbox?unix_socket=$DEV004_MYSQL_SOCKET&timezone=UTC"
 export DEPLOY_TEST_UUID
 DEPLOY_TEST_UUID=$("$WORKBOOKS_MYSQL_ROOT/usr/bin/mysql" --defaults-file="$native_mysql_client" -NBe 'SELECT @@server_uuid')
+if [[ ${DEPLOY_TEST_MYSQL_ZONE:-} == SYSTEM ]]; then
+    "$WORKBOOKS_MYSQL_ROOT/usr/bin/mysql" --defaults-file="$native_mysql_client" \
+        -NBe 'SELECT TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW())' | grep -Fxq 32400
+fi
 git clone -q --no-local --single-branch "$root" "$sandbox/workbooks"
 cd "$sandbox/workbooks"
 git switch -q -C main
@@ -49,6 +53,7 @@ MinSpareServers 2
 MaxSpareServers 4
 MaxRequestWorkers 8
 Listen 127.0.0.1:$port
+Listen 127.0.0.2:$port
 PidFile "$sandbox/httpd.pid"
 ErrorLog "$sandbox/apache.log"
 LoadModule mpm_prefork_module "$DEPLOY_TEST_MODULES/mod_mpm_prefork.so"
@@ -59,7 +64,7 @@ LoadModule dir_module "$DEPLOY_TEST_MODULES/mod_dir.so"
 LoadModule mime_module "$DEPLOY_TEST_MODULES/mod_mime.so"
 LoadModule rewrite_module "$DEPLOY_TEST_MODULES/mod_rewrite.so"
 LoadModule headers_module "$DEPLOY_TEST_MODULES/mod_headers.so"
-LoadModule php_module "$DEPLOY_TEST_MODULES/libphp8.4.so"
+LoadModule php_module "${DEPLOY_TEST_PHP_MODULE:-$DEPLOY_TEST_MODULES/libphp8.4.so}"
 php_value session.save_path "$sandbox/workbooks/tmp/sessions"
 TypesConfig /etc/mime.types
 DocumentRoot "$sandbox/www/workbooks"
