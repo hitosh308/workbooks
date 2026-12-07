@@ -19,8 +19,19 @@ trap cleanup EXIT
 mkdir "$sandbox/socket" "$sandbox/www" "$sandbox/www/workbooks" "$sandbox/tools"
 export DEV004_MYSQL_SOCKET="$sandbox/socket/mysql.sock"
 DEV004_MYSQL_PASSWORD=$(openssl rand -hex 24)
-start_native_mysql "$sandbox" "${DEPLOY_TEST_MYSQL_VERSION:-8.4.13}" "${DEPLOY_TEST_MYSQL_ZONE:-+00:00}"
+free_port() {
+    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+}
+db_port=
+if [[ ${DEPLOY_TEST_MODE:-} == bootstrap ]]; then
+    db_port=$(free_port)
+fi
+start_native_mysql "$sandbox" "${DEPLOY_TEST_MYSQL_VERSION:-8.4.13}" "${DEPLOY_TEST_MYSQL_ZONE:-+00:00}" "$db_port"
 export DEPLOY_TEST_DSN="mysql://dev004_sandbox:$DEV004_MYSQL_PASSWORD@localhost/dev004_sandbox?unix_socket=$DEV004_MYSQL_SOCKET&timezone=UTC"
+if [[ -n "$db_port" ]]; then
+    export DEPLOY_TEST_DB_PORT="$db_port" DEPLOY_TEST_CLIENT="$native_mysql_client"
+    export DEPLOY_TEST_DSN="mysql://dev004_sandbox:$DEV004_MYSQL_PASSWORD@127.0.0.1:$db_port/dev004_sandbox?timezone=UTC"
+fi
 export DEPLOY_TEST_UUID
 DEPLOY_TEST_UUID=$("$WORKBOOKS_MYSQL_ROOT/usr/bin/mysql" --defaults-file="$native_mysql_client" -NBe 'SELECT @@server_uuid')
 if [[ ${DEPLOY_TEST_MYSQL_ZONE:-} == SYSTEM ]]; then
@@ -37,7 +48,7 @@ mkdir -p "$sandbox/.workbooks-private/backups"
 "$WORKBOOKS_MYSQL_ROOT/usr/bin/mysqldump" --defaults-file="$native_mysql_client" --no-tablespaces \
     --set-gtid-purged=OFF dev004_sandbox >"$sandbox/.workbooks-private/backups/fixture.sql"
 
-port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+port=$(free_port)
 export DEPLOY_TEST_ORIGIN="https://deploy.test:$port"
 export CURL_CA_BUNDLE="$sandbox/cert.pem"
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=deploy.test -addext subjectAltName=DNS:deploy.test \
@@ -86,6 +97,7 @@ RewriteCond "$sandbox/window" -f
 RewriteCond %{REQUEST_METHOD} !^(GET|HEAD)$
 RewriteRule ^ - [R=503,L]
 Header always set Content-Security-Policy "default-src 'self'; style-src 'self'; object-src 'none'"
+Header always set Cache-Control "no-store"
 CONF
 # Start with neither DB credentials nor signing keys exported to Apache.
 setsid env -u DEV004_MYSQL_SOCKET -u DEPLOY_TEST_DSN -u DEPLOY_TEST_UUID "$DEPLOY_TEST_HTTPD" -DFOREGROUND -f "$sandbox/httpd.conf" &

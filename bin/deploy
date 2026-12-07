@@ -12,6 +12,9 @@ final class Deploy
 {
     private const LIVE_ROOT = '/home/heibon-salaryman/workbooks';
     private const LIVE_ORIGIN = 'https://shikakumo.heibon-salaryman.com';
+    private const LIVE_DB_HOST = 'mysql3120.db.sakura.ne.jp';
+    private const LIVE_DB_NAME = 'heibon-salaryman_workbooks';
+    private const BOOTSTRAP_MIGRATIONS = 'eb7725be38133f62f338dbbc22611d9f332e276e';
     private const REPOSITORY = 'hitosh308/workbooks';
     private const CONTROLS = ['index.php', '.htaccess'];
     private const CACHES = ['_cake_model_', '_cake_translations_'];
@@ -25,6 +28,10 @@ final class Deploy
     private readonly int $uid;
     private string $origin;
     private string $probeAddress = '127.0.0.1';
+    private bool $bootstrap = false;
+    private array $environment = [];
+    private array $approval = [];
+    private ?string $configuration = null;
     /** @var resource|null */
     private $lock = null;
 
@@ -169,25 +176,31 @@ final class Deploy
         }
     }
 
-    private function initialize(): void
+    private function initialize(bool $prepare = false): void
     {
         if (!self::exists($this->private)) {
             @mkdir($this->private, 0700);
         }
         $this->privatePath($this->private, 0700);
-        $path = $this->private . '/environment.json';
+        $active = $this->private . '/environment.json';
+        $path = $prepare ? $this->private . '/environment.next.json' : $active;
         $hex = static fn (int $size): string => bin2hex(random_bytes($size));
-        $data = self::encode([
+        $values = [
             'APP_ENV' => 'production',
             'DEBUG' => 'false',
-            'APP_FULL_BASE_URL' => '',
+            'APP_FULL_BASE_URL' => $prepare ? self::LIVE_ORIGIN : '',
             'APP_WWW_ROOT' => $this->public,
             'SECURITY_SALT' => $hex(32),
             'OPERATION_CONTEXT_KEYS' => json_encode(['k1' => $hex(32)], JSON_THROW_ON_ERROR),
             'OPERATION_CONTEXT_ACTIVE_KEY' => 'k1',
             'OPERATION_CONTEXT_EPOCH' => $hex(16),
             'LEARNING_SESSION_EPOCH' => $hex(16),
-        ]);
+        ];
+        if ($prepare && self::exists($active)) {
+            $this->privatePath($active, 0600);
+            $values = self::json($active) + $values;
+        }
+        $data = self::encode($values);
         // The exclusive open preserves existing keys even with simultaneous init calls.
         $file = @fopen($path, 'xb');
         self::need($file !== false, 'private configuration already exists or cannot be created');
@@ -196,7 +209,7 @@ final class Deploy
         } finally {
             fclose($file);
         }
-        echo "OK private configuration created\n";
+        echo $prepare ? "OK private configuration draft created\n" : "OK private configuration created\n";
     }
 
     private function splitPaths(): void
@@ -222,7 +235,7 @@ final class Deploy
         $file = $this->private . '/environment.json';
         $this->privatePath($file, 0600);
         self::need(filesize($file) <= 65536, 'private configuration');
-        $env = self::json($file);
+        $env = $this->environment = self::json($file);
         self::need(($env['APP_WWW_ROOT'] ?? null) === $this->public, 'public destination');
         $origin = $env['APP_FULL_BASE_URL'] ?? '';
         self::need(is_string($origin), 'HTTPS origin');
@@ -269,17 +282,21 @@ final class Deploy
         echo "OK Git $head -> $target\n";
     }
 
-    private function inspect(bool $migrate = false): array
+    private function inspect(bool $migrate = false, ?string $directory = null, bool $completed = false): array
     {
         $args = [PHP_BINARY, '-d', 'display_errors=0', '-d', 'log_errors=0', 'deployment/inspect.php'];
-        if ($migrate) {
+        if ($this->bootstrap) {
+            self::need(!$migrate, 'production bootstrap is read-only for database');
+            $args[] = $completed ? 'bootstrap-status' : 'bootstrap-empty';
+        } elseif ($migrate) {
             $args = [...$args, 'migrate', '3'];
         }
-        $output = $this->command($args, codes: [0, 1], migration: $migrate, status: $status);
+        $output = $this->command($args, directory: $directory, codes: [0, 1], migration: $migrate, status: $status);
         $applied = [];
         $last = '';
         foreach (explode("\n", $output) as $line) {
-            if (preg_match('~\A(?:OK|FAIL) (?:PHP|environment|admission|signature|database|migration-ledger|migrations)\z~', $line)) {
+            if (preg_match('~\A(?:OK|FAIL) (?:PHP|environment|admission|signature|database|bootstrap-schema|'
+                . 'bootstrap-empty|migration-ledger|migrations)\z~', $line)) {
                 echo "$line\n";
                 $last = $line;
             } elseif (preg_match('~\AUP [0-9]{14}\z~', $line)) {
@@ -288,6 +305,24 @@ final class Deploy
         }
         self::need($status === 0 && $last === ($migrate ? 'OK migrations' : 'OK migration-ledger'), 'application preflight');
         return $applied;
+    }
+
+    private function bootstrapInspect(string $target): array
+    {
+        // Validate the target application before the live checkout has its new inspector or config loader.
+        return $this->scratch(function (string $stage) use ($target): array {
+            $checkout = "$stage/checkout";
+            self::need(mkdir($checkout, 0700), 'bootstrap preflight checkout');
+            $this->command(['tar', '-xf', '-', '-C', $checkout], $this->git('archive', $target));
+            $this->command(['rsync', '-rpt', $this->root . '/vendor/', "$checkout/vendor/"]);
+            foreach (['logs', 'tmp/cache/models', 'tmp/cache/persistent'] as $dir) {
+                self::need(mkdir("$checkout/$dir", 0700, true), 'bootstrap preflight directory');
+            }
+            $local = $this->root . '/config/app_local.php';
+            $this->privatePath($local, 0600);
+            self::need(symlink($local, "$checkout/config/app_local.php"), 'bootstrap Cake local configuration');
+            return $this->inspect(directory: $checkout);
+        });
     }
 
     private function migrationPlan(string $target, array $applied): array
@@ -396,9 +431,14 @@ final class Deploy
         $authority = substr($this->origin, strlen('https://'));
         // Match the escaping from the previous launcher so existing reviews stay valid.
         $hostRegex = strtr($authority, ['.' => '\\.', '-' => '\\-']);
+        $rules = $this->blob($target, 'deployment/htaccess.template');
+        if ($this->bootstrap) {
+            $rules = str_replace('RewriteEngine On', "RewriteEngine On\n"
+                . str_replace('@PRIVATE@', $this->private, $this->blob($target, 'deployment/bootstrap-fence.template')), $rules);
+        }
         $desired = [
             'index.php' => $this->blob($target, 'deployment/index.php'),
-            '.htaccess' => str_replace('@HOST_REGEX@', $hostRegex, $this->blob($target, 'deployment/htaccess.template')),
+            '.htaccess' => str_replace('@HOST_REGEX@', $hostRegex, $rules),
         ];
         $changes = [];
         foreach ($desired as $name => $new) {
@@ -433,7 +473,7 @@ final class Deploy
 
     private function review(string $target, array $changes): void
     {
-        $directory = $this->private . '/review';
+        $directory = $this->private . ($this->bootstrap ? '/review-bootstrap' : '/review');
         if (!self::exists($directory)) {
             @mkdir($directory, 0700);
         }
@@ -462,6 +502,20 @@ final class Deploy
             && ($run['event'] ?? null) === 'push' && ($run['head_branch'] ?? null) === 'main'
             && ($run['head_sha'] ?? null) === $target && ($run['path'] ?? null) === '.github/workflows/ci.yml'
             && ($run['head_repository']['full_name'] ?? null) === self::REPOSITORY, 'target main CI');
+        if ($this->bootstrap) {
+            $id = $run['id'] ?? null;
+            $attempt = $run['run_attempt'] ?? null;
+            self::need(is_int($id) && $id > 0 && is_int($attempt) && $attempt > 0, 'target main CI attempt');
+            $url = 'https://api.github.com/repos/' . self::REPOSITORY
+                . "/actions/runs/$id/attempts/$attempt/jobs?per_page=100";
+            $jobs = json_decode($this->command(['curl', '-q', '--fail', '--silent', '--max-time', '30', $url]),
+                true, flags: JSON_THROW_ON_ERROR)['jobs'] ?? [];
+            foreach (['checks', 'Full regression'] as $name) {
+                $matches = array_values(array_filter($jobs, static fn (array $job): bool => ($job['name'] ?? null) === $name));
+                self::need(count($matches) === 1 && ($matches[0]['status'] ?? null) === 'completed'
+                    && ($matches[0]['conclusion'] ?? null) === 'success', 'target main full regression');
+            }
+        }
         echo "OK target main CI\n";
     }
 
@@ -489,6 +543,95 @@ final class Deploy
         return substr($response, 0, -4);
     }
 
+    private function loadBootstrapApproval(string $target): void
+    {
+        foreach (['bootstrap-started.json', 'success.json', 'service-in.json', 'bootstrap-preview'] as $file) {
+            self::need(!self::exists($this->private . '/' . $file), 'production bootstrap already started or site in use');
+        }
+        self::need($this->git('rev-parse', "$target:config/Migrations") === self::BOOTSTRAP_MIGRATIONS . "\n",
+            'production bootstrap requires the approved migration baseline');
+        $path = $this->private . '/bootstrap-approval.json';
+        $this->privatePath($path, 0600);
+        self::need(filesize($path) <= 16384, 'production bootstrap approval');
+        $approval = self::json($path);
+        $env = $this->environment;
+        $port = $env['DEPLOY_DB_PORT'] ?? null;
+        $user = $env['DEPLOY_DB_USER'] ?? null;
+        $uuid = $env['DEPLOY_DB_UUID'] ?? null;
+        self::need(($env['DEBUG'] ?? null) === 'false' && ($env['DEPLOY_DB_HOST'] ?? null) === self::LIVE_DB_HOST
+            && ($env['DEPLOY_DB_NAME'] ?? null) === self::LIVE_DB_NAME
+            && is_string($port) && preg_match('~\A[1-9][0-9]{0,4}\z~', $port) && (int)$port <= 65535
+            && is_string($user) && preg_match('~\A[A-Za-z0-9_-]+\z~', $user)
+            && is_string($uuid) && preg_match('~\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z~', $uuid),
+            'production bootstrap database inventory');
+        $expected = [
+            'purpose' => 'pre-service-production-bootstrap', 'target' => $target, 'checkout' => $this->root,
+            'document_root' => $this->public, 'origin' => $this->origin, 'db_host' => self::LIVE_DB_HOST,
+            'db_name' => self::LIVE_DB_NAME, 'db_port' => $port, 'db_user' => $user, 'db_uuid' => $uuid,
+            'site_state' => 'never-public-no-real-users', 'writers' => 'blocked-and-drained',
+            'backup_restore' => 'verified-in-isolation',
+        ];
+        foreach ($expected as $field => $value) {
+            self::need(($approval[$field] ?? null) === $value, 'production bootstrap approval');
+        }
+        $expiry = $approval['expires_at'] ?? '';
+        $time = is_string($expiry) ? strtotime($expiry) : false;
+        self::need($time !== false && gmdate('Y-m-d\TH:i:s\Z', $time) === $expiry
+            && $time > time() && $time <= time() + 86400, 'production bootstrap approval window');
+        if (array_key_exists('probe_address', $approval)) {
+            $address = $approval['probe_address'];
+            self::need(is_string($address) && filter_var($address, FILTER_VALIDATE_IP) !== false,
+                'approved production probe address');
+            $this->probeAddress = $address;
+        }
+        $backup = $approval['backup'] ?? null;
+        self::need(is_string($backup) && dirname($backup) === $this->private . '/backups', 'bootstrap backup path');
+        $this->bootstrapArtifact($backup, $approval['backup_sha256'] ?? null);
+        $this->bootstrapArtifact($this->private . '/bootstrap-evidence.txt', $approval['evidence_sha256'] ?? null);
+        $this->privatePath($this->root . '/config/app_local.php', 0600);
+        $this->configuration = $this->configurationDigest();
+        $this->approval = $approval;
+        echo "OK owner approval, fence evidence and restore rehearsal artifacts\n";
+    }
+
+    private function bootstrapArtifact(string $path, mixed $digest): void
+    {
+        $this->privatePath($path, 0600);
+        $age = time() - filemtime($path);
+        self::need(filesize($path) > 0 && $age >= 0 && $age <= 86400
+            && is_string($digest) && hash_equals(hash_file('sha256', $path), $digest), 'bootstrap evidence or backup');
+    }
+
+    private function configurationDigest(): string
+    {
+        return hash_file('sha256', $this->private . '/environment.json')
+            . hash_file('sha256', $this->root . '/config/app_local.php');
+    }
+
+    private function bootstrapFence(): void
+    {
+        clearstatcache(true);
+        self::need(!self::exists($this->private . '/bootstrap-preview')
+            && !self::exists($this->private . '/service-in.json')
+            && $this->configuration === $this->configurationDigest(), 'bootstrap fence or private configuration changed');
+        self::need(strtotime($this->approval['expires_at']) > time(), 'production bootstrap approval expired');
+        $probes = [
+            'GET' => ['/', '/index.php', '/css/ui.css', '/js/ui.js', '/img/brand/shikakumo.webp', '/certifications',
+                '/admin/login', '/account/login/callback', '/api/v1/history-migrations/preview', '/config/app.php'],
+            'POST' => ['/learning', '/admin/login', '/account/withdrawal/confirm', '/api/v1/question-reports'],
+        ];
+        foreach ($probes as $method => $paths) {
+            foreach ($paths as $path) {
+                $headers = $this->https($path . '?bootstrap_check=' . bin2hex(random_bytes(8)),
+                    '--request', $method, '--header', 'Cache-Control: no-cache', '--dump-header', '-',
+                    '--output', '/dev/null', '--write-out', "\n%{http_code}");
+                self::need(str_ends_with($headers, "\n503")
+                    && preg_match('~^Cache-Control:[^\r\n]*\bno-store\b~mi', $headers) === 1, 'all-entry bootstrap HTTPS fence');
+            }
+        }
+        echo "OK bootstrap HTTPS closure probes\n";
+    }
+
     private function conditions(string $target, array $controls, array $options): void
     {
         $backup = $options['backup'];
@@ -502,7 +645,7 @@ final class Deploy
         self::need(!array_diff($approved, array_keys($controls)) && count($approved) === count($controls),
             'explicit public control approval');
         if ($controls) {
-            $directory = $this->private . '/review';
+            $directory = $this->private . ($this->bootstrap ? '/review-bootstrap' : '/review');
             $manifest = "$directory/manifest.json";
             $this->privatePath($directory, 0700);
             $this->privatePath($manifest, 0600);
@@ -520,7 +663,13 @@ final class Deploy
                 }
             }
         }
-        $this->writeFence();
+        if ($this->bootstrap) {
+            self::need($backup === $this->approval['backup'], 'bootstrap approval backup mismatch');
+            $this->bootstrapArtifact($backup, $this->approval['backup_sha256']);
+            $this->bootstrapArtifact($this->private . '/bootstrap-evidence.txt', $this->approval['evidence_sha256']);
+        } else {
+            $this->writeFence();
+        }
         echo "OK maintenance window, backup and approvals\n";
     }
 
@@ -568,8 +717,15 @@ final class Deploy
 
     private function apply(string $target, array $controls, array $options): void
     {
-        $this->verifyCi($target);
+        if (!$this->bootstrap) {
+            $this->verifyCi($target);
+        }
         $this->conditions($target, $controls, $options);
+        if ($this->bootstrap) {
+            $this->bootstrapFence();
+            self::atomic($this->private . '/bootstrap-started.json',
+                self::encode(['target' => $target, 'at' => gmdate('c')]));
+        }
         $this->stage($target, 'git');
         $this->git('merge', '--ff-only', '--no-overwrite-ignore', $target);
         self::need(trim($this->git('rev-parse', 'HEAD')) === $target, 'updated commit');
@@ -578,14 +734,24 @@ final class Deploy
             '--optimize-autoloader']);
         self::need(!$this->dependencies($target), 'installed dependencies');
         $this->stage($target, 'migrations');
-        if ($this->migrationPlan($target, $this->inspect())) {
+        if ($this->bootstrap) {
+            $this->bootstrapFence();
+            self::need(!$this->migrationPlan($target, $this->inspect()), 'production bootstrap migration drift');
+        } elseif ($this->migrationPlan($target, $this->inspect())) {
             $this->inspect(true);
             self::need(!$this->migrationPlan($target, $this->inspect()), 'unapplied migrations');
         }
         $this->stage($target, 'assets');
         $this->syncAssets($target, $this->assetPlan($target));
         $this->stage($target, 'public-controls');
+        if ($this->bootstrap) {
+            $this->bootstrapFence();
+        }
         self::need($this->controlPlan($target) === $controls, 'public controls changed during deployment');
+        if ($this->bootstrap) {
+            // Install the deny-by-default rule before switching the public entry point.
+            $controls = array_reverse($controls, true);
+        }
         foreach ($controls as $name => [, $new]) {
             $dest = $this->public . '/' . $name;
             self::atomic($dest, $new, is_file($dest) ? fileperms($dest) & 0777 : 0644);
@@ -595,12 +761,21 @@ final class Deploy
             $this->command([PHP_BINARY, 'bin/cake.php', 'cache', 'clear', $cache]);
         }
         $this->stage($target, 'smoke');
-        self::need(str_contains(strtolower($this->httpsBody('/')), '<!doctype html'), 'HTTP application');
-        self::need($this->httpsBody('/css/ui.css') === $this->blob($target, 'webroot/css/ui.css'), 'HTTP asset');
-        self::need($this->https('/config/app.php', '--output', '/dev/null', '--write-out', '%{http_code}') === '403',
-            'HTTP private boundary');
+        if ($this->bootstrap) {
+            $this->bootstrapFence();
+            self::need(!$this->migrationPlan($target, $this->inspect()), 'production bootstrap migration drift');
+        } else {
+            self::need(str_contains(strtolower($this->httpsBody('/')), '<!doctype html'), 'HTTP application');
+            self::need($this->httpsBody('/css/ui.css') === $this->blob($target, 'webroot/css/ui.css'), 'HTTP asset');
+            self::need($this->https('/config/app.php', '--output', '/dev/null', '--write-out', '%{http_code}') === '403',
+                'HTTP private boundary');
+        }
         $this->cleanCheckout($target, 'checkout changed during deployment');
-        self::atomic($this->private . '/success.json', self::encode(['commit' => $target, 'at' => gmdate('c')]));
+        $record = ['commit' => $target, 'at' => gmdate('c')];
+        if ($this->bootstrap) {
+            $record['mode'] = 'bootstrap';
+        }
+        self::atomic($this->private . '/success.json', self::encode($record));
         self::need(unlink($this->private . '/deployment.json'), 'clear deployment state');
         echo "OK deployed $target\n";
     }
@@ -638,7 +813,18 @@ final class Deploy
                 throw new DeployFailure('unfinished deployment; inspect last step');
             }
             $target = $record['commit'];
+            if (($record['mode'] ?? null) === 'bootstrap') {
+                self::need($this->root === self::LIVE_ROOT, 'invalid production bootstrap record');
+                $started = $this->private . '/bootstrap-started.json';
+                $this->privatePath($started, 0600);
+                self::need((self::json($started)['target'] ?? null) === $target, 'invalid production bootstrap record');
+                $this->bootstrap = true;
+                echo "mode production-bootstrap\n";
+            }
             echo "success $target {$record['at']}\n";
+        }
+        if ($target === null && self::exists($this->private . '/bootstrap-started.json')) {
+            throw new DeployFailure('production bootstrap started without completion; keep site closed');
         }
         self::need($target !== null, 'no successful deployment recorded');
         return $target;
@@ -651,12 +837,16 @@ final class Deploy
 
     public function run(string $action, ?string $target, array $options): void
     {
-        if ($action === 'apply') {
+        $this->bootstrap = $options['bootstrap'];
+        self::need(!$this->bootstrap || ($this->root === self::LIVE_ROOT
+            && in_array($action, ['check', 'dry-run', 'review', 'apply'], true)), 'production bootstrap command or destination');
+        self::need(!$options['prepare'] || ($this->root === self::LIVE_ROOT && $action === 'init'), 'production config draft command');
+        if (in_array($action, ['apply', 'check'], true) && !$this->bootstrap) {
             self::need($this->root !== self::LIVE_ROOT, 'production restore gate unavailable');
         }
         $this->splitPaths();
         if ($action === 'init') {
-            $this->initialize();
+            $this->initialize($options['prepare']);
             return;
         }
         $this->privatePath($this->private, 0700);
@@ -676,7 +866,7 @@ final class Deploy
         } else {
             $this->revision($target);
         }
-        if ($action === 'review') {
+        if ($action === 'review' && !$this->bootstrap) {
             $this->review($target, $this->controlPlan($target));
             return;
         }
@@ -692,14 +882,27 @@ final class Deploy
             return is_file($executable) && is_executable($executable);
         }), 'rsync unavailable');
         echo "OK directory permissions and free space\n";
+        if ($this->bootstrap && $action !== 'status') {
+            $this->loadBootstrapApproval($target);
+            $this->verifyCi($target);
+            $this->bootstrapFence();
+        }
         $packages = $this->dependencies($target);
-        $pending = $this->migrationPlan($target, $this->inspect());
+        $applied = $this->bootstrap && $action !== 'status'
+            ? $this->bootstrapInspect($target)
+            : $this->inspect(completed: $this->bootstrap);
+        $pending = $this->migrationPlan($target, $applied);
+        self::need(!$this->bootstrap || !$pending, 'production bootstrap migration drift');
         $changes = $this->assetPlan($target);
         $controls = $this->controlPlan($target);
         switch ($action) {
             case 'check':
-                self::need($this->root !== self::LIVE_ROOT, 'production restore gate unavailable');
-                $this->writeFence();
+                if (!$this->bootstrap) {
+                    $this->writeFence();
+                }
+                break;
+            case 'review':
+                $this->review($target, $controls);
                 break;
             case 'dry-run':
                 $this->syncAssets($target, $changes, dry: true);
@@ -718,7 +921,7 @@ final class Deploy
     public static function main(array $args): void
     {
         $positionals = [];
-        $options = ['window' => false, 'backup' => null, 'approve' => []];
+        $options = ['window' => false, 'backup' => null, 'approve' => [], 'bootstrap' => false, 'prepare' => false];
         $count = count($args);
         for ($i = 1; $i < $count; $i++) {
             [$option, $value] = array_pad(explode('=', $args[$i], 2), 2, null);
@@ -726,8 +929,14 @@ final class Deploy
                 case '-h':
                 case '--help':
                     echo "Usage: bin/deploy {init|check|dry-run|review|apply|status} [target]\n"
-                        . "       [--window-confirmed] [--backup PATH] [--approve-public index.php .htaccess]\n";
+                        . "       [--window-confirmed] [--backup PATH] [--approve-public index.php .htaccess]\n"
+                        . "       Production: init --prepare | {check|dry-run|review|apply} --bootstrap SHA | status\n";
                     return;
+                case '--bootstrap':
+                case '--prepare':
+                    self::need($value === null, 'invalid production option');
+                    $options[substr($option, 2)] = true;
+                    break;
                 case '--window-confirmed':
                     self::need($value === null, 'invalid window confirmation');
                     $options['window'] = true;

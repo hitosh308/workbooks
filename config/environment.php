@@ -2,14 +2,14 @@
 declare(strict_types=1);
 
 // Loaded before both admission decisions and Cake bootstrap. No Composer dependencies.
-(static function (): void {
+(static function (string $root): void {
     if (defined('WORKBOOKS_TEST_BOOTSTRAP')) {
         return;
     }
-    if (basename(dirname(__DIR__)) !== 'workbooks' && !defined('WORKBOOKS_SPLIT_ENTRY')) {
+    if (basename($root) !== 'workbooks' && !defined('WORKBOOKS_SPLIT_ENTRY')) {
         return;
     }
-    $private = dirname(__DIR__, 2) . '/.workbooks-private';
+    $private = dirname($root) . '/.workbooks-private';
     $split = is_dir(dirname($private) . '/www/workbooks');
     if (!$split && !file_exists($private) && !is_link($private) && !defined('WORKBOOKS_SPLIT_ENTRY')) {
         return;
@@ -28,7 +28,7 @@ declare(strict_types=1);
         throw $invalid();
     }
     if (!in_array($values['APP_ENV'], ['production', 'staging', 'dev004-isolated'], true)
-        || ($values['APP_ENV'] !== 'production' && dirname(__DIR__) === '/home/heibon-salaryman/workbooks')) {
+        || ($values['APP_ENV'] !== 'production' && $root === '/home/heibon-salaryman/workbooks')) {
         throw $invalid();
     }
     foreach ($values as $key => $value) {
@@ -50,4 +50,4 @@ declare(strict_types=1);
             throw $invalid();
         }
     }
-})();
+})(PHP_SAPI === 'cli' && defined('WORKBOOKS_DEPLOY_PREFLIGHT_ROOT') ? WORKBOOKS_DEPLOY_PREFLIGHT_ROOT : dirname(__DIR__));

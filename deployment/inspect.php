@@ -10,6 +10,25 @@ use Cake\Database\Driver\Mysql;
 use Cake\Datasource\ConnectionManager;
 use Cake\Utility\Security;
 
+const DEPLOY_LIVE_ROOT = '/home/heibon-salaryman/workbooks';
+const DEPLOY_LIVE_ORIGIN = 'https://shikakumo.heibon-salaryman.com';
+const DEPLOY_LIVE_DB_HOST = 'mysql3120.db.sakura.ne.jp';
+const DEPLOY_LIVE_DB_NAME = 'heibon-salaryman_workbooks';
+
+// The production bootstrap is scoped to the existing REV02 schema.
+const DEPLOY_BOOTSTRAP_TABLES = [
+    'admin_audit_logs', 'admin_sessions', 'admins', 'answers', 'bookmarks', 'categories',
+    'certification_aliases', 'certification_categories', 'certification_requests', 'certifications',
+    'exam_domain_knowledge_items', 'exam_domains', 'exam_question_domains', 'exam_questions',
+    'exam_version_sources', 'exam_versions', 'history_migrations', 'import_batches', 'knowledge_items',
+    'learning_preferences', 'learning_session_items', 'learning_sessions', 'material_exam_versions',
+    'material_links', 'materials', 'media_assets', 'member_consents', 'member_sessions', 'members',
+    'notification_outbox', 'operation_receipts', 'policy_versions', 'publication_events', 'quality_review_items',
+    'quality_reviews', 'question_choices', 'question_reports', 'question_version_media',
+    'question_version_sources', 'question_versions', 'questions', 'rate_limit_counters', 'sources',
+    'test_domain_results', 'test_draft_answers', 'test_results', 'withdrawal_deletion_receipts',
+];
+
 // Only group names and applied migration IDs may cross this process boundary.
 $step = 'PHP';
 $require = static function (bool $ok): void {
@@ -25,8 +44,17 @@ try {
     echo "OK PHP\n";
     $step = 'environment';
     $root = getcwd();
+    $mode = $argv[1] ?? null;
+    $bootstrap = in_array($mode, ['bootstrap-empty', 'bootstrap-status'], true);
+    $live = $root === DEPLOY_LIVE_ROOT;
+    if ($bootstrap && !$live) {
+        $base = dirname(DEPLOY_LIVE_ROOT) . '/.workbooks-private';
+        $require(realpath($root) === $root
+            && preg_match('~\A' . preg_quote($base, '~') . '/\.deploy-[0-9a-f]{32}/checkout\z~', $root) === 1);
+        define('WORKBOOKS_DEPLOY_PREFLIGHT_ROOT', DEPLOY_LIVE_ROOT);
+        $live = true;
+    }
     require_once $root . '/config/environment.php';
-    $live = $root === '/home/heibon-salaryman/workbooks';
     $fixture = getenv('APP_ENV') === 'dev004-isolated';
     $profile = null;
     if (getenv('APP_ENV') === 'staging') {
@@ -38,13 +66,14 @@ try {
             && strtolower((string)parse_url($profile['origin'], PHP_URL_HOST)) !== 'shikakumo.heibon-salaryman.com');
     }
     $require(getenv('DEBUG') === 'false' && ($live
-        ? getenv('APP_ENV') === 'production' && getenv('APP_FULL_BASE_URL') === 'https://shikakumo.heibon-salaryman.com'
-            && ($argv[1] ?? null) !== 'migrate'
+        ? getenv('APP_ENV') === 'production' && getenv('APP_FULL_BASE_URL') === DEPLOY_LIVE_ORIGIN
+            && $mode !== 'migrate'
         : $fixture || is_array($profile)));
     require $root . '/vendor/autoload.php';
     require $root . '/config/bootstrap.php';
     $require(Configure::read('debug') === false && Configure::read('App.wwwRoot') === WWW_ROOT
-        && WWW_ROOT === dirname($root) . '/www/workbooks/' && Configure::read('Asset.timestamp') === 'force'
+        && WWW_ROOT === dirname($live ? DEPLOY_LIVE_ROOT : $root) . '/www/workbooks/'
+        && Configure::read('Asset.timestamp') === 'force'
         && Configure::read('App.fullBaseUrl') === getenv('APP_FULL_BASE_URL'));
     $require(preg_match('/\A[0-9a-f]{64}\z/i', (string)getenv('SECURITY_SALT')) === 1
         && hash_equals(Security::getSalt(), (string)getenv('SECURITY_SALT')));
@@ -68,7 +97,7 @@ try {
     }
     echo "OK environment\n";
     $step = 'admission';
-    // Never mutate a deployment taking part in a restore or using the production boundary.
+    // Production bootstrap inspects the application with its existing admission boundary enabled.
     $require(MemberAdmission::required() === $live && !MemberAdmission::drainRequired());
     foreach (['DEBUG_KIT_FORCE_ENABLE', 'DEBUG_KIT_IGNORE_AUTHORIZATION', 'POC_GOOGLE_OIDC_ENABLED',
         'POC02_ENABLED', 'POC03_ENABLED', 'UI_PREVIEW_ENABLED'] as $flag) {
@@ -78,6 +107,18 @@ try {
         if (($directory = getenv($key)) !== false) {
             $require(is_dir($directory) && realpath($directory) === $directory
                 && !str_starts_with($directory . '/', WWW_ROOT));
+        }
+    }
+    if ($bootstrap) {
+        foreach (array_keys(getenv()) as $key) {
+            $require(!str_starts_with($key, 'WITHDRAWAL_'));
+        }
+        $require(!Configure::read('Analytics.measurementId') && !Configure::read('Materials.campaigns')
+            && in_array(getenv('QUALITY_APPROVED_RULES'), [false, '', '{}', '[]'], true));
+        foreach (['MEMBER_GOOGLE_CLIENT_ID', 'MEMBER_GOOGLE_CLIENT_SECRET', 'MEMBER_GOOGLE_CALLBACK_URL',
+            'OPERATIONS_NOTIFICATION_TO', 'OPERATIONS_NOTIFICATION_FROM', 'EMAIL_TRANSPORT_DEFAULT_URL',
+            'LOG_DEBUG_URL', 'LOG_ERROR_URL', 'LOG_QUERIES_URL'] as $key) {
+            $require(in_array(getenv($key), [false, ''], true));
         }
     }
     echo "OK admission\n";
@@ -92,6 +133,10 @@ try {
     $database = $fixture ? 'dev004_sandbox' : ($profile['database'] ?? getenv('DEPLOY_DB_NAME'));
     $user = $fixture ? 'dev004_sandbox' : ($profile['user'] ?? getenv('DEPLOY_DB_USER'));
     $uuid = $profile['uuid'] ?? getenv('DEPLOY_DB_UUID');
+    if ($bootstrap) {
+        $require($database === DEPLOY_LIVE_DB_NAME && getenv('DEPLOY_DB_HOST') === DEPLOY_LIVE_DB_HOST
+            && is_string($uuid) && preg_match('/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/', $uuid) === 1);
+    }
     if ($profile !== null) {
         foreach (['database', 'user', 'uuid', 'host', 'port'] as $field) {
             $require(is_string($profile[$field] ?? null) && $profile[$field] !== '');
@@ -108,14 +153,50 @@ try {
                 && ($cfg['unix_socket'] ?? '') === ($profile['socket'] ?? ''));
         }
         $row = $driver->execute('SELECT DATABASE(), @@server_uuid, @@skip_networking, @@session.time_zone, '
-            . 'TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW()), UNIX_TIMESTAMP()')->fetch('num');
+            . "TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW()), UNIX_TIMESTAMP(), SUBSTRING_INDEX(CURRENT_USER(),'@',1)")
+            ->fetch('num');
         $require($row && $row[0] === $database && $row[1] === $uuid
             && (!$fixture || (int)$row[2] === 1) && in_array($row[3], ['+00:00', 'UTC'], true)
-            && (int)$row[4] === 0 && abs(time() - (int)$row[5]) <= 5);
+            && (int)$row[4] === 0 && abs(time() - (int)$row[5]) <= 5 && (!$bootstrap || $row[6] === $user));
     }
     echo "OK database\n";
     $step = 'migration-ledger';
     // Migrations status can bootstrap its tracking table. Only SELECT during inspection.
+    if ($bootstrap) {
+        $expected = [...DEPLOY_BOOTSTRAP_TABLES, 'cake_migrations'];
+        sort($expected, SORT_STRING);
+        $ids = null;
+        foreach ([$db->getReadDriver(), $db->getWriteDriver()] as $driver) {
+            $step = 'bootstrap-schema';
+            $tables = $driver->execute('SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES'
+                . ' WHERE TABLE_SCHEMA = DATABASE()')->fetchAll('num');
+            $names = array_column($tables, 0);
+            sort($names, SORT_STRING);
+            $require($names === $expected && array_unique(array_column($tables, 1)) === ['InnoDB']);
+            $step = 'migration-ledger';
+            $ledger = $driver->execute('SELECT version, plugin FROM cake_migrations ORDER BY version')->fetchAll('num');
+            $require(count($ledger) === 16 && array_unique(array_column($ledger, 1), SORT_REGULAR) === [null]);
+            $seen = array_map('strval', array_column($ledger, 0));
+            $require(count(array_unique($seen)) === 16 && ($ids === null || $ids === $seen));
+            $ids = $seen;
+            if ($mode === 'bootstrap-empty') {
+                $step = 'bootstrap-empty';
+                foreach (DEPLOY_BOOTSTRAP_TABLES as $table) {
+                    $require($driver->execute("SELECT 1 FROM `$table` LIMIT 1")->fetchColumn(0) === false);
+                }
+            }
+        }
+        foreach ($ids as $id) {
+            $require(preg_match('/\A[0-9]{14}\z/', $id) === 1);
+            echo "UP $id\n";
+        }
+        echo "OK bootstrap-schema\n";
+        if ($mode === 'bootstrap-empty') {
+            echo "OK bootstrap-empty\n";
+        }
+        echo "OK migration-ledger\n";
+        exit(0);
+    }
     $tables = $db->execute('SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()')
         ->fetchAll('num');
     $names = array_column($tables, 0);
