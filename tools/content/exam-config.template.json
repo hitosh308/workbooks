@@ -1,0 +1,11 @@
+{
+  "certification_code": "YOUR_CERT",
+  "exam_version_code": "YOUR_EXAM",
+  "standard_version": "STD-001/1.0 + STD-002/1.0",
+  "target_count": 0,
+  "syllabus": [
+    {"id": "OFFICIAL_ITEM", "kind": "ITEM"},
+    {"id": "DETAIL_KEYWORD", "kind": "KEYWORD"}
+  ],
+  "plan": {}
+}

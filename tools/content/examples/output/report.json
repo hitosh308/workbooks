@@ -1,0 +1,100 @@
+{
+  "environment": "staging",
+  "target": 5,
+  "evidence_state": "NOT_VERIFIED",
+  "review_schema": "review-1.0",
+  "observed_rule_versions": [],
+  "produced": 5,
+  "locally_validated": 5,
+  "eligible_for_package": 3,
+  "independent_pass": 0,
+  "failed": 0,
+  "held": 2,
+  "review_status_counts": {
+    "NOT_REVIEWED": 3,
+    "HELD": 2
+  },
+  "registered": null,
+  "published": null,
+  "published_as_of": null,
+  "owner_approval": "NOT_VERIFIED",
+  "s050": null,
+  "reviews": [],
+  "review_files": [],
+  "score_distribution": [],
+  "distribution": {
+    "domain_code": {
+      "OP": 5
+    },
+    "knowledge_item_code": {
+      "SIGN": 4,
+      "PAUSE": 1
+    },
+    "difficulty": {
+      "BASIC": 4,
+      "STANDARD": 1
+    },
+    "question_type": {
+      "SINGLE": 3,
+      "MULTIPLE": 1,
+      "TRUE_FALSE": 1
+    }
+  },
+  "coverage": {
+    "ITEM": {
+      "produced": {
+        "covered": 1,
+        "total": 1,
+        "percent": 100
+      },
+      "verified": {
+        "covered": 0,
+        "total": 1,
+        "percent": 0
+      },
+      "published": {
+        "covered": null,
+        "total": 1,
+        "percent": null
+      }
+    },
+    "KEYWORD": {
+      "produced": {
+        "covered": 2,
+        "total": 2,
+        "percent": 100
+      },
+      "verified": {
+        "covered": 0,
+        "total": 2,
+        "percent": 0
+      },
+      "published": {
+        "covered": null,
+        "total": 2,
+        "percent": null
+      }
+    }
+  },
+  "syllabus": {
+    "ITEM": {
+      "lights": {
+        "produced": true,
+        "verified": false,
+        "published": null
+      }
+    },
+    "KEYWORD": {
+      "symbol": {
+        "produced": true,
+        "verified": false,
+        "published": null
+      },
+      "unused": {
+        "produced": true,
+        "verified": false,
+        "published": null
+      }
+    }
+  }
+}

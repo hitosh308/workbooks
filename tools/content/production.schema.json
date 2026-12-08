@@ -1,0 +1,289 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "release": {
+      "type": "object",
+      "properties": {
+        "release_id": {
+          "$ref": "#/$defs/code"
+        },
+        "batch_id": {
+          "$ref": "#/$defs/code"
+        },
+        "created_by": {
+          "$ref": "#/$defs/name"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "release_id",
+        "batch_id",
+        "created_by",
+        "created_at"
+      ],
+      "additionalProperties": false
+    },
+    "masters": {
+      "type": "object",
+      "properties": {
+        "categories": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/category"
+          },
+          "minItems": 0
+        },
+        "certifications": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/certification"
+          },
+          "minItems": 0
+        },
+        "exam_versions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/exam"
+          },
+          "minItems": 0
+        },
+        "exam_domains": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/domain"
+          },
+          "minItems": 0
+        },
+        "knowledge_items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/knowledge"
+          },
+          "minItems": 0
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/source"
+          },
+          "minItems": 0
+        },
+        "media_assets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/media"
+          },
+          "minItems": 0
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "questions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "question_code": {
+            "$ref": "#/$defs/code"
+          },
+          "version_no": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "certification_code": {
+            "$ref": "#/$defs/code"
+          },
+          "exam_version_code": {
+            "$ref": "#/$defs/code"
+          },
+          "domain_code": {
+            "$ref": "#/$defs/code"
+          },
+          "knowledge_item_code": {
+            "$ref": "#/$defs/code"
+          },
+          "question_type": {
+            "enum": [
+              "SINGLE",
+              "MULTIPLE",
+              "TRUE_FALSE"
+            ]
+          },
+          "difficulty": {
+            "enum": [
+              "BASIC",
+              "STANDARD",
+              "ADVANCED"
+            ]
+          },
+          "shuffle_enabled": {
+            "type": "boolean"
+          },
+          "required_selection_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 20
+          },
+          "body": {
+            "$ref": "#/$defs/text"
+          },
+          "choices": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "code": {
+                  "$ref": "#/$defs/code"
+                },
+                "body": {
+                  "$ref": "#/$defs/text"
+                },
+                "explanation": {
+                  "$ref": "#/$defs/text"
+                }
+              },
+              "required": [
+                "code",
+                "body",
+                "explanation"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 2
+          },
+          "correct_choice_codes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/code"
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          },
+          "references": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "source_code": {
+                  "$ref": "#/$defs/code"
+                },
+                "reference_location": {
+                  "$ref": "#/$defs/name"
+                },
+                "purpose": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 32
+                }
+              },
+              "required": [
+                "source_code",
+                "reference_location",
+                "purpose"
+              ],
+              "additionalProperties": false
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          },
+          "explanation": {
+            "$ref": "#/$defs/text"
+          },
+          "syllabus_ids": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/code"
+            },
+            "minItems": 0,
+            "uniqueItems": true
+          },
+          "production_metadata": {
+            "type": "object",
+            "properties": {
+              "practice_only": {
+                "type": "boolean"
+              },
+              "learning_objective": {
+                "$ref": "#/$defs/text"
+              }
+            },
+            "required": [
+              "practice_only"
+            ],
+            "additionalProperties": true
+          },
+          "sort_order": {
+            "$ref": "#/$defs/number"
+          },
+          "media": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/code"
+            },
+            "minItems": 0,
+            "uniqueItems": true
+          },
+          "update": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "$ref": "#/$defs/code"
+              },
+              "change_type": {
+                "enum": [
+                  "MINOR",
+                  "SCORING"
+                ]
+              },
+              "change_reason": {
+                "$ref": "#/$defs/name"
+              }
+            },
+            "required": [
+              "code",
+              "change_type",
+              "change_reason"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "question_code",
+          "version_no",
+          "certification_code",
+          "exam_version_code",
+          "domain_code",
+          "knowledge_item_code",
+          "question_type",
+          "difficulty",
+          "shuffle_enabled",
+          "body",
+          "choices",
+          "correct_choice_codes",
+          "references",
+          "explanation",
+          "syllabus_ids",
+          "production_metadata",
+          "sort_order"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1
+    }
+  },
+  "required": [
+    "release",
+    "masters",
+    "questions"
+  ],
+  "additionalProperties": false
+}
