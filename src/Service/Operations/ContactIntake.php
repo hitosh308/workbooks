@@ -4,7 +4,9 @@ declare(strict_types=1);
 namespace App\Service\Operations;
 
 use App\Service\Deletion\MemberAdmission;
+use App\Service\Release\ReleaseMode;
 use Cake\Database\Connection;
+use Cake\Http\Exception\NotFoundException;
 use Cake\Http\Exception\ServiceUnavailableException;
 use Cake\Http\Exception\TooManyRequestsException;
 use Cake\Utility\Security;
@@ -23,6 +25,9 @@ final class ContactIntake
     /** Enqueue a content-free operator notice atomically with an accepted inquiry and its rolling limit. */
     public function accept(string $clientAddress, string $reply, string $kind, string $body): void
     {
+        if (ReleaseMode::guarded()) {
+            throw new NotFoundException();
+        }
         if ($this->record === null || $clientAddress === '') {
             throw new ServiceUnavailableException('お問い合わせの受付は準備中です。');
         }

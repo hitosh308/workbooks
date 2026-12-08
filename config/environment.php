@@ -1,6 +1,10 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__ . '/private-json.php';
+
+const WORKBOOKS_PRODUCTION_ROOT = '/home/heibon-salaryman/workbooks';
+const WORKBOOKS_PRODUCTION_ORIGIN = 'https://shikakumo.heibon-salaryman.com';
 const WORKBOOKS_STAGING_ROOT = '/home/heibon-salaryman/staging.workbooks';
 const WORKBOOKS_STAGING_ORIGIN = 'https://staging-shikakumo.heibon-salaryman.com';
 const WORKBOOKS_STAGING_DATABASE = 'heibon-salaryman_workbooks_stg';
@@ -12,6 +16,14 @@ const WORKBOOKS_STAGING_DATABASE = 'heibon-salaryman_workbooks_stg';
     }
     $invalid = static fn () => new RuntimeException('Private application configuration unavailable.');
     $staging = $root === WORKBOOKS_STAGING_ROOT;
+    $environmentSources = static fn (string $key): array => [
+        getenv($key), getenv($key, true),
+        array_key_exists($key, $_SERVER) ? $_SERVER[$key] : false,
+        array_key_exists($key, $_ENV) ? $_ENV[$key] : false,
+    ];
+    if ($root !== WORKBOOKS_PRODUCTION_ROOT && in_array('production', $environmentSources('APP_ENV'), true)) {
+        throw $invalid();
+    }
     $googleFlag = 'MEMBER_GOOGLE_STAGING_ENABLED';
     if (!$staging) {
         foreach ([getenv($googleFlag), $_SERVER[$googleFlag] ?? false, $_ENV[$googleFlag] ?? false] as $existing) {
@@ -29,27 +41,47 @@ const WORKBOOKS_STAGING_DATABASE = 'heibon-salaryman_workbooks_stg';
     $site = $staging ? 'staging.workbooks' : 'workbooks';
     $private = dirname($root) . "/.$site-private";
     $public = dirname($root) . "/www/$site";
-    if (!$staging && !is_dir($public) && !file_exists($private) && !is_link($private) && !defined('WORKBOOKS_SPLIT_ENTRY')) {
+    if (!$staging && $root !== WORKBOOKS_PRODUCTION_ROOT && !is_dir($public) && !file_exists($private)
+        && !is_link($private) && !defined('WORKBOOKS_SPLIT_ENTRY')) {
         return;
     }
-    $file = $private . '/environment.json';
-    if (
-        realpath($private) !== $private || realpath($file) !== $file || !is_file($file)
-        || (fileperms($private) & 0777) !== 0700 || (fileperms($file) & 0777) !== 0600
-        || stat($file)['nlink'] !== 1 || filesize($file) > 65536
-    ) {
-        throw $invalid();
-    }
-    $values = json_decode((string)file_get_contents($file), true);
-    if (!is_array($values) || !isset($values['APP_ENV'], $values['DEBUG'], $values['APP_WWW_ROOT'])) {
+    WorkbooksPrivateJson::directory($private);
+    [$values, $digest] = WorkbooksPrivateJson::read($private . '/environment.json');
+    if (!isset($values['APP_ENV'], $values['DEBUG'], $values['APP_WWW_ROOT'])) {
         throw $invalid();
     }
     if ($staging && ($values['APP_ENV'] !== 'staging' || $values['DEBUG'] !== 'false'
         || ($values['APP_FULL_BASE_URL'] ?? null) !== WORKBOOKS_STAGING_ORIGIN || $values['APP_WWW_ROOT'] !== $public)) {
         throw $invalid();
     }
-    if (!$staging && (!in_array($values['APP_ENV'], ['production', 'dev004-isolated'], true)
-        || ($values['APP_ENV'] !== 'production' && $root === '/home/heibon-salaryman/workbooks'))) {
+    if (!$staging && $values['APP_ENV'] !== ($root === WORKBOOKS_PRODUCTION_ROOT ? 'production' : 'dev004-isolated')) {
+        throw $invalid();
+    }
+    $production = $root === WORKBOOKS_PRODUCTION_ROOT;
+    if ($production) {
+        if (!in_array($values['APP_RELEASE_MODE'] ?? null, ['guest', 'member'], true)
+            || $values['DEBUG'] !== 'false' || $values['APP_WWW_ROOT'] !== $public
+            || ($values['APP_FULL_BASE_URL'] ?? null) !== WORKBOOKS_PRODUCTION_ORIGIN) {
+            throw $invalid();
+        }
+        if ($values['APP_RELEASE_MODE'] === 'guest') {
+            foreach (array_unique(array_merge(array_keys($values), array_keys(getenv()), array_keys($_SERVER),
+                array_keys($_ENV))) as $key) {
+                if (is_string($key) && (str_starts_with($key, 'WITHDRAWAL_')
+                    || str_starts_with($key, 'POC') || str_starts_with($key, 'MEMBER_GOOGLE_')
+                    || in_array($key, ['EMAIL_TRANSPORT_DEFAULT_URL', 'OPERATIONS_NOTIFICATION_TO',
+                        'OPERATIONS_NOTIFICATION_FROM', 'MEMBER_LOGIN_SESSION_BASE'], true))) {
+                    foreach ([$values[$key] ?? false, ...$environmentSources($key)] as $value) {
+                        $disabled = $key === $googleFlag || $key === 'POC_GOOGLE_OIDC_ENABLED';
+                        if (!in_array($value, $disabled ? [false, '', '0'] : [false, ''], true)) {
+                            throw $invalid();
+                        }
+                    }
+                }
+            }
+        }
+    } elseif ($staging && (isset($values['APP_RELEASE_MODE'])
+        || $environmentSources('APP_RELEASE_MODE') !== [false, false, false, false])) {
         throw $invalid();
     }
     $googleEnabled = $values[$googleFlag] ?? '0';
@@ -101,13 +133,19 @@ const WORKBOOKS_STAGING_DATABASE = 'heibon-salaryman_workbooks_stg';
             throw $invalid();
         }
         // A stale SAPI/cron override must never silently change a gate or a database.
-        foreach ([getenv($key), $_SERVER[$key] ?? false, $_ENV[$key] ?? false] as $existing) {
+        foreach ($environmentSources($key) as $existing) {
             if ($existing !== false && $existing !== $value) {
                 throw $invalid();
             }
         }
+    }
+    foreach ($values as $key => $value) {
         if (!putenv($key . '=' . $value)) {
             throw $invalid();
         }
+    }
+    if ($production) {
+        define('WORKBOOKS_PRIVATE_RELEASE_MODE', $values['APP_RELEASE_MODE']);
+        define('WORKBOOKS_PRIVATE_RELEASE_DIGEST', $digest);
     }
 })(PHP_SAPI === 'cli' && defined('WORKBOOKS_DEPLOY_PREFLIGHT_ROOT') ? WORKBOOKS_DEPLOY_PREFLIGHT_ROOT : dirname(__DIR__));

@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Account;
 
+use App\Service\Release\ReleaseMode;
 use Cake\Core\Configure;
 use Cake\Http\Cookie\Cookie;
 use Cake\Http\Response;
@@ -48,6 +49,9 @@ final class AnalyticsEvents
      */
     public static function success(ServerRequest $request, Response $response, array $events): Response
     {
+        if (ReleaseMode::guest()) {
+            $events = array_values(array_diff($events, ['sign_up']));
+        }
         $generation = self::generation($request);
         if (!$events || self::stream() === '' || $generation === null) {
             return $response;

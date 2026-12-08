@@ -7,6 +7,7 @@ use App\Poc07\AtomicFile;
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\OAuthRestartRequired;
+use App\Service\Release\ReleaseMode;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Utility\Security;
@@ -47,7 +48,7 @@ final class MemberAdmission
     /** Identify environments where member operations require a provisioned admission boundary. */
     public static function required(): bool
     {
-        return getenv('APP_ENV') === 'production' || self::drainRequired();
+        return getenv('APP_ENV') === 'production' || ReleaseMode::guest() || self::drainRequired();
     }
 
     /** The restore orchestrator is installed only in the configured isolated environment. */
@@ -145,6 +146,7 @@ final class MemberAdmission
      */
     public static function run(Connection $db, Closure $work): mixed
     {
+        ReleaseMode::requireMember();
         if (!self::required()) {
             return $work();
         }
@@ -186,6 +188,7 @@ final class MemberAdmission
     /** Current permit, or fail closed when the caller skipped admission. */
     public static function current(): ?self
     {
+        ReleaseMode::requireMember();
         if (self::$active === null && self::required()) {
             throw self::unavailable();
         }

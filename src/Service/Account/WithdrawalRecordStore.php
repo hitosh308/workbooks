@@ -6,6 +6,7 @@ namespace App\Service\Account;
 use App\Poc07\AtomicFile;
 use App\Service\Deletion\IsolatedRestoreFence;
 use App\Service\Deletion\MemberAdmission;
+use App\Service\Release\ReleaseMode;
 use Closure;
 use RuntimeException;
 
@@ -21,6 +22,7 @@ final class WithdrawalRecordStore
         private readonly string $directory,
         private readonly string $witnessDirectory,
     ) {
+        ReleaseMode::requireMember();
     }
 
     /** @return array{version: int, records: array<string, array<string, mixed>>} Verified snapshot. */

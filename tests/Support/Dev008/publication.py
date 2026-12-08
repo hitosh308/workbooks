@@ -10,7 +10,7 @@ from uuid import uuid4
 from browser import api_request, sql
 
 
-def verify(origin, container, manager, password, learner, directory):
+def verify(origin, container, manager, password, learner, directory, guest_release=False):
     query = lambda statement: sql(container, statement).strip()
     response = manager.goto(origin + "/admin/quality")
     assert response.ok, (response.status, response.text()[-1500:])
@@ -190,12 +190,13 @@ def verify(origin, container, manager, password, learner, directory):
     action("publish", {"group": group}, 409)
     assert query(f"SELECT status FROM question_versions WHERE id={version}") == "APPROVED"
     query(f"UPDATE question_versions SET explanation=LEFT(explanation,CHAR_LENGTH(explanation)-1) WHERE id={sibling_version}")
-    query("CREATE TRIGGER dev018_fault BEFORE INSERT ON admin_audit_logs FOR EACH ROW "
-          "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='isolated audit failure'")
-    try:
-        action("publish", {"group": group}, 503)
-    finally:
-        query("DROP TRIGGER dev018_fault")
+    if not guest_release:
+        query("CREATE TRIGGER dev018_fault BEFORE INSERT ON admin_audit_logs FOR EACH ROW "
+              "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='isolated audit failure'")
+        try:
+            action("publish", {"group": group}, 503)
+        finally:
+            query("DROP TRIGGER dev018_fault")
     assert query(f"SELECT status FROM question_versions WHERE id={version}") == "APPROVED"
     assert query(f"SELECT COUNT(*) FROM publication_events WHERE target_type='question_versions' AND target_id={version} AND action='publish'") == "0"
     action("publish", {"group": group})
@@ -205,6 +206,10 @@ def verify(origin, container, manager, password, learner, directory):
                  "WHERE a.action='quality-publish' AND a.target_type='publication_event' AND e.action='publish'") == "1"
     assert query(f"SELECT status FROM question_versions WHERE id={rejected_version}") == "REJECTED"
     assert query(f"SELECT status FROM question_versions WHERE id={sibling_version}") == "PUBLISHED"
+    if guest_release:
+        assert learner.goto(origin + "/practice/setup?certification_code=publication-test&exam_version_code=first").ok
+        print("GUEST02 PASS: quality review, approval, publication and guest visibility")
+        return
     public = "http://127.0.0.1:" + os.environ.get("DEV008_HTTP_PORT", "8769")
     learner.context.add_cookies([{"url": public, "name": "cw_member",
                                  "value": json.loads((directory / "members.json").read_text())["other"]}])

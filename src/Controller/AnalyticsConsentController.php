@@ -7,6 +7,7 @@ use App\Service\Account\AnalyticsConsent;
 use App\Service\Account\AnalyticsEvents;
 use App\Service\Account\MemberSessions;
 use App\Service\Practice\GuestStore;
+use App\Service\Release\ReleaseMode;
 use Cake\Database\Connection;
 use Cake\Datasource\ConnectionManager;
 use Cake\Http\Exception\BadRequestException;
@@ -47,7 +48,7 @@ final class AnalyticsConsentController extends AppController
             throw new NotFoundException();
         }
         $this->request->allowMethod(['put']);
-        $token = $this->request->getCookie(MemberSessions::COOKIE);
+        $token = ReleaseMode::guest() ? null : $this->request->getCookie(MemberSessions::COOKIE);
         $context = GuestStore::actor($this->request->getCookie(GuestStore::COOKIE));
         if ($token !== null) {
             $db = ConnectionManager::get('default');

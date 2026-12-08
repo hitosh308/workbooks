@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace ContentToolkit;
 
 use App\Service\Admin\AdminDenied;
+use App\Service\Release\ReleaseMode;
 use DomainException;
 use JsonException;
 use RuntimeException;
@@ -13,6 +14,15 @@ use Throwable;
 require dirname(__DIR__) . '/tools/content/bootstrap.php';
 umask(0077);
 require ROOT . '/vendor/autoload.php';
+try {
+    require_once ROOT . '/config/environment.php';
+    if (ReleaseMode::guarded()) {
+        throw new RuntimeException();
+    }
+} catch (Throwable) {
+    fwrite(STDERR, "Release admission unavailable.\n");
+    exit(1);
+}
 foreach (['io', 'production', 'release', 'blind', 'review', 'report', 'ledger', 'workflow', 'cli'] as $module) {
     require ROOT . "/tools/content/$module.php";
 }

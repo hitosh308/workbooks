@@ -7,6 +7,7 @@ use App\Service\Admin\AdminDenied;
 use App\Service\Admin\ContentChanges;
 use App\Service\Deletion\MemberAdmission;
 use App\Service\PublicQuestions;
+use App\Service\Release\ReleaseMode;
 use Cake\Database\Connection;
 use Cake\Utility\Security;
 use Cake\Validation\Validation;
@@ -25,14 +26,15 @@ final class AdminOperations
     /** @return array<string,mixed> Dashboard aggregates and recent imports. */
     public function dashboard(): array
     {
+        $reports = ReleaseMode::guest() ? ''
+            : ",(SELECT COUNT(*) FROM question_reports WHERE status='OPEN') AS reports";
         $counts = $this->db->execute("SELECT
             (SELECT COUNT(*) FROM certifications WHERE status='PUBLISHED') AS certifications,
             ((SELECT COUNT(*) FROM question_versions WHERE status='VERIFIED') +
              (SELECT COUNT(*) FROM exam_questions i WHERE i.status='DRAFT' AND
                (SELECT action FROM publication_events p WHERE p.target_type='exam_questions' AND p.target_id=i.id
                 AND action IN ('verify-scope','approve-scope','draft-scope') ORDER BY p.id DESC LIMIT 1)
-               ='verify-scope')) AS awaiting,
-            (SELECT COUNT(*) FROM question_reports WHERE status='OPEN') AS reports")->fetch('assoc');
+               ='verify-scope')) AS awaiting$reports")->fetch('assoc');
         $examIds = array_map('intval', array_column($this->db->execute(
             "SELECT id FROM exam_versions WHERE status='PUBLISHED'",
         )->fetchAll('num'), 0));
@@ -48,7 +50,8 @@ final class AdminOperations
         $counts['questions'] = count($questions);
         $imports = $this->db->execute('SELECT id,status,created FROM import_batches ORDER BY created DESC,id DESC
             LIMIT 10')->fetchAll('assoc');
-        $requests = $this->db->execute('SELECT normalized_name,COUNT(*) AS total FROM certification_requests
+        $requests = ReleaseMode::guest() ? []
+            : $this->db->execute('SELECT normalized_name,COUNT(*) AS total FROM certification_requests
             GROUP BY normalized_name ORDER BY total DESC,normalized_name')->fetchAll('assoc');
 
         return compact('counts', 'imports', 'requests');
@@ -60,6 +63,7 @@ final class AdminOperations
      */
     public function listing(bool $members, array $query): array
     {
+        ReleaseMode::requireMember();
         $q = $query['q'] ?? '';
         $state = $query['status'] ?? '';
         $page = ContentChanges::id($query['page'] ?? '1');
@@ -88,6 +92,7 @@ final class AdminOperations
     /** @return array<string,mixed> Display fields and immutable form revision. */
     public function detail(bool $members, int $id, bool $lock = false): array
     {
+        ReleaseMode::requireMember();
         $query = $members ? 'SELECT id,email,status,modified,incarnation_uuid FROM members WHERE id=?'
             : 'SELECT r.*,m.incarnation_uuid,v.version_no,q.code,q.id AS question,q.certification_id AS cert
                 FROM question_reports r LEFT JOIN members m ON m.id=r.member_id
@@ -105,6 +110,7 @@ final class AdminOperations
     /** @param array<string,mixed> $input Signed form authorizing target selection before acquiring DB locks. */
     public function protectTarget(string $token, string $section, int $id, array $input): void
     {
+        ReleaseMode::requireMember();
         $scope = MemberAdmission::current();
         if ($scope === null || !self::validContext($token, $section, $id, $input)) {
             return;
@@ -140,6 +146,7 @@ final class AdminOperations
      */
     public function change(int $admin, string $token, string $section, int $id, array $input): array
     {
+        ReleaseMode::requireMember();
         $uuid = $input['operation_id'] ?? null;
         $revision = $input['revision'] ?? null;
         $action = $input['action'] ?? '';

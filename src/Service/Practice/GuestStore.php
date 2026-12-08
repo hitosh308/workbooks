@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace App\Service\Practice;
 
 use App\Service\Deletion\IsolatedRestoreEpoch;
+use App\Service\Release\GuestAdmission;
+use App\Service\Release\ReleaseMode;
 use Cake\Http\Exception\ForbiddenException;
 use Cake\Http\Exception\GoneException;
 use Cake\Http\Exception\HttpException;
@@ -148,6 +150,9 @@ final class GuestStore implements PracticeStore
      */
     public function open(bool $create = false, bool $expire = true, array $scope = []): ?array
     {
+        if (!empty($scope['migration'])) {
+            ReleaseMode::requireMember();
+        }
         $cookie = self::identity($this->request->getCookie(self::COOKIE));
         if ($cookie === null) {
             if ($create) {
@@ -174,6 +179,12 @@ final class GuestStore implements PracticeStore
             }
         }
         $session = $this->startSession($id, $scope);
+        try {
+            self::requireGuestPayload($session->read());
+        } catch (Throwable $failure) {
+            $this->abort();
+            throw $failure;
+        }
         $cookieExpires = (int)substr($cookie, 65, 10);
         // A waiter may outlive its cookie while maintenance holds the bucket.
         if ($cookieExpires <= time()) {
@@ -268,6 +279,7 @@ final class GuestStore implements PracticeStore
     {
         $session = $this->startSession($id, maintenance: true);
         $payload = $session->read();
+        self::requireGuestPayload($payload);
         $data = $session->read(self::KEY);
         $now = time();
         if (!$payload) {
@@ -302,6 +314,27 @@ final class GuestStore implements PracticeStore
         }
 
         return true;
+    }
+
+    /**
+     * Preserve legacy migration and unknown session payloads for investigation.
+     *
+     * @param array<string,mixed> $payload Current native session data.
+     */
+    private static function requireGuestPayload(array $payload): void
+    {
+        if (!ReleaseMode::guest()) {
+            return;
+        }
+        // Cake's native session adds Config.time even with its own timeout disabled.
+        $config = $payload['Config'] ?? null;
+        if (
+            array_diff_key($payload, [self::KEY => true, 'Config' => true])
+            || ($config !== null && (!is_array($config) || array_keys($config) !== ['time']
+                || !is_int($config['time'])))
+        ) {
+            GuestAdmission::closeForData();
+        }
     }
 
     /** Return the first deadline from a recognized learning record. */
@@ -406,7 +439,8 @@ final class GuestStore implements PracticeStore
         if ($touch) {
             $data['activity_at'] = time();
         }
-        $data['source_id'] ??= $this->migrationMetadata()['source_id'] ?? bin2hex(random_bytes(32));
+        $source = ReleaseMode::guest() ? null : ($this->migrationMetadata()['source_id'] ?? null);
+        $data['source_id'] ??= $source ?? bin2hex(random_bytes(32));
         foreach (['bookmarks', 'preferences'] as $kind) {
             $versions = [];
             foreach ($data[$kind] as $id => $value) {
@@ -423,6 +457,8 @@ final class GuestStore implements PracticeStore
     /** @return array<string,mixed> Preview metadata held under the native guest lock. */
     public function migrationMetadata(): array
     {
+        ReleaseMode::requireMember();
+
         return $this->session?->read(self::MIGRATION_KEY) ?? [];
     }
 
@@ -432,6 +468,8 @@ final class GuestStore implements PracticeStore
      */
     public function saveMigration(array $metadata, ?array $remaining = null): void
     {
+        ReleaseMode::requireMember();
+
         if ($this->session === null) {
             throw new RuntimeException('Guest migration session was not opened.');
         }

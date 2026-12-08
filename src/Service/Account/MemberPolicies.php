@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Account;
 
+use App\Service\Release\ReleaseMode;
 use Cake\Database\Connection;
 use function Cake\Core\env;
 
@@ -84,6 +85,7 @@ final class MemberPolicies
      */
     public function hasConsent(int $memberId, array $timeline, bool $lock): bool
     {
+        ReleaseMode::requireMember();
         $accepted = $this->db->execute(
             'SELECT policy_version_id FROM member_consents WHERE member_id=?' . ($lock ? ' FOR SHARE' : ''),
             [$memberId],

@@ -111,8 +111,9 @@ final class SessionsHttpTest extends TestCase
         $jar = [];
         foreach (['disabled', 'normal', 'http', 'https-off'] as $mode) {
             $this->mode($mode);
-            self::assertSame(404, $this->request($jar, null, 0, ['X-Forwarded-Proto: https'])['code']);
-            self::assertSame(404, $this->request($jar, ['kind' => 'member', 'operation' => 'login'])['code']);
+            $status = $mode === 'normal' ? 503 : 404;
+            self::assertSame($status, $this->request($jar, null, 0, ['X-Forwarded-Proto: https'])['code']);
+            self::assertSame($status, $this->request($jar, ['kind' => 'member', 'operation' => 'login'])['code']);
             self::assertSame([], $jar);
         }
         $this->mode('enabled');

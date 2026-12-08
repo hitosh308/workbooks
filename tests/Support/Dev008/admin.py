@@ -1,7 +1,10 @@
 """Exercise the administrator boundary over loopback TLS against the runner-owned MySQL."""
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
 import re
 from secrets import token_hex
@@ -12,10 +15,11 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 
 from playwright.sync_api import expect, sync_playwright
-from browser import sql
-from materials import verify as verify_materials
+from browser import sql, uuid4
+from materials import RAKUTEN_HTML, verify as verify_materials
 from content import verify as verify_content
 from content_import import verify as verify_import
 from publication import verify as verify_publication
@@ -274,13 +278,104 @@ def verify(origin, container, executable, directory, pin):
         print("PASS DEV-015 TLS/Chromium, CLI, role isolation, deadlines, concurrent OWNER protection and audit")
 
 
+def verify_guest(origin, container, executable, directory, pin):
+    temporary = (directory / "release-admin").read_text().strip()
+    password = token_hex(24)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=executable,
+            args=["--no-sandbox", "--ignore-certificate-errors-spki-list=" + pin])
+        owner = browser.new_context(ignore_https_errors=True).new_page()
+
+        def submit(path, status, **fields):
+            csrf = owner.locator("input[name=_csrfToken]").first.input_value()
+            response = owner.request.post(origin + path, form=fields | {"_csrfToken": csrf}, max_redirects=0)
+            assert response.status == status, (path, response.status, response.text()[:300])
+
+        assert owner.goto(origin + "/admin/login").ok
+        submit("/admin/login", 303, login_id="release-owner", password=temporary)
+        assert owner.goto(origin + "/admin/login").ok
+        submit("/admin/password/change", 303, password=password)
+        assert owner.goto(origin + "/admin/login").ok
+        submit("/admin/login", 303, login_id="release-owner", password=password)
+        for path in ("/admin", "/admin/accounts", "/admin/certifications", "/admin/exam-versions",
+                     "/admin/questions", "/admin/imports", "/admin/quality"):
+            response = owner.goto(origin + path)
+            assert response.ok, (path, response.status, response.text()[:250])
+            assert owner.locator('aside a[href="/admin/members"], aside a[href="/admin/question-reports"]').count() == 0
+        for path in ("/admin/members", "/admin/question-reports", "/admin/members/1"):
+            assert owner.request.get(origin + path).status == 404
+            assert owner.request.post(origin + path, form={"current": password}).status == 404
+        assert owner.goto(origin + "/admin/accounts").ok
+        submit("/admin/accounts/actions/add", 401, current="wrong", login_id="guest-release-admin", role="ADMIN",
+               reason="assignment")
+        submit("/admin/accounts/actions/add", 200, current=password, login_id="guest-release-admin", role="ADMIN",
+               reason="assignment")
+        assert owner.goto(origin + "/admin").ok
+        assert "未対応報告" not in owner.locator("main").inner_text()
+        assert sql(container, "SELECT COUNT(*) FROM admin_audit_logs WHERE action='add' AND result='OK'").strip() == "1"
+        assert owner.goto(origin + "/admin/imports").ok
+        csrf = owner.locator("input[name=_csrfToken]").first.input_value()
+        headers = {"X-CSRF-Token": csrf}
+        base = origin + "/admin/api/v1/imports"
+        sample = json.loads(Path("resources/content/genai-example.json").read_text())
+        image = "images/fixture.png"
+        sample["manifest"]["files"].append(image)
+        sample["manifest"]["expected_counts"]["media_assets"] = 1
+        sample["media_assets"] = [{"code": "import-figure", "file": image, "rights_notes": "隔離試験用",
+                                   "alt_text": "隔離試験用の図"}]
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr("content.json", json.dumps(sample).encode())
+            package.writestr(image, Path("webroot/img/questions/dev007-diagram.png").read_bytes())
+        response = owner.request.post(base + "/validate", headers=headers,
+            multipart={"file": {"name": "content.zip", "mimeType": "application/zip", "buffer": archive.getvalue()}})
+        assert response.ok, response.text()
+        batch = response.json()["data"]
+        assert batch["status"] == "VALIDATED"
+        commit = owner.request.post(base + "/" + batch["batch_id"] + "/commit", headers=headers,
+            data={"operation_id": uuid4(), "package_hash": batch["package_hash"]})
+        assert commit.ok and commit.json()["data"]["status"] == "COMMITTED", commit.text()
+        exam, cert = sql(container, "SELECT e.id,c.id FROM exam_versions e JOIN certifications c ON c.id=e.certification_id "
+                         "WHERE c.code='sample-ai' AND e.code='2026'").split()
+        assert owner.goto(origin + f"/admin/exam-versions?cert={cert}&id={exam}").ok
+        form = owner.locator('form[action$="/actions/save-material"]:has(input[name="target"][value="0"])')
+        fields = form.evaluate("f => Object.fromEntries(new FormData(f))")
+        fields.update(code="guest-release-book", title="ゲスト公開の隔離教材", status="DRAFT",
+                      current=password, reason="correction")
+        saved = owner.request.post(origin + form.get_attribute("action"), form=fields, max_redirects=0)
+        assert saved.status == 303, saved.text()
+        assert owner.goto(origin + f"/admin/exam-versions?cert={cert}&id={exam}").ok
+        form = owner.locator('form[action$="/actions/save-link"]:has(input[name="target"][value="0"])')
+        fields = form.evaluate("f => Object.fromEntries(new FormData(f))")
+        fields.update(provider="rakuten", affiliate_format="html", affiliate_url="", affiliate_html=RAKUTEN_HTML,
+                      status="DRAFT", checked_at=datetime.now(timezone.utc).date().isoformat(),
+                      current=password, reason="correction")
+        link = owner.request.post(origin + form.get_attribute("action"), form=fields, max_redirects=0)
+        assert link.status == 303, link.text()
+        assert owner.goto(origin + "/admin").ok
+        assert sql(container, "SELECT COUNT(*) FROM materials WHERE code='guest-release-book'").strip() == "1"
+
+        learner = browser.new_context(ignore_https_errors=True).new_page()
+        verify_publication(origin, container, owner, password, learner, directory, guest_release=True)
+        learner.context.add_cookies([{"name": "cw_member", "value": "f" * 64, "url": origin}])
+        assert learner.goto(origin + "/privacy").ok
+        for choice in ("同意しない", "同意する", "同意しない"):
+            learner.get_by_role("radio", name=choice, exact=True).check()
+            learner.get_by_role("button", name="設定を保存").click()
+            expect(learner.locator("#analytics-current")).to_have_text(choice)
+        assert learner.request.get(origin + "/analytics/frame").status == 404
+        browser.close()
+        print("GUEST02 PASS: administrator login, password change, reauthentication, audit and closed member routes")
+
+
 if __name__ == "__main__":
     backend, container, executable, root = sys.argv[1:]
     directory = Path(root)
     web, pin = proxy.tls_proxy(directory, int(backend))
     threading.Thread(target=web.serve_forever, daemon=True).start()
     try:
-        verify(f"https://127.0.0.1:{web.server_port}", container, executable, directory, pin)
+        run = verify_guest if os.environ.get("DEV021_GUEST_RELEASE") == "1" else verify
+        run(f"https://127.0.0.1:{web.server_port}", container, executable, directory, pin)
     finally:
         web.shutdown()
         web.server_close()

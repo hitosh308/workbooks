@@ -30,7 +30,9 @@ usort($results, static fn(array $a, array $b): int =>
                 <p>保存期限は利用開始から7日間、または最後の学習操作から24時間の早い方です。</p>
             <?php endif; ?>
             <p>ゲストの保存上限は回答500件、ブックマーク100件です。</p>
+            <?php if (!\App\Service\Release\ReleaseMode::guest()) : ?>
             <p><?= $this->Html->link('無料会員登録・ログイン', '/account/login') ?></p>
+            <?php endif; ?>
         <?php else : ?>
             <p class="d-flex flex-wrap gap-3">
                 <?= $this->Html->link('学習履歴', '/mypage/history') ?>

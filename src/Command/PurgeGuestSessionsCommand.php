@@ -5,10 +5,15 @@ namespace App\Command;
 
 use App\Service\Deletion\MemberAdmission;
 use App\Service\Practice\GuestStore;
+use App\Service\Release\GuestAdmission;
+use App\Service\Release\ReleaseMode;
 use Cake\Command\Command;
 use Cake\Console\Arguments;
 use Cake\Console\ConsoleIo;
 use Cake\Console\ConsoleOptionParser;
+use Cake\Database\Connection;
+use Cake\Datasource\ConnectionManager;
+use RuntimeException;
 use Throwable;
 
 final class PurgeGuestSessionsCommand extends Command
@@ -16,7 +21,7 @@ final class PurgeGuestSessionsCommand extends Command
     /** Count eligible guest sessions by default. The console runner holds the restore permit. */
     public function execute(Arguments $args, ConsoleIo $io): int
     {
-        if (MemberAdmission::required() && !MemberAdmission::drainRequired()) {
+        if (!ReleaseMode::guest() && MemberAdmission::required() && !MemberAdmission::drainRequired()) {
             $io->err('Restore admission unavailable.');
 
             return self::CODE_ERROR;
@@ -24,6 +29,13 @@ final class PurgeGuestSessionsCommand extends Command
 
         $apply = (bool)$args->getOption('apply');
         try {
+            if (ReleaseMode::guarded()) {
+                $db = ConnectionManager::get('default');
+                if (!$db instanceof Connection) {
+                    throw new RuntimeException('Admission database unavailable.');
+                }
+                GuestAdmission::requirePermit($db);
+            }
             $result = GuestStore::purgeExpired($apply);
         } catch (Throwable) {
             $io->err('Guest session purge outcome unknown.');

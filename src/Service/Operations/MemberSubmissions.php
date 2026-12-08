@@ -9,6 +9,7 @@ use App\Service\Practice\DuplicateConflict;
 use App\Service\Practice\OperationContext;
 use App\Service\Practice\Practice;
 use App\Service\Question\ExplanationService;
+use App\Service\Release\ReleaseMode;
 use App\Service\SearchText;
 use Cake\Database\Connection;
 use Cake\Http\Exception\NotFoundException;
@@ -23,6 +24,7 @@ final class MemberSubmissions
     /** Use the authenticated request writer. */
     public function __construct(private readonly Connection $db)
     {
+        ReleaseMode::requireMember();
         $db->getWriteDriver()->disableQueryLogging();
     }
 

@@ -159,13 +159,18 @@ jobs:
           python3 -m pip install 'playwright==1.58.0' 'PyYAML==6.0.3' 'jsonschema==4.26.0'
           echo "$RUNNER_TEMP/dev008-python/bin" >> "$GITHUB_PATH"
 
-      - name: DEV-008 guest practice and DEV-009 Google fixtures (isolated MySQL and Chromium)
+      - name: DEV-008 and GUEST02 guest practice and DEV-009 Google fixtures (isolated MySQL and Chromium)
         id: guest_practice
         if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && contains(matrix.required, 'guest_practice') }}
         env:
           DEV009_AUTH: ${{ needs.select.outputs.profile == 'full' && '1' || '0' }}
           DEV008_SCREENSHOTS: ${{ runner.temp }}/ci-screenshots/dev008
-        run: bash tests/Support/Dev008/run.sh
+        run: |
+          if [[ "$DEV009_AUTH" == '1' ]]; then
+            DEV009_AUTH=0 DEV021_GUEST_RELEASE=1 DEV008_SCREENSHOTS="$RUNNER_TEMP/ci-screenshots/guest02" \
+              bash tests/Support/Dev008/run.sh
+          fi
+          bash tests/Support/Dev008/run.sh
 
       - name: DEV-012 bookmark review (isolated MySQL and Chromium)
         id: bookmark_review

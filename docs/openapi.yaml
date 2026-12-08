@@ -3,6 +3,9 @@ info:
   title: 資格問題集 内部API
   version: 0.4.1
   description: 要件Ver.0.2とGAP-007の承認を反映した内部API。Cookie/CSRF・本人認可・非公開キャッシュ禁止。GETは読取専用。操作ID再送は認可・停止確認後に既存結果。GAP-007承認でAPI21と対象更新の署名付き操作文脈を追加。通常の画面移動で現在位置を保存する場合はSSR POST（revision・operation_id必須）を利用。コードの組合せは資格内で解決。
+  x-release-modes:
+    guest: 共有の学習・復習・ブックマーク・演習設定・操作文脈・解析同意をゲスト主体として利用できる。会員Cookieと会員専用の操作文脈には権限を与えない。会員専用経路は404で、error.codeはNOT_FOUND。入場状態・設定・データ不整合時は503で、error.codeはSERVICE_UNAVAILABLE。
+    member: APIごとの既存の会員・ゲスト認可を適用する。DEV-021-GUEST02の本番公開モードは閉鎖中。
 servers:
 - url: /
 paths:
@@ -1977,6 +1980,7 @@ paths:
               - shuffle_choices
               additionalProperties: false
   /api/v1/history-migrations/preview:
+    x-release-modes: [member]
     get:
       operationId: API15
       summary: 移行件数確認
@@ -2072,6 +2076,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
   /api/v1/history-migrations:
+    x-release-modes: [member]
     post:
       operationId: API16
       summary: 履歴移行
@@ -2188,6 +2193,7 @@ paths:
               - consent
               additionalProperties: false
   /api/v1/history-migrations/{id}:
+    x-release-modes: [member]
     get:
       operationId: API17
       summary: 移行結果確認
@@ -2287,6 +2293,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
   /api/v1/question-reports:
+    x-release-modes: [member]
     post:
       operationId: API18
       summary: 誤り報告
@@ -2424,6 +2431,7 @@ paths:
               - report_type
               additionalProperties: false
   /api/v1/certification-requests:
+    x-release-modes: [member]
     post:
       operationId: API19
       summary: 収録資格要望

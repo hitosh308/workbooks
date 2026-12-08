@@ -7,10 +7,13 @@ $items = $navigation ?? [
     ['label' => 'マイページ', 'url' => '/mypage',
         'active' => $this->getRequest()->getPath() === '/mypage'],
 ];
-$memberLogoutContext ??= $this->getRequest()->getAttribute('memberLogoutContext');
-$account = $accountNavigation ?? ['label' => 'ログイン', 'url' => \App\Controller\MemberAccessController::loginUrl(
-    $this->getRequest()->getPath(),
-)];
+$guestRelease = \App\Service\Release\ReleaseMode::guest();
+if (!$guestRelease) {
+    $memberLogoutContext ??= $this->getRequest()->getAttribute('memberLogoutContext');
+    $account = $accountNavigation ?? ['label' => 'ログイン', 'url' => \App\Controller\MemberAccessController::loginUrl(
+        $this->getRequest()->getPath(),
+    )];
+}
 ?>
 <?= $this->element('ui/document_start', ['bodyClass' => 'ui-standard']) ?>
 <header class="ui-header">
@@ -19,7 +22,7 @@ $account = $accountNavigation ?? ['label' => 'ログイン', 'url' => \App\Contr
         <?= $this->element('ui/navigation', [
             'label' => 'メインナビゲーション', 'class' => 'd-none d-md-block', 'items' => $items,
         ]) ?>
-        <?php if (is_string($memberLogoutContext)) : ?>
+        <?php if (!$guestRelease && is_string($memberLogoutContext)) : ?>
             <nav aria-label="アカウント" class="d-flex align-items-center flex-wrap">
                 <?= $this->Html->link('会員設定', '/account/settings', ['class' => 'nav-link px-2 py-2']) ?>
                 <?= $this->Form->postButton('ログアウト', '/account/logout', [
@@ -27,7 +30,7 @@ $account = $accountNavigation ?? ['label' => 'ログイン', 'url' => \App\Contr
                     'data' => ['account_context' => $memberLogoutContext],
                 ]) ?>
             </nav>
-        <?php else : ?>
+        <?php elseif (!$guestRelease) : ?>
             <?= $this->element('ui/navigation', ['label' => 'アカウント', 'items' => [$account]]) ?>
         <?php endif; ?>
     </div>

@@ -8,6 +8,7 @@ use App\Service\Deletion\IsolatedRestoreFence;
 use App\Service\Deletion\MemberAdmission;
 use App\Service\Deletion\MemberDeletion;
 use App\Service\Practice\OperationContext;
+use App\Service\Release\ReleaseMode;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Http\Exception\ConflictException;
@@ -29,6 +30,7 @@ final class WithdrawalReauthentication
         private readonly WithdrawalRecordStore $store,
         private readonly string $epoch,
     ) {
+        ReleaseMode::requireMember();
     }
 
     /** Enable the formal route only on the socket-only synthetic integration database. */

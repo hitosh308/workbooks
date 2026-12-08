@@ -96,7 +96,7 @@ $this->end();
         'fields' => ['actor' => $actor, 'enabled' => (int)!$bookmarked,
             'session_id' => $session['id']],
     ]) ?>
-    <?php if ($explaining && !empty($memberLogoutContext)) : ?>
+    <?php if (!\App\Service\Release\ReleaseMode::guest() && $explaining && !empty($memberLogoutContext)) : ?>
         <?= $this->Html->link('この問題の誤りを報告', '/question-reports/new?' . http_build_query([
             'certification_code' => $session['certification_code'], 'exam_version_code' => $session['exam_code'],
             'question_code' => $question['code'], 'question_version' => $question['version_no'],

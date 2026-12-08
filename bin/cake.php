@@ -1,6 +1,11 @@
 #!/usr/bin/php -q
 <?php
-require_once dirname(__DIR__) . '/config/environment.php';
+try {
+    require_once dirname(__DIR__) . '/config/environment.php';
+} catch (Throwable) {
+    fwrite(STDERR, "Release admission unavailable.\n");
+    exit(1);
+}
 require dirname(__DIR__) . '/vendor/autoload.php';
 
 use App\Application;

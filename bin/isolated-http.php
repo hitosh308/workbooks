@@ -2,11 +2,15 @@
 declare(strict_types=1);
 
 use App\Service\Deletion\MemberAdmission;
+use App\Service\Release\GuestAdmission;
+use App\Service\Release\ReleaseMode;
 use Cake\Database\Connection;
 use Cake\Datasource\ConnectionManager;
 
 // Pass this router to the isolated PHP server to gate direct static responses as well as Cake routes.
-if (PHP_SAPI !== 'cli-server' || getenv('APP_ENV') !== 'dev004-isolated' || getenv('WITHDRAWAL_ADMISSION') !== 'isolated') {
+if (PHP_SAPI !== 'cli-server' || getenv('APP_ENV') !== 'dev004-isolated'
+    || (getenv('WITHDRAWAL_ADMISSION') !== 'isolated' && getenv('APP_RELEASE_MODE') !== 'guest')) {
+    header('Cache-Control: private, no-store');
     http_response_code(503);
 
     return;
@@ -36,7 +40,7 @@ try {
     if (!$db instanceof Connection) {
         throw new RuntimeException('Admission database unavailable');
     }
-    MemberAdmission::drainBoundary($db, static function () use ($file, $type): void {
+    $emit = static function () use ($file, $type): void {
         $method = $_SERVER['REQUEST_METHOD'] ?? '';
         if (!in_array($method, ['GET', 'HEAD'], true)) {
             header('Allow: GET, HEAD');
@@ -51,7 +55,12 @@ try {
         if ($method === 'GET') {
             readfile($file);
         }
-    });
+    };
+    if (ReleaseMode::guarded()) {
+        GuestAdmission::run($db, $emit);
+    } else {
+        MemberAdmission::drainBoundary($db, $emit);
+    }
 } catch (Throwable) {
     header('Cache-Control: private, no-store');
     http_response_code(503);

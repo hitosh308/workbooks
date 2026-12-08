@@ -5,6 +5,7 @@ namespace App\Service\Account;
 
 use App\Service\Deletion\IsolatedRestoreEpoch;
 use App\Service\Deletion\MemberAdmission;
+use App\Service\Release\ReleaseMode;
 use Cake\Database\Connection;
 use Cake\Database\Exception\MissingConnectionException;
 use Cake\Http\Cookie\Cookie;
@@ -31,6 +32,7 @@ final class MemberSessions
     /** Use a single connection for authorization, consent and revocation. */
     public function __construct(private readonly Connection $db)
     {
+        ReleaseMode::requireMember();
         $this->policy = new MemberPolicies($db);
     }
 

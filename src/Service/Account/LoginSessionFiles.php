@@ -7,6 +7,7 @@ use App\Poc\GoogleOidc;
 use App\Poc07\AtomicFile;
 use App\Service\Deletion\IsolatedRestoreFence;
 use App\Service\Deletion\MemberAdmission;
+use App\Service\Release\ReleaseMode;
 use Cake\Http\Session;
 use Closure;
 use RuntimeException;
@@ -22,6 +23,7 @@ final class LoginSessionFiles
     /** Resolve the dedicated native-file namespace only. */
     public static function directory(): string
     {
+        ReleaseMode::requireMember();
         $base = getenv('MEMBER_LOGIN_SESSION_BASE');
         $parent = realpath($base === false ? TMP : $base);
         if ($parent === false) {
@@ -45,6 +47,7 @@ final class LoginSessionFiles
      */
     public static function request(Session $session, Closure $work): mixed
     {
+        ReleaseMode::requireMember();
         $base = getenv('MEMBER_LOGIN_SESSION_BASE');
         $parent = realpath($base === false ? TMP : $base);
         if ($parent === false) {

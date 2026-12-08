@@ -91,6 +91,9 @@ try {
     if (!$migrations->migrate()) {
         exit(1);
     }
+    if (getenv("DEV021_GUEST_RELEASE") === "1") {
+        exit(0);
+    }
     foreach (["DevelopmentMastersSeed", "DevelopmentCatalogSeed", "DevelopmentPracticeSeed"] as $seed) {
         if (!$migrations->seed(["seed" => $seed])) {
             exit(1);
@@ -113,11 +116,13 @@ if [[ -n "${REV02_OPENAPI:-}" ]]; then
         ' <docs/rev-02-inventory.sql
     fi
 fi
-php -r '
-require "vendor/autoload.php";
-require "config/bootstrap.php";
-exit((new Migrations\Migrations())->seed(["seed" => "DevelopmentQuestionMetadataSeed"]) ? 0 : 1);
-'
+if [[ "${DEV021_GUEST_RELEASE:-0}" != 1 ]]; then
+    php -r '
+    require "vendor/autoload.php";
+    require "config/bootstrap.php";
+    exit((new Migrations\Migrations())->seed(["seed" => "DevelopmentQuestionMetadataSeed"]) ? 0 : 1);
+    '
+fi
 
 server_options=()
 if [[ "${GAP007_OPERATIONS:-0}" == 1 ]]; then
@@ -200,11 +205,27 @@ if [[ "${GAP011_ADMISSION:-0}" == 1 ]]; then
     printf '%s\n' '{"action":"init"}' | php tests/Support/Deletion/transition.php \
         "$WITHDRAWAL_ADMISSION_OBJECTS" "$WITHDRAWAL_ADMISSION_WITNESS" >/dev/null
 fi
-if [[ "${DEV014_SETTINGS:-0}" == 1 ]]; then
+if [[ "${DEV014_SETTINGS:-0}" == 1 || "${DEV021_GUEST_RELEASE:-0}" == 1 ]]; then
     export QUALITY_APPROVED_RULES='{"publication-test":{"first":{"version":"ISOLATED-TEST","required_checks":["ANSWER","SCOPE"]},"second":{"version":"ISOLATED-TEST","required_checks":["ANSWER","SCOPE"]}}}'
     server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/admin-https.php")
 fi
-PHP_CLI_SERVER_WORKERS=4 setsid php "${server_options[@]}" -S "127.0.0.1:$port" -t webroot > >(sed -u -E 's#(/account/login/callback)\?[^ ]*#\1?[redacted]#g' >"$sandbox/server.log") 2>&1 &
+router=()
+if [[ "${DEV021_GUEST_RELEASE:-0}" == 1 ]]; then
+    unset MEMBER_LOGIN_SESSION_BASE
+    php bin/cake.php admin_owner init release-owner >"$sandbox/release-admin"
+    php tests/Support/Dev008/guest-release.php legacy-proof
+    export QUESTION_MEDIA_ROOT="$sandbox/media" QUESTION_YOUTUBE_ENABLED=1
+    mkdir -p "$QUESTION_MEDIA_ROOT/images"
+    cp webroot/img/questions/dev007-diagram.png "$QUESTION_MEDIA_ROOT/images/prompt.png"
+    cp webroot/img/questions/dev007-pair.png "$QUESTION_MEDIA_ROOT/images/explanation.png"
+    server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/admin-https.php")
+    export APP_RELEASE_MODE=guest APP_FULL_BASE_URL="$origin"
+    export APP_RELEASE_FIXTURE_SHA
+    APP_RELEASE_FIXTURE_SHA=$(git rev-parse HEAD)
+    php tests/Support/Dev008/guest-release.php open
+    router=(bin/isolated-http.php)
+fi
+PHP_CLI_SERVER_WORKERS=4 setsid php "${server_options[@]}" -S "127.0.0.1:$port" -t webroot "${router[@]}" > >(sed -u -E 's#(/account/login/callback)\?[^ ]*#\1?[redacted]#g' >"$sandbox/server.log") 2>&1 &
 server=$!
 for ((attempt = 0; attempt < 60; attempt++)); do
     kill -0 "$server"
@@ -280,6 +301,55 @@ if [[ -n "${REV02_OPENAPI:-}" ]]; then
         "${DEV008_CHROMIUM:-/usr/bin/chromium}" "${DEV008_SCREENSHOTS:-tmp/rev02-screenshots}"
     exit
 fi
+if [[ "${DEV021_GUEST_RELEASE:-0}" == 1 ]]; then
+    [[ $(curl -sS -o /dev/null -w '%{http_code}' -H 'Cookie: cw_member=forged; cw_member_login=stale' "$origin/mypage") == 200 ]]
+    curl -fsS -H 'APP_RELEASE_MODE: member' -H 'Cookie: APP_RELEASE_MODE=member; cw_member=forged' \
+        "$origin/mypage?APP_RELEASE_MODE=member" >"$sandbox/guest-mypage"
+    if grep -q 'href="/account/' "$sandbox/guest-mypage"; then
+        exit 1
+    fi
+    for endpoint in /account/login /account/login/callback /account/settings /account/withdrawal \
+        /mypage/history /mypage/statistics/sample-ai/2026 /question-reports/new /certification-requests/new \
+        /admin/members /admin/members/search /admin/question-reports /poc02/sessions /_dev/ui/standard /pages/home; do
+        for method in GET HEAD POST PUT; do
+            [[ $(curl -sS -o /dev/null -w '%{http_code}' -X "$method" "$origin$endpoint") == 404 ]]
+        done
+    done
+    [[ $(curl -sS -o /dev/null -w '%{http_code}' -X POST -d 'reply=synthetic@example.invalid' "$origin/contact") == 404 ]]
+    [[ $(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'X-Http-Method-Override: GET' \
+        -d 'reply=synthetic@example.invalid' "$origin/contact") == 404 ]]
+    for endpoint in /api/v1/history-migrations /api/v1/question-reports /api/v1/certification-requests /api/v1/unknown; do
+        curl -sS -X POST "$origin$endpoint" | php -r '
+        $error = json_decode(stream_get_contents(STDIN), true)["error"] ?? [];
+        exit(($error["code"] ?? null) === "NOT_FOUND" && isset($error["request_id"]) ? 0 : 1);'
+    done
+    php bin/cake.php purge_guest_sessions
+    if APP_RELEASE_MODE=member php bin/cake.php purge_guest_sessions \
+        || APP_RELEASE_MODE=unexpected php bin/cake.php purge_guest_sessions \
+        || php bin/cake.php purge_guest_sessions --release-mode=member; then
+        exit 1
+    fi
+    for command in purge_history_migrations purge_login_sessions recover_withdrawals report_notifications isolated_backups \
+        purge_operation_receipts migrations admin_owner help version; do
+        if php bin/cake.php "$command" >/dev/null 2>&1; then
+            echo "Unclassified command allowed: $command" >&2
+            exit 1
+        fi
+    done
+fi
 python3 -u tests/Support/Dev008/browser.py "$origin" \
     "${DEV008_SCREENSHOTS:-tmp/dev008-screenshots}" --container "$container" \
     --executable "${DEV008_CHROMIUM:-/usr/bin/chromium}"
+
+if [[ "${DEV021_GUEST_RELEASE:-0}" == 1 ]]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/mock_test.py "$origin" "$container" \
+        "${DEV008_CHROMIUM:-/usr/bin/chromium}" ""
+    PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/admin.py "$port" "$container" \
+        "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox"
+    php tests/Support/Dev008/guest-release.php deny
+    [[ $(curl -sS -o /dev/null -w '%{http_code}' "$origin/") == 503 ]]
+    [[ $(curl -sS -o /dev/null -w '%{http_code}' "$origin/js/analytics.js") == 503 ]]
+    if php bin/cake.php purge_guest_sessions; then
+        exit 1
+    fi
+fi

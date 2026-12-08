@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Practice;
 
+use App\Service\Release\ReleaseMode;
 use Cake\Http\Exception\ServiceUnavailableException;
 use Cake\Http\Exception\TooManyRequestsException;
 use Cake\Utility\Security;
@@ -13,7 +14,8 @@ final class OperationIssuanceLimit
     public static function check(string $subject, int $now): void
     {
         $key = hash_hmac('sha256', 'issuance:' . $subject, Security::getSalt());
-        $directory = TMP . 'sessions' . DIRECTORY_SEPARATOR . 'operation-issuance';
+        $namespace = ReleaseMode::guest() ? 'guest-operation-issuance' : 'operation-issuance';
+        $directory = TMP . 'sessions' . DIRECTORY_SEPARATOR . $namespace;
         $failure = new ServiceUnavailableException('操作文脈の発行状況を確認できません。');
         set_error_handler(static fn(): bool => true, E_WARNING);
         try {
