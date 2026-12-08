@@ -29,6 +29,13 @@ real_rsync = shutil.which("rsync")
 probe_user = "stage-probe"
 probe_password = secrets.token_hex(24) if staging else None
 window = private / "write-window" if staging else sandbox / "window"
+google_flag = "MEMBER_GOOGLE_STAGING_ENABLED"
+google_callback = "/account/login/callback"
+google_settings = {
+    "MEMBER_GOOGLE_CLIENT_ID": "1234567890-staging-fixture.apps.googleusercontent.com",
+    "MEMBER_GOOGLE_CLIENT_SECRET": "GOCSPX-staging-fixture-only",
+    "MEMBER_GOOGLE_CALLBACK_URL": origin + google_callback,
+}
 os.environ["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
 
 
@@ -178,6 +185,10 @@ esac
                DEPLOY_DB_UUID=os.environ.pop("DEPLOY_TEST_UUID"), DEPLOY_FIXTURE_DSN=os.environ.pop("DEPLOY_TEST_DSN"))
     draft.write_text(json.dumps(env))
     draft.replace(file)
+    file.write_text(json.dumps(env | {google_flag: "1"}))
+    run("php", "bin/cake.php", "--help", ok=False)
+    file.write_text(json.dumps(env))
+    run("env", f"{google_flag}=1", "php", "bin/cake.php", "--help", ok=False)
     # Provision the disposable schema only. The deployment under test may never do this.
     run("php", "bin/cake.php", "migrations", "migrate")
     # The one-off fixture provision stops before retiring its generated Cake schema lock.
@@ -510,13 +521,14 @@ if staging:
                          ("APP_FULL_BASE_URL", "https://shikakumo.heibon-salaryman.com"),
                          ("APP_WWW_ROOT", str(legacy_public)), ("MEMBER_LOGIN_SESSION_BASE", str(legacy_private)),
                          ("QUESTION_MEDIA_ROOT", str(public)), ("MEMBER_POLICY_ROOT", str(legacy_private)),
+                         (google_flag, "true"), (google_flag, 1),
                          ("MEMBER_GOOGLE_CLIENT_ID", "fixture"), ("POC_GOOGLE_OIDC_ENABLED", "1"),
                          ("OPERATIONS_NOTIFICATION_TO", "fixture@example.invalid"),
                          ("EMAIL_TRANSPORT_DEFAULT_URL", "smtp://invalid.example"),
                          ("GA4_MEASUREMENT_ID", "G-FIXTURE"), ("MATERIAL_CAMPAIGNS", '{"test":{}}'),
                          ("LOG_ERROR_URL", "file:///invalid")]
 else:
-    invalid_settings.append(("DEPLOY_DB_UUID", "other"))
+    invalid_settings.extend([("DEPLOY_DB_UUID", "other"), (google_flag, "1")])
 for key, bad in invalid_settings:
     changed = env.copy()
     if bad is None:
@@ -526,7 +538,33 @@ for key, bad in invalid_settings:
     file.write_text(json.dumps(changed))
     deploy("check", ok=False)
 file.write_text(json.dumps(env))
+run("env", f"{google_flag}=1", "php", "bin/cake.php", "--help", ok=False)
 if staging:
+    disabled_google = env | {google_flag: "0"}
+    file.write_text(json.dumps(disabled_google))
+    deploy("check")
+    file.write_text(json.dumps(disabled_google | google_settings))
+    deploy("check", ok=False)
+    enabled_google = env | google_settings | {google_flag: "1"}
+    invalid_google = [(key, "") for key in google_settings] + [
+        ("MEMBER_GOOGLE_CLIENT_ID", "wrong-id.apps.googleusercontent.com"),
+        ("MEMBER_GOOGLE_CLIENT_SECRET", " with whitespace\n"),
+        ("MEMBER_GOOGLE_CALLBACK_URL", "https://shikakumo.heibon-salaryman.com" + google_callback),
+        ("MEMBER_GOOGLE_CALLBACK_URL", enabled_google["MEMBER_GOOGLE_CALLBACK_URL"] + "?extra=1"),
+        ("MEMBER_GOOGLE_CALLBACK_URL", origin.replace("https://", "http://") + google_callback),
+    ]
+    for key, bad in invalid_google:
+        file.write_text(json.dumps(enabled_google | {key: bad}))
+        assert "FAIL application preflight" in deploy("check", ok=False)
+        run("php", "bin/cake.php", "--help", ok=False)
+    for key in google_settings:
+        file.write_text(json.dumps({k: v for k, v in enabled_google.items() if k != key}))
+        deploy("check", ok=False)
+    file.write_text(json.dumps(enabled_google))
+    deploy("check")
+    run("php", "bin/cake.php", "--help")
+    run("env", "MEMBER_GOOGLE_CLIENT_SECRET=stale-override", "php", "bin/cake.php", "--help", ok=False)
+    file.write_text(json.dumps(env))
     assert run("env", "-i", "PATH=" + os.environ["PATH"], "php", "-r",
                'require "config/paths.php"; echo WWW_ROOT;') == str(public) + "/"
     run("env", "DEBUG=true", "php", "bin/cake.php", "--help", ok=False)
@@ -652,6 +690,11 @@ if staging:
     assert "Disallow: /" in stage_request("/robots.txt", authenticated=True)
     assert stage_request("/sitemap.xml", authenticated=True).endswith("\n404")
     assert not stage_request("/index.php", "--request", "POST", authenticated=True).endswith("\n503")
+    assert stage_request("/account/login").endswith("\n401")
+    assert "現在、Google ログインを利用できません。" in stage_request("/account/login", authenticated=True)
+    file.write_text(json.dumps(enabled_google | {"MEMBER_GOOGLE_CALLBACK_URL": origin}))
+    assert stage_request("/account/login", authenticated=True).endswith("\n503")
+    file.write_text(json.dumps(env))
     window.touch()
 assert (public / "old.txt").read_text() == "preserve" and not (public / "css/.env").exists()
 assert "OK signature" in run("env", "-i", "PATH=" + os.environ["PATH"], "php", "deployment/inspect.php")
@@ -679,6 +722,17 @@ if staging:
     run("bin/deploy", "data-remove", *fixture_flags)
     assert not (private / "fictional-data.sha256").exists()
     run("bin/deploy", "data-load", *fixture_flags)
+    file.write_text(json.dumps(enabled_google))
+    window.unlink()
+    assert stage_request("/account/login", authenticated=True).endswith("\n503")
+    window.touch()
+    for kind in ("TERMS", "PRIVACY"):
+        body = f"Staging-only fixture ({kind})\n".encode()
+        digest = hashlib.sha256(body).hexdigest()
+        (private / "policies" / f"{digest}.txt").write_bytes(body)
+        run("php", "-r", query,
+            "INSERT INTO policy_versions (policy_type,version_no,effective_from,requires_reconsent,content_hash,created,modified) "
+            f"VALUES ('{kind}','staging-fixture',UTC_TIMESTAMP(6),1,UNHEX('{digest}'),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))")
     local.write_text("<?php return ['Analytics' => ['measurementId' => 'FAIL'], 'Materials' => ['campaigns' => ['bad']],"
                      " 'EmailTransport' => ['default' => ['className' => 'Smtp']]];")
     assert run("php", "-r", 'require "vendor/autoload.php"; require "config/bootstrap.php"; '
@@ -693,6 +747,18 @@ else:
         run("php", "-r", 'require "vendor/autoload.php"; require "config/bootstrap.php"; '
             'exit((new Migrations\\Migrations())->seed(["seed" => $argv[1]]) ? 0 : 1);', seed)
 window.unlink()
+if staging:
+    login_response = stage_request("/account/login", authenticated=True)
+    assert login_response.endswith("\n200") and "Google でログイン" in login_response
+    callback_response = stage_request(google_callback + "?code=stage-code-marker&state=stage-state-marker",
+                                      "--header", "Cookie: diagnostic=stage-cookie-marker", authenticated=True)
+    assert callback_response.endswith("\n303") and "referrer-policy: no-referrer" in callback_response.lower()
+    markers = (b"stage-code-marker", b"stage-state-marker", b"stage-cookie-marker")
+    assert all(marker not in callback_response.encode() for marker in markers)
+    for log in (root / "logs").glob("*.log"):
+        contents = log.read_bytes()
+        assert all(marker not in contents for marker in markers)
+    file.write_text(json.dumps(env))
 with sync_playwright() as playwright:
     browser = playwright.chromium.launch(executable_path=os.environ["DEV008_CHROMIUM"], args=[
         "--no-sandbox", "--no-proxy-server", f"--host-resolver-rules=MAP {urlsplit(origin).hostname} 127.0.0.1"])
