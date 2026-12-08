@@ -1,0 +1,33 @@
+#!/usr/bin/env php
+<?php
+declare(strict_types=1);
+
+namespace ContentToolkit;
+
+use App\Service\Admin\AdminDenied;
+use DomainException;
+use JsonException;
+use RuntimeException;
+use Throwable;
+
+require dirname(__DIR__) . '/tools/content/bootstrap.php';
+umask(0077);
+require ROOT . '/vendor/autoload.php';
+foreach (['io', 'production', 'release', 'blind', 'review', 'report', 'ledger', 'workflow', 'cli'] as $module) {
+    require ROOT . "/tools/content/$module.php";
+}
+set_error_handler(static function (int $level, string $message): bool {
+    if (!(error_reporting() & $level)) {
+        return false;
+    }
+    throw new RuntimeException($message);
+});
+try {
+    echo encode(run(array_slice($argv, 1)));
+} catch (DomainException | AdminDenied | JsonException $failure) {
+    fwrite(STDERR, $failure->getMessage() . PHP_EOL);
+    exit(1);
+} catch (Throwable $failure) {
+    fwrite(STDERR, $failure->getMessage() . PHP_EOL);
+    exit(2);
+}

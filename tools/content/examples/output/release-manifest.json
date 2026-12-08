@@ -1,0 +1,473 @@
+{
+  "config": {
+    "certification_code": "LAMP",
+    "exam_version_code": "V1",
+    "standard_version": "STD-001/1.0 + STD-002/1.0",
+    "target_count": 5,
+    "syllabus": [
+      {
+        "id": "lights",
+        "kind": "ITEM"
+      },
+      {
+        "id": "symbol",
+        "kind": "KEYWORD"
+      },
+      {
+        "id": "unused",
+        "kind": "KEYWORD"
+      }
+    ],
+    "plan": {
+      "question_type": {
+        "SINGLE": 3,
+        "MULTIPLE": 1,
+        "TRUE_FALSE": 1
+      }
+    }
+  },
+  "release": {
+    "release_id": "lamp-demo",
+    "batch_id": "B01",
+    "created_by": "CNT104-FIXTURE",
+    "created_at": "2026-01-01T00:00:00Z"
+  },
+  "distribution": {
+    "domain_code": {
+      "OP": 5
+    },
+    "knowledge_item_code": {
+      "SIGN": 4,
+      "PAUSE": 1
+    },
+    "difficulty": {
+      "BASIC": 4,
+      "STANDARD": 1
+    },
+    "question_type": {
+      "SINGLE": 3,
+      "MULTIPLE": 1,
+      "TRUE_FALSE": 1
+    }
+  },
+  "warnings": [
+    {
+      "check": "VAL-012",
+      "correct_positions": {
+        "1": 4,
+        "3": 1,
+        "2": 1
+      }
+    }
+  ],
+  "correct_positions": {
+    "1": 4,
+    "3": 1,
+    "2": 1
+  },
+  "source_sha256": "06aa0e92060a69cd04ae93fb17519a848c6737c026cf095195d6c6d89eb8c3bc",
+  "config_sha256": "f98a04d70469e40b84ab80900087ff54b82297bc06b1c7c8ef72e8e0295c1a80",
+  "ledger_version": 4,
+  "registration_schema": "1.0",
+  "package_id": "7117a178-8574-448d-9a34-b4a5c3f8a68b",
+  "package_hash": "619fadd17ce774aefd8f15e2d6ae28e07e9a9af9bfe7b1f4a56404f97deaa9dc",
+  "file": "content.zip",
+  "file_sha256": "2ed97f9e3b1c59c3a84d90149c3cb6e12278543c6d1d7a84d1b276d5a5c0200f",
+  "records": {
+    "L1": {
+      "production_id": "L1",
+      "local_id": "L1",
+      "version_no": 1,
+      "existing_code": null,
+      "comparison_hash": "d8c7aa0c5a14a87142ee4dfa85ea6d88d4024a4b2581aaddb89c5b8bd5b1234c",
+      "predicted_content_hash": "c7056a20aa0d0367d4ed2a2be2cb46d0f369b31f9326ed37691ceb688fb235a5",
+      "held": [],
+      "syllabus_ids": [
+        "lights",
+        "symbol"
+      ],
+      "predicted_code": "Q-daca8fee22e7d94846714f46f873e204"
+    },
+    "L2": {
+      "production_id": "L2",
+      "local_id": "L2",
+      "version_no": 1,
+      "existing_code": null,
+      "comparison_hash": "3b4332fca6e25d1d1a0767c8ee707e4d33744be6010bd835142175fc51b01acb",
+      "predicted_content_hash": "9268b451d61b617ed8a7002aede1248d7643b0762542b886c06e34cb4fab8833",
+      "held": [],
+      "syllabus_ids": [
+        "lights",
+        "symbol"
+      ],
+      "predicted_code": "Q-c4812ea6516089591cb325ea638bc6fd"
+    },
+    "L3": {
+      "production_id": "L3",
+      "local_id": "L3",
+      "version_no": 1,
+      "existing_code": null,
+      "comparison_hash": "0cf1d1cbdb502c4141313bb9b6c4c712b3ac643efcbe40e8f6f710c4503192a3",
+      "predicted_content_hash": "e1c1258728097fb6fdff83422d971674f3aff41684503624b6f0e7644ffe6fc7",
+      "held": [],
+      "syllabus_ids": [
+        "lights",
+        "symbol"
+      ],
+      "predicted_code": "Q-252780daaa087ebb5f561bf1bb63579f"
+    },
+    "L4": {
+      "production_id": "L4",
+      "local_id": "L4",
+      "version_no": 1,
+      "existing_code": null,
+      "comparison_hash": "eceb83853c2efc845bb196997e1e6d18f546950d59b82a8df322a230c996a612",
+      "predicted_content_hash": null,
+      "held": [
+        "CNT-123"
+      ],
+      "syllabus_ids": [
+        "lights",
+        "unused"
+      ],
+      "predicted_code": null
+    },
+    "L5": {
+      "production_id": "L5",
+      "local_id": "L5",
+      "version_no": 1,
+      "existing_code": null,
+      "comparison_hash": "70557cb87baf9bdbb8d00adf390c5a30b571d383e78a1083c229951b0b1bbe85",
+      "predicted_content_hash": null,
+      "held": [
+        "CNT-124"
+      ],
+      "syllabus_ids": [
+        "lights",
+        "symbol"
+      ],
+      "predicted_code": null
+    }
+  },
+  "validation": {
+    "status": "LOCAL_VALIDATED",
+    "questions": 5,
+    "held": [
+      {
+        "production_id": "L4",
+        "local_id": "L4",
+        "version_no": 1,
+        "existing_code": null,
+        "comparison_hash": "eceb83853c2efc845bb196997e1e6d18f546950d59b82a8df322a230c996a612",
+        "predicted_content_hash": null,
+        "held": [
+          "CNT-123"
+        ],
+        "syllabus_ids": [
+          "lights",
+          "unused"
+        ],
+        "predicted_code": null
+      },
+      {
+        "production_id": "L5",
+        "local_id": "L5",
+        "version_no": 1,
+        "existing_code": null,
+        "comparison_hash": "70557cb87baf9bdbb8d00adf390c5a30b571d383e78a1083c229951b0b1bbe85",
+        "predicted_content_hash": null,
+        "held": [
+          "CNT-124"
+        ],
+        "syllabus_ids": [
+          "lights",
+          "symbol"
+        ],
+        "predicted_code": null
+      }
+    ],
+    "warnings": [
+      {
+        "check": "VAL-012",
+        "correct_positions": {
+          "1": 4,
+          "3": 1,
+          "2": 1
+        }
+      }
+    ],
+    "distribution": {
+      "domain_code": {
+        "OP": 5
+      },
+      "knowledge_item_code": {
+        "SIGN": 4,
+        "PAUSE": 1
+      },
+      "difficulty": {
+        "BASIC": 4,
+        "STANDARD": 1
+      },
+      "question_type": {
+        "SINGLE": 3,
+        "MULTIPLE": 1,
+        "TRUE_FALSE": 1
+      }
+    },
+    "correct_positions": {
+      "1": 4,
+      "3": 1,
+      "2": 1
+    },
+    "local_checks": [
+      "VAL-001",
+      "VAL-002",
+      "VAL-003",
+      "VAL-004",
+      "VAL-005",
+      "VAL-006",
+      "VAL-007",
+      "VAL-008",
+      "VAL-009",
+      "VAL-010",
+      "VAL-011",
+      "VAL-012",
+      "VAL-013",
+      "VAL-014",
+      "VAL-015",
+      "VAL-019",
+      "VAL-020"
+    ],
+    "review_phase": [
+      "VAL-016",
+      "VAL-017",
+      "VAL-018"
+    ],
+    "not_verified": [
+      "DB_REFERENCES",
+      "EXISTING_CONTENT_DUPLICATES",
+      "SEMANTIC_SIMILARITY",
+      "FACTS_AND_RIGHTS",
+      "DEPLOYED_MEDIA",
+      "S050_DRY_RUN",
+      "DRAFT_OR_SCOPE_CHANGES",
+      "SERIOUS_INCIDENT_RECHECK",
+      "S051_QUALITY_GATE",
+      "OWNER_PUBLICATION"
+    ]
+  },
+  "environments": {
+    "staging": {
+      "environment": "staging",
+      "target": 5,
+      "evidence_state": "NOT_VERIFIED",
+      "review_schema": "review-1.0",
+      "observed_rule_versions": [],
+      "produced": 5,
+      "new_questions": 5,
+      "revised_questions": 0,
+      "produced_versions": 5,
+      "registered_versions": null,
+      "published_versions": null,
+      "locally_validated": 5,
+      "eligible_for_package": 3,
+      "independent_pass": 0,
+      "failed": 0,
+      "held": 2,
+      "review_status_counts": {
+        "NOT_REVIEWED": 3,
+        "HELD": 2
+      },
+      "registered": null,
+      "published": null,
+      "published_as_of": null,
+      "owner_approval": "NOT_VERIFIED",
+      "s050": null,
+      "reviews": [],
+      "review_files": [],
+      "historical_review_files": [],
+      "score_distribution": [],
+      "distribution": {
+        "domain_code": {
+          "OP": 5
+        },
+        "knowledge_item_code": {
+          "SIGN": 4,
+          "PAUSE": 1
+        },
+        "difficulty": {
+          "BASIC": 4,
+          "STANDARD": 1
+        },
+        "question_type": {
+          "SINGLE": 3,
+          "MULTIPLE": 1,
+          "TRUE_FALSE": 1
+        }
+      },
+      "coverage": {
+        "ITEM": {
+          "produced": {
+            "covered": 1,
+            "total": 1,
+            "percent": 100
+          },
+          "verified": {
+            "covered": 0,
+            "total": 1,
+            "percent": 0
+          },
+          "published": {
+            "covered": null,
+            "total": 1,
+            "percent": null
+          }
+        },
+        "KEYWORD": {
+          "produced": {
+            "covered": 2,
+            "total": 2,
+            "percent": 100
+          },
+          "verified": {
+            "covered": 0,
+            "total": 2,
+            "percent": 0
+          },
+          "published": {
+            "covered": null,
+            "total": 2,
+            "percent": null
+          }
+        }
+      },
+      "syllabus": {
+        "ITEM": {
+          "lights": {
+            "produced": true,
+            "verified": false,
+            "published": null
+          }
+        },
+        "KEYWORD": {
+          "symbol": {
+            "produced": true,
+            "verified": false,
+            "published": null
+          },
+          "unused": {
+            "produced": true,
+            "verified": false,
+            "published": null
+          }
+        }
+      }
+    },
+    "production": {
+      "environment": "production",
+      "target": 5,
+      "evidence_state": "NOT_VERIFIED",
+      "review_schema": "review-1.0",
+      "observed_rule_versions": [],
+      "produced": 5,
+      "new_questions": 5,
+      "revised_questions": 0,
+      "produced_versions": 5,
+      "registered_versions": null,
+      "published_versions": null,
+      "locally_validated": 5,
+      "eligible_for_package": 3,
+      "independent_pass": 0,
+      "failed": 0,
+      "held": 2,
+      "review_status_counts": {
+        "NOT_REVIEWED": 3,
+        "HELD": 2
+      },
+      "registered": null,
+      "published": null,
+      "published_as_of": null,
+      "owner_approval": "NOT_VERIFIED",
+      "s050": null,
+      "reviews": [],
+      "review_files": [],
+      "historical_review_files": [],
+      "score_distribution": [],
+      "distribution": {
+        "domain_code": {
+          "OP": 5
+        },
+        "knowledge_item_code": {
+          "SIGN": 4,
+          "PAUSE": 1
+        },
+        "difficulty": {
+          "BASIC": 4,
+          "STANDARD": 1
+        },
+        "question_type": {
+          "SINGLE": 3,
+          "MULTIPLE": 1,
+          "TRUE_FALSE": 1
+        }
+      },
+      "coverage": {
+        "ITEM": {
+          "produced": {
+            "covered": 1,
+            "total": 1,
+            "percent": 100
+          },
+          "verified": {
+            "covered": 0,
+            "total": 1,
+            "percent": 0
+          },
+          "published": {
+            "covered": null,
+            "total": 1,
+            "percent": null
+          }
+        },
+        "KEYWORD": {
+          "produced": {
+            "covered": 2,
+            "total": 2,
+            "percent": 100
+          },
+          "verified": {
+            "covered": 0,
+            "total": 2,
+            "percent": 0
+          },
+          "published": {
+            "covered": null,
+            "total": 2,
+            "percent": null
+          }
+        }
+      },
+      "syllabus": {
+        "ITEM": {
+          "lights": {
+            "produced": true,
+            "verified": false,
+            "published": null
+          }
+        },
+        "KEYWORD": {
+          "symbol": {
+            "produced": true,
+            "verified": false,
+            "published": null
+          },
+          "unused": {
+            "produced": true,
+            "verified": false,
+            "published": null
+          }
+        }
+      }
+    }
+  }
+}

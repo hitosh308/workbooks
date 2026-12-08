@@ -1,0 +1,58 @@
+{
+    "schema_version": "blind-2.0",
+    "distribution_id": "24e46481-bb37-4aaf-b27c-a5d8258a4506",
+    "questions": [
+        {
+            "question_id": "Q001",
+            "question_type": "SINGLE",
+            "body": "架空規則で「点灯」を表す札はどれか。",
+            "required_selection_count": null,
+            "choices": [
+                {
+                    "choice_id": "C01",
+                    "body": "丸札"
+                },
+                {
+                    "choice_id": "C02",
+                    "body": "線札"
+                }
+            ]
+        },
+        {
+            "question_id": "Q002",
+            "question_type": "MULTIPLE",
+            "body": "架空規則で休止時に選べる表示をすべて選べ。",
+            "required_selection_count": null,
+            "choices": [
+                {
+                    "choice_id": "C01",
+                    "body": "線札"
+                },
+                {
+                    "choice_id": "C02",
+                    "body": "丸札"
+                },
+                {
+                    "choice_id": "C03",
+                    "body": "空欄"
+                }
+            ]
+        },
+        {
+            "question_id": "Q003",
+            "question_type": "SINGLE",
+            "body": "架空規則では、丸札と線札は同じ意味を持つ。",
+            "required_selection_count": null,
+            "choices": [
+                {
+                    "choice_id": "C01",
+                    "body": "正しい"
+                },
+                {
+                    "choice_id": "C02",
+                    "body": "誤り"
+                }
+            ]
+        }
+    ]
+}

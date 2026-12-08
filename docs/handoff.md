@@ -2,6 +2,8 @@
 
 ## 現在の作業状況
 
+- CNT-104-FIX03はPR #71でR04重点再レビュー待ち。台帳v4の6工程、実配布時刻、復元手順は[制作CLIのREADME](../tools/content/README.md)を参照。
+
 - OPT-001（PR #39）とCI-001（PR #40）は `main` に統合済み。公開済みCodex Cloud環境を再利用する。[環境の使い方](../README.md#codex-cloud) · [CI運用](../README.md#github-actions)
 - OPT-002〜004（PR #41）は `main` に統合済み。開発ルール、試験の分担、計測の報告項目は [AGENTS.md](../AGENTS.md) を参照する。
 - GAP-005・011は対応媒体と既存機能の範囲で隔離実装完了。78件は隔離PASS 65、PARTIAL 11、BLOCKED 2で、実配備判定は全件未判定。WDR-01〜07は隔離PASS、WDR-08はPARTIAL。[最終判定と検証記録](gap-005-011.md#step6-最終統合検証)
