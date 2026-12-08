@@ -60,6 +60,10 @@ if [[ -n "${WORKBOOKS_MYSQL_ROOT:-}" ]]; then
     start_native_mysql "$sandbox"
     export DEV008_NATIVE_MYSQL_CONFIG="$native_mysql_client"
 else
+    if [[ "${DEV021_GUEST_RELEASE:-0}" == 1 ]]; then
+        export SECURITY_SALT
+        SECURITY_SALT=$(php -r 'echo bin2hex(random_bytes(32));')
+    fi
     chmod 777 "$sandbox/socket"
     docker run --rm -d --name "$container" --network none --tmpfs /var/lib/mysql:rw,size=512m \
         --env MYSQL_RANDOM_ROOT_PASSWORD=yes --env MYSQL_DATABASE=dev004_sandbox \

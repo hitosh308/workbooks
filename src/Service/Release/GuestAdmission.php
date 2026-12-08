@@ -224,7 +224,8 @@ final class GuestAdmission
         $row = $driver->execute('SELECT /*+ MAX_EXECUTION_TIME(2000) */ DATABASE(), @@server_uuid,
             CURRENT_USER(), @@skip_networking, @@session.time_zone')->fetch('num');
         if (
-            !$row || $row[0] !== 'dev004_sandbox' || $row[2] !== 'dev004_sandbox@localhost'
+            !$row || $row[0] !== 'dev004_sandbox'
+            || !in_array($row[2], ['dev004_sandbox@localhost', 'dev004_sandbox@%'], true)
             || (int)$row[3] !== 1 || !in_array($row[4], ['UTC', '+00:00'], true)
         ) {
             throw new RuntimeException('Guest database identity mismatch.');
