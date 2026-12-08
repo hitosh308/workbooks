@@ -183,7 +183,7 @@ esac
     env = json.loads(draft.read_bytes())
     assert all(env[key] == value for key, value in json.loads(original).items())
     assert original == file.read_bytes()
-    env.update(APP_FULL_BASE_URL=origin, DEPLOY_DB_HOST="127.0.0.1", DEPLOY_DB_NAME="dev004_sandbox",
+    env.update(APP_RELEASE_MODE="member", APP_FULL_BASE_URL=origin, DEPLOY_DB_HOST="127.0.0.1", DEPLOY_DB_NAME="dev004_sandbox",
                DEPLOY_DB_PORT=os.environ["DEPLOY_TEST_DB_PORT"], DEPLOY_DB_USER="dev004_sandbox",
                DEPLOY_DB_UUID=os.environ.pop("DEPLOY_TEST_UUID"), DEPLOY_FIXTURE_DSN=os.environ.pop("DEPLOY_TEST_DSN"))
     draft.write_text(json.dumps(env))
@@ -192,10 +192,32 @@ esac
     run("php", "bin/cake.php", "--help", ok=False)
     file.write_text(json.dumps(env))
     run("env", f"{google_flag}=1", "php", "bin/cake.php", "--help", ok=False)
-    # Provision the disposable schema only. The deployment under test may never do this.
-    run("php", "bin/cake.php", "migrations", "migrate")
-    # The one-off fixture provision stops before retiring its generated Cake schema lock.
-    (root / "config/Migrations/schema-dump-default.lock").rename(private / "fixture-schema.lock")
+    # The ordinary production CLI stays closed even when the fixture supplies a mode.
+    run("php", "bin/cake.php", "migrations", "migrate", ok=False)
+    cache = subprocess.run(
+        ["php", "bin/cake.php", "cache", "clear", "_cake_model_"], capture_output=True, text=True,
+    )
+    assert cache.returncode != 0 and "Restore admission unavailable." in cache.stdout + cache.stderr
+    # Stage the already-provisioned production shape in the runner-owned MySQL before bootstrap.
+    run("php", "-r", r'''
+        require "vendor/autoload.php";
+        require "config/bootstrap.php";
+        $db = Cake\Datasource\ConnectionManager::get("default");
+        $cfg = $db->getWriteDriver()->config();
+        if (getenv("APP_ENV") !== "production" || $cfg["host"] !== "127.0.0.1"
+            || ($cfg["database"] ?? "") !== "dev004_sandbox" || $cfg["username"] !== "dev004_sandbox"
+            || !preg_match("~\\A/tmp/deploy-test\\.[A-Za-z0-9]+/workbooks\\z~", getcwd())
+            || $db->execute("SELECT @@server_uuid")->fetchColumn(0) !== getenv("DEPLOY_DB_UUID")
+            || (string)$db->execute("SELECT @@port")->fetchColumn(0) !== getenv("DEPLOY_DB_PORT")
+        ) {
+            exit(2);
+        }
+        exit((new Migrations\Migrations())->migrate(["target" => 20261206000006]) ? 0 : 1);
+    ''')
+    # Command-driven migrations may leave a schema-dump lock in older installations.
+    schema_lock = root / "config/Migrations/schema-dump-default.lock"
+    if schema_lock.exists():
+        schema_lock.rename(private / "fixture-schema.lock")
     assert sql("SELECT COUNT(*) FROM information_schema.tables WHERE TABLE_SCHEMA=DATABASE()") == "48\n"
     assert sql("SELECT COUNT(*) FROM cake_migrations") == "16\n"
     run("git", "switch", "-q", "-C", "main", previous)
@@ -314,9 +336,26 @@ esac
     with (private / "deploy.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         bootstrap("apply", *apply_args, ok=False)
-    bootstrap("apply", *apply_args)
+    # The post-GUEST02 production CLI also rejects the legacy bootstrap cache child.
+    failure = bootstrap("apply", *apply_args, ok=False)
+    assert "Apply cache\nFAIL " in failure, failure
+    state = private / "deployment.json"
+    assert json.loads(state.read_bytes())["step"] == "cache"
+    started = private / "bootstrap-started.json"
+    started_record = started.read_bytes()
+    assert json.loads(started_record)["target"] == target
+    assert not (private / "success.json").exists()
+    run("bin/deploy", "status", ok=False)
+    assert "FAIL unfinished deployment" in bootstrap("apply", *apply_args, ok=False)
+    state.rename(private / "fixture-state.json")
+    assert "FAIL production bootstrap already started or site in use" in bootstrap("apply", *apply_args, ok=False)
+    assert started.read_bytes() == started_record
+    # Model the separately recorded historical success only in this disposable fixture.
+    (private / "success.json").write_text(json.dumps({
+        "commit": target, "mode": "bootstrap", "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }))
     assert "mode production-bootstrap" in run("bin/deploy", "status")
-    bootstrap("apply", *apply_args, ok=False)
+    assert "FAIL production bootstrap already started or site in use" in bootstrap("apply", *apply_args, ok=False)
     assert (file.read_bytes(), local.read_bytes()) == settings_before
     assert database_dump() == database_before
     assert sql("SELECT * FROM cake_migrations ORDER BY version") == ledger
@@ -328,7 +367,7 @@ esac
     expect_closed()
     marker.touch()
     expect_closed()
-    print("PASS production bootstrap, legacy preflight, empty MySQL, closure, rollback evidence and replay refusal")
+    print("PASS bootstrap preflight, closed cache failure and replay refusal for started and completed records")
 
 
 # The fixture itself is Python, but the deployed command and its children must work without it.

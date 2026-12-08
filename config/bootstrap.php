@@ -98,6 +98,23 @@ if ($stagingRuntime) {
     WorkbooksStaging::configuration();
 } elseif (env('APP_ENV') === 'production') {
     Configure::write('debug', false);
+    if (ReleaseMode::productionGuest()) {
+        WorkbooksPrivateJson::directory(TMP . 'sessions');
+        if (Configure::read('Security.salt') !== getenv('SECURITY_SALT')) {
+            throw new RuntimeException('Production guest security configuration conflicts.');
+        }
+        Configure::write('Session', [
+            'defaults' => 'php',
+            'cookie' => '__Host-workbooks-guest-session',
+            'ini' => [
+                'session.save_handler' => 'files',
+                'session.save_path' => TMP . 'sessions',
+                'session.cookie_domain' => '',
+                'session.cookie_secure' => '1',
+                'session.cookie_httponly' => '1',
+            ],
+        ]);
+    }
 }
 
 /*

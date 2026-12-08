@@ -2,7 +2,7 @@
 
 ## 本番環境の公開前初期構築
 
-本番の初回配備は完了した。親・子の二重閉鎖を維持し、HTTP 503を確認済み。正式公開は未実施。D21-01でさくらのレンタルサーバ スタンダードをMVPの正式な本番とし、D21-02P（2026年12月8日）でゲスト先行・会員第2段階を承認した。現行の本番通常配備は復元ゲート未完成のため **BLOCKED**。[ゲスト先行公開の設計](dev-021-guest-release.md) · [現在の環境と次回作業](dev-021.md#現在の環境と次回作業)
+本番の初回配備は完了した。親・子の二重閉鎖を維持し、HTTP 503を確認済み。正式公開は未実施。D21-01でさくらのレンタルサーバ スタンダードをMVPの正式な本番とし、D21-02P（2026年12月8日）でゲスト先行・会員第2段階を承認した。GUEST03のゲスト専用経路は実機受入前。現行稼働コードでの本番通常配備は **BLOCKED**。[ゲスト先行公開の設計](dev-021-guest-release.md) · [現在の環境と次回作業](dev-021.md#現在の環境と次回作業)
 
 ### 本番初回配備の実績
 
@@ -749,9 +749,32 @@ DB内の業務行はInnoDBの `--single-transaction` の整合点から取得す
 
 ## 正式公開後の通常デプロイ（未解禁）
 
-通常の本番 `check` と `apply` は復元ゲート未完成のため拒否する。公開前の開始・完了記録を維持し、本番で `--bootstrap` を通常更新に再利用しない。ゲストの初回通常配備には、既存の二重閉鎖と初回記録を起点に、会員ゼロの来歴・全入口停止と排出・整合バックアップ・ゲスト復元・失効・オーナーの明示再開を受け入れる。会員・退会・独立台帳・会員復元ゲートは第2段階の必須条件。いずれの段階も現在は通常配備と公開を解禁していない。[ゲストの通常配備](dev-021-guest-release.md#5-本番通常配備) · [会員公開の必須ゲート](gap-005-011.md#本番公開前の必須ゲート)
+配備済みの初回コードでは通常の本番 `check` と `apply` を拒否する。GUEST03は閉鎖下で承認したゲスト専用候補ランナーから通常配備する経路を追加した。公開前の開始・完了記録を維持し、本番で `--bootstrap` を通常更新に再利用しない。ゲストの初回通常配備には、既存の二重閉鎖と初回記録を起点に、会員ゼロの来歴・全入口停止と排出・整合バックアップ・ゲスト復元・失効・オーナーの明示再開を受け入れる。会員・退会・独立台帳・会員復元ゲートは第2段階の必須条件。いずれの段階も現在は通常配備と公開を解禁していない。[ゲストの通常配備](dev-021-guest-release.md#5-本番通常配備) · [会員公開の必須ゲート](gap-005-011.md#本番公開前の必須ゲート)
 
 本番cronはゲート実装・周期承認後に設定する。件数照会にはWebと同じ非公開checkout・私有設定・実行UIDで `cd /home/heibon-salaryman/workbooks && /確認済みの絶対パス/php bin/cake.php purge_guest_sessions` を呼ぶ。[ジョブ別条件](dev-021.md#ジョブ一覧と閉鎖手順)
+
+### DEV-021-GUEST03 ゲスト専用の通常配備
+
+既存の二重閉鎖、初回記録、ゲスト専用の独立証跡を照合した後、オーナーが非公開の候補checkoutから通常更新を行う。取得、検証済み専用DB読戻し、上位閉鎖、運用署名と公開ファイル差分を同じ窓に固定する。実機での適用と公開の判定は別工程。[GUEST04 実機受入手順](dev-021-guest04-runbook.md)
+
+### ゲスト配備と復元の隔離試験
+
+リポジトリ直下で実行する。復元試験はDockerとrestic 0.20.0を使用し、隔離MySQLの実SQL、専用アカウントの拒否条件、媒体と失効を確認する。全回帰CIでは両MySQL版を必須ステップに含める。
+
+```sh
+GUEST03_RESTIC=/確認済みの絶対パス/restic bin/codex-dev exec bash tests/Support/Deployment/run-guest-restore.sh 8.0.46
+GUEST03_RESTIC=/確認済みの絶対パス/restic bin/codex-dev exec bash tests/Support/Deployment/run-guest-restore.sh 8.4.13
+```
+
+通常配備は既存のnative MySQL 8.4.13、`rsync`、同じPHP版を読み込むローカルApacheを使う。 `DEPLOY_TEST_HTTPD` と `DEPLOY_TEST_MODULES` にApacheとモジュールの絶対パスを渡し、必要に応じて `DEPLOY_TEST_PHP_MODULE` を設定する。GitHubの応答は試験用で、HTTP・TLSとApache Basic、MySQL・resticは実処理。初回と2回目の通常配備、署名、排出、スモーク、明示的再開を一時checkoutで検査する。
+
+```sh
+GUEST03_RESTIC=/確認済みの絶対パス/restic bin/codex-dev exec bash tests/Support/Deployment/run-guest-deploy.sh
+DEPLOY_TEST_MODE=bootstrap bin/codex-dev exec bash tests/Support/Deployment/run.sh
+DEPLOY_TEST_MODE=bootstrap DEPLOY_TEST_BOOTSTRAP_ABORT=1 bin/codex-dev exec bash tests/Support/Deployment/run.sh
+```
+
+bootstrapの2実行は旧キャッシュ工程と中断後の閉鎖・再実行拒否を検査する。[レビュー対応の記録](dev-021-guest-release.md#dev-021-guest03-rev01のレビュー対応) · [障害時の手動復旧](dev-021-guest04-runbook.md#障害時の手動復旧)
 
 ### DEV-021-AFF01 教材リンク形式の追加
 

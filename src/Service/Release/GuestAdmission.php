@@ -20,6 +20,7 @@ final class GuestAdmission
 {
     private static ?Connection $active = null;
     private static ?string $activeDirectory = null;
+    private static bool $ownerMaintenance = false;
 
     /**
      * Hold the permit through the entire operation, including response emission or command exit.
@@ -34,12 +35,16 @@ final class GuestAdmission
         if (self::$active === $db) {
             return $work();
         }
-        ReleaseMode::requireGuestFixture();
-        if (self::$active !== null || !MemberAdmission::isolatedDatabase($db)) {
+        $production = ReleaseMode::productionGuest();
+        if (!$production) {
+            ReleaseMode::requireGuestFixture();
+        }
+        if (self::$active !== null || (!$production && !MemberAdmission::isolatedDatabase($db))) {
             throw self::unavailable();
         }
-        $socket = (string)getenv('DEV004_MYSQL_SOCKET');
-        $directory = dirname($socket) . '/guest-release';
+        $directory = $production
+            ? ProductionGuest::DIRECTORY
+            : dirname((string)getenv('DEV004_MYSQL_SOCKET')) . '/guest-release';
         $gate = self::lock($directory, exclusive: false);
         try {
             $fencePath = $directory . '/fence.json';
@@ -51,7 +56,15 @@ final class GuestAdmission
                 ) {
                     throw self::unavailable();
                 }
-                self::validate($directory, $fence, $db);
+                if ($production) {
+                    ProductionGuest::admit($db, $fence);
+                    [$latest] = WorkbooksPrivateJson::read($fencePath);
+                    if ($latest !== $fence) {
+                        throw self::unavailable();
+                    }
+                } else {
+                    self::validate($directory, $fence, $db);
+                }
             } catch (Throwable $failure) {
                 if (!$failure instanceof ServiceUnavailableException) {
                     self::writeClosed($directory, 'admission-check');
@@ -59,14 +72,68 @@ final class GuestAdmission
                 throw self::unavailable();
             }
 
-            self::$active = $db;
-            self::$activeDirectory = $directory;
+            return self::withPermit($db, $directory, $work);
+        } finally {
+            fclose($gate);
+        }
+    }
+
+    /** Reuse the current permit without an additional DB verification. */
+    private static function withPermit(Connection $db, string $directory, Closure $work): mixed
+    {
+        self::$active = $db;
+        self::$activeDirectory = $directory;
+        try {
+            return $work();
+        } finally {
+            self::$activeDirectory = null;
+            self::$active = null;
+        }
+    }
+
+    /** Grant exactly the owner operation after its closed, signed maintenance window was validated. */
+    public static function ownerMaintenance(Connection $db, string $mode, string $login, Closure $work): mixed
+    {
+        $provision = static function () use ($db, $work): mixed {
+            self::$ownerMaintenance = true;
             try {
-                return $work();
+                return self::withPermit($db, ProductionGuest::DIRECTORY, $work);
             } finally {
-                self::$activeDirectory = null;
-                self::$active = null;
+                self::$ownerMaintenance = false;
             }
+        };
+
+        return GuestMaintenance::run('owner-' . $mode, $db, ['login' => $login], $provision);
+    }
+
+    /**
+     * Reject provisioning outside the signed closed CLI operation.
+     */
+    public static function requireOwnerMaintenance(): void
+    {
+        if (!self::$ownerMaintenance) {
+            throw self::unavailable();
+        }
+    }
+
+    /**
+     * Hold the exclusive gate for the exact closed generation; the caller holds deploy.lock.
+     *
+     * @param array<string,string> $closed The expected closed window.
+     */
+    public static function drainProduction(array $closed, Closure $work): mixed
+    {
+        if (self::$active !== null || ($closed['state'] ?? '') !== 'CLOSED') {
+            throw self::unavailable();
+        }
+        $gate = self::lock(ProductionGuest::DIRECTORY, exclusive: true);
+        try {
+            [$current] = WorkbooksPrivateJson::read(ProductionGuest::DIRECTORY . '/fence.json');
+            if ($current !== $closed) {
+                throw self::unavailable();
+            }
+
+            return $work($gate);
         } finally {
             fclose($gate);
         }
@@ -156,7 +223,7 @@ final class GuestAdmission
             'lifecycle' => $digest,
         ]);
 
-        self::verifyMedia();
+        self::verifyMedia(TMP);
         GuestDataInventory::check($writer);
         // CLOSED can be recorded without waiting for shared permits already in flight.
         [$latest] = WorkbooksPrivateJson::read($directory . '/fence.json');
@@ -235,27 +302,33 @@ final class GuestAdmission
     }
 
     /** Known legacy namespaces must be empty. Full medium and provenance checks belong to GUEST03. */
-    private static function verifyMedia(): void
+    public static function verifyMedia(string $tmp): void
     {
-        $sessions = rtrim(TMP, '/') . '/sessions';
+        $sessions = rtrim($tmp, '/') . '/sessions';
         clearstatcache(true, $sessions);
         $names = @scandir($sessions);
         if (
             realpath($sessions) !== $sessions || $names === false
-            || array_diff($names, ['.', '..', 'guest-practice', 'guest-operation-issuance', 'operation-issuance'])
+            || array_filter(
+                array_diff($names, ['.', '..', 'guest-practice', 'guest-operation-issuance', 'operation-issuance']),
+                static fn(string $name): bool => !preg_match('/\Asess_[a-zA-Z0-9,-]{16,128}\z/', $name)
+                    || !ReleaseMode::productionGuest()
+                    || realpath("$sessions/$name") !== "$sessions/$name"
+                    || (lstat("$sessions/$name")['mode'] ?? 0) !== 0100600,
+            )
         ) {
             throw new RuntimeException('Guest session storage unavailable.');
         }
         foreach (array_intersect($names, ['guest-practice', 'guest-operation-issuance']) as $name) {
             WorkbooksPrivateJson::directory("$sessions/$name", writable: false);
         }
-        $temporary = @scandir(TMP);
+        $temporary = @scandir($tmp);
         if ($temporary === false) {
             throw new RuntimeException('Guest session storage unavailable.');
         }
         foreach (
             [
-            TMP . 'member-login' => in_array('member-login', $temporary, true),
+            $tmp . 'member-login' => in_array('member-login', $temporary, true),
             "$sessions/operation-issuance" => in_array('operation-issuance', $names, true),
             ] as $path => $exists
         ) {
@@ -290,6 +363,11 @@ final class GuestAdmission
     /** Publish a non-identifying CLOSED record without waiting for active readers. */
     private static function writeClosed(string $directory, string $reason): void
     {
+        if ($directory === ProductionGuest::DIRECTORY) {
+            ProductionGuest::close($reason);
+
+            return;
+        }
         AtomicFile::replace($directory . '/fence.json', json_encode([
             'state' => 'CLOSED', 'reason' => $reason,
         ], JSON_THROW_ON_ERROR));

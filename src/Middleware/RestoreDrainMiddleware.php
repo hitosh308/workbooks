@@ -58,7 +58,9 @@ final class RestoreDrainMiddleware implements MiddlewareInterface
         $entered = false;
         try {
             if ($release) {
-                ReleaseMode::requireGuestFixture();
+                if (!ReleaseMode::productionGuest()) {
+                    ReleaseMode::requireGuestFixture();
+                }
             }
             $db = ConnectionManager::get('default');
             if (!$db instanceof Connection) {

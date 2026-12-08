@@ -3,6 +3,12 @@
 declare(strict_types=1);
 
 use App\Service\Deletion\MemberAdmission;
+use App\Service\Release\GuestAdmission;
+use App\Service\Release\GuestBackupRecord;
+use App\Service\Release\GuestDatabase;
+use App\Service\Release\GuestMaintenance;
+use App\Service\Release\ProductionGuest;
+use App\Service\Release\ReleaseMode;
 use Cake\Core\Configure;
 use Cake\Core\Configure\Engine\PhpConfig;
 use Cake\Database\Connection;
@@ -12,9 +18,8 @@ use Cake\Datasource\ConnectionManager;
 final class DailyBackup
 {
     private const HOME = '/home/heibon-salaryman';
-    private const PRODUCTION_HOST = 'mysql3120.db.sakura.ne.jp';
     private const SESSION_TABLES = ['admin_sessions', 'member_sessions'];
-    private const WORK_FILES = ['client.cnf', 'database.sql', 'manifest.json', 'paths', 'result'];
+    private const WORK_FILES = ['client.cnf', 'database.sql', 'manifest.json', 'media.json', 'paths', 'result'];
     private const SHA = '/\A[0-9a-f]{40}\z/';
     private const SNAPSHOT = '/\A[0-9a-f]{64}\z/';
 
@@ -32,6 +37,10 @@ final class DailyBackup
     private $lock = null;
     private bool $locked = false;
     private bool $workReady = false;
+    private $gate = null;
+    private $mediaGate = null;
+    private array $manifest = [];
+    private array $mediaFiles = [];
 
     public function __construct(private readonly string $environment, private readonly string $mode)
     {
@@ -123,6 +132,8 @@ final class DailyBackup
             ['file', '/dev/null', 'w'],
             // Keep the same open-file lock in the child if the launcher is killed.
             $this->lock,
+            ...($this->gate === null ? [] : [$this->gate]),
+            ...($this->mediaGate === null ? [] : [$this->mediaGate]),
         ], $pipes, $directory ?? $this->root, [
             'PATH' => (string)getenv('PATH'),
             'HOME' => $this->work,
@@ -162,27 +173,33 @@ final class DailyBackup
         if (self::exists($local)) {
             $this->privatePath($local);
         }
-        require_once $this->root . '/config/environment.php';
+        $code = dirname(__DIR__);
+        if (!$this->staging && $code !== $this->root) {
+            self::need($code === $this->private . '/guest-candidate' && realpath($code) === $code
+                && $this->mode === 'predeploy');
+            define('WORKBOOKS_DEPLOY_PREFLIGHT_ROOT', $this->root);
+        }
+        require_once $code . '/config/environment.php';
         $origin = $this->staging ? WORKBOOKS_STAGING_ORIGIN : 'https://shikakumo.heibon-salaryman.com';
         self::need(getenv('APP_ENV') === $this->environment && getenv('APP_FULL_BASE_URL') === $origin
             && getenv('APP_WWW_ROOT') === $this->public && getenv('DEBUG') === 'false');
         // Composer's platform check otherwise writes directly to STDERR when display_errors is off.
         ini_set('display_errors', '1');
         try {
-            require $this->root . '/vendor/autoload.php';
+            require $code . '/vendor/autoload.php';
         } finally {
             ini_set('display_errors', '0');
         }
         $this->phase = 'restore-gate';
-        // Production needs a provisioned drain boundary. The existing isolated gate fails closed there.
-        self::need($this->staging || MemberAdmission::drainRequired());
+        self::need($this->staging || ReleaseMode::productionGuest());
         $this->phase = 'database-configuration';
         // Load the same datasource settings as Cake without starting its logging or session services.
-        require $this->root . '/config/paths.php';
+        require $code . '/config/paths.php';
         Configure::config('default', new PhpConfig());
         Configure::load('app', 'default', false);
         if (self::exists($local)) {
-            Configure::load('app_local', 'default');
+            Configure::config('live', new PhpConfig($this->root . '/config/'));
+            Configure::load('app_local', 'live');
         }
         if ($this->staging) {
             require_once $this->root . '/config/staging.php';
@@ -202,32 +219,7 @@ final class DailyBackup
 
             return $profile;
         }
-        $profile = [
-            'database' => getenv('DEPLOY_DB_NAME'), 'host' => getenv('DEPLOY_DB_HOST'),
-            'user' => getenv('DEPLOY_DB_USER'), 'port' => getenv('DEPLOY_DB_PORT'), 'uuid' => getenv('DEPLOY_DB_UUID'),
-        ];
-        self::need($profile['database'] === 'heibon-salaryman_workbooks' && $profile['host'] === self::PRODUCTION_HOST
-            && is_string($profile['user']) && $profile['user'] !== WORKBOOKS_STAGING_DATABASE
-            && preg_match('/\A[A-Za-z0-9_.-]+\z/', $profile['user']) === 1
-            && is_string($profile['port']) && ctype_digit($profile['port'])
-            && (int)$profile['port'] >= 1 && (int)$profile['port'] <= 65535
-            && is_string($profile['uuid'])
-            && preg_match('/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/', $profile['uuid']) === 1);
-        $writer = $db->getWriteDriver();
-        $reader = $db->getReadDriver();
-        $drivers = $reader === $writer ? [$writer] : [$reader, $writer];
-        foreach ($drivers as $driver) {
-            $config = $driver->config();
-            self::need($driver instanceof Mysql && $config['database'] === $profile['database']
-                && $config['host'] === $profile['host'] && (string)$config['port'] === $profile['port']
-                && $config['username'] === $profile['user'] && empty($config['unix_socket'])
-                && empty($config['init']) && !isset($config['flags'][PDO::MYSQL_ATTR_INIT_COMMAND]));
-        }
-        foreach ($drivers as $driver) {
-            $identity = $driver->execute("SELECT DATABASE(), @@server_uuid, SUBSTRING_INDEX(CURRENT_USER(),'@',1)")
-                ->fetch('num');
-            self::need($identity === [$profile['database'], $profile['uuid'], $profile['user']]);
-        }
+        $profile = GuestDatabase::profile(ProductionGuest::DIRECTORY);
 
         return $profile;
     }
@@ -278,11 +270,14 @@ final class DailyBackup
     private function dump(Connection $db, array $profile): void
     {
         $writer = $db->getWriteDriver();
-        $tables = $writer->execute('SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES'
-            . ' WHERE TABLE_SCHEMA = DATABASE()')->fetchAll('num');
-        $names = array_column($tables, 0);
-        self::need(array_unique(array_column($tables, 1)) === ['InnoDB']
-            && !array_diff(self::SESSION_TABLES, $names));
+        if ($this->staging) {
+            $tables = $writer->execute('SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES'
+                . ' WHERE TABLE_SCHEMA = DATABASE()')->fetchAll('num');
+            $names = array_column($tables, 0);
+            self::need(array_unique(array_column($tables, 1)) === ['InnoDB']
+                && !array_diff(self::SESSION_TABLES, $names));
+        }
+        // Production callers hold the gate and have already checked the exact InnoDB inventory.
         $credentials = $this->work . '/client.cnf';
         $this->write($credentials, $this->clientOptions($profile, $writer->config()));
         $database = $profile['database'];
@@ -290,6 +285,10 @@ final class DailyBackup
             'mysqldump', '--defaults-file=' . $credentials, '--single-transaction',
             '--no-tablespaces', '--set-gtid-purged=OFF', '--skip-lock-tables',
         ];
+        if (!$this->staging) {
+            $args = [...$args, '--compact', '--skip-triggers', '--hex-blob', '--skip-add-drop-table',
+                '--skip-extended-insert', '--skip-disable-keys', '--skip-add-locks'];
+        }
         $sql = $this->work . '/database.sql';
         try {
             $this->write($sql, '');
@@ -347,15 +346,27 @@ final class DailyBackup
         }
         $media = $media === false ? $this->root . '/storage/question-media' : $media;
         $policies = $policies === false ? $this->root . '/resources/policies' : $policies;
-        $this->write($this->work . '/manifest.json', self::json([
+        $manifest = $this->staging ? [
             'environment' => $this->environment, 'deployed_sha' => $sha,
             'started_at' => $this->started, 'session_tables_schema_only' => self::SESSION_TABLES,
-        ]));
+        ] : $this->manifest;
+        $this->write($this->work . '/manifest.json', self::json($manifest));
         $list = fopen($this->work . '/paths', 'xb');
         try {
             $relative = substr($this->work, strlen(self::HOME) + 1);
             $fixed = "$relative/database.sql\0$relative/manifest.json\0";
             self::need(fwrite($list, $fixed) === strlen($fixed));
+            if (!$this->staging) {
+                self::need(fwrite($list, "$relative/media.json\0") === strlen("$relative/media.json\0"));
+                $roots = ['public' => $this->public . '/img', 'media' => $media, 'policies' => $policies];
+                foreach (array_keys($this->mediaFiles) as $name) {
+                    [$kind, $file] = explode('/', $name, 2);
+                    $entry = substr($roots[$kind], strlen(self::HOME) + 1) . '/' . $file . "\0";
+                    self::need(fwrite($list, $entry) === strlen($entry));
+                }
+
+                return;
+            }
             $image = '/\A[A-Za-z0-9_-]+\.(?:png|jpe?g|webp)\z/i';
             $this->addFiles($list, $this->public . '/img', $image, true);
             if (self::exists($media . '/images')) {
@@ -408,6 +419,88 @@ final class DailyBackup
                 '--tag', $this->environment . ',' . $tag, '--group-by', '', '--keep-within', '30d', '--prune',
             ]);
         }
+    }
+
+    private function productionBackup(Connection $db, string $sha, array $fence = [], string $candidate = ''): void
+    {
+        $profile = $this->verifyDatabase($db);
+        try {
+            [$life, $digest, $history] = ProductionGuest::validate($db, baseline: $this->mode === 'predeploy');
+        } catch (Throwable $error) {
+            if ($this->mode === 'daily') {
+                ProductionGuest::close('backup-admission-check');
+            }
+            throw $error;
+        }
+        $writer = $db->getWriteDriver();
+        self::need($writer instanceof Mysql);
+        $this->phase = 'mysqldump';
+        $this->dump($db, $profile);
+        $this->phase = 'media-inventory';
+        $this->mediaFiles = GuestBackupRecord::media(
+            $this->public . '/img',
+            $this->private . '/media',
+            $this->private . '/policies',
+            $writer,
+        );
+        $media = self::json($this->mediaFiles);
+        $this->write($this->work . '/media.json', $media);
+        $this->manifest = [
+            'environment' => 'production', 'mode' => $this->mode, 'release_mode' => 'guest',
+            'started_at' => $this->started, 'deployed_sha' => $sha, 'database' => $life['database'],
+            'composer' => hash_file('sha256', $this->root . '/composer.lock'),
+            'settings' => ProductionGuest::settings(), 'candidate' => $candidate,
+            'lifecycle' => $digest, 'generation' => $life['generation'], 'fence' => $fence['fence'] ?? '',
+            'key_generation' => GuestBackupRecord::keyGeneration(), 'member_data' => 'zero',
+            'migration' => implode(',', $history), 'counts' => self::json(GuestBackupRecord::counts($writer)),
+            'sql' => hash_file('sha256', $this->work . '/database.sql'), 'media' => hash('sha256', $media),
+            'session_tables_schema_only' => implode(',', self::SESSION_TABLES),
+        ];
+        $this->snapshot($sha);
+        self::need($this->snapshot !== null && !$this->signal);
+        GuestBackupRecord::save($this->snapshot, $this->manifest);
+    }
+
+    private function production(Connection $db, string $sha): void
+    {
+        if ($this->mode === 'daily') {
+            GuestAdmission::run($db, function () use ($db, $sha): void {
+                GuestMaintenance::media(function ($lock) use ($db, $sha): void {
+                    $this->mediaGate = $lock;
+                    $this->productionBackup($db, $sha);
+                }, exclusive: true);
+            });
+
+            return;
+        }
+        GuestMaintenance::closed($this->lock, function (array $fence, $gate) use ($db, $sha): void {
+            $this->gate = $gate;
+            $binding = GuestMaintenance::binding($fence);
+            $approval = ProductionGuest::signed($this->mode, $binding);
+            $candidate = $approval['candidate'] ?? '';
+            if ($this->mode === 'predeploy') {
+                self::need(preg_match(self::SHA, $candidate) === 1
+                    && dirname(__DIR__) === $this->private . '/guest-candidate');
+                $out = fopen($this->work . '/result', 'x+b');
+                try {
+                    $git = ['git', '--no-optional-locks', '-c', 'core.hooksPath=/dev/null'];
+                    $this->command([...$git, 'rev-parse', 'HEAD'], $out, dirname(__DIR__));
+                    self::need(rewind($out) && stream_get_contents($out) === "$candidate\n");
+                    self::need(ftruncate($out, 0) && rewind($out));
+                    $this->command([...$git, 'rev-parse', 'refs/remotes/origin/main'], $out);
+                    self::need(rewind($out) && stream_get_contents($out) === "$candidate\n");
+                    self::need(ftruncate($out, 0) && rewind($out));
+                    $this->command([...$git, 'status', '--porcelain', '--untracked-files=all'], $out, dirname(__DIR__));
+                    self::need(rewind($out) && stream_get_contents($out) === '');
+                    $this->command([...$git, 'merge-base', '--is-ancestor', $sha, $candidate]);
+                } finally {
+                    fclose($out);
+                    unlink($this->work . '/result');
+                }
+            }
+            GuestMaintenance::consume($this->mode, $fence);
+            $this->productionBackup($db, $sha, $fence, $candidate);
+        });
     }
 
     private function lastSuccess(string $path): ?string
@@ -463,13 +556,17 @@ final class DailyBackup
             $this->phase = 'database-configuration';
             $db = $this->database();
             $this->phase = 'restore-gate';
-            MemberAdmission::drainBoundary($db, function () use ($db, $sha): void {
-                $this->phase = 'database-identity';
-                $profile = $this->verifyDatabase($db);
-                $this->phase = 'mysqldump';
-                $this->dump($db, $profile);
-                $this->snapshot($sha);
-            });
+            if ($this->staging) {
+                MemberAdmission::drainBoundary($db, function () use ($db, $sha): void {
+                    $this->phase = 'database-identity';
+                    $profile = $this->verifyDatabase($db);
+                    $this->phase = 'mysqldump';
+                    $this->dump($db, $profile);
+                    $this->snapshot($sha);
+                });
+            } else {
+                $this->production($db, $sha);
+            }
             $code = 0;
         } catch (Throwable) {
             // Neither PHP exceptions nor subprocess diagnostics may reach cron or the status file.
@@ -528,8 +625,8 @@ ini_set('display_errors', '0');
 ini_set('log_errors', '0');
 error_reporting(0);
 if (PHP_SAPI !== 'cli' || $argc !== 3 || !in_array($argv[1], ['staging', 'production'], true)
-    || !in_array($argv[2], ['daily', 'manual'], true)) {
-    fwrite(STDERR, "Usage: php bin/backup {staging|production} {daily|manual}\n");
+    || (!in_array($argv[2], ['daily', 'manual'], true) && !($argv[1] === 'production' && $argv[2] === 'predeploy'))) {
+    fwrite(STDERR, "Usage: php bin/backup {staging|production} {daily|manual|predeploy}\n");
     exit(2);
 }
 exit((new DailyBackup($argv[1], $argv[2]))->run());

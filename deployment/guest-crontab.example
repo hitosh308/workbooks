@@ -1,0 +1,7 @@
+# Schedule shown for a host cron running in JST. Confirm the host's cron timezone.
+# Replace /ABSOLUTE/PHP with the PHP CLI path verified for production.
+PATH=/usr/local/bin:/usr/bin:/bin
+0 3 * * * umask 077 && cd /home/heibon-salaryman/workbooks && /ABSOLUTE/PHP bin/backup production daily >> /home/heibon-salaryman/.workbooks-private/backup-cron.log 2>/dev/null
+25 3 * * * umask 077 && cd /home/heibon-salaryman/workbooks && /ABSOLUTE/PHP bin/cake.php purge_guest_sessions --apply >> /home/heibon-salaryman/.workbooks-private/guest-cron.log 2>/dev/null
+# Enable only after reviewing the eligible count and approving OPERATION_RECEIPT_PURGE.
+# 40 3 * * * umask 077 && cd /home/heibon-salaryman/workbooks && /ABSOLUTE/PHP bin/cake.php purge_operation_receipts --apply >> /home/heibon-salaryman/.workbooks-private/guest-cron.log 2>/dev/null

@@ -73,18 +73,50 @@ final class GuestDataInventory
         return $digest;
     }
 
-    /** Check recorded history and only boolean existence of member or unclassified rows. */
-    public static function check(Mysql $writer): void
+    /**
+     * Check the exact migration prefix and return its approved generation.
+     *
+     * @return list<string>
+     */
+    public static function history(Mysql $writer, bool $baseline = false): array
     {
         $rows = $writer->execute('SELECT /*+ MAX_EXECUTION_TIME(2000) */ version,migration_name,plugin,breakpoint
-            FROM cake_migrations
-            ORDER BY version LIMIT 18')->fetchAll('num');
+            FROM cake_migrations ORDER BY version LIMIT 18')->fetchAll('num');
+        $expected = $baseline && count($rows) === 16 ? array_slice(self::MIGRATIONS, 0, 16, true) : self::MIGRATIONS;
         if (
-            count($rows) !== count(self::MIGRATIONS) || array_column($rows, 1, 0) !== self::MIGRATIONS
+            array_column($rows, 1, 0) !== $expected || count($rows) !== count($expected)
             || array_filter($rows, static fn(array $row): bool => $row[2] !== null
                 || !in_array($row[3], [false, 0, '0'], true))
         ) {
             throw new RuntimeException('Guest migration inventory mismatch.');
+        }
+
+        return array_map('strval', array_keys($expected));
+    }
+
+    /** Tables that must have no rows in a guest generation.
+     *
+     * @return list<string>
+     */
+    public static function emptyTables(): array
+    {
+        return self::EMPTY_TABLES;
+    }
+
+    /** Known tables, including the migration ledger.
+     *
+     * @return list<string>
+     */
+    public static function tables(): array
+    {
+        return [...self::EMPTY_TABLES, ...self::OTHER_TABLES];
+    }
+
+    /** Inspect member and unclassified rows without returning identifiers. */
+    public static function check(Mysql $writer, bool $history = true): void
+    {
+        if ($history) {
+            self::history($writer);
         }
         $checks = array_map(static fn(string $table): string => "EXISTS (SELECT 1 FROM $table)", self::EMPTY_TABLES);
         $checks[] = "EXISTS (SELECT 1 FROM operation_receipts r WHERE r.member_id IS NOT NULL OR r.admin_id IS NULL

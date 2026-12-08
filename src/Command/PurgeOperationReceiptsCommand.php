@@ -6,6 +6,7 @@ namespace App\Command;
 use App\Service\Deletion\MemberAdmission;
 use App\Service\Deletion\WithdrawalMaintenance;
 use App\Service\Practice\OperationContext;
+use App\Service\Release\ReleaseMode;
 use Cake\Command\Command;
 use Cake\Console\Arguments;
 use Cake\Console\ConsoleIo;
@@ -32,7 +33,8 @@ final class PurgeOperationReceiptsCommand extends Command
 
                 return self::CODE_ERROR;
             }
-            if (MemberAdmission::required()) {
+            $guest = ReleaseMode::productionGuest();
+            if (!$guest && MemberAdmission::required()) {
                 $apply = (bool)$args->getOption('apply');
                 if ($apply && getenv('OPERATION_RECEIPT_PURGE') !== '1') {
                     return self::CODE_ERROR;
@@ -44,8 +46,13 @@ final class PurgeOperationReceiptsCommand extends Command
 
                 return self::CODE_SUCCESS;
             }
+            $scope = self::ELIGIBLE;
+            if ($guest) {
+                $scope .= ' AND admin_id IS NOT NULL AND member_id IS NULL'
+                    . " AND BINARY operation_type IN ('content-import','review-import')";
+            }
             if (!$args->getOption('apply')) {
-                $eligible = (int)$db->execute('SELECT COUNT(*) FROM operation_receipts WHERE ' . self::ELIGIBLE)
+                $eligible = (int)$db->execute('SELECT COUNT(*) FROM operation_receipts WHERE ' . $scope)
                     ->fetchColumn(0);
                 $io->out("Eligible operation receipts: $eligible");
 
@@ -58,9 +65,9 @@ final class PurgeOperationReceiptsCommand extends Command
             }
             (new OperationContext($db))->configuration();
             for ($batch = 0; $batch < self::MAX_BATCHES; $batch++) {
-                $count = $db->transactional(static function (Connection $db): int {
+                $count = $db->transactional(static function (Connection $db) use ($scope): int {
                     $ids = array_column($db->execute(
-                        'SELECT id FROM operation_receipts WHERE ' . self::ELIGIBLE
+                        'SELECT id FROM operation_receipts WHERE ' . $scope
                         . ' ORDER BY expires_at, id LIMIT ' . self::BATCH_SIZE . ' FOR UPDATE SKIP LOCKED',
                     )->fetchAll('num'), 0);
                     if ($ids === []) {
@@ -69,7 +76,7 @@ final class PurgeOperationReceiptsCommand extends Command
                     $marks = implode(',', array_fill(0, count($ids), '?'));
 
                     return $db->execute(
-                        "DELETE FROM operation_receipts WHERE id IN ($marks) AND " . self::ELIGIBLE,
+                        "DELETE FROM operation_receipts WHERE id IN ($marks) AND " . $scope,
                         $ids,
                     )->rowCount();
                 });

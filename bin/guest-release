@@ -1,0 +1,98 @@
+#!/usr/bin/env php
+<?php
+declare(strict_types=1);
+
+use App\Service\Release\GuestBackupRecord;
+use App\Service\Release\GuestDatabase;
+use App\Service\Release\GuestInvalidation;
+use App\Service\Release\GuestMaintenance;
+use App\Service\Release\GuestRestore;
+use App\Service\Release\ProductionGuest;
+
+umask(0077);
+ini_set('display_errors', '0');
+ini_set('log_errors', '0');
+require dirname(__DIR__) . '/deployment/production-guest.php';
+try {
+    $code = dirname(__DIR__);
+    $action = $argv[1] ?? '';
+    if ($action === 'close' && $argc === 2 && PHP_SAPI === 'cli' && getcwd() === GUEST_LIVE_ROOT
+        && realpath($code) === $code && in_array($code, [GUEST_LIVE_ROOT, GUEST_CANDIDATE], true)) {
+        // Emergency close is independent of the current environment.json or database.
+        require_once $code . '/config/private-json.php';
+        require_once $code . '/vendor/autoload.php';
+        ProductionGuest::close('owner-closed');
+    } else {
+        guestEnvironment($code);
+        $arguments = array_slice($argv, 2);
+        $expected = in_array($action, ['restore', 'invalidate', 'snapshot'], true) ? 1 : 0;
+        if (count($arguments) !== $expected) {
+            throw new RuntimeException();
+        }
+        switch ($action) {
+            case 'prepare':
+                WorkbooksPrivateJson::directory(ProductionGuest::PRIVATE_ROOT);
+                $root = ProductionGuest::DIRECTORY;
+                if (file_exists($root) || is_link($root) || !mkdir($root, 0700)) {
+                    throw new RuntimeException();
+                }
+                foreach (['gate', 'fence-transition', 'media-gate'] as $name) {
+                    $handle = fopen("$root/$name", 'xb');
+                    if ($handle === false) {
+                        throw new RuntimeException();
+                    }
+                    fclose($handle);
+                }
+                if (!mkdir("$root/snapshots", 0700)) {
+                    throw new RuntimeException();
+                }
+                ProductionGuest::close('prepared');
+                break;
+            case 'initial-binding':
+                $base = ProductionGuest::PRIVATE_ROOT;
+                $dir = ProductionGuest::DIRECTORY;
+                [, $initial] = WorkbooksPrivateJson::read($base . '/success.json');
+                [, $start] = WorkbooksPrivateJson::read($base . '/bootstrap-started.json');
+                [, $approval] = WorkbooksPrivateJson::read($base . '/bootstrap-approval.json');
+                $lineage = ProductionGuest::lineage();
+                [$fence] = WorkbooksPrivateJson::read($dir . '/fence.json');
+                echo json_encode([
+                    'sha' => ProductionGuest::deployedSha(), 'bootstrap' => hash('sha256', $initial . $start . $approval),
+                    'lineage' => $lineage, 'fence' => $fence['fence'],
+                    'settings' => ProductionGuest::settings(), 'database' => GuestDatabase::digest(GuestDatabase::profile($dir)),
+                ], JSON_THROW_ON_ERROR) . "\n";
+                exit(0);
+            case 'initialize':
+                ProductionGuest::settings();
+                GuestMaintenance::initialize(guestConnection($code));
+                break;
+            case 'binding':
+                [$fence] = WorkbooksPrivateJson::read(ProductionGuest::DIRECTORY . '/fence.json');
+                echo json_encode(GuestMaintenance::binding($fence), JSON_THROW_ON_ERROR) . "\n";
+                exit(0);
+            case 'restore-profile':
+                $profile = GuestDatabase::profile(ProductionGuest::DIRECTORY, restore: true);
+                echo GuestDatabase::digest($profile) . "\n";
+                exit(0);
+            case 'snapshot':
+                [$row, $digest] = GuestBackupRecord::verify($arguments[0]);
+                echo json_encode($row + ['catalogue' => $digest], JSON_THROW_ON_ERROR) . "\n";
+                exit(0);
+            case 'restore':
+                GuestRestore::verify(guestConnection($code), $arguments[0]);
+                break;
+            case 'invalidate':
+                GuestInvalidation::rotate(guestConnection($code), $arguments[0]);
+                break;
+            case 'open':
+                GuestMaintenance::open(guestConnection($code));
+                break;
+            default:
+                throw new RuntimeException();
+        }
+    }
+    echo "OK production guest $action\n";
+} catch (Throwable) {
+    fwrite(STDERR, "FAIL production guest maintenance\n");
+    exit(1);
+}
