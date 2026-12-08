@@ -197,6 +197,16 @@ $db = ConnectionManager::get('default');
 check($db instanceof Connection && MemberAdmission::isolatedDatabase($db), 'Isolated DB required');
 $migrations = new Migrations();
 check($migrations->migrate(), 'Apply existing migrations to disposable database');
+$bookUrl = 'https://hb.afl.rakuten.co.jp/ichiba/restore-fixture/?link_type=text&ut=fixture';
+$bookHtml = '<a href="' . str_replace('&', '&amp;', $bookUrl) . '" target="_blank" rel="nofollow sponsored noopener"'
+    . ' style="word-wrap:break-word;">復元用の架空教材</a>';
+$db->execute("INSERT INTO materials (code,material_type,title,status,created,modified)
+    VALUES ('restore-book','WORKBOOK','Restore fixture','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
+$db->execute(
+    "INSERT INTO material_links (material_id,provider,affiliate_url,affiliate_html,status,created,modified)
+    SELECT id,'rakuten',?,?,'DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6) FROM materials WHERE code='restore-book'",
+    [$bookUrl, $bookHtml],
+);
 $fixtureRoots = [$argv[2], $argv[1]];
 $elapsed = IsolatedBackupCatalog::RETENTION_SECONDS + 60;
 [$root, $witness] = provision($fixtureRoots, 'normal');
@@ -1545,7 +1555,12 @@ $restoredShape = $target->query(
     "SELECT COUNT(DISTINCT TABLE_NAME), COUNT(*) FROM information_schema.COLUMNS
      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT IN ('cake_migrations','cake_seeds')",
 )->fetch(PDO::FETCH_NUM);
-check(array_map('intval', $restoredShape) === [47, 411], 'Imported current application schema');
+check(array_map('intval', $restoredShape) === [47, 412], 'Imported current application schema');
+check(
+    $target->query("SELECT affiliate_url,affiliate_html FROM material_links WHERE provider='rakuten'")
+        ->fetch(PDO::FETCH_NUM) === [$bookUrl, $bookHtml],
+    'Restored shared catalog retains the original affiliate HTML and href',
+);
 check(
     (int)$target->query("SELECT COUNT(*) FROM publication_events e JOIN admins a ON a.id=e.admin_id
         JOIN certifications c ON c.id=e.target_id WHERE a.login_id='restore-control' AND c.code='restore-control'

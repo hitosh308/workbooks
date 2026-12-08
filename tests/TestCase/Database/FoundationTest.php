@@ -396,15 +396,15 @@ final class FoundationTest extends TestCase
         self::assertSame([], $db->getSchemaCollection()->listTables());
 
         self::assertTrue($migrations->migrate($options + ['target' => 20261130000003]));
-        self::assertSame([...array_fill(0, 3, 'up'), ...array_fill(0, 13, 'down')], array_column($migrations->status($options), 'status'));
+        self::assertSame([...array_fill(0, 3, 'up'), ...array_fill(0, 14, 'down')], array_column($migrations->status($options), 'status'));
         self::assertTrue($migrations->rollback($options + ['target' => 0]));
-        self::assertSame(array_fill(0, 16, 'down'), array_column($migrations->status($options), 'status'));
+        self::assertSame(array_fill(0, 17, 'down'), array_column($migrations->status($options), 'status'));
         self::assertSame([], array_intersect(self::TABLES, $db->getSchemaCollection()->listTables()));
 
         $db->execute('CREATE TABLE existing_data (id INT PRIMARY KEY, label VARCHAR(32)) ENGINE=InnoDB');
         $db->execute("INSERT INTO existing_data VALUES (1, 'preserve me')");
         self::assertTrue($migrations->migrate($options + ['target' => 20261130000003]));
-        self::assertSame([...array_fill(0, 3, 'up'), ...array_fill(0, 13, 'down')], array_column($migrations->status($options), 'status'));
+        self::assertSame([...array_fill(0, 3, 'up'), ...array_fill(0, 14, 'down')], array_column($migrations->status($options), 'status'));
         self::assertSame('preserve me', $db->execute('SELECT label FROM existing_data')->fetchColumn(0));
 
         self::assertTrue($migrations->seed($options + ['seed' => 'DevelopmentMastersSeed']));

@@ -117,7 +117,9 @@ final class IsolatedBackupMedia
             if ($expected !== [44, 386] || count($materials) !== 3) {
                 throw self::unavailable();
             }
-            $expected = [47, 411];
+            $htmlMigrated = $db->execute('SELECT 1 FROM cake_migrations WHERE version=20261208000001')->fetchColumn(0)
+                !== false;
+            $expected = [47, $htmlMigrated ? 412 : 411];
         }
         if (
             $this->tables($db) !== $tables

@@ -623,10 +623,18 @@ final class MemberDeletion
             WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('materials','material_exam_versions','material_links')
             GROUP BY TABLE_NAME ORDER BY TABLE_NAME")->fetchAll('assoc');
         $materialMigration = $db->execute('SELECT 1 FROM cake_migrations WHERE version=20261206000006')->fetchColumn(0);
+        $htmlMigrated = $db->execute('SELECT 1 FROM cake_migrations WHERE version=20261208000001')->fetchColumn(0)
+            !== false;
+        $htmlColumn = $db->execute("SELECT DATA_TYPE,IS_NULLABLE FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='material_links'
+            AND COLUMN_NAME='affiliate_html'")->fetch('num');
         $expectedMaterials = $materialMigration === false ? [] : [
-            'material_exam_versions' => 4, 'material_links' => 9, 'materials' => 12,
+            'material_exam_versions' => 4, 'material_links' => $htmlMigrated ? 10 : 9, 'materials' => 12,
         ];
-        if (array_map('intval', array_column($materialTables, 'n', 'TABLE_NAME')) !== $expectedMaterials) {
+        if (
+            array_map('intval', array_column($materialTables, 'n', 'TABLE_NAME')) !== $expectedMaterials
+            || $htmlColumn !== ($htmlMigrated ? ['text', 'YES'] : false)
+        ) {
             throw new RuntimeException('Unexpected shared material schema');
         }
         $edges = $db->execute(
