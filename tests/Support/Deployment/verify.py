@@ -109,7 +109,10 @@ def bootstrap_fixture():
         for old, new in replacements.items():
             content = content.replace(old, new)
         sources[name] = content
-    run("git", "rm", "deployment/inspect.php", "config/environment.php")
+    # Reproduce the original approved migration tree in this disposable bootstrap fixture.
+    later_migrations = sorted(str(path.relative_to(root)) for path in (root / "config/Migrations").glob("*.php")
+                              if path.name[:14] > "20261206000006")
+    run("git", "rm", "deployment/inspect.php", "config/environment.php", *later_migrations)
     commit("Legacy production checkout")
     previous = target
     for name, content in sources.items():

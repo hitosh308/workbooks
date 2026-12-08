@@ -27,10 +27,18 @@ if (
                 <p><?= h($book['learning_purpose']) ?></p>
                 <p class="small">紹介料は採点・解説・学習分析に影響しません。</p>
                 <ul><?php foreach ($book['links'] as $link) : ?>
-                    <li><?= $this->Html->link($link['label'], $link['url'], ['target' => '_blank',
-                        'rel' => 'sponsored noopener noreferrer',
-                        'data-material' => $book['code'], 'data-certification' => $book['certification_code'],
-                        'data-placement' => $screenId, 'data-edition' => $book['exam_code'], 'data-provider' => $link['label']]) ?></li>
+                    <li data-material="<?= h($book['code']) ?>" data-certification="<?= h($book['certification_code']) ?>"
+                        data-placement="<?= h($screenId) ?>" data-edition="<?= h($book['exam_code']) ?>"
+                        data-provider="<?= h($link['label']) ?>">
+                        <?php if ($link['html'] !== null) : ?>
+                            楽天市場（外部サイト・別タブ）
+                            <?php // Materials has verified the exact source against the approved href. ?>
+                            <?= $link['html'] ?>
+                        <?php else : ?>
+                            <?= $this->Html->link($link['label'], $link['url'], ['target' => '_blank',
+                                'rel' => 'sponsored noopener noreferrer']) ?>
+                        <?php endif; ?>
+                    </li>
                 <?php endforeach; ?></ul>
             <?php elseif ($this->Ui->isHttpsUrl($url ?? '')) : ?>
                 <?= $this->Html->link('教材の詳細を見る（外部サイト・別タブ）', $url, [

@@ -35,13 +35,13 @@ final class Materials
      *
      * @return array<int,array<string,mixed>>
      */
-    public function forExam(int $exam): array
+    public function forExam(int $exam, bool $publicCatalog = false): array
     {
         if (!Configure::read('Materials.campaigns')) {
             return [];
         }
         $rows = $this->db->execute("SELECT m.id,m.code,m.title,m.material_type,m.publisher,m.edition,m.isbn,
-            m.description,map.learning_purpose,l.provider,l.affiliate_url,
+            m.description,map.learning_purpose,l.provider,l.affiliate_url,l.affiliate_html,
             c.code AS certification_code,c.name AS certification,e.code AS exam_code,e.name AS version,
             a.alt_text,a.id AS image_id
             FROM material_exam_versions map JOIN exam_versions e ON e.id=map.exam_version_id
@@ -54,13 +54,28 @@ final class Materials
                 AND l.status='PUBLISHED' AND l.checked_at<=UTC_TIMESTAMP(6)
             ORDER BY map.sort_order,m.id,l.sort_order,l.id", [$exam])->fetchAll('assoc');
         $books = [];
+        $rakutenAllowed = $publicCatalog && getenv('APP_ENV') !== 'staging'
+            && !isset($_SERVER['PHP_AUTH_USER']) && strcasecmp($_SERVER['AUTH_TYPE'] ?? '', 'Basic') !== 0
+            && strncasecmp($_SERVER['HTTP_AUTHORIZATION'] ?? '', 'Basic ', 6) !== 0;
         foreach ($rows as $row) {
-            if (!self::approved($row['provider'], $row['affiliate_url'])) {
+            $provider = $row['provider'];
+            $url = $row['affiliate_url'];
+            $html = $row['affiliate_html'];
+            if (!self::approved($provider, $url)) {
+                continue;
+            }
+            if ($html === null) {
+                if (RakutenTextLink::requiresHtml($provider, $url)) {
+                    continue;
+                }
+            } elseif (
+                !$rakutenAllowed || $provider !== RakutenTextLink::PROVIDER || RakutenTextLink::href($html) !== $url
+            ) {
                 continue;
             }
             $id = (int)$row['id'];
             $books[$id] ??= $row + ['links' => [], 'exam' => $exam];
-            $books[$id]['links'][] = ['label' => $row['provider'], 'url' => $row['affiliate_url']];
+            $books[$id]['links'][] = ['label' => $provider, 'url' => $url, 'html' => $html];
         }
 
         return $books;

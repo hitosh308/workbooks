@@ -64,8 +64,11 @@
         }
     });
     document.addEventListener('click', event => {
-        const link = event.target.closest?.('a[rel~="sponsored"][data-material]');
-        if (link) send('affiliate_click', link.dataset);
+        const link = event.target.closest?.('li[data-material] > a[rel~="sponsored"]');
+        if (link) {
+            const {material, certification, edition, placement, provider} = link.parentElement.dataset;
+            send('affiliate_click', {material, certification, edition, placement, provider});
+        }
     }, true);
     channel?.addEventListener('message', sync);
     window.addEventListener('measurement-change', sync);

@@ -215,8 +215,21 @@ final class PracticePhysicalDesignTest extends TestCase
             $this->assertTotals($db, [40, 349]);
             self::assertTrue($migrations->migrate($connection + ['target' => 20261206000005]));
             $this->assertTotals($db, [44, 386]);
-            self::assertTrue($migrations->migrate($connection));
+            self::assertTrue($migrations->migrate($connection + ['target' => 20261206000006]));
             $this->assertTotals($db, [47, 411]);
+            $db->execute("INSERT INTO materials (code,material_type,title,status,created,modified)
+                VALUES ('migration-book','WORKBOOK','Migration fixture','PUBLISHED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
+            $db->execute("INSERT INTO material_links (material_id,provider,affiliate_url,status,created,modified)
+                SELECT id,'fixture','https://shop.invalid/book','PUBLISHED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)
+                FROM materials WHERE code='migration-book'");
+            self::assertTrue($migrations->migrate($connection));
+            $this->assertTotals($db, [47, 412]);
+            self::assertSame(
+                ['https://shop.invalid/book', null],
+                $db->execute("SELECT affiliate_url,affiliate_html FROM material_links WHERE provider='fixture'")->fetch('num'),
+            );
+            $db->execute("DELETE FROM material_links WHERE provider='fixture'");
+            $db->execute("DELETE FROM materials WHERE code='migration-book'");
             $this->verifyContactIntake($db);
             self::assertSame([
                 'certification_requests' => 7, 'notification_outbox' => 9,

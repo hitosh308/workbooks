@@ -1,6 +1,7 @@
 <?php
 use App\Service\Admin\ContentCatalog;
 use App\Service\Admin\ContentChanges;
+use App\Service\RakutenTextLink;
 
 $exam = (int)($exam ?? 0);
 $revision = ContentCatalog::revision($detail, $action, (int)$target, $exam);
@@ -23,7 +24,7 @@ if ($action === 'stop-version' && $detail['versions'][$target]['status'] === 'SU
     $row = $detail[$isBook ? 'materials' : 'links'][$target] ?? [];
     $fields = $isBook ? ['code' => '教材コード', 'title' => '教材名', 'publisher' => '出版社', 'edition' => '対応版',
         'isbn' => 'ISBN', 'description' => '紹介文', 'learning_purpose' => '学習目的', 'image_asset_id' => '許諾画像ID']
-        : ['provider' => '販売先', 'affiliate_url' => '販売先URL', 'checked_at' => 'リンク確認日']; ?>
+        : ['provider' => '販売先コード', 'checked_at' => 'リンク確認日']; ?>
     <?php if ($isBook) : ?>
         <label>教材種別 <select name="material_type"><option value="REFERENCE">参考書</option>
             <option value="WORKBOOK" <?= ($row['material_type'] ?? '') === 'WORKBOOK' ? 'selected' : '' ?>>問題集</option></select></label>
@@ -33,6 +34,23 @@ if ($action === 'stop-version' && $detail['versions'][$target]['status'] === 'SU
             type="<?= $key === 'checked_at' ? 'date' : 'text' ?>"
             value="<?= h($key === 'checked_at' ? substr($row[$key] ?? '', 0, 10) : ($row[$key] ?? '')) ?>"></label>
     <?php endforeach; ?>
+    <?php if (!$isBook) : ?>
+        <?php $isHtml = ($row['affiliate_html'] ?? null) !== null; ?>
+        <label class="d-block">登録形式
+            <select name="affiliate_format" required>
+                <option value="url" <?= $isHtml ? '' : 'selected' ?>>アフィリエイトURL</option>
+                <option value="html" <?= $isHtml ? 'selected' : '' ?>>ASP公式HTML</option>
+            </select>
+        </label>
+        <label data-affiliate-format="url" <?= $isHtml ? 'hidden' : '' ?>>アフィリエイトURL
+            <input class="form-control" name="affiliate_url" maxlength="<?= RakutenTextLink::URL_LIMIT ?>"
+                value="<?= h($isHtml ? '' : ($row['affiliate_url'] ?? '')) ?>" <?= $isHtml ? 'disabled' : 'required' ?>>
+        </label>
+        <label data-affiliate-format="html" <?= $isHtml ? '' : 'hidden' ?>>ASP公式HTML（楽天テキストのみ）
+            <textarea class="form-control" name="affiliate_html" rows="4" maxlength="<?= RakutenTextLink::HTML_LIMIT ?>"
+                <?= $isHtml ? 'required' : 'disabled' ?>><?= h($row['affiliate_html'] ?? '') ?></textarea>
+        </label>
+    <?php endif; ?>
     <label>表示順 <input name="sort_order" type="number" min="0" value="<?= (int)($row['sort_order'] ?? 0) ?>"></label>
     <label>公開状態 <select name="status">
     <?php foreach (['DRAFT' => '下書き', 'PUBLISHED' => '公開', 'SUSPENDED' => '停止'] as $key => $caption) : ?>

@@ -5,6 +5,7 @@ namespace App\Service\Admin;
 
 use App\Service\Materials;
 use App\Service\Question\QuestionMarkdown;
+use App\Service\RakutenTextLink;
 use Cake\Database\Connection;
 
 final class MaterialChanges
@@ -54,7 +55,24 @@ final class MaterialChanges
                 throw new AdminDenied('教材とリンクの所属を確認してください。', 409);
             }
             $provider = self::field($input, 'provider', 32, true);
-            $url = self::field($input, 'affiliate_url', 2048, true);
+            $format = $input['affiliate_format'] ?? null;
+            $html = $input['affiliate_html'] ?? null;
+            if ($format === 'html') {
+                $url = is_string($html) ? RakutenTextLink::href($html) : null;
+                if (
+                    $provider !== RakutenTextLink::PROVIDER || $url === null || ($input['affiliate_url'] ?? '') !== ''
+                ) {
+                    throw new AdminDenied('楽天の公式テキストリンクHTMLを確認してください。', 422);
+                }
+            } elseif ($format === 'url' && ($html === null || $html === '')) {
+                $url = self::field($input, 'affiliate_url', RakutenTextLink::URL_LIMIT, true);
+                if (RakutenTextLink::requiresHtml($provider, $url)) {
+                    throw new AdminDenied('楽天の販売先はASP公式HTML形式で登録してください。', 422);
+                }
+                $html = null;
+            } else {
+                throw new AdminDenied('販売先の登録形式を確認してください。', 422);
+            }
             $checked = self::field($input, 'checked_at', 10);
             if (
                 !QuestionMarkdown::isAllowedLink($url) || parse_url($url, PHP_URL_PORT) !== null
@@ -64,16 +82,16 @@ final class MaterialChanges
             ) {
                 throw new AdminDenied('販売先のURL・案件承認・リンク確認日を確認してください。', 422);
             }
-            $values = [$provider, $url, $sort, $checked ?: null, $status];
+            $values = [$provider, $url, $html, $sort, $checked ?: null, $status];
             if ($id) {
-                $this->db->execute('UPDATE material_links SET provider=?,affiliate_url=?,sort_order=?,checked_at=?,
-                    status=?,modified=UTC_TIMESTAMP(6) WHERE id=?', [...$values, $id]);
+                $this->db->execute('UPDATE material_links SET provider=?,affiliate_url=?,affiliate_html=?,
+                    sort_order=?,checked_at=?,status=?,modified=UTC_TIMESTAMP(6) WHERE id=?', [...$values, $id]);
 
                 return $id;
             }
             $this->db->execute(
-                'INSERT INTO material_links (provider,affiliate_url,sort_order,checked_at,status,
-                material_id,created,modified) VALUES (?,?,?,?,?,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))',
+                'INSERT INTO material_links (provider,affiliate_url,affiliate_html,sort_order,checked_at,status,
+                material_id,created,modified) VALUES (?,?,?,?,?,?,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))',
                 [...$values, $book],
             );
 
