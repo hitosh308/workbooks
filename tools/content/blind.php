@@ -66,9 +66,12 @@ function createDistribution(string $dir, array $package, array $receipt): array
     $id = Text::uuid();
     [$public, $mapping] = blindData($package, $receipt, $id);
     bundle($dir, static function (string $tmp) use ($receipt, $id, $mapping, $public): void {
+        $issuedAt = new DateTimeImmutable();
+        demand($issuedAt >= instant($receipt['registered_at']), '登録完了前に独立配布できません');
         $json = encode($public);
         writeRecord($tmp, 'mapping', receiptScope($receipt) + [
-            'distribution_id' => $id, 'blind_sha256' => hash('sha256', $json), 'targets' => $mapping,
+            'distribution_id' => $id, 'issued_at' => utc($issuedAt),
+            'blind_sha256' => hash('sha256', $json), 'targets' => $mapping,
         ]);
         freeze("$tmp/blind.json", $json);
     });
@@ -85,10 +88,13 @@ function readDistribution(string $dir, array $package, array $receipt): array
 {
     $manifest = readRecord($dir, 'mapping');
     $id = $manifest['distribution_id'];
+    demand(isset($manifest['issued_at']), '旧形式の独立配布記録が混在しています');
+    $issuedAt = instant($manifest['issued_at']);
+    demand($issuedAt >= instant($receipt['registered_at']), '登録完了前の独立配布記録です');
     [$public, $mapping] = blindData($package, $receipt, $id);
     $json = encode($public);
-    $binding = receiptScope($receipt) + ['distribution_id' => $id, 'blind_sha256' => hash('sha256', $json),
-        'targets' => $mapping];
+    $binding = receiptScope($receipt) + ['distribution_id' => $id, 'issued_at' => utc($issuedAt),
+        'blind_sha256' => hash('sha256', $json), 'targets' => $mapping];
     demand(
         $manifest === $binding && exists("$dir/blind.json") && bytes("$dir/blind.json") === $json,
         '独立配布の登録証跡・対象版・ファイルが一致しません',
@@ -102,12 +108,13 @@ function readDistribution(string $dir, array $package, array $receipt): array
  * @param array<string, mixed> $binding
  * @return list<mixed>
  */
-function extractAnswers(array $doc, array $binding, DateTimeImmutable $registeredAt): array
+function extractAnswers(array $doc, array $binding): array
 {
     demand(($doc['schema_version'] ?? null) === 'blind-answer-2.0', '独立解答はblind-answer-2.0が必要です');
     foreach (['environment', 'registration_package_id', 'distribution_id', 'blind_sha256'] as $key) {
         demand(($doc[$key] ?? null) === $binding[$key], "独立解答の配布・環境・登録対象不一致 $key");
     }
+    $issuedAt = instant($binding['issued_at']);
     $targets = $binding['targets'];
     demand(is_array($doc['answers'] ?? null) && array_is_list($doc['answers'])
         && count($doc['answers']) === count($targets) && $targets, '独立解答対象件数不一致');
@@ -123,7 +130,7 @@ function extractAnswers(array $doc, array $binding, DateTimeImmutable $registere
             && !array_diff($choices, array_keys($targets[$id]['choices'])), '独立解答の選択肢ID不一致');
         sort($choices, SORT_STRING);
         $answered = instant($answer['blind_answered_at'] ?? null);
-        demand($answered >= $registeredAt, '登録前の独立解答です');
+        demand($answered >= $issuedAt, '初回配布前の独立解答です');
         uniqueKey($answers, $id, ['question_id' => $id, 'choice_ids' => $choices,
             'blind_answered_at' => utc($answered)]);
     }
@@ -158,10 +165,9 @@ function sealAnswers(
     string $dir,
     array $doc,
     array $binding,
-    DateTimeImmutable $registeredAt,
     ?array $previous,
 ): array {
-    $answers = extractAnswers($doc, $binding, $registeredAt);
+    $answers = extractAnswers($doc, $binding);
     if ($previous !== null) {
         demand($previous['answers'] === $answers, '独立解答は固定済みです');
 
@@ -183,12 +189,12 @@ function sealAnswers(
  * @param array<string, mixed> $binding
  * @return array<string, mixed>
  */
-function readAnswers(string $dir, array $binding, DateTimeImmutable $registeredAt): array
+function readAnswers(string $dir, array $binding): array
 {
     $record = readRecord($dir, 'answers');
     $scope = answerBinding($binding);
     demand(array_intersect_key($record, $scope) === $scope, '固定解答の登録証跡・配布・対象版が一致しません');
-    $answers = extractAnswers($record, $binding, $registeredAt);
+    $answers = extractAnswers($record, $binding);
     $sealedAt = instant($record['sealed_at'] ?? null);
     demand($answers === $record['answers'], '固定解答の正規化結果が一致しません');
     foreach ($answers as $answer) {

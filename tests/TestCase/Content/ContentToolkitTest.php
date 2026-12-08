@@ -33,6 +33,17 @@ final class ContentToolkitTest extends TestCase
         $this->assertSame(array_map(static fn($id) => sprintf('FX-AC%02d PASS', $id), range(1, 15)), $lines);
     }
 
+    public function testOfflineFix02AcceptanceThroughCli(): void
+    {
+        $root = dirname(__DIR__, 3);
+        $lines = [];
+        $command = 'PHP_CLI=' . escapeshellarg(PHP_BINARY) . ' python3 -B '
+            . escapeshellarg($root . '/tools/content/tests/fix02_acceptance.py') . ' 2>&1';
+        exec($command, $lines, $status);
+        $this->assertSame(0, $status, implode("\n", $lines));
+        $this->assertSame(array_map(static fn($id) => sprintf('FX2-AC%02d PASS', $id), range(1, 11)), $lines);
+    }
+
     public function testPredictionAgainstDatabaseProjectionWithoutConnecting(): void
     {
         $root = dirname(__DIR__, 3);

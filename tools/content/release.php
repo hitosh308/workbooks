@@ -35,7 +35,7 @@ function bundle(string $destination, callable $write): void
 function artifact(string $dir): array
 {
     $state = document("$dir/release.json", STATE_LIMIT);
-    demand(($state['ledger_version'] ?? null) === 2, '旧形式のリリース台帳です。READMEの移行手順を参照してください');
+    demand(($state['ledger_version'] ?? null) === 3, '旧形式のリリース台帳です。READMEの移行手順を参照してください');
     $state = readRecord($dir, 'release', STATE_LIMIT);
     demand($state['release']['release_id'] === basename($dir), 'リリースIDが台帳と一致しません');
     demand(in_array($state['file'], ['content.json', 'content.zip'], true), '配布ファイル名が不正です');
@@ -95,11 +95,14 @@ function build(string $store, array $input, string $format): array
         }
         unset($r);
         $state = array_diff_key($input, ['sections' => true, 'records' => true]) + [
-            'ledger_version' => 2, 'registration_schema' => '1.0',
+            'ledger_version' => 3, 'registration_schema' => '1.0',
             'package_id' => $uuid, 'package_hash' => $package->hash,
             'file' => $name, 'file_sha256' => hash_file('sha256', $file), 'records' => $records,
         ];
         writeRecord($tmp, 'release', $state, STATE_LIMIT);
+        foreach (['staging', 'production'] as $env) {
+            freeze(ledgerPath($tmp, $env), encode(ledgerScope($state, $env) + ['records' => []]));
+        }
     });
 
     return artifact($dir)[0];

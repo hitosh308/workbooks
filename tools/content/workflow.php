@@ -16,12 +16,17 @@ function workflow(string $dir, array $state, array $package, string $env): array
     $receiptDir = "$base/registration";
     $blindDir = "$base/distribution";
     $answersDir = "$base/independent";
-    $assessments = entries("$base/assessments", '/^\d{6,}$/D');
-    $publications = entries("$base/publications", '/^\d{14}\.\d{6}$/D');
+    foreach (['receipt.json', 'answers.json', 'blind.json'] as $legacy) {
+        demand(!exists("$base/$legacy"), "旧形式の証跡が混在しています $legacy");
+    }
+    demand(!entries("$base/publications", '/^[^.].*\.json$/D'), '旧形式の公開観測が混在しています');
+    $inventory = readLedger($dir, $state, $env);
+    $assessments = $inventory['files']['result'];
+    $publications = $inventory['files']['publication'];
     $hasDistribution = exists($blindDir);
     $hasAnswers = exists($answersDir);
     $receipt = $blind = $answers = $observed = null;
-    $history = ['latest' => [], 'seen' => [], 'requests' => [], 'files' => []];
+    $history = ['latest' => [], 'seen' => [], 'requests' => [], 'files' => [], 'historical_files' => []];
     if (exists($receiptDir)) {
         $receipt = readRecord($receiptDir, 'receipt');
         demand(evidence($state, $receipt, $env) === $receipt, '保存済み登録証跡がリリースと一致しません');
@@ -35,13 +40,10 @@ function workflow(string $dir, array $state, array $package, string $env): array
     }
     demand(!$hasAnswers || $blind !== null, '固定解答に必要な独立配布が欠損しています');
     if ($hasAnswers && $receipt !== null && $blind !== null) {
-        $answers = readAnswers($answersDir, $blind['binding'], instant($receipt['registered_at']));
+        $answers = readAnswers($answersDir, $blind['binding']);
     }
     demand(!$assessments || $answers !== null, '評価に必要な固定解答が欠損しています');
     if ($assessments && $receipt !== null && $answers !== null) {
-        foreach ($assessments as $i => $path) {
-            demand(basename($path) === sprintf('%06d', $i + 1), '評価履歴の連番に欠損があります');
-        }
         $history = assessmentHistory($assessments, $receipt, $answers);
     }
     foreach ($publications as $path) {
@@ -67,7 +69,7 @@ function workflow(string $dir, array $state, array $package, string $env): array
     }
 
     return ['receipt' => $receipt, 'distribution' => $blind, 'answers' => $answers,
-        'assessments' => $history, 'publication' => $observed];
+        'assessments' => $history, 'publication' => $observed, 'ledger' => $inventory['ledger']];
 }
 
 /** Use the observed instant as a chronological filename. */

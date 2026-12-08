@@ -157,7 +157,7 @@ function reviewIdentity(array $input, string $version, array $rules): string
 function assessmentHistory(array $paths, array $receipt, array $sealed): array
 {
     $scope = receiptScope($receipt) + ['answer_digest' => ImportPackage::digest($sealed)];
-    $latest = $seen = $byRequest = $files = [];
+    $latest = $seen = $byRequest = $bundles = [];
     foreach ($paths as $path) {
         $entry = readRecord($path, 'result', STATE_LIMIT);
         demand(array_intersect_key($entry, $scope) === $scope, '評価原票の登録証跡または固定解答不一致');
@@ -178,14 +178,87 @@ function assessmentHistory(array $paths, array $receipt, array $sealed): array
                 exists($file) && hash('sha256', bytes($file)) === $entry['file']['sha256'],
                 'レビュー配布ファイルが欠損または変更されています',
             );
-            $files[] = ['path' => 'assessments/' . basename($path) . '/review.json'] + $entry['file'];
+            $bundles[] = [
+                'file' => ['path' => 'assessments/' . basename($path) . '/review.json'] + $entry['file'],
+                'reviewed_at' => array_map(
+                    static fn($row) => utc(instant($row['input']['reviewed_at'])),
+                    exportableReviews($entry['results']),
+                ),
+            ];
         } else {
             demand(!exists($file), '評価原票にないレビュー配布ファイルがあります');
         }
         $byRequest[$entry['fingerprint']] = $path;
     }
 
-    return ['latest' => $latest, 'seen' => $seen, 'requests' => $byRequest, 'files' => $files];
+    $files = $historical = [];
+    foreach ($bundles as $bundle) {
+        if (currentReviewFile($bundle['reviewed_at'], $latest)) {
+            $files[] = $bundle['file'];
+        } else {
+            $historical[] = $bundle['file'];
+        }
+    }
+
+    return ['latest' => $latest, 'seen' => $seen, 'requests' => $byRequest,
+        'files' => $files, 'historical_files' => $historical];
+}
+
+/**
+ * @param array<array-key, mixed> $results
+ * @return array<array-key, mixed>
+ */
+function exportableReviews(array $results): array
+{
+    return array_filter($results, static fn($row) => !$row['held'] && !$row['historical']);
+}
+
+/**
+ * A package is usable only while every row included in it is current.
+ *
+ * @param array<array-key, string> $reviewedAt
+ * @param array<array-key, mixed> $latest
+ */
+function currentReviewFile(array $reviewedAt, array $latest): bool
+{
+    foreach ($reviewedAt as $id => $at) {
+        if ($latest[$id]['reviewed_at'] !== $at) {
+            return false;
+        }
+    }
+
+    return (bool)$reviewedAt;
+}
+
+/**
+ * Present registration eligibility without changing the frozen assessment or package.
+ *
+ * @param array<string, mixed> $entry
+ * @param array<array-key, mixed> $latest
+ * @return array<string, mixed>
+ */
+function assessmentResponse(array $entry, array $latest): array
+{
+    $historical = false;
+    $reviewedAt = [];
+    foreach ($entry['results'] as $id => $row) {
+        $at = utc(instant($row['input']['reviewed_at']));
+        $historical = $historical || $at < ($latest[$id]['reviewed_at'] ?? $at);
+        if (!$row['held'] && !$row['historical']) {
+            $reviewedAt[$id] = $at;
+        }
+    }
+    foreach ($entry['duplicate_reviewed_at'] as $id => $at) {
+        $historical = $historical || $at < ($latest[$id]['reviewed_at'] ?? $at);
+    }
+    $eligible = $entry['file'] !== null && currentReviewFile($reviewedAt, $latest);
+
+    return array_replace($entry, [
+        'file' => $eligible ? $entry['file'] : null,
+        'historical_file' => $eligible ? null : $entry['file'],
+        'historical' => $historical,
+        'registration_eligible' => $eligible,
+    ]);
 }
 
 /**
@@ -221,7 +294,10 @@ function reviewBuild(
     );
     $history = $workflow['assessments'];
     if (isset($history['requests'][$fingerprint])) {
-        return readRecord($history['requests'][$fingerprint], 'result', STATE_LIMIT);
+        return assessmentResponse(
+            readRecord($history['requests'][$fingerprint], 'result', STATE_LIMIT),
+            $history['latest'],
+        );
     }
 
     $answers = $correct = [];
@@ -237,7 +313,10 @@ function reviewBuild(
             static fn($choice) => $choice['is_correct'],
         ), 'code');
     }
-    $records = $outputs = $duplicates = $ids = [];
+    $records = $outputs = $duplicates = $duplicateTimes = $ids = [];
+    $latest = $history['latest'];
+    $reissue = $doc['reissue_current'] ?? false;
+    demand(is_bool($reissue), 'reissue_current は真偽値で指定してください');
     demand(is_array($doc['reviews'] ?? null) && array_is_list($doc['reviews']) && $doc['reviews'], '評価が必要です');
     foreach ($doc['reviews'] as $r) {
         demand(is_array($r), 'レビューはオブジェクトで指定してください');
@@ -252,8 +331,17 @@ function reviewBuild(
         $prior = $history['seen'][$id][$utc] ?? null;
         if ($prior !== null) {
             demand($prior === reviewIdentity($r, $version, $rules), "$id 同一日時の相反する評価があります");
-            $duplicates[] = $id;
-            continue;
+            if (!$reissue) {
+                $duplicates[] = $id;
+                $duplicateTimes[$id] = $utc;
+                continue;
+            }
+        }
+        if ($reissue) {
+            demand(
+                $prior !== null && $utc === ($latest[$id]['reviewed_at'] ?? null),
+                "$id 再生成には固定済みの最新評価が必要です",
+            );
         }
         demand(
             array_key_exists('model_name', $r) && array_key_exists('suitability_evidence', $r),
@@ -267,29 +355,27 @@ function reviewBuild(
             'reviewed_at' => $r['reviewed_at'], 'score' => $summary['score'],
             'major_defects' => $summary['major_defects'], 'model_name' => $r['model_name'],
             'suitability_evidence' => $r['suitability_evidence'], 'checks' => $r['checks']];
-        $records[$id]['historical'] = $utc < ($history['latest'][$id]['reviewed_at'] ?? $utc);
+        demand(!$reissue || !$summary['held'], "$id 保留評価の登録用ファイルを再生成できません");
+        $records[$id]['historical'] = $utc < ($latest[$id]['reviewed_at'] ?? $utc);
+        if (!$records[$id]['historical']) {
+            $latest[$id] = ['reviewed_at' => $utc];
+        }
     }
     $entry = $scope + ['fingerprint' => $fingerprint, 'rule_version' => $version, 'rules' => $rules,
-        'results' => $records, 'duplicates' => $duplicates, 'file' => null];
+        'results' => $records, 'duplicates' => $duplicates, 'duplicate_reviewed_at' => $duplicateTimes, 'file' => null];
     if (!$records) {
-        return $entry;
+        return assessmentResponse($entry, $latest);
     }
 
-    $parent = "$envDir/assessments";
-    folder($parent);
-    $destination = sprintf('%s/%06d', $parent, count($history['requests']) + 1);
-    bundle($destination, function ($tmp) use (&$entry, $outputs, $doc, $version): void {
+    $id = sprintf('%06d', count($history['requests']) + 1);
+    $write = function ($tmp) use (&$entry, $outputs, $doc, $version): void {
         $review = ['schema_version' => 'review-1.0', 'package_id' => Text::uuid(),
             'created_at' => $doc['created_at'], 'rule_version' => $version, 'reviews' => array_values($outputs)];
         // Validate held rows as well, but do not produce import artifacts for held assessments.
         freeze("$tmp/check.json", encode($review));
         ImportPackage::readReview("$tmp/check.json");
         unlink("$tmp/check.json");
-        $review['reviews'] = array_values(array_filter(
-            $outputs,
-            static fn($id) => !$entry['results'][$id]['held'] && !$entry['results'][$id]['historical'],
-            ARRAY_FILTER_USE_KEY,
-        ));
+        $review['reviews'] = array_values(array_intersect_key($outputs, exportableReviews($entry['results'])));
         if ($review['reviews']) {
             $json = encode($review);
             freeze("$tmp/review.json", $json);
@@ -298,7 +384,8 @@ function reviewBuild(
                 'package_hash' => $validated->hash, 'sha256' => hash('sha256', $json)];
         }
         writeRecord($tmp, 'result', $entry, STATE_LIMIT);
-    });
+    };
+    commitEvidence(dirname($envDir), $env, $workflow['ledger'], 'result', $id, $write);
 
-    return $entry;
+    return assessmentResponse($entry, $latest);
 }

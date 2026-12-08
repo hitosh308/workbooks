@@ -82,7 +82,6 @@ function run(array $args): array
                 "$envDir/independent",
                 document($args[3]),
                 $saved['distribution']['binding'],
-                instant($receipt['registered_at']),
                 $saved['answers'],
             );
 
@@ -103,7 +102,14 @@ function run(array $args): array
         if (exists($destination)) {
             demand(readRecord($destination, 'publication') === $result, '同一日時の公開観測記録が異なります');
         } else {
-            bundle($destination, static fn(string $tmp) => writeRecord($tmp, 'publication', $result));
+            commitEvidence(
+                $dir,
+                $env,
+                $saved['ledger'],
+                'publication',
+                basename($destination),
+                static fn(string $tmp) => writeRecord($tmp, 'publication', $result),
+            );
         }
 
         return $result;

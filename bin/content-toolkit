@@ -13,7 +13,7 @@ use Throwable;
 require dirname(__DIR__) . '/tools/content/bootstrap.php';
 umask(0077);
 require ROOT . '/vendor/autoload.php';
-foreach (['io', 'production', 'release', 'blind', 'review', 'report', 'workflow', 'cli'] as $module) {
+foreach (['io', 'production', 'release', 'blind', 'review', 'report', 'ledger', 'workflow', 'cli'] as $module) {
     require ROOT . "/tools/content/$module.php";
 }
 set_error_handler(static function (int $level, string $message): bool {

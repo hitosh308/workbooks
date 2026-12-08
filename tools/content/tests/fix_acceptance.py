@@ -41,7 +41,7 @@ def payload(blind, path, receipt):
         registration_package_id=receipt['registration_package_id'],
         distribution_id=blind['distribution_id'],
         blind_sha256=digest(path),
-        answers=[dict(question_id=q['question_id'], choice_ids=ids, blind_answered_at='2026-01-03T00:00:00Z')
+        answers=[dict(question_id=q['question_id'], choice_ids=ids, blind_answered_at=now())
                  for q, ids in zip(blind['questions'], [['C01'], ['C01', 'C03'], ['C02']])],
     )
 
@@ -75,6 +75,9 @@ def suite(tmp):
     release = run('build', store, cfg, src, 'json')
     rel = release['release']['release_id']
     base = store / rel
+    changed_receipt_store = tmp / 'other-receipt'
+    # Snapshot the freshly built release, including its empty evidence inventories.
+    shutil.copytree(store, changed_receipt_store)
     stage = (store, rel, 'staging')
     prod = (store, rel, 'production')
     receipt = receipt_for(release, 'staging', 'staging receipt')
@@ -138,8 +141,6 @@ def suite(tmp):
     other_path = base / 'production/distribution/blind.json'
     relabelled = dict(answers, environment='production')
     wrong_dist = dict(answers, distribution_id=other_blind['distribution_id'])
-    changed_receipt_store = tmp / 'other-receipt'
-    shutil.copytree(store, changed_receipt_store, ignore=shutil.ignore_patterns('staging', 'production'))
     other_stage = (changed_receipt_store, rel, 'staging')
     run('reconcile', *other_stage, save(tmp / 'changed-receipt.json', dict(receipt, receipt_reference='別の確定証跡')))
     new_blind = run('blind-export', *other_stage)
@@ -199,7 +200,10 @@ def suite(tmp):
     held_doc['reviews'][0]['critical_findings'].pop('NG-01')
     held = evaluate(held_doc)
     assert held['results']['CORRECT']['status'] == 'HELD' and run('report', *stage)['independent_pass'] == 0
-    assert evaluate(pass_doc) == passed and run('report', *stage)['independent_pass'] == 0
+    prior_pass = evaluate(pass_doc)
+    assert prior_pass['results'] == passed['results'] and prior_pass['historical']
+    assert prior_pass['file'] is None and not prior_pass['registration_eligible']
+    assert prior_pass['historical_file'] == passed['file'] and run('report', *stage)['independent_pass'] == 0
     check(8, normal_retry and evaluate(assessment(now()))['results']['CORRECT']['status'] == 'PASS')
 
     for artifact_name in ('result.json', 'review.json'):

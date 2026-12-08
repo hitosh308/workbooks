@@ -52,6 +52,9 @@ function safePath(string $path): string
     }
     $resolved = '';
     foreach (explode('/', $path) as $part) {
+        if ($resolved !== '' && file_exists($resolved)) {
+            demand(is_dir($resolved), "祖先がディレクトリではありません $resolved");
+        }
         if ($part === '' || $part === '.') {
             continue;
         }

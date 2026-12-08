@@ -83,11 +83,13 @@ function overview(array $state, string $env, array $workflow): array
     $receipt = $workflow['receipt'];
     $observed = $workflow['publication'];
     $assessed = $workflow['assessments']['latest'];
-    $files = [];
-    foreach ($workflow['assessments']['files'] as $file) {
+    $relativeFile = static function (array $file) use ($env): array {
         $file['path'] = "$env/" . $file['path'];
-        $files[] = $file;
-    }
+
+        return $file;
+    };
+    $files = array_map($relativeFile, $workflow['assessments']['files']);
+    $historicalFiles = array_map($relativeFile, $workflow['assessments']['historical_files']);
     $published = $observed['published_ids'] ?? [];
     $publishedSet = array_fill_keys($published, true);
     $coverage = $statuses = $scoreDistribution = [];
@@ -142,6 +144,7 @@ function overview(array $state, string $env, array $workflow): array
         'review_status_counts' => $statuses, 'registered' => $receipt ? count($receipt['questions']) : null,
         'published' => $observed ? count($published) : null, 'published_as_of' => $observed['observed_at'] ?? null,
         'owner_approval' => 'NOT_VERIFIED', 's050' => $receipt, 'reviews' => $assessed, 'review_files' => $files,
+        'historical_review_files' => $historicalFiles,
         'score_distribution' => $scoreDistribution, 'distribution' => $state['distribution'],
         'coverage' => $ratios, 'syllabus' => $coverage];
 }

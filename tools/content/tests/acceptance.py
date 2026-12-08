@@ -88,6 +88,8 @@ def suite(tmp, sample_dir=None):
     release = run('build', store, cfg, src, 'zip')
     release_id = release['release']['release_id']
     directory = store / release_id
+    empty_ledgers = {f'evidence-{env}.json': (directory/f'evidence-{env}.json').read_bytes()
+                     for env in ['staging','production']} if sample_dir else {}
     args = (store, release_id, 'staging')
     artifact = directory / 'content.zip'
     with ZipFile(artifact) as archive:
@@ -149,7 +151,7 @@ def suite(tmp, sample_dir=None):
     blind_file = directory/'staging/distribution/blind.json'
     frozen = dict(common, schema_version='blind-answer-2.0', distribution_id=blind['distribution_id'],
                   blind_sha256=hashlib.sha256(blind_file.read_bytes()).hexdigest(), answers=[
-        dict(question_id=q['question_id'], choice_ids=answer, blind_answered_at='2026-01-02T00:00:00Z')
+        dict(question_id=q['question_id'], choice_ids=answer, blind_answered_at=now())
         for q,answer in zip(blind['questions'],[['C01'],['C01','C03'],['C02']])])
     answer_file = save(tmp/'answers.json', frozen)
     sealed = run('blind-record', *args, answer_file)
@@ -256,6 +258,8 @@ def suite(tmp, sample_dir=None):
         clean.mkdir(parents=True)
         for f in ['release.json','release.sha256','content.zip']:
             shutil.copyfile(directory/f,clean/f)
+        for name, data in empty_ledgers.items():
+            (clean/name).write_bytes(data)
         save(sample_dir/'report.json',run('report',clean.parent,release_id,'staging'))
         save(sample_dir/'release-manifest.json',run('release-manifest',clean.parent,release_id))
 
