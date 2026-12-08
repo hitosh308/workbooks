@@ -2,7 +2,7 @@
 
 ## 現在の作業状況
 
-- CNT-104-FIX02は独立再レビューの残存5件を修正し、PR #71で再レビュー待ち。証跡台帳v3、復元、登録前のファイル照合は[制作CLIのREADME](../tools/content/README.md)を参照。
+- CNT-104-FIX03はPR #71でR04重点再レビュー待ち。台帳v4の6工程、実配布時刻、復元手順は[制作CLIのREADME](../tools/content/README.md)を参照。
 
 - OPT-001（PR #39）とCI-001（PR #40）は `main` に統合済み。公開済みCodex Cloud環境を再利用する。[環境の使い方](../README.md#codex-cloud) · [CI運用](../README.md#github-actions)
 - OPT-002〜004（PR #41）は `main` に統合済み。開発ルール、試験の分担、計測の報告項目は [AGENTS.md](../AGENTS.md) を参照する。

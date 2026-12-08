@@ -67,12 +67,12 @@
   },
   "source_sha256": "06aa0e92060a69cd04ae93fb17519a848c6737c026cf095195d6c6d89eb8c3bc",
   "config_sha256": "f98a04d70469e40b84ab80900087ff54b82297bc06b1c7c8ef72e8e0295c1a80",
-  "ledger_version": 3,
+  "ledger_version": 4,
   "registration_schema": "1.0",
-  "package_id": "c8583d82-5401-45a9-bbe1-c48fd3e98d74",
-  "package_hash": "95b363dda32bfe4d0e6daae6f9491f479ce3d5cbe66d4c02971e8f4aaedf43af",
+  "package_id": "7117a178-8574-448d-9a34-b4a5c3f8a68b",
+  "package_hash": "619fadd17ce774aefd8f15e2d6ae28e07e9a9af9bfe7b1f4a56404f97deaa9dc",
   "file": "content.zip",
-  "file_sha256": "df100a3b1b384d539322557cdcce7203397aec36ab1a2620ff90de44b783abeb",
+  "file_sha256": "2ed97f9e3b1c59c3a84d90149c3cb6e12278543c6d1d7a84d1b276d5a5c0200f",
   "records": {
     "L1": {
       "production_id": "L1",
@@ -86,7 +86,7 @@
         "lights",
         "symbol"
       ],
-      "predicted_code": "Q-b3d7c8112c7c41f4254b653c21fde344"
+      "predicted_code": "Q-daca8fee22e7d94846714f46f873e204"
     },
     "L2": {
       "production_id": "L2",
@@ -100,7 +100,7 @@
         "lights",
         "symbol"
       ],
-      "predicted_code": "Q-725f67020aff49203fdd830377c12186"
+      "predicted_code": "Q-c4812ea6516089591cb325ea638bc6fd"
     },
     "L3": {
       "production_id": "L3",
@@ -114,7 +114,7 @@
         "lights",
         "symbol"
       ],
-      "predicted_code": "Q-d9f18b6f478709c755053c8c01c7d9d1"
+      "predicted_code": "Q-252780daaa087ebb5f561bf1bb63579f"
     },
     "L4": {
       "production_id": "L4",

@@ -148,18 +148,35 @@ function reviewIdentity(array $input, string $version, array $rules): string
     return ImportPackage::digest([$input, $version, $rules]);
 }
 
+/** @param array<string, mixed> $entry */
+function verifyReviewFile(string $path, array $entry): void
+{
+    $file = "$path/review.json";
+    if ($entry['file'] === null) {
+        demand(!exists($file), '評価原票にないレビュー配布ファイルがあります');
+
+        return;
+    }
+    demand(
+        exists($file) && hash('sha256', bytes($file)) === $entry['file']['sha256'],
+        'レビュー配布ファイルが欠損または変更されています',
+    );
+}
+
 /**
  * @param list<string> $paths
+ * @param array<string, string> $pending
  * @param array<string, mixed> $receipt
  * @param array<string, mixed> $sealed
  * @return array<string, mixed>
  */
-function assessmentHistory(array $paths, array $receipt, array $sealed): array
+function assessmentHistory(array $paths, array $pending, array $receipt, array $sealed): array
 {
     $scope = receiptScope($receipt) + ['answer_digest' => ImportPackage::digest($sealed)];
     $latest = $seen = $byRequest = $bundles = [];
     foreach ($paths as $path) {
-        $entry = readRecord($path, 'result', STATE_LIMIT);
+        $actual = $pending[$path] ?? $path;
+        $entry = readRecord($actual, 'result', STATE_LIMIT);
         demand(array_intersect_key($entry, $scope) === $scope, '評価原票の登録証跡または固定解答不一致');
         foreach ($entry['results'] as $id => $row) {
             matchReview($row['input'], $receipt['questions'][$id] ?? []);
@@ -172,12 +189,8 @@ function assessmentHistory(array $paths, array $receipt, array $sealed): array
                     'rule_version' => $entry['rule_version'], 'reviewed_at' => $at];
             }
         }
-        $file = "$path/review.json";
+        verifyReviewFile($actual, $entry);
         if ($entry['file'] !== null) {
-            demand(
-                exists($file) && hash('sha256', bytes($file)) === $entry['file']['sha256'],
-                'レビュー配布ファイルが欠損または変更されています',
-            );
             $bundles[] = [
                 'file' => ['path' => 'assessments/' . basename($path) . '/review.json'] + $entry['file'],
                 'reviewed_at' => array_map(
@@ -185,8 +198,6 @@ function assessmentHistory(array $paths, array $receipt, array $sealed): array
                     exportableReviews($entry['results']),
                 ),
             ];
-        } else {
-            demand(!exists($file), '評価原票にないレビュー配布ファイルがあります');
         }
         $byRequest[$entry['fingerprint']] = $path;
     }

@@ -66,6 +66,7 @@ function run(array $args): array
             }
             folder($envDir);
             bundle($receiptDir, static fn(string $tmp) => writeRecord($tmp, 'receipt', $result));
+            confirmStage($envDir, $saved['ledger'], 'receipt', $result);
 
             return $result;
         }
@@ -73,7 +74,8 @@ function run(array $args): array
         $receipt = $saved['receipt'];
         demand($receipt !== null, 'この環境のS050確定結果がありません');
         if ($operation === 'blind-export') {
-            return $saved['distribution']['public'] ?? createDistribution("$envDir/distribution", $data, $receipt);
+            return $saved['distribution']['public']
+                ?? createDistribution("$envDir/distribution", $data, $receipt, $saved['ledger']);
         }
         if ($operation === 'blind-record') {
             demand($saved['distribution'] !== null, '独立解答ファイルが未生成です');
@@ -83,6 +85,7 @@ function run(array $args): array
                 document($args[3]),
                 $saved['distribution']['binding'],
                 $saved['answers'],
+                $saved['ledger'],
             );
 
             return ['distribution_id' => $answers['distribution_id'], 'sealed_at' => $answers['sealed_at'],

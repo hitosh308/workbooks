@@ -7,6 +7,7 @@ use App\Service\Content\ImportPackage;
 use Cake\Utility\Text;
 use RuntimeException;
 
+const STAGE_FOLDERS = ['receipt' => 'registration', 'mapping' => 'distribution', 'answers' => 'independent'];
 const EVIDENCE_FOLDERS = ['result' => 'assessments', 'publication' => 'publications'];
 
 /**
@@ -15,7 +16,7 @@ const EVIDENCE_FOLDERS = ['result' => 'assessments', 'publication' => 'publicati
  */
 function ledgerScope(array $state, string $env): array
 {
-    return ['schema_version' => 'evidence-1.0', 'environment' => $env,
+    return ['schema_version' => 'evidence-2.0', 'environment' => $env,
         'release_id' => $state['release']['release_id'], 'registration_package_id' => $state['package_id']];
 }
 
@@ -26,10 +27,88 @@ function ledgerPath(string $dir, string $env): string
 }
 
 /**
- * Resolve committed bundles, including a complete staged bundle referenced by a committed ledger.
+ * @param list<string> $files
+ * @return array<string, string>
+ */
+function fileHashes(string $path, array $files, int $limit): array
+{
+    $hashes = [];
+    foreach ($files as $file) {
+        demand(exists("$path/$file"), "確定済み工程のファイルが欠損しています $file");
+        $hashes[$file] = hash('sha256', bytes("$path/$file", $limit));
+    }
+
+    return $hashes;
+}
+
+/** @return array<string, string> */
+function evidenceFileHashes(string $path, string $kind): array
+{
+    $files = ["$kind.json", "$kind.sha256"];
+    if ($kind === 'result' && exists("$path/review.json")) {
+        $files[] = 'review.json';
+    }
+
+    return fileHashes($path, $files, STATE_LIMIT);
+}
+
+/**
+ * Bind each completed single-use stage to the environment inventory outside its bundle.
+ *
+ * @param array<string, mixed> $record
+ * @return array<string, mixed>
+ */
+function stageProof(string $path, string $kind, array $record): array
+{
+    $files = ["$kind.json", "$kind.sha256"];
+    if ($kind === 'mapping') {
+        $files[] = 'blind.json';
+    }
+    $hashes = fileHashes($path, $files, EVIDENCE_LIMIT);
+
+    return ['digest' => ImportPackage::digest($record), 'files' => $hashes]
+        + array_intersect_key($record, array_flip([
+            'receipt_digest', 'distribution_id', 'issued_at', 'answer_record_id', 'sealed_at',
+        ]));
+}
+
+/**
+ * @param array<string, mixed> $stages
+ * @return array<string, mixed>|null
+ */
+function recordedStage(string $base, string $kind, array $stages): ?array
+{
+    $path = "$base/" . STAGE_FOLDERS[$kind];
+    $recorded = array_key_exists($kind, $stages);
+    demand(exists($path) === $recorded, "工程の確定記録またはバンドルが欠損しています $kind");
+    if (!$recorded) {
+        return null;
+    }
+    $record = readRecord($path, $kind);
+    demand(stageProof($path, $kind, $record) === $stages[$kind], "工程台帳とダイジェストが不一致です $kind");
+
+    return $record;
+}
+
+/**
+ * The caller holds the store lock. An interrupted, unindexed final directory is evidence
+ * of an incomplete operation and must be retained for diagnosis.
+ *
+ * @param array<string, mixed> $ledger
+ * @param array<string, mixed> $record
+ */
+function confirmStage(string $base, array $ledger, string $kind, array $record): void
+{
+    demand(!array_key_exists($kind, $ledger['stages']), "工程は確定済みです $kind");
+    $ledger['stages'][$kind] = stageProof("$base/" . STAGE_FOLDERS[$kind], $kind, $record);
+    replaceLedger(dirname($base), basename($base), $ledger);
+}
+
+/**
+ * Locate committed bundles. The workflow validates staged contents in place before promoting them.
  *
  * @param array<string, mixed> $state
- * @return array{ledger: array<string, mixed>, files: array<string, list<string>>}
+ * @return array{ledger: array<string, mixed>, files: array<string, list<string>>, pending: array<string, string>}
  */
 function readLedger(string $dir, array $state, string $env): array
 {
@@ -38,6 +117,10 @@ function readLedger(string $dir, array $state, string $env): array
     $ledger = document($file, STATE_LIMIT);
     $scope = ledgerScope($state, $env);
     demand(array_intersect_key($ledger, $scope) === $scope, '証跡台帳の対象が不一致です');
+    demand(
+        is_array($ledger['stages'] ?? null) && !array_diff_key($ledger['stages'], STAGE_FOLDERS),
+        '証跡台帳の確定工程一覧が不正です',
+    );
     $records = $ledger['records'] ?? null;
     demand(is_array($records) && array_is_list($records), '証跡台帳の記録一覧が不正です');
     $files = ['result' => [], 'publication' => []];
@@ -77,24 +160,24 @@ function readLedger(string $dir, array $state, string $env): array
                 && bytes("$actual/$kind.sha256", 65) === $row['digest'] . PHP_EOL,
             "証跡台帳と記録のダイジェストが不一致です $id",
         );
+        demand(
+            evidenceFileHashes($actual, $kind) === ($row['files'] ?? null),
+            "証跡台帳の構成ファイルの欠損またはダイジェスト不一致 $id",
+        );
         if ($prepared) {
-            readRecord($actual, $kind, STATE_LIMIT);
-            $pending[$temp] = $destination;
+            $pending[$destination] = $temp;
         }
     }
     foreach (EVIDENCE_FOLDERS as $kind => $folder) {
         $actual = entries("$dir/$env/$folder", '/^(?!\.{1,2}$|\.(?:tmp|pending)-[a-f0-9-]{36}$).+/sD');
-        $expected = array_values(array_diff($files[$kind], $pending));
+        $expected = array_values(array_diff($files[$kind], array_keys($pending)));
         sort($expected, SORT_STRING);
         demand($actual === $expected, "証跡台帳にない記録が混入しています $folder");
-    }
-    foreach ($pending as $from => $to) {
-        promoteEvidence($from, $to);
     }
     ksort($files['result'], SORT_STRING);
     ksort($files['publication'], SORT_STRING);
 
-    return ['ledger' => $ledger, 'files' => [
+    return ['ledger' => $ledger, 'pending' => $pending, 'files' => [
         'result' => array_values($files['result']), 'publication' => array_values($files['publication']),
     ]];
 }
@@ -116,7 +199,15 @@ function commitEvidence(string $dir, string $env, array $ledger, string $kind, s
     bundle($prepared, $write);
     $record = readRecord($prepared, $kind, STATE_LIMIT);
     $ledger['records'][] = ['sequence' => count($ledger['records']) + 1, 'kind' => $kind, 'id' => $id,
-        'digest' => ImportPackage::digest($record), 'pending' => $token];
+        'digest' => ImportPackage::digest($record), 'pending' => $token,
+        'files' => evidenceFileHashes($prepared, $kind)];
+    replaceLedger($dir, $env, $ledger);
+    promoteEvidence($prepared, $destination);
+}
+
+/** @param array<string, mixed> $ledger */
+function replaceLedger(string $dir, string $env, array $ledger): void
+{
     $json = encode($ledger);
     demand(strlen($json) <= STATE_LIMIT, '証跡台帳の容量上限を超えています');
     $file = ledgerPath($dir, $env);
@@ -131,7 +222,6 @@ function commitEvidence(string $dir, string $env, array $ledger, string $kind, s
             unlink($tmp);
         }
     }
-    promoteEvidence($prepared, $destination);
 }
 
 /** Make a complete, indexed bundle visible at its final path. */

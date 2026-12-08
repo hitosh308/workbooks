@@ -58,23 +58,25 @@ function receiptScope(array $receipt): array
 /**
  * @param array<string, mixed> $package
  * @param array<string, mixed> $receipt
+ * @param array<string, mixed> $ledger
  * @return array<string, mixed>
  */
-function createDistribution(string $dir, array $package, array $receipt): array
+function createDistribution(string $dir, array $package, array $receipt, array $ledger): array
 {
     demand((bool)$receipt['questions'], '独立解答対象がありません');
     $id = Text::uuid();
     [$public, $mapping] = blindData($package, $receipt, $id);
-    bundle($dir, static function (string $tmp) use ($receipt, $id, $mapping, $public): void {
-        $issuedAt = new DateTimeImmutable();
-        demand($issuedAt >= instant($receipt['registered_at']), '登録完了前に独立配布できません');
-        $json = encode($public);
-        writeRecord($tmp, 'mapping', receiptScope($receipt) + [
-            'distribution_id' => $id, 'issued_at' => utc($issuedAt),
-            'blind_sha256' => hash('sha256', $json), 'targets' => $mapping,
-        ]);
-        freeze("$tmp/blind.json", $json);
-    });
+    $json = encode($public);
+    demand(strlen($json) <= EVIDENCE_LIMIT, '独立配布ファイルの容量上限を超えています');
+    bundle($dir, static fn(string $tmp) => freeze("$tmp/blind.json", $json));
+    $issuedAt = new DateTimeImmutable();
+    demand($issuedAt >= instant($receipt['registered_at']), '登録完了前に独立配布できません');
+    $record = receiptScope($receipt) + [
+        'distribution_id' => $id, 'issued_at' => utc($issuedAt),
+        'blind_sha256' => hash('sha256', $json), 'targets' => $mapping,
+    ];
+    writeRecord($dir, 'mapping', $record);
+    confirmStage(dirname($dir), $ledger, 'mapping', $record);
 
     return $public;
 }
@@ -82,11 +84,11 @@ function createDistribution(string $dir, array $package, array $receipt): array
 /**
  * @param array<string, mixed> $package
  * @param array<string, mixed> $receipt
+ * @param array<string, mixed> $manifest
  * @return array{public: array<string, mixed>, binding: array<string, mixed>}
  */
-function readDistribution(string $dir, array $package, array $receipt): array
+function readDistribution(string $dir, array $package, array $receipt, array $manifest): array
 {
-    $manifest = readRecord($dir, 'mapping');
     $id = $manifest['distribution_id'];
     demand(isset($manifest['issued_at']), '旧形式の独立配布記録が混在しています');
     $issuedAt = instant($manifest['issued_at']);
@@ -159,6 +161,7 @@ function answerBinding(array $binding): array
  * @param array<string, mixed> $doc
  * @param array<string, mixed> $binding
  * @param array<string, mixed>|null $previous
+ * @param array<string, mixed> $ledger
  * @return array<string, mixed>
  */
 function sealAnswers(
@@ -166,6 +169,7 @@ function sealAnswers(
     array $doc,
     array $binding,
     ?array $previous,
+    array $ledger,
 ): array {
     $answers = extractAnswers($doc, $binding);
     if ($previous !== null) {
@@ -178,20 +182,22 @@ function sealAnswers(
         demand(instant($answer['blind_answered_at']) <= $sealedAt, '固定前の独立解答日時が不正です');
     }
     $record = answerBinding($binding) + [
-        'schema_version' => 'blind-answer-2.0', 'sealed_at' => utc($sealedAt), 'answers' => $answers,
+        'schema_version' => 'blind-answer-2.0', 'answer_record_id' => Text::uuid(),
+        'sealed_at' => utc($sealedAt), 'answers' => $answers,
     ];
     bundle($dir, static fn(string $tmp) => writeRecord($tmp, 'answers', $record));
+    confirmStage(dirname($dir), $ledger, 'answers', $record);
 
     return $record;
 }
 
 /**
+ * @param array<string, mixed> $record
  * @param array<string, mixed> $binding
  * @return array<string, mixed>
  */
-function readAnswers(string $dir, array $binding): array
+function readAnswers(array $record, array $binding): array
 {
-    $record = readRecord($dir, 'answers');
     $scope = answerBinding($binding);
     demand(array_intersect_key($record, $scope) === $scope, '固定解答の登録証跡・配布・対象版が一致しません');
     $answers = extractAnswers($record, $binding);
