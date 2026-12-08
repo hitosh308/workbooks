@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Http;
 
 use App\Middleware\RestoreDrainMiddleware;
+use App\Service\Release\GuestAssets;
 use Cake\Http\ResponseEmitter;
 use Cake\Http\Server;
 use Cake\Http\ServerRequestFactory;
@@ -30,8 +31,13 @@ final class RestoreDrainServer extends Server
         $response = (new RestoreDrainMiddleware())->protect(
             $request,
             function () use ($request, &$emitted): ResponseInterface {
-                $response = $this->run($request);
-                $this->emit($response);
+                $asset = GuestAssets::response($request);
+                $response = $asset ?? $this->run($request);
+                if ($asset === null) {
+                    $this->emit($response);
+                } else {
+                    (new ResponseEmitter())->emit($response);
+                }
                 $emitted = true;
 
                 return $response;

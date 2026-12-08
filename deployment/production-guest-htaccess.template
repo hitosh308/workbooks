@@ -1,0 +1,15 @@
+# Keep the inherited site-specific fence. Route every public asset through PHP admission.
+Options -Indexes -MultiViews
+DirectoryIndex index.php
+Header always set Cache-Control "private, no-store"
+Header always set X-Content-Type-Options "nosniff"
+ErrorDocument 403 "Forbidden"
+ErrorDocument 503 "Service Unavailable"
+RewriteEngine On
+RewriteCond %{HTTP_HOST} !^@HOST_REGEX@$ [NC,OR]
+RewriteCond %{HTTPS} !=on
+RewriteRule ^ - [F,END]
+RewriteRule (^|/)\. - [F,END]
+RewriteRule ^(?:config|src|templates|logs|tmp|storage|bin|tests)(?:/|$) - [F,END,NC]
+RewriteRule ^index\.php$ - [END]
+RewriteRule ^ index.php [END]

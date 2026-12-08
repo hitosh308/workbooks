@@ -28,7 +28,9 @@ final class AdminAuth
     /** Issue the first OWNER or recover an existing OWNER without issuing a session. */
     public function provision(string $mode, string $login): string
     {
-        ReleaseMode::requireMember();
+        if (ReleaseMode::guest()) {
+            GuestAdmission::requireOwnerMaintenance();
+        }
 
         return $this->operation(function () use ($mode, $login): string {
             $this->lockDirectory();

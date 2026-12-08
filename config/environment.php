@@ -65,12 +65,29 @@ const WORKBOOKS_STAGING_DATABASE = 'heibon-salaryman_workbooks_stg';
             throw $invalid();
         }
         if ($values['APP_RELEASE_MODE'] === 'guest') {
+            foreach (['QUESTION_MEDIA_ROOT' => "$private/media", 'MEMBER_POLICY_ROOT' => "$private/policies"] as $key => $path) {
+                if (($values[$key] ?? null) !== $path) {
+                    throw $invalid();
+                }
+                WorkbooksPrivateJson::directory($path);
+            }
+            foreach (['SECURITY_SALT', 'LEARNING_SESSION_EPOCH', 'OPERATION_CONTEXT_EPOCH',
+                'OPERATION_CONTEXT_KEYS', 'OPERATION_CONTEXT_ACTIVE_KEY', 'APP_GUEST_OWNER_KEY_SHA256'] as $key) {
+                if (!isset($values[$key]) || $values[$key] === '') {
+                    throw $invalid();
+                }
+            }
+            if (!in_array($values['OPERATION_RECEIPT_PURGE'] ?? '0', ['0', '1'], true)) {
+                throw $invalid();
+            }
+            $values['OPERATION_RECEIPT_PURGE'] ??= '0';
             foreach (array_unique(array_merge(array_keys($values), array_keys(getenv()), array_keys($_SERVER),
                 array_keys($_ENV))) as $key) {
                 if (is_string($key) && (str_starts_with($key, 'WITHDRAWAL_')
                     || str_starts_with($key, 'POC') || str_starts_with($key, 'MEMBER_GOOGLE_')
                     || in_array($key, ['EMAIL_TRANSPORT_DEFAULT_URL', 'OPERATIONS_NOTIFICATION_TO',
-                        'OPERATIONS_NOTIFICATION_FROM', 'MEMBER_LOGIN_SESSION_BASE'], true))) {
+                        'OPERATIONS_NOTIFICATION_FROM', 'MEMBER_LOGIN_SESSION_BASE', 'LOG_DEBUG_URL', 'LOG_ERROR_URL',
+                        'LOG_QUERIES_URL'], true))) {
                     foreach ([$values[$key] ?? false, ...$environmentSources($key)] as $value) {
                         $disabled = $key === $googleFlag || $key === 'POC_GOOGLE_OIDC_ENABLED';
                         if (!in_array($value, $disabled ? [false, '', '0'] : [false, ''], true)) {

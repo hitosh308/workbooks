@@ -2,6 +2,10 @@
 <?php
 declare(strict_types=1);
 
+use App\Service\Release\GuestBackupRecord;
+use App\Service\Release\GuestMaintenance;
+use App\Service\Release\ProductionGuest;
+
 // Run from the private Git root. Keep this launcher self-contained so the
 // approved version can be copied out of Git before updating the checkout.
 final class DeployFailure extends RuntimeException
@@ -34,6 +38,9 @@ final class Deploy
     private string $probeAddress = '127.0.0.1';
     private string $probeAuth = '';
     private bool $bootstrap = false;
+    private bool $guest = false;
+    private $guestGate = null;
+    private array $guestFence = [];
     private array $environment = [];
     private array $approval = [];
     private ?string $configuration = null;
@@ -77,8 +84,11 @@ final class Deploy
         try {
             self::need(fwrite($stdin, $input) === strlen($input) && rewind($stdin), 'command input');
             $fds = [$stdin, $stdout, ['file', '/dev/null', 'w']];
-            if ($migration) {
+            if ($migration || $this->guestGate !== null) {
                 $fds[3] = $this->lock;
+            }
+            if ($this->guestGate !== null) {
+                $fds[4] = $this->guestGate;
             }
             $originalMask = $mask === null ? null : umask($mask);
             try {
@@ -475,7 +485,11 @@ final class Deploy
         $authority = substr($this->origin, strlen('https://'));
         // Match the escaping from the previous launcher so existing reviews stay valid.
         $hostRegex = strtr($authority, ['.' => '\\.', '-' => '\\-']);
-        $template = $this->staging ? 'deployment/staging-htaccess.template' : 'deployment/htaccess.template';
+        $template = match (true) {
+            $this->staging => 'deployment/staging-htaccess.template',
+            $this->guest => 'deployment/production-guest-htaccess.template',
+            default => 'deployment/htaccess.template',
+        };
         $desired = [
             'index.php' => $this->blob($target, $this->staging ? 'deployment/staging-index.php' : 'deployment/index.php'),
             '.htaccess' => $this->bootstrap
@@ -547,7 +561,7 @@ final class Deploy
             && ($run['event'] ?? null) === 'push' && ($run['head_branch'] ?? null) === 'main'
             && ($run['head_sha'] ?? null) === $target && ($run['path'] ?? null) === '.github/workflows/ci.yml'
             && ($run['head_repository']['full_name'] ?? null) === self::REPOSITORY, 'target main CI');
-        if ($this->bootstrap) {
+        if ($this->bootstrap || $this->guest) {
             $id = $run['id'] ?? null;
             $attempt = $run['run_attempt'] ?? null;
             self::need(is_int($id) && $id > 0 && is_int($attempt) && $attempt > 0, 'target main CI attempt');
@@ -708,18 +722,88 @@ final class Deploy
         echo "OK bootstrap HTTPS closure probes\n";
     }
 
+    private function guestInspect(string $mode, string $target, ?string $code = null): array
+    {
+        $out = $this->command([PHP_BINARY, '-d', 'display_errors=0', '-d', 'log_errors=0',
+            ($code ?? $this->root) . '/deployment/production-inspect.php', $mode, $target]);
+        preg_match_all('/^UP ([0-9]{14})$/m', $out, $rows);
+        self::need(str_contains($out, "OK production guest $mode"), 'production guest inspection');
+
+        return $rows[1];
+    }
+
+    private function guestRunner(string $target): string
+    {
+        $code = dirname(__DIR__);
+        self::need(in_array($code, [$this->root, $this->private . '/guest-candidate'], true)
+            && realpath($code) === $code, 'private candidate checkout');
+        if ($code !== $this->root) {
+            $this->privatePath($code, 0700);
+        }
+        $git = ['git', '--no-optional-locks', '-c', 'core.hooksPath=/dev/null', '-C', $code];
+        self::need(trim($this->command([...$git, 'rev-parse', 'HEAD'])) === $target
+            && $this->command([...$git, 'status', '--porcelain', '--untracked-files=all']) === '',
+            'clean production candidate checkout');
+        require_once $code . '/deployment/production-guest.php';
+        guestEnvironment($code);
+        [$bootstrap] = WorkbooksPrivateJson::read($this->private . '/bootstrap-approval.json');
+        $address = $bootstrap['probe_address'] ?? '';
+        self::need(filter_var($address, FILTER_VALIDATE_IP) !== false, 'approved production HTTPS probe address');
+        $this->probeAddress = $address;
+
+        return $code;
+    }
+
+    private function guestApproval(string $target, array $controls, array $options): void
+    {
+        $binding = GuestMaintenance::binding($this->guestFence);
+        $snapshot = $options['backup'] ?? '';
+        ProductionGuest::requireDigest($snapshot);
+        [$record, $digest] = GuestBackupRecord::verify($snapshot);
+        GuestBackupRecord::available($snapshot, $record, $this->lock, $this->guestGate);
+        [$readback] = WorkbooksPrivateJson::read(ProductionGuest::DIRECTORY . "/snapshots/$snapshot.verified.json");
+        $age = time() - strtotime($record['started_at'] ?? '');
+        self::need(($record['fence'] ?? null) === $binding['fence'] && ($record['mode'] ?? '') === 'predeploy'
+            && ($record['deployed_sha'] ?? null) === $binding['sha'] && ($record['settings'] ?? null) === $binding['settings']
+            && ($record['candidate'] ?? null) === $target && $age >= 0 && $age <= 86400
+            && !array_diff_assoc($binding + ['snapshot' => $snapshot, 'catalogue' => $digest, 'result' => 'passed'], $readback),
+            'verified pre-deployment snapshot');
+        $review = self::reviewed($target, $controls);
+        $review['files'] = (object)$review['files'];
+        ProductionGuest::signed('deploy', $binding + [
+            'candidate' => $target, 'snapshot' => $snapshot, 'catalogue' => $digest,
+            'public' => hash('sha256', self::encode($review)),
+        ]);
+    }
+
+    private function guestClosedHttps(): void
+    {
+        foreach (['/', '/css/ui.css', '/index.php', '/api/v1/question-reports', '/admin/login'] as $path) {
+            $headers = $this->requestHttps($path . '?closed=' . bin2hex(random_bytes(8)), false,
+                '--header', 'Cache-Control: no-cache', '--dump-header', '-', '--output', '/dev/null',
+                '--write-out', "\n%{http_code}");
+            self::need(preg_match('/\n(?:401|403|503)\z/', $headers) === 1
+                && preg_match('~^Cache-Control:[^\r\n]*\bno-store\b~mi', $headers) === 1,
+                'production public closure');
+        }
+    }
+
     private function conditions(string $target, array $controls, array $options): void
     {
         $backup = $options['backup'];
-        self::need($options['window'] && $backup !== null,
-            'confirm upstream access restriction, drained writers and backup');
-        self::need(dirname($backup) === $this->private . '/backups' && is_file($backup), 'recent private backup');
-        if ($this->staging) {
-            $this->privatePath(dirname($backup), 0700);
+        if ($this->guest) {
+            $this->guestApproval($target, $controls, $options);
+        } else {
+            self::need($options['window'] && $backup !== null,
+                'confirm upstream access restriction, drained writers and backup');
+            self::need(dirname($backup) === $this->private . '/backups' && is_file($backup), 'recent private backup');
+            if ($this->staging) {
+                $this->privatePath(dirname($backup), 0700);
+            }
+            $this->privatePath($backup, 0600);
+            $age = time() - filemtime($backup);
+            self::need(filesize($backup) > 0 && $age >= 0 && $age <= 86400, 'recent private backup');
         }
-        $this->privatePath($backup, 0600);
-        $age = time() - filemtime($backup);
-        self::need(filesize($backup) > 0 && $age >= 0 && $age <= 86400, 'recent private backup');
         $approved = array_unique($options['approve']);
         self::need(!array_diff($approved, array_keys($controls)) && count($approved) === count($controls),
             'explicit public control approval');
@@ -746,6 +830,8 @@ final class Deploy
             self::need($backup === $this->approval['backup'], 'bootstrap approval backup mismatch');
             $this->bootstrapArtifact($backup, $this->approval['backup_sha256']);
             $this->bootstrapArtifact($this->private . '/bootstrap-evidence.txt', $this->approval['evidence_sha256']);
+        } elseif ($this->guest) {
+            $this->guestClosedHttps();
         } else {
             $this->writeFence();
         }
@@ -787,16 +873,20 @@ final class Deploy
 
     private function stage(string $target, string $step): void
     {
+        if ($this->guest) {
+            [$fence] = WorkbooksPrivateJson::read(ProductionGuest::DIRECTORY . '/fence.json');
+            self::need($this->guestFence === $fence, 'production closure generation changed');
+        }
         self::atomic($this->private . '/deployment.json', self::encode([
             'target' => $target, 'step' => $step, 'at' => gmdate('c'),
-        ]));
+        ] + ($this->guest ? ['fence' => $this->guestFence['fence']] : [])));
         echo "Apply $step\n";
         fflush(STDOUT);
     }
 
     private function apply(string $target, array $controls, array $options): void
     {
-        if (!$this->bootstrap) {
+        if (!$this->bootstrap && !$this->guest) {
             $this->verifyCi($target);
         }
         $this->conditions($target, $controls, $options);
@@ -804,6 +894,9 @@ final class Deploy
             $this->bootstrapFence();
             self::atomic($this->private . '/bootstrap-started.json',
                 self::encode(['target' => $target, 'at' => gmdate('c')]));
+        }
+        if ($this->guest) {
+            GuestMaintenance::consume('deploy', $this->guestFence);
         }
         $this->stage($target, 'git');
         $this->git('merge', '--ff-only', '--no-overwrite-ignore', $target);
@@ -819,6 +912,9 @@ final class Deploy
         if ($this->bootstrap) {
             $this->bootstrapFence();
             self::need(!$this->migrationPlan($target, $this->inspect()), 'production bootstrap migration drift');
+        } elseif ($this->guest) {
+            $this->guestInspect('migrate', $target);
+            self::need(!$this->migrationPlan($target, $this->guestInspect('verify', $target)), 'unapplied migrations');
         } elseif ($this->migrationPlan($target, $this->inspect())) {
             $this->inspect(true);
             self::need(!$this->migrationPlan($target, $this->inspect()), 'unapplied migrations');
@@ -830,7 +926,7 @@ final class Deploy
             $this->bootstrapFence();
         }
         self::need($this->controlPlan($target) === $controls, 'public controls changed during deployment');
-        if ($this->bootstrap || $this->staging) {
+        if ($this->bootstrap || $this->staging || $this->guest) {
             // Install the deny-by-default rule before switching the public entry point.
             $controls = array_reverse($controls, true);
         }
@@ -839,13 +935,22 @@ final class Deploy
             self::atomic($dest, $new, is_file($dest) ? fileperms($dest) & 0777 : 0644);
         }
         $this->stage($target, 'cache');
-        foreach (self::CACHES as $cache) {
-            $this->command([PHP_BINARY, 'bin/cake.php', 'cache', 'clear', $cache]);
+        if ($this->guest) {
+            $this->guestInspect('cache', $target);
+        } else {
+            foreach (self::CACHES as $cache) {
+                $this->command([PHP_BINARY, 'bin/cake.php', 'cache', 'clear', $cache]);
+            }
         }
         $this->stage($target, 'smoke');
         if ($this->bootstrap) {
             $this->bootstrapFence();
             self::need(!$this->migrationPlan($target, $this->inspect()), 'production bootstrap migration drift');
+        } elseif ($this->guest) {
+            $this->guestClosedHttps();
+            [$fence] = WorkbooksPrivateJson::read(ProductionGuest::DIRECTORY . '/fence.json');
+            self::need($fence === $this->guestFence, 'production closure generation changed');
+            self::need(!$this->assetPlan($target) && !$this->controlPlan($target), 'deployed public files mismatch');
         } else {
             if ($this->staging) {
                 $this->writeFence();
@@ -902,7 +1007,6 @@ final class Deploy
                 $started = $this->private . '/bootstrap-started.json';
                 $this->privatePath($started, 0600);
                 self::need((self::json($started)['target'] ?? null) === $target, 'invalid production bootstrap record');
-                $this->bootstrap = true;
                 echo "mode production-bootstrap\n";
             }
             echo "success $target {$record['at']}\n";
@@ -925,9 +1029,7 @@ final class Deploy
         self::need(!$this->bootstrap || ($this->root === self::LIVE_ROOT
             && in_array($action, ['check', 'dry-run', 'review', 'apply'], true)), 'production bootstrap command or destination');
         self::need(!$options['prepare'] || ($this->root === self::LIVE_ROOT && $action === 'init'), 'production config draft command');
-        if (in_array($action, ['apply', 'check'], true) && !$this->bootstrap) {
-            self::need($this->root !== self::LIVE_ROOT, 'production restore gate unavailable');
-        }
+        $this->guest = $this->root === self::LIVE_ROOT && !$this->bootstrap && $action !== 'init';
         $this->splitPaths();
         if ($action === 'init') {
             $this->initialize($options['prepare']);
@@ -948,12 +1050,16 @@ final class Deploy
         }
         if ($action === 'status') {
             $target = $this->records();
+            if ($this->guest && (self::json($this->private . '/success.json')['mode'] ?? '') === 'bootstrap') {
+                $this->guest = false;
+                $this->bootstrap = true;
+            }
         } else {
             self::need($target !== null, 'approved commit required');
         }
 
         $this->layout();
-        if ($action === 'apply') {
+        if ($action === 'apply' || ($this->guest && in_array($action, ['check', 'dry-run'], true))) {
             $this->acquireLock();
         }
         self::need(!self::exists($this->private . '/deployment.json'), 'unfinished deployment');
@@ -967,6 +1073,28 @@ final class Deploy
             return;
         }
 
+        if ($this->guest) {
+            $code = $this->guestRunner($target);
+            if ($action === 'status') {
+                $this->plan($action, $target, $options, $code);
+
+                return;
+            }
+            GuestMaintenance::closed($this->lock, function (array $fence, $gate) use ($action, $target, $options, $code): void {
+                $this->guestGate = $gate;
+                $this->guestFence = $fence;
+                GuestMaintenance::binding($fence);
+                $this->verifyCi($target);
+                $this->plan($action, $target, $options, $code);
+            });
+
+            return;
+        }
+        $this->plan($action, $target, $options);
+    }
+
+    private function plan(string $action, string $target, array $options, ?string $code = null): void
+    {
         foreach ([$this->root, $this->root . '/tmp', $this->root . '/logs', $this->public, $this->private] as $path) {
             self::need(realpath($path) === $path && is_dir($path) && is_writable($path)
                 && (fileperms($path) & 0022) === 0 && disk_free_space($path) >= 64 * 1024 ** 2,
@@ -984,16 +1112,23 @@ final class Deploy
             $this->bootstrapFence();
         }
         $packages = $this->dependencies($target);
-        $applied = ($this->bootstrap || $this->staging) && $action !== 'status'
-            ? $this->targetInspect($target)
-            : $this->inspect(completed: $this->bootstrap);
+        $applied = match (true) {
+            $this->guest => $this->guestInspect($action === 'status' ? 'status' : 'inspect', $target, $code),
+            ($this->bootstrap || $this->staging) && $action !== 'status' => $this->targetInspect($target),
+            default => $this->inspect(completed: $this->bootstrap),
+        };
         $pending = $this->migrationPlan($target, $applied);
         self::need(!$this->bootstrap || !$pending, 'production bootstrap migration drift');
+        if ($this->guest) {
+            $this->guestMigrations($target, $pending);
+        }
         $changes = $this->assetPlan($target);
         $controls = $this->controlPlan($target);
         switch ($action) {
             case 'check':
-                if (!$this->bootstrap) {
+                if ($this->guest) {
+                    $this->guestClosedHttps();
+                } elseif (!$this->bootstrap) {
                     $this->writeFence();
                 }
                 break;
@@ -1017,6 +1152,14 @@ final class Deploy
         }
     }
 
+    private function guestMigrations(string $target, array $pending): void
+    {
+        $baseline = trim($this->git('rev-parse', 'c5fb7a4f3b26d721ec3318dacb198aa2693b087f:config/Migrations'));
+        $candidate = trim($this->git('rev-parse', "$target:config/Migrations"));
+        self::need($baseline === $candidate && (!$pending || array_values($pending) === ['20261208000001']),
+            'production guest migration tree is unapproved');
+    }
+
     public static function main(array $args): void
     {
         $positionals = [];
@@ -1030,7 +1173,8 @@ final class Deploy
                     echo "Usage: bin/deploy {init|check|dry-run|review|apply|status} [target]\n"
                         . "       [--window-confirmed] [--backup PATH] [--approve-public index.php .htaccess]\n"
                         . "       Staging: {data-load|data-remove} --window-confirmed --backup PATH\n"
-                        . "       Production: init --prepare | {check|dry-run|review|apply} --bootstrap SHA | status\n";
+                        . "       Production: init --prepare | {check|dry-run|review|apply} --bootstrap SHA | status\n"
+                        . "       Production guest: {check|dry-run|review|apply} SHA [--backup SNAPSHOT_ID] | status\n";
                     return;
                 case '--bootstrap':
                 case '--prepare':

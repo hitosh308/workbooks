@@ -24,6 +24,16 @@ final class ReleaseMode
             || array_key_exists('APP_RELEASE_MODE', $_SERVER) || array_key_exists('APP_RELEASE_MODE', $_ENV);
     }
 
+    /**
+     * Recognize production guest mode only after the fixed private loader resolves it.
+     */
+    public static function productionGuest(): bool
+    {
+        return defined('WORKBOOKS_PRIVATE_RELEASE_MODE') && WORKBOOKS_PRIVATE_RELEASE_MODE === 'guest'
+            && getenv('APP_ENV') === 'production' && !self::conflicts('APP_ENV', 'production')
+            && !self::conflicts('APP_RELEASE_MODE', 'guest');
+    }
+
     /** Fail before entry-point side effects when a mode was injected or is unprepared. */
     public static function requireGuestFixture(): void
     {
@@ -32,7 +42,6 @@ final class ReleaseMode
             || !self::guest() || self::conflicts('APP_ENV', 'dev004-isolated')
             || self::conflicts('APP_RELEASE_MODE', 'guest')
         ) {
-            // GUEST03 will integrate production approval, upper-level closure and operations.
             throw new ServiceUnavailableException('Release admission unavailable.');
         }
     }

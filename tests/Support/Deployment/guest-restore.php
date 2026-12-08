@@ -1,0 +1,209 @@
+<?php
+declare(strict_types=1);
+
+use App\Service\Admin\AdminAuth;
+use App\Service\Deletion\MemberAdmission;
+use App\Service\Practice\GuestStore;
+use App\Service\Practice\OperationContext;
+// Run only against the fixture-owned socket prepared by the isolated MySQL runner.
+use App\Service\Release\GuestBackupRecord;
+use App\Service\Release\GuestDataInventory;
+use App\Service\Release\GuestInvalidation;
+use App\Service\Release\GuestRestoreSql;
+use App\Service\Release\GuestSchema;
+use Cake\Database\Connection;
+use Cake\Database\Driver\Mysql;
+use Cake\Datasource\ConnectionManager;
+use Cake\Http\Exception\ForbiddenException;
+use Cake\Http\Middleware\CsrfProtectionMiddleware;
+use Cake\Utility\Security;
+use Migrations\Migrations;
+
+require 'vendor/autoload.php';
+require 'config/bootstrap.php';
+$source = ConnectionManager::get('default');
+$socket = (string)getenv('DEV004_MYSQL_SOCKET');
+if (
+    !$source instanceof Connection || !MemberAdmission::isolatedDatabase($source)
+    || !preg_match('~\A/tmp/guest03-[A-Za-z0-9.-]+/socket/mysql\.sock\z~', $socket)
+) {
+    exit(1);
+}
+$writer = $source->getWriteDriver();
+if (!$writer instanceof Mysql || (int)$writer->execute('SELECT @@skip_networking')->fetchColumn(0) !== 1) {
+    exit(1);
+}
+$work = (string)getenv('GUEST03_WORK');
+if (realpath($work) !== $work || dirname($work) !== dirname($socket, 2) || !is_dir($work)) {
+    exit(1);
+}
+$require = static function (bool $condition, string $case): void {
+    if (!$condition) {
+        throw new RuntimeException($case);
+    }
+};
+$deny = static function (Closure $operation, string $case): void {
+    try {
+        $operation();
+    } catch (RuntimeException) {
+        return;
+    }
+    throw new RuntimeException($case);
+};
+umask(0077);
+try {
+    $version = $writer->execute('SELECT VERSION()')->fetchColumn(0);
+    if ($argv[1] === 'capture') {
+        $migrate = new Migrations();
+        foreach ([16 => 20261206000006, 17 => 20261208000001] as $count => $target) {
+            $require($migrate->migrate(['target' => $target]), 'fixture migrations');
+            $require(count(GuestSchema::verify($writer, $version, baseline: true)) === $count, 'approved schema generation');
+        }
+        $seen = [];
+        foreach ([0, 10000, 50000] as $size) {
+            if ($size > 0) {
+                $last = $seen[array_key_last($seen)][0];
+                $writer->execute("INSERT INTO admin_audit_logs(action,result,created)
+                    WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n < 100)
+                    SELECT 'login','OK',UTC_TIMESTAMP(6) FROM t a CROSS JOIN t b WHERE (a.n-1)*100+b.n <= ?", [$size - $last]);
+                for ($rows = $last + 10000; $rows < $size; $rows += 10000) {
+                    $writer->execute("INSERT INTO admin_audit_logs(action,result,created)
+                        SELECT 'login','OK',UTC_TIMESTAMP(6) FROM admin_audit_logs LIMIT 10000");
+                }
+            }
+            $timings = [];
+            for ($n = 0; $n < 21; $n++) {
+                $start = hrtime(true);
+                GuestDataInventory::check($writer);
+                $timings[] = (hrtime(true) - $start) / 1e6;
+            }
+            sort($timings);
+            $seen[] = [$size, round($timings[10], 3), round($timings[19], 3)];
+        }
+        $writer->execute('DELETE FROM admin_audit_logs');
+        $writer->execute("INSERT INTO admins(login_id,password_hash,role,status,created,modified)
+            VALUES ('fixture_owner',?,'OWNER','ACTIVE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))", [
+                password_hash('Local fixture password only!', PASSWORD_BCRYPT),
+            ]);
+        $writer->execute("INSERT INTO admin_audit_logs(admin_id,action,result,details,created)
+            VALUES (1,'init','OK',?,UTC_TIMESTAMP(6))", [json_encode(['note' => "\\'\n閉鎖確認"], JSON_THROW_ON_ERROR)]);
+        $writer->execute("INSERT INTO admin_sessions(admin_id,token_hash,authenticated_at,last_accessed_at,expires_at,created,modified)
+            VALUES (1,UNHEX(REPEAT('A1',32)),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)+INTERVAL 1 HOUR,
+                UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
+        mkdir("$work/public");
+        mkdir("$work/media");
+        mkdir("$work/policies");
+        $name = hash('sha256', 'Fixture policy');
+        file_put_contents("$work/policies/$name.txt", 'Fixture policy');
+        $writer->execute("INSERT INTO policy_versions(policy_type,version_no,effective_from,requires_reconsent,content_hash,created,modified)
+            VALUES ('TERMS','fixture',UTC_TIMESTAMP(6),0,UNHEX(?),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))", [$name]);
+        file_put_contents("$work/public/fixture.png", 'Fixture asset bytes');
+        file_put_contents("$work/media.json", json_encode(GuestBackupRecord::media(
+            "$work/public",
+            "$work/media",
+            "$work/policies",
+            $writer,
+        ), JSON_THROW_ON_ERROR));
+        printf(
+            "MySQL %s. GUEST02 SQL history+existence, median/p95 ms for audit counts %s\n",
+            $version,
+            json_encode($seen, JSON_THROW_ON_ERROR),
+        );
+    } elseif ($argv[1] === 'restore') {
+        $db = new Connection([
+            'driver' => Mysql::class, 'unix_socket' => $socket, 'host' => 'localhost', 'database' => 'guest03_restore',
+            'username' => 'guest03_restore', 'password' => getenv('GUEST03_RESTORE_PASSWORD'),
+            'timezone' => '+00:00', 'encoding' => 'utf8mb4',
+        ]);
+        $restore = $db->getWriteDriver();
+        $require($restore instanceof Mysql, 'fixture restore connection');
+        $root = (string)getenv('GUEST03_READBACK');
+        $dump = "$root/database.sql";
+        $altered = "$work/altered.sql";
+        file_put_contents($altered, file_get_contents($dump) . "USE dev004_sandbox;\n");
+        $deny(static fn() => GuestRestoreSql::import($restore, $altered, 17), 'cross-database SQL accepted');
+        file_put_contents($altered, file_get_contents($dump) . "INSERT INTO `members` VALUES (1);\n");
+        $deny(static fn() => GuestRestoreSql::import($restore, $altered, 17), 'member SQL accepted');
+        GuestRestoreSql::import($restore, $dump, 17);
+        $require(count(GuestSchema::verify($restore, $version)) === 17, 'restore schema');
+        $require((int)$restore->execute('SELECT COUNT(*) FROM admins')->fetchColumn(0) === 1, 'restore owners');
+        $require((int)$restore->execute('SELECT COUNT(*) FROM admin_audit_logs')->fetchColumn(0) === 1, 'restore audit');
+        $require((int)$restore->execute('SELECT COUNT(*) FROM admin_sessions')->fetchColumn(0) === 0, 'restore sessions');
+        GuestDataInventory::check($restore);
+        $require(GuestBackupRecord::media("$root/public", "$root/media", "$root/policies", $restore, true) ===
+            json_decode(file_get_contents("$root/media.json"), true, flags: JSON_THROW_ON_ERROR), 'restore media');
+        $deny(static fn() => GuestRestoreSql::import($restore, $dump, 17), 'nonempty DB overwritten');
+        mkdir("$work/guest-release");
+        mkdir("$work/tmp");
+        mkdir("$work/tmp/sessions");
+        mkdir("$work/media/imports");
+        file_put_contents("$work/tmp/sessions/sess_fixture", 'obsolete');
+        file_put_contents("$work/media/imports/fixture.upload", 'obsolete');
+        file_put_contents("$work/environment.json", '{"LEARNING_SESSION_EPOCH":"old","OPERATION_CONTEXT_EPOCH":"old",'
+            . '"SECURITY_SALT":"old","OPERATION_CONTEXT_KEYS":"old"}');
+        $oldLearning = bin2hex(random_bytes(16));
+        putenv("LEARNING_SESSION_EPOCH=$oldLearning");
+        putenv('OPERATION_CONTEXT_EPOCH=' . bin2hex(random_bytes(16)));
+        putenv('OPERATION_CONTEXT_ACTIVE_KEY=original');
+        putenv('OPERATION_CONTEXT_KEYS=' . json_encode(['original' => bin2hex(random_bytes(32))], JSON_THROW_ON_ERROR));
+        $admin = new AdminAuth($source);
+        $oldAdmin = $admin->login('fixture_owner', 'Local fixture password only!');
+        $cookieBody = bin2hex(random_bytes(32)) . '.' . (time() + 600);
+        $oldGuest = $cookieBody . '.' . hash_hmac(
+            'sha256',
+            "restored:$oldLearning:guest-practice:identity:$cookieBody",
+            Security::getSalt(),
+        );
+        $actor = GuestStore::boundActor($oldGuest);
+        $require($actor !== null, 'initial guest identity was invalid');
+        $subject = ['guest', $actor, null];
+        $scope = ['example', '2026', 'NORMAL', null, null, null];
+        $oldOperation = (new OperationContext($source))->issue($subject, 'start', $scope);
+        $csrf = new class extends CsrfProtectionMiddleware {
+            public function accepts(string $token): bool
+            {
+                return $this->_verifyToken($token);
+            }
+        };
+        $oldCsrf = $csrf->createToken();
+        $require($csrf->accepts($oldCsrf), 'initial CSRF cookie was invalid');
+        $auditCount = (int)$writer->execute('SELECT COUNT(*) FROM admin_audit_logs')->fetchColumn(0);
+        GuestInvalidation::invalidate($source, $work, "$work/tmp", "$work/media", str_repeat('a', 64));
+        [$settings] = WorkbooksPrivateJson::read("$work/environment.json");
+        foreach (['LEARNING_SESSION_EPOCH', 'OPERATION_CONTEXT_EPOCH', 'SECURITY_SALT', 'OPERATION_CONTEXT_KEYS'] as $key) {
+            $require($settings[$key] !== 'old', 'short-lived context remained valid');
+        }
+        $require(scandir("$work/tmp/sessions") === ['.', '..'] && !file_exists("$work/media/imports"), 'old files active');
+        $require((int)$writer->execute('SELECT COUNT(*) FROM admin_sessions')->fetchColumn(0) === 0, 'old admin session active');
+        $require(
+            (int)$writer->execute('SELECT COUNT(*) FROM admin_audit_logs')->fetchColumn(0) === $auditCount,
+            'old audit removed',
+        );
+        foreach ($settings as $name => $value) {
+            putenv("$name=$value");
+        }
+        Security::setSalt($settings['SECURITY_SALT']);
+        $require(GuestStore::boundActor($oldGuest) === null, 'old guest cookie accepted');
+        $require(!$csrf->accepts($oldCsrf) && $csrf->accepts($csrf->createToken()), 'old CSRF context accepted');
+        try {
+            (new OperationContext($source))->authorize(
+                $oldOperation['operation_context'],
+                $oldOperation['operation_id'],
+                $subject,
+                'start',
+                $scope,
+            );
+            throw new RuntimeException('old signed context accepted');
+        } catch (ForbiddenException) {
+            // Expected after both epoch and key rotation.
+        }
+        $deny(static fn() => $admin->screen($oldAdmin), 'old admin cookie accepted');
+        $newAdmin = $admin->login('fixture_owner', 'Local fixture password only!');
+        $require($admin->screen($newAdmin)['role'] === 'OWNER', 'fresh admin session rejected');
+        echo "MySQL $version. SQL restore, empty DB, member and cross-DB rejection, media and invalidation PASS.\n";
+    }
+} catch (Throwable $error) {
+    // Use fixed assertion labels and synthetic metadata only.
+    fwrite(STDERR, $error::class . ': ' . $error->getMessage() . "\n");
+    exit(1);
+}
