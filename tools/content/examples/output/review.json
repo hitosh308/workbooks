@@ -1,0 +1,80 @@
+{
+  "schema_version": "review-1.0",
+  "package_id": "32a55514-96ae-485a-89ac-c625d9bb482e",
+  "created_at": "2026-12-08T05:05:33.518580+00:00",
+  "rule_version": "SAMPLE-NOT-REVIEWED",
+  "reviews": [
+    {
+      "question_code": "Q-daca8fee22e7d94846714f46f873e204",
+      "version_no": 1,
+      "content_hash": "c7056a20aa0d0367d4ed2a2be2cb46d0f369b31f9326ed37691ceb688fb235a5",
+      "blind_answer_ids": [],
+      "blind_answered_at": "2026-12-08T05:05:33.113214Z",
+      "registration_package_id": "7117a178-8574-448d-9a34-b4a5c3f8a68b",
+      "certification": "LAMP",
+      "exam": "V1",
+      "review_type": "INDEPENDENT_AI",
+      "reviewed_at": "2026-12-08T05:05:33.518580+00:00",
+      "score": 0,
+      "major_defects": [],
+      "model_name": null,
+      "suitability_evidence": null,
+      "checks": [
+        {
+          "check_code": "ANSWER_ACCURACY",
+          "result": "NOT_CHECKED",
+          "findings": "形式標本。実レビュー未実施。",
+          "evidence": []
+        }
+      ]
+    },
+    {
+      "question_code": "Q-c4812ea6516089591cb325ea638bc6fd",
+      "version_no": 1,
+      "content_hash": "9268b451d61b617ed8a7002aede1248d7643b0762542b886c06e34cb4fab8833",
+      "blind_answer_ids": [],
+      "blind_answered_at": "2026-12-08T05:05:33.113232Z",
+      "registration_package_id": "7117a178-8574-448d-9a34-b4a5c3f8a68b",
+      "certification": "LAMP",
+      "exam": "V1",
+      "review_type": "INDEPENDENT_AI",
+      "reviewed_at": "2026-12-08T05:05:33.518580+00:00",
+      "score": 0,
+      "major_defects": [],
+      "model_name": null,
+      "suitability_evidence": null,
+      "checks": [
+        {
+          "check_code": "ANSWER_ACCURACY",
+          "result": "NOT_CHECKED",
+          "findings": "形式標本。実レビュー未実施。",
+          "evidence": []
+        }
+      ]
+    },
+    {
+      "question_code": "Q-252780daaa087ebb5f561bf1bb63579f",
+      "version_no": 1,
+      "content_hash": "e1c1258728097fb6fdff83422d971674f3aff41684503624b6f0e7644ffe6fc7",
+      "blind_answer_ids": [],
+      "blind_answered_at": "2026-12-08T05:05:33.113235Z",
+      "registration_package_id": "7117a178-8574-448d-9a34-b4a5c3f8a68b",
+      "certification": "LAMP",
+      "exam": "V1",
+      "review_type": "INDEPENDENT_AI",
+      "reviewed_at": "2026-12-08T05:05:33.518580+00:00",
+      "score": 0,
+      "major_defects": [],
+      "model_name": null,
+      "suitability_evidence": null,
+      "checks": [
+        {
+          "check_code": "ANSWER_ACCURACY",
+          "result": "NOT_CHECKED",
+          "findings": "形式標本。実レビュー未実施。",
+          "evidence": []
+        }
+      ]
+    }
+  ]
+}

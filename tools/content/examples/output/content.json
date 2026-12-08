@@ -1,0 +1,233 @@
+{
+    "manifest": {
+        "package_id": "7117a178-8574-448d-9a34-b4a5c3f8a68b",
+        "schema_version": "1.0",
+        "created_by": "CNT104-FIXTURE",
+        "created_at": "2026-01-01T00:00:00Z",
+        "files": [
+            "content.json"
+        ],
+        "expected_counts": {
+            "categories": 1,
+            "certifications": 1,
+            "sources": 1,
+            "knowledge_items": 2,
+            "exam_versions": 1,
+            "exam_domains": 1,
+            "questions": 3,
+            "exam_questions": 3
+        }
+    },
+    "categories": [
+        {
+            "code": "fiction",
+            "name": "架空資格"
+        }
+    ],
+    "certifications": [
+        {
+            "code": "LAMP",
+            "name": "標本専用・灯札係",
+            "categories": [
+                "fiction"
+            ],
+            "aliases": [
+                "灯札係"
+            ]
+        }
+    ],
+    "sources": [
+        {
+            "code": "MANUAL",
+            "title": "標本用灯札規則",
+            "source_type": "MANUAL",
+            "publisher": "架空委員会",
+            "url": "https:\/\/example.invalid\/lamp"
+        }
+    ],
+    "knowledge_items": [
+        {
+            "code": "SIGN",
+            "name": "記号"
+        },
+        {
+            "code": "PAUSE",
+            "name": "停止"
+        }
+    ],
+    "exam_versions": [
+        {
+            "certification": "LAMP",
+            "code": "V1",
+            "name": "標本版",
+            "sources": [
+                {
+                    "code": "MANUAL",
+                    "purpose": "SCOPE",
+                    "reference_location": "架空規則 第1条"
+                }
+            ]
+        }
+    ],
+    "exam_domains": [
+        {
+            "certification": "LAMP",
+            "exam": "V1",
+            "code": "OP",
+            "name": "操作",
+            "knowledge": [
+                "SIGN",
+                "PAUSE"
+            ],
+            "sources": [
+                {
+                    "code": "MANUAL",
+                    "purpose": "SCOPE",
+                    "reference_location": "架空規則 第1条"
+                }
+            ]
+        }
+    ],
+    "questions": [
+        {
+            "local_id": "L1",
+            "version_no": 1,
+            "certification": "LAMP",
+            "knowledge": "SIGN",
+            "question_type": "SINGLE",
+            "difficulty": "BASIC",
+            "required_selection_count": null,
+            "shuffle_enabled": true,
+            "body": "架空規則で「点灯」を表す札はどれか。",
+            "choices": [
+                {
+                    "code": "A",
+                    "body": "丸札",
+                    "explanation": "丸札は点灯を指す。",
+                    "is_correct": true
+                },
+                {
+                    "code": "B",
+                    "body": "線札",
+                    "explanation": "線札は消灯を指す。",
+                    "is_correct": false
+                }
+            ],
+            "explanation": "丸札を使う。",
+            "sources": [
+                {
+                    "code": "MANUAL",
+                    "purpose": "ANSWER",
+                    "reference_location": "架空規則 第1条"
+                }
+            ],
+            "media": []
+        },
+        {
+            "local_id": "L2",
+            "version_no": 1,
+            "certification": "LAMP",
+            "knowledge": "PAUSE",
+            "question_type": "MULTIPLE",
+            "difficulty": "STANDARD",
+            "required_selection_count": null,
+            "shuffle_enabled": true,
+            "body": "架空規則で休止時に選べる表示をすべて選べ。",
+            "choices": [
+                {
+                    "code": "A",
+                    "body": "線札",
+                    "explanation": "消灯で休止を示す。",
+                    "is_correct": true
+                },
+                {
+                    "code": "B",
+                    "body": "丸札",
+                    "explanation": "点灯は作業中を示す。",
+                    "is_correct": false
+                },
+                {
+                    "code": "C",
+                    "body": "空欄",
+                    "explanation": "無表示でも休止を示す。",
+                    "is_correct": true
+                }
+            ],
+            "explanation": "消灯と無表示が使える。",
+            "sources": [
+                {
+                    "code": "MANUAL",
+                    "purpose": "ANSWER",
+                    "reference_location": "架空規則 第1条"
+                }
+            ],
+            "media": []
+        },
+        {
+            "local_id": "L3",
+            "version_no": 1,
+            "certification": "LAMP",
+            "knowledge": "SIGN",
+            "question_type": "SINGLE",
+            "difficulty": "BASIC",
+            "required_selection_count": null,
+            "shuffle_enabled": true,
+            "body": "架空規則では、丸札と線札は同じ意味を持つ。",
+            "choices": [
+                {
+                    "code": "A",
+                    "body": "正しい",
+                    "explanation": "二つの札は異なる意味を持つ。",
+                    "is_correct": false
+                },
+                {
+                    "code": "B",
+                    "body": "誤り",
+                    "explanation": "点灯と消灯を区別する。",
+                    "is_correct": true
+                }
+            ],
+            "explanation": "丸札は点灯、線札は消灯である。",
+            "sources": [
+                {
+                    "code": "MANUAL",
+                    "purpose": "ANSWER",
+                    "reference_location": "架空規則 第1条"
+                }
+            ],
+            "media": []
+        }
+    ],
+    "exam_questions": [
+        {
+            "certification": "LAMP",
+            "exam": "V1",
+            "question": "L1",
+            "version_no": 1,
+            "sort_order": 1,
+            "domains": [
+                "OP"
+            ]
+        },
+        {
+            "certification": "LAMP",
+            "exam": "V1",
+            "question": "L2",
+            "version_no": 1,
+            "sort_order": 2,
+            "domains": [
+                "OP"
+            ]
+        },
+        {
+            "certification": "LAMP",
+            "exam": "V1",
+            "question": "L3",
+            "version_no": 1,
+            "sort_order": 3,
+            "domains": [
+                "OP"
+            ]
+        }
+    ]
+}

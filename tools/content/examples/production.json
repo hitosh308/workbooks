@@ -1,0 +1,319 @@
+{
+  "release": {
+    "release_id": "lamp-demo",
+    "batch_id": "B01",
+    "created_by": "CNT104-FIXTURE",
+    "created_at": "2026-01-01T00:00:00Z"
+  },
+  "masters": {
+    "categories": [
+      {
+        "code": "fiction",
+        "name": "架空資格"
+      }
+    ],
+    "certifications": [
+      {
+        "code": "LAMP",
+        "name": "標本専用・灯札係",
+        "categories": [
+          "fiction"
+        ],
+        "aliases": [
+          "灯札係"
+        ]
+      }
+    ],
+    "sources": [
+      {
+        "code": "MANUAL",
+        "title": "標本用灯札規則",
+        "source_type": "MANUAL",
+        "publisher": "架空委員会",
+        "url": "https://example.invalid/lamp"
+      }
+    ],
+    "knowledge_items": [
+      {
+        "code": "SIGN",
+        "name": "記号"
+      },
+      {
+        "code": "PAUSE",
+        "name": "停止"
+      }
+    ],
+    "exam_versions": [
+      {
+        "certification": "LAMP",
+        "code": "V1",
+        "name": "標本版",
+        "sources": [
+          {
+            "code": "MANUAL",
+            "purpose": "SCOPE",
+            "reference_location": "架空規則 第1条"
+          }
+        ]
+      }
+    ],
+    "exam_domains": [
+      {
+        "certification": "LAMP",
+        "exam": "V1",
+        "code": "OP",
+        "name": "操作",
+        "knowledge": [
+          "SIGN",
+          "PAUSE"
+        ],
+        "sources": [
+          {
+            "code": "MANUAL",
+            "purpose": "SCOPE",
+            "reference_location": "架空規則 第1条"
+          }
+        ]
+      }
+    ],
+    "media_assets": [
+      {
+        "code": "FIG",
+        "file": "images/sample.png",
+        "alt_text": "架空の灯札",
+        "rights_notes": "標本専用の図示予定"
+      }
+    ]
+  },
+  "questions": [
+    {
+      "question_code": "L1",
+      "version_no": 1,
+      "certification_code": "LAMP",
+      "exam_version_code": "V1",
+      "domain_code": "OP",
+      "knowledge_item_code": "SIGN",
+      "question_type": "SINGLE",
+      "difficulty": "BASIC",
+      "body": "架空規則で「点灯」を表す札はどれか。",
+      "choices": [
+        {
+          "code": "A",
+          "body": "丸札",
+          "explanation": "丸札は点灯を指す。"
+        },
+        {
+          "code": "B",
+          "body": "線札",
+          "explanation": "線札は消灯を指す。"
+        }
+      ],
+      "correct_choice_codes": [
+        "A"
+      ],
+      "references": [
+        {
+          "source_code": "MANUAL",
+          "purpose": "ANSWER",
+          "reference_location": "架空規則 第1条"
+        }
+      ],
+      "explanation": "丸札を使う。",
+      "shuffle_enabled": true,
+      "production_metadata": {
+        "practice_only": false,
+        "learning_objective": "架空規則を適用する"
+      },
+      "syllabus_ids": [
+        "lights",
+        "symbol"
+      ],
+      "sort_order": 1
+    },
+    {
+      "question_code": "L2",
+      "version_no": 1,
+      "certification_code": "LAMP",
+      "exam_version_code": "V1",
+      "domain_code": "OP",
+      "knowledge_item_code": "PAUSE",
+      "question_type": "MULTIPLE",
+      "difficulty": "STANDARD",
+      "body": "架空規則で休止時に選べる表示をすべて選べ。",
+      "choices": [
+        {
+          "code": "A",
+          "body": "線札",
+          "explanation": "消灯で休止を示す。"
+        },
+        {
+          "code": "B",
+          "body": "丸札",
+          "explanation": "点灯は作業中を示す。"
+        },
+        {
+          "code": "C",
+          "body": "空欄",
+          "explanation": "無表示でも休止を示す。"
+        }
+      ],
+      "correct_choice_codes": [
+        "A",
+        "C"
+      ],
+      "references": [
+        {
+          "source_code": "MANUAL",
+          "purpose": "ANSWER",
+          "reference_location": "架空規則 第1条"
+        }
+      ],
+      "explanation": "消灯と無表示が使える。",
+      "shuffle_enabled": true,
+      "production_metadata": {
+        "practice_only": false,
+        "learning_objective": "架空規則を適用する"
+      },
+      "syllabus_ids": [
+        "lights",
+        "symbol"
+      ],
+      "sort_order": 2
+    },
+    {
+      "question_code": "L3",
+      "version_no": 1,
+      "certification_code": "LAMP",
+      "exam_version_code": "V1",
+      "domain_code": "OP",
+      "knowledge_item_code": "SIGN",
+      "question_type": "TRUE_FALSE",
+      "difficulty": "BASIC",
+      "body": "架空規則では、丸札と線札は同じ意味を持つ。",
+      "choices": [
+        {
+          "code": "A",
+          "body": "正しい",
+          "explanation": "二つの札は異なる意味を持つ。"
+        },
+        {
+          "code": "B",
+          "body": "誤り",
+          "explanation": "点灯と消灯を区別する。"
+        }
+      ],
+      "correct_choice_codes": [
+        "B"
+      ],
+      "references": [
+        {
+          "source_code": "MANUAL",
+          "purpose": "ANSWER",
+          "reference_location": "架空規則 第1条"
+        }
+      ],
+      "explanation": "丸札は点灯、線札は消灯である。",
+      "shuffle_enabled": true,
+      "production_metadata": {
+        "practice_only": false,
+        "learning_objective": "架空規則を適用する"
+      },
+      "syllabus_ids": [
+        "lights",
+        "symbol"
+      ],
+      "sort_order": 3
+    },
+    {
+      "question_code": "L4",
+      "version_no": 1,
+      "certification_code": "LAMP",
+      "exam_version_code": "V1",
+      "domain_code": "OP",
+      "knowledge_item_code": "SIGN",
+      "question_type": "SINGLE",
+      "difficulty": "BASIC",
+      "body": "図の札に対応する状態はどれか。\n\n![灯札](media:FIG)",
+      "choices": [
+        {
+          "code": "A",
+          "body": "丸札",
+          "explanation": "丸札は点灯を指す。"
+        },
+        {
+          "code": "B",
+          "body": "線札",
+          "explanation": "線札は消灯を指す。"
+        }
+      ],
+      "correct_choice_codes": [
+        "A"
+      ],
+      "references": [
+        {
+          "source_code": "MANUAL",
+          "purpose": "ANSWER",
+          "reference_location": "架空規則 第1条"
+        }
+      ],
+      "explanation": "丸札を使う。",
+      "shuffle_enabled": true,
+      "production_metadata": {
+        "practice_only": false,
+        "learning_objective": "架空規則を適用する"
+      },
+      "syllabus_ids": [
+        "lights",
+        "unused"
+      ],
+      "sort_order": 4,
+      "media": [
+        "FIG"
+      ]
+    },
+    {
+      "question_code": "L5",
+      "version_no": 1,
+      "certification_code": "LAMP",
+      "exam_version_code": "V1",
+      "domain_code": "OP",
+      "knowledge_item_code": "SIGN",
+      "question_type": "SINGLE",
+      "difficulty": "BASIC",
+      "body": "丸札を数字に置き換える独自練習で、開始を示す札はどれか。",
+      "choices": [
+        {
+          "code": "A",
+          "body": "丸札",
+          "explanation": "丸札は点灯を指す。"
+        },
+        {
+          "code": "B",
+          "body": "線札",
+          "explanation": "線札は消灯を指す。"
+        }
+      ],
+      "correct_choice_codes": [
+        "A"
+      ],
+      "references": [
+        {
+          "source_code": "MANUAL",
+          "purpose": "ANSWER",
+          "reference_location": "架空規則 第1条"
+        }
+      ],
+      "explanation": "丸札を使う。",
+      "shuffle_enabled": true,
+      "production_metadata": {
+        "practice_only": true,
+        "learning_objective": "架空規則を適用する"
+      },
+      "syllabus_ids": [
+        "lights",
+        "symbol"
+      ],
+      "sort_order": 5
+    }
+  ]
+}

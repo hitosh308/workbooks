@@ -1,0 +1,27 @@
+{
+  "certification_code": "LAMP",
+  "exam_version_code": "V1",
+  "standard_version": "STD-001/1.0 + STD-002/1.0",
+  "target_count": 5,
+  "syllabus": [
+    {
+      "id": "lights",
+      "kind": "ITEM"
+    },
+    {
+      "id": "symbol",
+      "kind": "KEYWORD"
+    },
+    {
+      "id": "unused",
+      "kind": "KEYWORD"
+    }
+  ],
+  "plan": {
+    "question_type": {
+      "SINGLE": 3,
+      "MULTIPLE": 1,
+      "TRUE_FALSE": 1
+    }
+  }
+}

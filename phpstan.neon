@@ -1,8 +1,10 @@
 parameters:
-    # Retain the existing level and report all findings in application source.
+    # Retain the existing level for application and content toolkit code.
     level: 8
     treatPhpDocTypesAsCertain: false
     bootstrapFiles:
         - config/paths.php
     paths:
         - src/
+        - tools/content/
+        - bin/content-toolkit

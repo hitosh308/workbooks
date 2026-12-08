@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "certification_code": {
+      "$ref": "#/$defs/code"
+    },
+    "exam_version_code": {
+      "$ref": "#/$defs/code"
+    },
+    "standard_version": {
+      "$ref": "#/$defs/name"
+    },
+    "target_count": {
+      "$ref": "#/$defs/number"
+    },
+    "syllabus": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/code"
+          },
+          "kind": {
+            "enum": [
+              "ITEM",
+              "KEYWORD"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "kind"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "plan": {
+      "type": "object",
+      "properties": {
+        "domain_code": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/code"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/number"
+          }
+        },
+        "knowledge_item_code": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/code"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/number"
+          }
+        },
+        "difficulty": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/code"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/number"
+          }
+        },
+        "question_type": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/code"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/number"
+          }
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "certification_code",
+    "exam_version_code",
+    "standard_version",
+    "target_count",
+    "syllabus",
+    "plan"
+  ],
+  "additionalProperties": false
+}
