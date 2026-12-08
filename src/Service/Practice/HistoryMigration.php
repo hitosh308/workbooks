@@ -5,6 +5,7 @@ namespace App\Service\Practice;
 
 use App\Service\Account\MemberSessions;
 use App\Service\Deletion\MemberAdmission;
+use App\Service\Release\ReleaseMode;
 use Cake\Database\Connection;
 use Cake\Database\Exception\MissingConnectionException;
 use Cake\Http\Exception\ConflictException;
@@ -31,6 +32,7 @@ final class HistoryMigration
     /** Resolve the authenticated destination before opening the independent guest Session. */
     public function __construct(private Connection $db, ServerRequest $request)
     {
+        ReleaseMode::requireMember();
         $this->guest = new GuestStore($request);
         $this->operations = new OperationContext($db);
         $this->members = new MemberSessions($db);

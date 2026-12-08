@@ -23,7 +23,7 @@ SETUP = "/mock-test/setup?certification_code=sample-ai&exam_version_code=2026"
 
 
 def run(origin, container, executable, fixture):
-    tokens = json.loads(Path(fixture).read_text())
+    tokens = json.loads(Path(fixture).read_text()) if fixture else None
 
     def query(statement):
         return sql(container, statement).strip()
@@ -77,9 +77,6 @@ def run(origin, container, executable, fixture):
         storage = Path(__file__).resolve().parents[3] / "tmp/sessions/guest-practice"
         before_files = set(storage.glob("sess_*"))
         guest = learner()
-        owner = learner(tokens["owner"])
-        device = learner(tokens["device"])
-        other = learner(tokens["other"])
         page, _ = guest
         assert page.goto(origin + "/certifications/sample-ai/2026").ok
         page.get_by_role("link", name="実力テスト", exact=True).click()
@@ -148,6 +145,12 @@ def run(origin, container, executable, fixture):
         expect(page.get_by_text("実力テスト", exact=False).first).to_be_visible()
 
         print("GAP-002 guest SSR and API passed")
+        if tokens is None:
+            browser.close()
+            return
+        owner = learner(tokens["owner"])
+        device = learner(tokens["device"])
+        other = learner(tokens["other"])
 
         original_start = {
             "certification_code": "sample-ai", "exam_version_code": "2026",

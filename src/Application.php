@@ -17,12 +17,14 @@ declare(strict_types=1);
 namespace App;
 
 use App\Middleware\AdminResponseMiddleware;
+use App\Middleware\GuestRouteMiddleware;
 use App\Middleware\HostHeaderMiddleware;
 use App\Middleware\Poc02AccessMiddleware;
 use App\Middleware\PracticeResponseMiddleware;
 use App\Middleware\RestoreDrainMiddleware;
 use App\Poc\GoogleOidc;
 use App\Poc03\Sandbox;
+use App\Service\Release\ReleaseMode;
 use Cake\Core\Configure;
 use Cake\Core\ContainerInterface;
 use Cake\Datasource\FactoryLocator;
@@ -95,20 +97,24 @@ class Application extends BaseApplication
             ->add(new HostHeaderMiddleware())
 
             // Drain all application requests before the restore fence is granted.
-            ->add(new RestoreDrainMiddleware())
-            ->add(new AdminResponseMiddleware())
+            ->add(new RestoreDrainMiddleware());
+        $guest = ReleaseMode::guest();
+        if (!$guest) {
+            $middlewareQueue->add(new AdminResponseMiddleware())
+                ->add(new AssetMiddleware(['cacheTime' => Configure::read('Asset.cacheTime')]));
+        }
 
-            // Handle plugin/theme assets like CakePHP normally does.
-            ->add(new AssetMiddleware([
-                'cacheTime' => Configure::read('Asset.cacheTime'),
-            ]))
-
+        $middlewareQueue
             // Add routing middleware.
             // If you have a large number of routes connected, turning on routes
             // caching in production could improve performance.
             // See https://github.com/CakeDC/cakephp-cached-routing
-            ->add(new RoutingMiddleware($this))
+            ->add(new RoutingMiddleware($this));
+        if ($guest) {
+            $middlewareQueue->add(new GuestRouteMiddleware())->add(new AdminResponseMiddleware());
+        }
 
+        $middlewareQueue
             // Parse various types of encoded request bodies so that they are
             // available as array through $request->getData()
             // https://book.cakephp.org/5/en/controllers/middleware.html#body-parser-middleware

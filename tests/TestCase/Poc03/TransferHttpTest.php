@@ -102,8 +102,11 @@ final class TransferHttpTest extends TestCase
 
     public function testDisabledInNormalEnvironment(): void
     {
-        putenv('APP_ENV=production');
+        putenv('APP_ENV=development');
         $this->get(self::URL);
         $this->assertResponseCode(404);
+        putenv('APP_ENV=production');
+        $this->get(self::URL);
+        $this->assertResponseCode(503);
     }
 }

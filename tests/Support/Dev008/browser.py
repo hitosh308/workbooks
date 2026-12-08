@@ -547,7 +547,8 @@ def run(origin, screenshots, executable, container):
             saved, count=1,
         )
         assert changes == 1
-        expired_payload += b'GuestMigration|a:1:{s:7:"fixture";b:1;}'
+        if os.environ.get("DEV021_GUEST_RELEASE") != "1":
+            expired_payload += b'GuestMigration|a:1:{s:7:"fixture";b:1;}'
         for record in repair:
             assert not record.exists()
             record.write_bytes(expired_payload)

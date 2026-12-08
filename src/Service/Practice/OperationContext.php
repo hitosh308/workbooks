@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Practice;
 
 use App\Service\Deletion\IsolatedRestoreEpoch;
+use App\Service\Release\ReleaseMode;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Http\Exception\BadRequestException;
@@ -17,6 +18,10 @@ use Throwable;
 final class OperationContext
 {
     public const LIFETIME = 30 * 86400;
+    private const GUEST_OPERATIONS = [
+        'start', 'preferences', 'register', 'remove', 'pause', 'resume', 'terminate', 'submit',
+        'answer', 'navigate', 'draft',
+    ];
     private const FORMAT = 1;
     private const MAX_LENGTH = 2048;
 
@@ -74,6 +79,7 @@ final class OperationContext
      */
     public function issue(array $subject, string $operation, array $target): array
     {
+        self::requireActor($subject[0], $operation);
         [$active, $epoch] = $this->configuration();
         $now = $this->formTime ??= self::now($this->db);
         $expires = $now + ($subject[0] === 'guest' ? 86400 : self::LIFETIME);
@@ -99,6 +105,7 @@ final class OperationContext
      */
     public function issueWithdrawal(array $claims): string
     {
+        ReleaseMode::requireMember();
         [$kid, $epoch] = $this->configuration();
         $body = self::withdrawalBody($kid, $epoch, $claims);
 
@@ -114,6 +121,7 @@ final class OperationContext
      */
     public function matchesWithdrawal(mixed $token, array $claims): bool
     {
+        ReleaseMode::requireMember();
         [, $epoch] = $this->configuration();
         if (
             !is_string($token) || strlen($token) > 97
@@ -144,6 +152,7 @@ final class OperationContext
      */
     public function authorize(mixed $token, string $id, array $subject, string $operation, array $target): void
     {
+        self::requireActor($subject[0], $operation);
         [, $epoch] = $this->configuration();
         if (!is_string($token) || $token === '') {
             throw new BadRequestException('署名付き操作文脈が必要です。画面を開き直してください。');
@@ -267,6 +276,14 @@ final class OperationContext
     private function subjectDigest(array $subject, string $key): string
     {
         return hash_hmac('sha256', 'subject:' . json_encode($subject, JSON_THROW_ON_ERROR), $key);
+    }
+
+    /** Guest mode cannot sign or authorize an operation for a member or a member-only action. */
+    private static function requireActor(string $kind, string $operation): void
+    {
+        if (ReleaseMode::guest() && ($kind !== 'guest' || !in_array($operation, self::GUEST_OPERATIONS, true))) {
+            throw new ForbiddenException('操作種別が無効です。');
+        }
     }
 
     /** Ask the client to refresh the state instead of reissuing a request automatically. */

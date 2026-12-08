@@ -8,6 +8,7 @@ use Cake\Http\ResponseEmitter;
 use Cake\Http\Server;
 use Cake\Http\ServerRequestFactory;
 use Psr\Http\Message\ResponseInterface;
+use Throwable;
 
 final class RestoreDrainServer extends Server
 {
@@ -16,7 +17,14 @@ final class RestoreDrainServer extends Server
     /** Hold the permit through response streaming, session close and CakePHP termination callbacks. */
     public function serve(): void
     {
-        $this->bootstrap();
+        try {
+            $this->bootstrap();
+        } catch (Throwable) {
+            $path = explode('?', (string)($_SERVER['REQUEST_URI'] ?? ''), 2)[0];
+            (new ResponseEmitter())->emit(RestoreDrainMiddleware::unavailable($path));
+
+            return;
+        }
         $request = ServerRequestFactory::fromGlobals();
         $emitted = false;
         $response = (new RestoreDrainMiddleware())->protect(

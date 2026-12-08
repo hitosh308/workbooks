@@ -6,6 +6,7 @@ namespace App\Service\Practice;
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
+use App\Service\Release\ReleaseMode;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Database\Exception\MissingConnectionException;
@@ -45,6 +46,7 @@ final class MemberStore implements PracticeStore
         private readonly string $token,
         private readonly OperationContext $operations,
     ) {
+        ReleaseMode::requireMember();
     }
 
     /**

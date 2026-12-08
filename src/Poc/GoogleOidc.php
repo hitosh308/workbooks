@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Poc;
 
 use App\Service\Account\WithdrawalFreshness;
+use App\Service\Release\ReleaseMode;
 use Cake\Http\Client;
 use Cake\Http\Client\Response;
 use Firebase\JWT\JWK;
@@ -31,6 +32,7 @@ final class GoogleOidc
         #[SensitiveParameter] private readonly string $clientSecret,
         private readonly string $callbackUrl,
     ) {
+        ReleaseMode::requireMember();
     }
 
     /**
@@ -38,7 +40,7 @@ final class GoogleOidc
      */
     public static function enabled(): bool
     {
-        return env('POC_GOOGLE_OIDC_ENABLED', '0') === '1';
+        return !ReleaseMode::guest() && env('POC_GOOGLE_OIDC_ENABLED', '0') === '1';
     }
 
     /**

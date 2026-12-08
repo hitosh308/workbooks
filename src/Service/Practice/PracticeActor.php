@@ -7,6 +7,8 @@ use App\Service\Account\MemberAuthentication;
 use App\Service\Account\MemberAuthException;
 use App\Service\Account\MemberAuthStatus;
 use App\Service\Account\MemberSessions;
+use App\Service\Release\GuestAdmission;
+use App\Service\Release\ReleaseMode;
 use Cake\Http\Exception\ForbiddenException;
 use Cake\Http\Exception\ServiceUnavailableException;
 use Cake\Http\ServerRequest;
@@ -25,6 +27,15 @@ final class PracticeActor
      */
     public function __construct(private readonly ServerRequest $request, private readonly PracticeCatalog $catalog)
     {
+        $this->operations = new OperationContext($catalog->connection());
+        if (ReleaseMode::guest()) {
+            GuestAdmission::requirePermit($catalog->connection());
+            $this->token = null;
+            $this->member = null;
+            $this->incarnation = null;
+
+            return;
+        }
         $this->token = $request->getCookie(MemberSessions::COOKIE);
         $auth = $request->getAttribute('memberAuthentication');
         if (!$auth instanceof MemberAuthentication) {
@@ -32,7 +43,6 @@ final class PracticeActor
         }
         $this->member = $auth->status === MemberAuthStatus::Anonymous ? null : $auth->requireMember();
         $this->incarnation = $auth->incarnationUuid;
-        $this->operations = new OperationContext($catalog->connection());
     }
 
     /** Require a member actor before reading permanent learning history. */

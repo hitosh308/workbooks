@@ -5,6 +5,8 @@ namespace App\Service\Admin;
 
 use App\Service\Deletion\IsolatedRestoreEpoch;
 use App\Service\Deletion\MemberAdmission;
+use App\Service\Release\GuestAdmission;
+use App\Service\Release\ReleaseMode;
 use Cake\Database\Connection;
 use Closure;
 
@@ -26,6 +28,8 @@ final class AdminAuth
     /** Issue the first OWNER or recover an existing OWNER without issuing a session. */
     public function provision(string $mode, string $login): string
     {
+        ReleaseMode::requireMember();
+
         return $this->operation(function () use ($mode, $login): string {
             $this->lockDirectory();
             $target = $this->account($login);
@@ -465,7 +469,7 @@ final class AdminAuth
      */
     private function operation(Closure $work, ?Closure $finish = null, ?Closure $beforeTransaction = null): mixed
     {
-        $result = MemberAdmission::run($this->db, function () use ($work, $finish, $beforeTransaction) {
+        $execute = function () use ($work, $finish, $beforeTransaction) {
             if ($beforeTransaction !== null) {
                 $beforeTransaction();
             }
@@ -483,7 +487,13 @@ final class AdminAuth
                     $finish();
                 }
             }
-        });
+        };
+        if (ReleaseMode::guest()) {
+            GuestAdmission::requirePermit($this->db);
+            $result = $execute();
+        } else {
+            $result = MemberAdmission::run($this->db, $execute);
+        }
         if ($result instanceof AdminDenied) {
             throw $result;
         }

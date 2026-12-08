@@ -5,13 +5,19 @@ namespace App\Controller;
 
 use App\Service\Account\AnalyticsConsent;
 use App\Service\Account\MemberAuthException;
+use App\Service\Account\MemberPolicies;
 use App\Service\Account\MemberSessions;
 use App\Service\Operations\ContactIntake;
 use App\Service\Practice\GuestStore;
+use App\Service\Release\ReleaseMode;
 use Cake\Core\Configure;
+use Cake\Database\Exception\MissingConnectionException;
+use Cake\Http\Exception\NotFoundException;
+use Cake\Http\Exception\ServiceUnavailableException;
 use Cake\Http\Response;
 use Cake\Validation\Validation;
 use Closure;
+use PDOException;
 
 final class InformationController extends AppController
 {
@@ -23,6 +29,10 @@ final class InformationController extends AppController
     /** Serve the public information pages without requiring an active membership. */
     public function show(string $page): Response
     {
+        $guest = ReleaseMode::guest();
+        if (ReleaseMode::guarded() && $page === 'contact' && $this->request->is('post')) {
+            throw new NotFoundException();
+        }
         $title = self::PAGES[$page];
         $this->set(compact('page', 'title') + ['breadcrumbs' => [
             ['label' => 'ホーム', 'url' => '/'], ['label' => $title],
@@ -30,23 +40,41 @@ final class InformationController extends AppController
         $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store')
             ->withHeader('X-Robots-Tag', 'noindex'));
         if ($page === 'terms' || $page === 'privacy') {
-            $members = new MemberSessions($this->fetchTable('Categories')->getConnection());
+            $db = $this->fetchTable('Categories')->getConnection();
             try {
-                $policy = $members->policies()[strtoupper($page)];
-                $document = $members->policyDocument($policy['id'], $policy['hash']);
+                if ($guest) {
+                    $policies = new MemberPolicies($db);
+                    $policy = $policies->current($policies->timeline())[strtoupper($page)];
+                    $approved = getenv('APP_GUEST_' . strtoupper($page) . '_SHA256');
+                    if (!is_string($approved) || !hash_equals($policy['hash'], $approved)) {
+                        throw new ServiceUnavailableException();
+                    }
+                    $document = $policies->document($policy['hash']);
+                } else {
+                    $members = new MemberSessions($db);
+                    $policy = $members->policies()[strtoupper($page)];
+                    $document = $members->policyDocument($policy['id'], $policy['hash']);
+                }
                 $this->set('policy', $policy);
-            } catch (MemberAuthException) {
-                $document = file_get_contents(ROOT . '/resources/policies/' . $page . '-draft.txt');
+            } catch (MemberAuthException | ServiceUnavailableException | PDOException | MissingConnectionException) {
+                if ($guest) {
+                    if (getenv('APP_ENV') === 'production') {
+                        throw new ServiceUnavailableException();
+                    }
+                    $document = '承認済みの文書は準備中です。';
+                } else {
+                    $document = file_get_contents(ROOT . '/resources/policies/' . $page . '-draft.txt');
+                }
             }
             $this->set('document', $document);
         }
         if ($page === 'privacy') {
-            $token = $this->request->getCookie(MemberSessions::COOKIE);
+            $token = $guest ? null : $this->request->getCookie(MemberSessions::COOKIE);
             $this->set('analytics', AnalyticsConsent::read($this->request));
             $this->set('actorContext', is_string($token) ? MemberSessions::actorContext($token)
                 : GuestStore::actor($this->request->getCookie(GuestStore::COOKIE)));
         }
-        $inbox = Configure::read('Contact.inboxWriter');
+        $inbox = ReleaseMode::guarded() ? null : Configure::read('Contact.inboxWriter');
         $this->set('contactEnabled', $inbox instanceof Closure);
         if ($page === 'contact' && $this->request->is('post')) {
             $reply = $this->request->getData('reply');

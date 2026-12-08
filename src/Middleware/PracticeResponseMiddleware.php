@@ -11,6 +11,7 @@ use App\Service\Account\MemberSessions;
 use App\Service\Account\WithdrawalReauthentication;
 use App\Service\Deletion\MemberAdmission;
 use App\Service\Practice\DuplicateConflict;
+use App\Service\Release\ReleaseMode;
 use Cake\Database\Connection;
 use Cake\Datasource\ConnectionManager;
 use Cake\Http\Exception\HttpException;
@@ -46,7 +47,7 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
         }
         $catalog = $request->getParam('controller') === 'Catalog';
         $token = $request->getCookie(MemberSessions::COOKIE);
-        if ($catalog && $token === null && !MemberAdmission::required()) {
+        if ($catalog && $token === null && (!MemberAdmission::required() || ReleaseMode::guest())) {
             return $handler->handle($request)->withAddedHeader('Vary', 'Cookie');
         }
         if (!$catalog && !preg_match($pattern, $request->getPath())) {
@@ -55,10 +56,10 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
         $login = $request->getParam('controller') === 'MemberAccess'
             && in_array($request->getParam('action'), ['index', 'start', 'callback', 'consent', 'logout'], true);
         try {
-            $response = MemberAdmission::required()
+            $response = ReleaseMode::guest() ? $handler->handle($request) : (MemberAdmission::required()
                 ? $this->admitted($request, $handler, $catalog, $token, $login)
                 : ($login ? LoginSessionFiles::request($request->getSession(), fn() => $handler->handle($request))
-                    : $handler->handle($catalog ? $this->memberNavigation($request, $token) : $request));
+                    : $handler->handle($catalog ? $this->memberNavigation($request, $token) : $request)));
         } catch (Throwable $exception) {
             $status = $exception instanceof HttpException ? $exception->getCode() : 500;
             if ($exception instanceof MemberAuthException) {

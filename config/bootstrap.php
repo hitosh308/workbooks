@@ -32,6 +32,7 @@ require __DIR__ . DIRECTORY_SEPARATOR . 'paths.php';
  */
 require CORE_PATH . 'config' . DS . 'bootstrap.php';
 
+use App\Service\Release\ReleaseMode;
 use Cake\Cache\Cache;
 use Cake\Core\Configure;
 use Cake\Core\Configure\Engine\PhpConfig;
@@ -192,7 +193,9 @@ if ($stagingRuntime) {
     WorkbooksStaging::database(ConnectionManager::get('default'), WorkbooksStaging::profile());
 }
 unset($stagingRuntime);
-TransportFactory::setConfig(Configure::consume('EmailTransport'));
+$transports = Configure::consume('EmailTransport');
+TransportFactory::setConfig(ReleaseMode::guest() ? ['default' => ['className' => 'Debug']] : $transports);
+unset($transports);
 Mailer::setConfig(Configure::consume('Email'));
 Log::setConfig(Configure::consume('Log'));
 Security::setSalt(Configure::consume('Security.salt'));

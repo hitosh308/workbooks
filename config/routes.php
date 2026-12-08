@@ -24,6 +24,7 @@
 use App\Controller\Dev\UiPreviewController;
 use App\Poc\GoogleOidc;
 use App\Poc03\Sandbox;
+use App\Service\Release\ReleaseMode;
 use Cake\Routing\Route\DashedRoute;
 use Cake\Routing\RouteBuilder;
 
@@ -54,8 +55,9 @@ return function (RouteBuilder $routes): void {
      */
     $routes->setRouteClass(DashedRoute::class);
 
+    $guest = ReleaseMode::guest();
     $production = env('APP_ENV') === 'production';
-    if (!$production && GoogleOidc::enabled()) {
+    if (!$guest && !$production && GoogleOidc::enabled()) {
         $routes->prefix('Poc', function (RouteBuilder $builder): void {
             $builder->get('/google-oidc', 'GoogleOidc::index', 'poc-google-oidc');
             $builder->post('/google-oidc/start', 'GoogleOidc::start', 'poc-google-oidc-start');
@@ -63,17 +65,19 @@ return function (RouteBuilder $routes): void {
         });
     }
 
-    if (!$production && Sandbox::enabled()) {
+    if (!$guest && !$production && Sandbox::enabled()) {
         $routes->prefix('Poc03', function (RouteBuilder $builder): void {
             $builder->connect('/transfer', 'Transfer::index');
         });
     }
 
-    $routes->prefix('Poc02', function (RouteBuilder $builder): void {
-        $builder->connect('/sessions', 'Sessions::index', ['_name' => 'poc02-sessions']);
-    });
+    if (!$guest) {
+        $routes->prefix('Poc02', function (RouteBuilder $builder): void {
+            $builder->connect('/sessions', 'Sessions::index', ['_name' => 'poc02-sessions']);
+        });
+    }
 
-    if (UiPreviewController::enabled()) {
+    if (!$guest && UiPreviewController::enabled()) {
         $routes->connect('/_dev/questions/{example}', [
             'prefix' => 'Dev',
             'controller' => 'QuestionPreview',
@@ -94,8 +98,8 @@ return function (RouteBuilder $routes): void {
         ]);
     }
 
-    // Private response and admission policies rely on explicit application routes.
-    $routes->scope('/', function (RouteBuilder $builder): void {
+    // Only routes in this scope are classified for the guest release.
+    $routes->scope('/', $guest ? ['guestRelease' => true] : [], function (RouteBuilder $builder) use ($guest): void {
         /*
          * Here, we are connecting '/' (base path) to a controller called 'Pages',
          * its action called 'display', and we pass a param to select the view file
@@ -104,7 +108,7 @@ return function (RouteBuilder $routes): void {
         $builder->get('/', 'Catalog::home');
         foreach (\App\Controller\InformationController::PAGES as $page => $title) {
             $builder->connect('/' . $page, ['controller' => 'Information', 'action' => 'show', 'page' => $page])
-                ->setMethods($page === 'contact' ? ['GET', 'HEAD', 'POST'] : ['GET', 'HEAD'])->setPass(['page']);
+                ->setMethods($page === 'contact' && !$guest ? ['GET', 'HEAD', 'POST'] : ['GET', 'HEAD'])->setPass(['page']);
         }
         $builder->get('/analytics/frame', 'AnalyticsConsent::frame');
         $builder->get('/robots.txt', 'Catalog::robots');
@@ -119,15 +123,6 @@ return function (RouteBuilder $routes): void {
         $builder->get('/certifications/{code}/{version}', 'Catalog::version')->setPass(['code', 'version']);
 
         $builder->get('/admin', 'AdminOperations::dashboard');
-        foreach (['members', 'question-reports'] as $section) {
-            $route = ['controller' => 'AdminOperations', 'section' => $section];
-            $builder->get('/admin/' . $section, $route + ['action' => 'index'])->setPass(['section']);
-            if ($section === 'members') {
-                $builder->post('/admin/members/search', $route + ['action' => 'index'])->setPass(['section']);
-            }
-            $builder->post('/admin/' . $section . '/{id}', $route + ['action' => 'change'])
-                ->setPatterns(['id' => '[1-9][0-9]*'])->setPass(['section', 'id']);
-        }
         $builder->get('/admin/login', 'AdminAuth::login');
         $builder->post('/admin/login', 'AdminAuth::signIn');
         $builder->post('/admin/logout', 'AdminAuth::logout');
@@ -164,30 +159,7 @@ return function (RouteBuilder $routes): void {
                 ->setPatterns(['operation' => implode('|', array_keys($actions))])->setPass(['section', 'operation']);
         }
 
-        $builder->get('/account/login', 'MemberAccess::index');
-        $builder->post('/account/login/start', 'MemberAccess::start');
-        $builder->get('/account/login/callback', 'MemberAccess::callback');
-        $builder->post('/account/login/consent', 'MemberAccess::consent');
-        $builder->get('/account/login/policy/{id}/{hash}', 'MemberAccess::policy')
-            ->setPatterns(['id' => '[1-9][0-9]*', 'hash' => '[0-9a-f]{64}'])->setPass(['id', 'hash']);
-        $builder->post('/account/logout', 'MemberAccess::logout');
-        $builder->get('/account/history-migration', 'HistoryMigrations::index');
-        $builder->post('/account/history-migration', 'HistoryMigrations::confirm');
-        $builder->get('/account/history-migration/{id}', 'HistoryMigrations::completed')->setPass(['id']);
-        $builder->get('/account/settings', 'MemberAccess::settings');
-        $builder->get('/account/withdrawal', 'MemberAccess::withdrawal');
-        $builder->post('/account/withdrawal/reauth', 'MemberAccess::withdrawalReauth');
-        $builder->post('/account/withdrawal/confirm', 'MemberAccess::withdrawalConfirm');
-
-        foreach (['question-reports', 'certification-requests'] as $kind) {
-            $route = ['controller' => 'Operations', 'action' => 'submission', 'kind' => $kind];
-            $builder->connect('/' . $kind . '/new', $route)->setMethods(['GET', 'POST'])->setPass(['kind']);
-            $builder->post('/api/v1/' . $kind, $route)->setPass(['kind']);
-        }
         $builder->get('/mypage', 'Practice::mypage');
-        $builder->get('/mypage/history', 'Practice::history');
-        $builder->get('/mypage/statistics/{certification}/{version}', 'Practice::statistics')
-            ->setPass(['certification', 'version']);
         $builder->get('/review', 'Practice::review');
         $builder->get('/review/bookmarks', [
             'controller' => 'Practice', 'action' => 'review', 'bookmarkList' => true,
@@ -210,9 +182,6 @@ return function (RouteBuilder $routes): void {
         $builder->post('/learning-preferences/{exam}', 'Practice::saveSettings')->setPass(['exam']);
         $builder->scope('/api/v1', function (RouteBuilder $api): void {
             $api->put('/analytics-consent', 'AnalyticsConsent::update');
-            $api->get('/history-migrations/preview', 'HistoryMigrations::preview');
-            $api->post('/history-migrations', 'HistoryMigrations::execute');
-            $api->get('/history-migrations/{id}', 'HistoryMigrations::result')->setPass(['id']);
             $api->post('/operation-contexts', 'Practice::issueOperation');
             $api->get('/review/summary', [
                 'controller' => 'Practice', 'action' => 'api', 'apiOperation' => 'reviewSummary',
@@ -245,11 +214,51 @@ return function (RouteBuilder $routes): void {
             ])->setPass(['id']);
         });
 
-        /*
-         * ...and connect the rest of 'Pages' controller's URLs.
-         */
-        $builder->connect('/pages/*', 'Pages::display');
     });
+
+    if (!$guest) {
+        $routes->scope('/', function (RouteBuilder $builder): void {
+            foreach (['members', 'question-reports'] as $section) {
+                $route = ['controller' => 'AdminOperations', 'section' => $section];
+                $builder->get('/admin/' . $section, $route + ['action' => 'index'])->setPass(['section']);
+                if ($section === 'members') {
+                    $builder->post('/admin/members/search', $route + ['action' => 'index'])->setPass(['section']);
+                }
+                $builder->post('/admin/' . $section . '/{id}', $route + ['action' => 'change'])
+                    ->setPatterns(['id' => '[1-9][0-9]*'])->setPass(['section', 'id']);
+            }
+
+            $builder->get('/account/login', 'MemberAccess::index');
+            $builder->post('/account/login/start', 'MemberAccess::start');
+            $builder->get('/account/login/callback', 'MemberAccess::callback');
+            $builder->post('/account/login/consent', 'MemberAccess::consent');
+            $builder->get('/account/login/policy/{id}/{hash}', 'MemberAccess::policy')
+                ->setPatterns(['id' => '[1-9][0-9]*', 'hash' => '[0-9a-f]{64}'])->setPass(['id', 'hash']);
+            $builder->post('/account/logout', 'MemberAccess::logout');
+            $builder->get('/account/history-migration', 'HistoryMigrations::index');
+            $builder->post('/account/history-migration', 'HistoryMigrations::confirm');
+            $builder->get('/account/history-migration/{id}', 'HistoryMigrations::completed')->setPass(['id']);
+            $builder->get('/account/settings', 'MemberAccess::settings');
+            $builder->get('/account/withdrawal', 'MemberAccess::withdrawal');
+            $builder->post('/account/withdrawal/reauth', 'MemberAccess::withdrawalReauth');
+            $builder->post('/account/withdrawal/confirm', 'MemberAccess::withdrawalConfirm');
+
+            foreach (['question-reports', 'certification-requests'] as $kind) {
+                $route = ['controller' => 'Operations', 'action' => 'submission', 'kind' => $kind];
+                $builder->connect('/' . $kind . '/new', $route)->setMethods(['GET', 'POST'])->setPass(['kind']);
+                $builder->post('/api/v1/' . $kind, $route)->setPass(['kind']);
+            }
+            $builder->get('/mypage/history', 'Practice::history');
+            $builder->get('/mypage/statistics/{certification}/{version}', 'Practice::statistics')
+                ->setPass(['certification', 'version']);
+            $builder->scope('/api/v1', function (RouteBuilder $api): void {
+                $api->get('/history-migrations/preview', 'HistoryMigrations::preview');
+                $api->post('/history-migrations', 'HistoryMigrations::execute');
+                $api->get('/history-migrations/{id}', 'HistoryMigrations::result')->setPass(['id']);
+            });
+            $builder->connect('/pages/*', 'Pages::display');
+        });
+    }
 
     /*
      * If you need a different set of middleware or none at all,
