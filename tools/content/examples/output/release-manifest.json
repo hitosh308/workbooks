@@ -67,11 +67,12 @@
   },
   "source_sha256": "06aa0e92060a69cd04ae93fb17519a848c6737c026cf095195d6c6d89eb8c3bc",
   "config_sha256": "f98a04d70469e40b84ab80900087ff54b82297bc06b1c7c8ef72e8e0295c1a80",
+  "ledger_version": 2,
   "registration_schema": "1.0",
-  "package_id": "f10db209-b17b-4ada-ae05-e327b013f2a2",
-  "package_hash": "696952df7378e291f1b6dd61373fb8d86bda9ad3f4e2cefc553798c17bb21d86",
+  "package_id": "a6230caf-470a-4d92-a960-263ec89412ea",
+  "package_hash": "f1ff70e552289980a93f1aed1be239431c9ce87afdb834755ba0794ec2cfd32c",
   "file": "content.zip",
-  "file_sha256": "cc331d60810a36dac28992feb42e69b6ec4fa9662c7363d97624a570ad81fbf6",
+  "file_sha256": "30acd44fd53ad03c843fe8a031e7c038a334d0641d46f2d6db5245637218c075",
   "records": {
     "L1": {
       "production_id": "L1",
@@ -85,7 +86,7 @@
         "lights",
         "symbol"
       ],
-      "predicted_code": "Q-4a9bdcedc2101350c2bf653a610aebdf"
+      "predicted_code": "Q-a06fa7019d12e1d3074501b287cc550c"
     },
     "L2": {
       "production_id": "L2",
@@ -99,7 +100,7 @@
         "lights",
         "symbol"
       ],
-      "predicted_code": "Q-dd9ca45a81a3ee82bded4cf7f9b952c6"
+      "predicted_code": "Q-6d59a1d228a7479d3467d92035c539cd"
     },
     "L3": {
       "production_id": "L3",
@@ -113,7 +114,7 @@
         "lights",
         "symbol"
       ],
-      "predicted_code": "Q-752aeb3d665fae5cbdc32299bf928616"
+      "predicted_code": "Q-df51791b0e1fa6df7b05e691185f7ab7"
     },
     "L4": {
       "production_id": "L4",
@@ -263,6 +264,11 @@
       "review_schema": "review-1.0",
       "observed_rule_versions": [],
       "produced": 5,
+      "new_questions": 5,
+      "revised_questions": 0,
+      "produced_versions": 5,
+      "registered_versions": null,
+      "published_versions": null,
       "locally_validated": 5,
       "eligible_for_package": 3,
       "independent_pass": 0,
@@ -363,6 +369,11 @@
       "review_schema": "review-1.0",
       "observed_rule_versions": [],
       "produced": 5,
+      "new_questions": 5,
+      "revised_questions": 0,
+      "produced_versions": 5,
+      "registered_versions": null,
+      "published_versions": null,
       "locally_validated": 5,
       "eligible_for_package": 3,
       "independent_pass": 0,

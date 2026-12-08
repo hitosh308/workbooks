@@ -23,6 +23,12 @@ function catalog(array $masters, array $config): array
         $index[$section] = [];
         foreach ($masters[$section] ?? [] as $row) {
             uniqueKey($index[$section], $row['code'], $row);
+            if ($section === 'certifications') {
+                demand($row['code'] === $cert, '資格マスタが対象外です');
+            }
+            if ($section === 'exam_versions') {
+                demand($row['code'] === $exam, '試験版マスタが対象外です');
+            }
             if (isset($row['certification'])) {
                 demand($row['certification'] === $cert, 'マスタの資格が対象外です');
             }
@@ -175,8 +181,8 @@ function packageData(array $release, string $uuid, array $sections): array
  */
 function production(string $configPath, string $sourcePath): array
 {
-    $rawConfig = bytes($configPath);
-    $rawSource = bytes($sourcePath);
+    $rawConfig = bytes($configPath, CONFIG_LIMIT);
+    $rawSource = bytes($sourcePath, SOURCE_LIMIT);
     $config = schema($rawConfig, 'config');
     $source = schema($rawSource, 'production');
     $masters = $source['masters'];
@@ -217,7 +223,7 @@ function production(string $configPath, string $sourcePath): array
         }
         $row = convert($q);
         demand(!isset($row['local_id']) || !in_array($row['local_id'], $updates, true), "$id は更新対象と衝突します");
-        $target = ($row['code'] ?? $id) . '/' . $q['version_no'];
+        $target = $row['code'] ?? $id;
         uniqueKey($targets, $target, true);
         $digest = QuestionContent::registrationDigest($row);
         demand(!isset($digests[$digest]), "$id 完全一致重複 " . ($digests[$digest] ?? ''));

@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace ContentToolkit;
 
-use DateTimeZone;
+use App\Service\Content\ImportPackage;
 use InvalidArgumentException;
 use RuntimeException;
 
@@ -24,9 +24,12 @@ function run(array $args): array
     if ($operation === 'validate') {
         return validation(production($args[0], $args[1]));
     }
-    $store = localPath($args[0]);
+    $store = safePath($args[0]);
     folder($store);
-    $lock = fopen("$store/.content-toolkit.lock", 'c');
+    demand(realpath($store) === $store, '成果物ストアの実体パスが不正です');
+    $lockPath = safePath("$store/.content-toolkit.lock");
+    demand(!exists($lockPath) || is_file($lockPath), '台帳ロックに通常ファイルが必要です');
+    $lock = fopen($lockPath, 'c');
     if (!$lock || !flock($lock, LOCK_EX)) {
         throw new RuntimeException('台帳をロックできません');
     }
@@ -37,50 +40,71 @@ function run(array $args): array
 
         $dir = $store . '/' . code($args[1]);
         [$state, $package] = artifact($dir);
+        $data = $package->data;
         if ($operation === 'release-manifest') {
-            return $state + ['validation' => validation($state), 'environments' => [
-                'staging' => overview($dir, $state, 'staging'), 'production' => overview($dir, $state, 'production')]];
+            $environments = [];
+            foreach (['staging', 'production'] as $env) {
+                $environments[$env] = overview($state, $env, workflow($dir, $state, $data, $env));
+            }
+
+            return $state + ['validation' => validation($state), 'environments' => $environments];
         }
         $env = $args[2];
         demand(in_array($env, ['staging', 'production'], true), '環境はstagingまたはproductionです');
+        $saved = workflow($dir, $state, $data, $env);
         if ($operation === 'report') {
-            return overview($dir, $state, $env);
+            return overview($state, $env, $saved);
         }
         $envDir = "$dir/$env";
-        folder($envDir);
-        $receiptPath = "$envDir/receipt.json";
+        $receiptDir = "$envDir/registration";
         if ($operation === 'reconcile') {
             $result = evidence($state, document($args[3]), $env);
-            freeze($receiptPath, encode($result));
+            if ($saved['receipt'] !== null) {
+                demand($saved['receipt'] === $result, '確定済み登録証跡と異なります');
+
+                return $saved['receipt'];
+            }
+            folder($envDir);
+            bundle($receiptDir, static fn(string $tmp) => writeRecord($tmp, 'receipt', $result));
 
             return $result;
         }
 
-        demand(is_file($receiptPath), 'この環境のS050確定結果がありません');
-        $receipt = document($receiptPath);
+        $receipt = $saved['receipt'];
+        demand($receipt !== null, 'この環境のS050確定結果がありません');
         if ($operation === 'blind-export') {
-            $result = blindQuestions($package->data, $receipt);
-            freeze("$envDir/blind.json", encode($result));
-
-            return $result;
+            return $saved['distribution']['public'] ?? createDistribution("$envDir/distribution", $data, $receipt);
         }
-        $input = document($args[3]);
         if ($operation === 'blind-record') {
-            demand(is_file("$envDir/blind.json"), '独立解答ファイルが未生成です');
+            demand($saved['distribution'] !== null, '独立解答ファイルが未生成です');
 
-            return blindRecord($input, $state, $env, $receipt, $envDir);
+            $answers = sealAnswers(
+                "$envDir/independent",
+                document($args[3]),
+                $saved['distribution']['binding'],
+                instant($receipt['registered_at']),
+                $saved['answers'],
+            );
+
+            return ['distribution_id' => $answers['distribution_id'], 'sealed_at' => $answers['sealed_at'],
+                'answer_digest' => ImportPackage::digest($answers), 'answered_count' => count($answers['answers'])];
         }
         if ($operation === 'review-build') {
-            demand(is_file("$envDir/answers.json"), '独立解答が固定されていません');
-            $rules = $args[4] === '-' ? [] : document($args[4]);
+            demand($saved['answers'] !== null, '独立解答が固定されていません');
+            $rules = $args[4] === '-' ? [] : document($args[4], CONFIG_LIMIT);
 
-            return reviewBuild($state, $package->data, $env, $envDir, $input, $rules);
+            return reviewBuild($state, $data, $env, $envDir, $saved, document($args[3], ASSESSMENT_LIMIT), $rules);
         }
 
-        $result = publication($input, $state, $env, $receipt);
-        folder("$envDir/publications");
-        $stamp = instant($result['observed_at'])->setTimezone(new DateTimeZone('UTC'))->format('YmdHis.u');
-        freeze("$envDir/publications/$stamp.json", encode($result));
+        $result = publication(document($args[3], EXPORT_LIMIT), $state, $env, $receipt);
+        $parent = "$envDir/publications";
+        folder($parent);
+        $destination = $parent . '/' . publicationStamp($result['observed_at']);
+        if (exists($destination)) {
+            demand(readRecord($destination, 'publication') === $result, '同一日時の公開観測記録が異なります');
+        } else {
+            bundle($destination, static fn(string $tmp) => writeRecord($tmp, 'publication', $result));
+        }
 
         return $result;
     } finally {

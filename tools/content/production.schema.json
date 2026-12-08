@@ -1,5 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "資格・試験版は資格別設定と照合し、同じ正式問題コードの複数版は別バッチとする。",
   "type": "object",
   "properties": {
     "release": {

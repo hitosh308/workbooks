@@ -20,11 +20,11 @@ release=lamp-demo
 
 最後の引数を `json` にすると単体JSONを生成する。リリースごとに形式を固定する。同じストア・リリースID・入力バイト・形式なら確定済みファイルを再利用する。内容、設定、形式を変えた場合は新しいリリースIDを指定する。パッケージUUIDは初回に生成して台帳に保存する。別ストアでbuildし直すと別リリースになる。再配布・バックアップではストアを含めて確定版を保全する。
 
-`examples/output/` にJSON、同内容のZIP、独立解答用JSON、未検証のレビュー形式標本、集計、台帳を収録した。全て架空の標本で、実登録・独立レビュー・公開の証明には使えない。台帳・集計は証跡を取り込む前の状態。レビュー標本の0点・固定日時は形式試験値。標本ZIPのUUIDは配布済みファイル固有で、手元で新規buildしたUUIDとは異なる。
+`examples/output/` にJSON、同内容のZIP、独立配布・返却JSON、未検証のレビュー形式標本、集計、台帳を収録した。全て架空の標本で、実登録・独立レビュー・公開の証明には使えない。台帳・集計は証跡を取り込む前の状態。レビュー標本の0点・固定日時は形式試験値。標本ZIPのUUIDは配布済みファイル固有で、手元で新規buildしたUUIDとは異なる。
 
 ## 入力とマッピング
 
-1バッチを1資格・1試験版・1リリースとして扱う。資格別設定のひな形は `exam-config.template.json`。実行可能な入力一式は `examples/exam-config.json`、`examples/production.json`。入力の機械定義は `config.schema.json` と `production.schema.json` で、読み込み時に既存 `resources/content/import.schema.json` の `$defs` を結合する。
+1バッチを1資格・1試験版・1リリースとして扱う。対象外の資格・試験版・分野は新規行も更新行も拒否する。同じ正式問題コードの複数版は別バッチに分ける。共有カテゴリ・知識・資料の明示更新と既存S050の参照済み資料・媒体の更新制約は引き続き適用する。資格別設定のひな形は `exam-config.template.json`。実行可能な入力一式は `examples/exam-config.json`、`examples/production.json`。入力の機械定義は `config.schema.json` と `production.schema.json` で、読み込み時に既存 `resources/content/import.schema.json` の `$defs` を結合する。
 
 | 制作入力 | 登録・台帳 |
 |---|---|
@@ -57,15 +57,16 @@ release=lamp-demo
 "$tool" release-manifest "$store" "$release"
 ```
 
-- **reconcile** は環境名、registration_package_id、registered_at、receipt_reference、s050を受け取る。s050には確定結果のstatus=COMMITTED、package_id、package_hash、version_hashes（正式コード/版→ハッシュ）が必要。全問突合して `staging/receipt.json` を固定する。S050のWeb結果は版ハッシュを表示する。管理APIの簡略応答にはpackage_id・version_hashesが含まれず、登録完了の実日時も別証跡から転記する必要がある。不足時は保留。CLIは提出証跡の真正性を認証しない。
-- **blind-export** は実登録に対応する問題だけを `staging/blind.json` に出力する。別コンテキストに渡すのはこのファイルだけ。本文等の自由記述が答えを示していないか制作側で確認する。
-- **blind-record** の入力は環境名、registration_package_id、blind_sha256とanswers配列。各行はquestion_code、version_no、blind_answer_ids（選択肢コード配列）、blind_answered_at。全対象・版を照合し、正解開示前に `staging/answers.json` を固定する。sealed_atはローカルで固定した実時刻。登録・解答日時の置換や過去の解答の上書きは行わない。解答理由等を含む独立解答の原本は別途保全する。
-- **review-build** は同じ環境の確定記録・固定解答を必要とする。評価入力のルートはenvironment、registration_package_id、rule_version、created_at、reviews。各行にはproduction_id、正式question_code、version_no、実content_hash、reviewed_at、model_name（不明ならnull）、suitability_evidence、ratings、critical_findings、checksを指定。登録・解答・固定・レビュー・原票作成の実時系列を照合する。一部の問題だけを評価することもできる。
+- **reconcile** は環境名、registration_package_id、registered_at、receipt_reference、s050を受け取る。s050には確定結果のstatus=COMMITTED、package_id、package_hash、version_hashes（正式コード/版→ハッシュ）が必要。全件を突合して `staging/registration/receipt.json` と対応するダイジェストを確定する。S050のWeb結果と、別に保存した登録完了の実日時を使用する。管理APIの簡略応答で不足する項目は元の記録を確認する。CLIは提出証跡の一致を照合する。真正性の確認は担当者が行う。
+- **blind-export** は `staging/distribution/blind.json` を確定する。配布仕様は `blind-2.0`。解答者に渡すのはこのファイルと解答手順だけとする。ランダムな `distribution_id` と、提示順で決める `question_id`（Q001等）、`choice_id`（C01等）を使用する。問題種別・本文・選択肢本文と、明示指定がある場合の選択数を含む。指定のない選択数は `null`。元コード、版・ハッシュ、対応表、正解・解説は制作側だけに保管する。本文や選択肢本文に答えを示すヒントがないか配布前に確認する。
+- **blind-record** の入力仕様は `blind-answer-2.0`。環境・登録パッケージUUIDは担当者が付け、配布IDとSHA-256は実際に解答者へ渡したファイルの値を用いる。解答者から受領した問題ID・中立選択肢ID・実解答日時を全件提出し、正解開示前に固定する。標準出力の `answer_digest` と `distribution_id` を次の評価原票に転記する。解答理由等の受領原本も別途保全する。
+- **review-build** の入力は `environment`、`registration_package_id`、`distribution_id`、`answer_digest`、`rule_version`、`created_at`、`reviews`。各行にはproduction_id、正式question_code、version_no、実content_hash、reviewed_at、model_name（不明ならnull）、suitability_evidence、ratings、critical_findings、checksを指定する。登録・解答・固定・レビュー・原票作成の時系列を照合する。固定後の中立選択肢IDを元コードへ戻して採点し、登録用 `review-1.0` に元コードを出す。一部の問題だけの評価も可能。
 - ratingsは `accuracy/sources/scope/clarity/choices/learning/difficulty` の7キー。それぞれ `{"coefficient":0.8,"reason":"実際の理由"}` の形。配点30/20/15/10/10/10/5、係数を整数の十分率で計算して合計後に切り捨てる。NG-01〜10はcritical_findingsの各キーでCLEAR／FOUND／NOT_CHECKED。未記載は未確認。checksはreview-1.0と同じcheck_code/result/findings/evidence、N/Aにはreasonが必要。
 - 外部ルール設定はstatus、environment、certification、exam、version、required_checks、approval_referenceを持つ。別途承認を得た設定だけをAPPROVEDとして担当者が渡す。`examples/candidate-rules.json` の14候補は未承認。正式設定がない場合には最後の引数に `-` または候補設定を渡す。CNT-122待ちの評価記録は保存するが、対応する登録レビューは出力しない。SYSTEM_BODY_MATCHは予約済み。
-- 評価履歴は `staging/assessments/連番/result.json`。対象、係数、理由、NG、未丸め総点、整数値、品質判定を保存する。判定可能な行は同ディレクトリの `review.json` にまとめて既存readReviewで最終検査する。FAILは失敗証跡として取り込める。WARNはS051で解消・受容するまで保留。NG未確認・必須欠落・未承認設定の行は登録用出力から除外する。同じ入力・ルール・固定解答の再実行は以前の同じ成果物を返す。
+- 評価履歴は `staging/assessments/連番/result.json`。対象、係数、理由、NG、未丸め総点、整数値、品質判定を保存する。判定可能な行は同ディレクトリの `review.json` にまとめて既存readReviewで最終検査する。FAILは失敗証跡として取り込める。WARNはS051で解消・受容するまで保留。NG未確認・必須欠落・未承認設定の行は登録用出力から除外する。同じ入力・ルール・固定解答の再実行は同じ成果物を返す。評価履歴は保持し、台帳・点数・検証済み網羅率は `reviewed_at` のUTC時点で最新の行を採用する。後着の旧評価は履歴に記録し、新しい登録用ファイルには含めない。同じ時点・同じ内容は再登録せず、相反する内容は競合として拒否する。最新のHELD・WARN・FAILは古いPASSより優先する。登録に使う原票は現在の台帳と照合する。
 - **publication-record** は明示的な観測用オプション。environment、registration_package_id、observed_at、export（既存authoring-1の完全なスナップショット）が必要。同一資格・試験版・正式コード・版・ハッシュで、公開版かつACTIVE収録の件数を観測日時別に保存する。オーナー承認を推定しない。
-- **report / release-manifest** は標準出力。制作済み、ローカル検査に通った件数、保留を除くパッケージ対象、独立レビュー合格、未着手／保留／不合格、スコア分布、分野等の件数を確認できる。網羅率は公式項目と詳細キーワードごとに、制作済み／検証済み（自動検査・独立レビューPASS）／公開観測済みを分離する。証跡のない登録・公開はnull。複数の評価記録のある問題は最新の記録を集計する。台帳には両環境の状態、配布ファイル名・ハッシュ、版予測と実登録結果が入る。
+- **report / release-manifest** は標準出力。制作済み、ローカル検査に通った件数、保留を除くパッケージ対象、独立レビュー合格、未着手／保留／不合格、スコア分布、分野等の件数を確認できる。網羅率は公式項目と詳細キーワードごとに、制作済み／検証済み（自動検査・独立レビューPASS）／公開観測済みを分離する。未実施の登録・公開は `null`。前提証跡の欠損や不一致はエラーを返す。台帳には両環境の状態、配布ファイル名・ハッシュ、版予測と実登録結果が入る。
+- 集計の `produced`、`registered`、`published` は対象の論理問題数。対応する `*_versions` は対象の版数。1バッチで同一問題は1版なので値は一致する。制作数は `new_questions` と `revised_questions` に分ける。別リリースの件数を合算する際は正式コードで重複を除く。公開観測は当該リリースの正式コード・版・ハッシュに限定する。
 
 例の記号値は説明用である。次の形に実証跡を転記する。
 
@@ -84,6 +85,23 @@ release=lamp-demo
 }
 ```
 
+独立解答の形式は架空標本を参照。実際の運用では解答者から受領した日時とIDを使用する。[返却JSON標本](examples/output/independent-answers.json)
+
+## 入力容量
+
+通常ファイルを開いた直後にサイズを検査し、読込み量にも上限を設ける。JSONは深さ64まで。
+
+| 種別 | 上限 | 根拠 |
+|---|---:|---|
+| 資格別設定・品質ルール | 1 MiB | シラバス、件数計画、必須項目のための設定枠 |
+| 制作原本 | 8 MiB | 登録対象のほか、保留問題・制作メタデータを含む |
+| 登録証跡・独立解答 | 2 MiB | 1バッチの対象版・解答の一覧を収容 |
+| 評価原票 | 4 MiB | 登録用レビューのほか、7項目の理由・NG判定を含む |
+| 公開観測入力 | 32 MiB | authoring-1の資格横断スナップショットを受け取る |
+| 内部台帳・評価履歴の1記録 | 16 MiB | 原票と集計根拠を保持 |
+
+登録パッケージの既存制約（格納JSON 2 MiB、パッケージ8 MiB、全セクション合計1,000件）と `review-1.0` の2 MiB・500件上限も適用する。
+
 ## 終了コード・再実行
 
 | コード | 対応 |
@@ -92,11 +110,17 @@ release=lamp-demo
 | 1 | 入力不適合、証跡不足、日時・ハッシュ不一致、確定済みリリース変更など。診断された入力を修正。すでに配布した内容の改訂には新release_idと、新版に必要な再レビューを用意する |
 | 2 | 引数、I/O、権限、ディスク容量等の実行エラー。環境を修復して再実行。ストアは同一ローカルファイルシステムでflock、ハードリンク、renameが使える場所に置く |
 
-ストアは担当者だけが書ける場所で管理する。CLIの排他と追記専用ファイルは競合・誤上書きを防ぐ。外部から編集された台帳や偽の承認証跡を認証する署名機能は持たない。
+ストアは担当者だけが書ける専用ディレクトリに置く。CLIは管理パスの祖先・ファイルのシンボリックリンクを拒否し、ストアの実体パスを確認する。各成果物はストア内の排他制御下で、同一ファイルシステム上の一時ディレクトリから確定する。強制終了で残った `.tmp-*` は確定履歴に含めない。
+
+バックアップは書込みのない時点でストア全体を取得し、復元後に `release-manifest` で両環境の整合性を確認する。空白・日本語・角括弧を含む別名へ復元できる。配布ファイル、登録証跡、配布マッピング、固定解答、評価、公開観測と各ダイジェストを一緒に保全する。固定解答の `independent/answers.sha256` は原票とは別ファイルで、リリース・環境・登録証跡・配布ID・対象版とハッシュ・配布SHA-256・解答・固定日時を含む正規化記録を照合する。ダイジェストは記録の差替えを検出するためのもので、署名ではない。記録とダイジェスト両方に書込み可能な権限者への真正性保証や、証跡とそれを参照する後続記録が一緒に消えた場合の検出には、別途保全したバックアップ・記録との照合が必要。復元時もCLIと並行してストアを書き換えない。
+
+台帳は `ledger_version: 2`。旧台帳は読込み時に「旧形式」で拒否し、旧独立解答も `blind-answer-2.0` の検査で拒否する。旧ストア・配送済みファイル・実登録の証跡は保全する。未登録バッチは新しいリリースIDで生成し直す。登録済み旧版は再配布や新規採番を避け、実登録記録と対象版を担当者が照合して引継ぎを判断する。固定済みの旧形式の解答を新形式の解答として転用しない。Web取込のSchema 1.0とreview-1.0は同じ。
 
 ## STD-003・004への修正提案と後続タスク
 
-- STD-003は制作IDと登録用local_id・正式コード・版を分け、指定選択数nullと正誤式2択を明記する。各問題の公式項目・詳細語との明示リンク、保留理由、解答固定時刻、環境別登録証跡を追加する。
+- STD-003は制作ID・local_id・正式コード・版・中立IDを分け、指定選択数nullと正誤式2択、1バッチ1資格・1試験版・1問題1版、公式項目・詳細語とのリンク、保留理由、環境別証跡、問題数と版数を明記する。
+- STD-004は実登録→環境別配布→独立解答固定→正解開示→評価→S051・公開観測の順序、復元後の整合性確認、最新評価のUTC時点・同時刻競合、登録前の再確認を定める。
+- PRM-000〜006のうち該当する工程に、制作マスタのスコープ検査、配布専用JSONと中立ID、固定ダイジェストの受渡し、正式ルール不在時の保留、版別の履歴と集計を反映する。個別プロンプトへの割当は正式原本を確認して決める。
 - STD-002/003は7項目の未丸め得点・理由と、登録時の切り捨て整数を併記する。未知のNG・未検証・WARNを合格に算入しない。
 - **CNT-121** までは検証と本番で登録結果・独立解答・レビュー原票を別々に管理する。同一コンテンツファイルを配布し、本番へのレビュー移送は保留。STD-004の順序を移送契約の確定後に更新する。
 - **CNT-122** で対象資格・版・環境の承認済み必須集合とルール版を配付し、S051設定との一致を確認する。
@@ -106,7 +130,10 @@ release=lamp-demo
 
 ```sh
 python3 -B tools/content/tests/acceptance.py
+python3 -B tools/content/tests/fix_acceptance.py
 vendor/bin/phpunit tests/TestCase/Content/ContentToolkitTest.php
 ```
 
 AC01〜24は一時ディレクトリの架空2資格でCLIの実入口を検査する。通常テストは同梱標本を変更しない。PHPUnitから同じ検査を実行する。採点境界、環境間拒否、ID・ハッシュ不一致、固定解答、公開観測、再配布を含む。隔離テスト内のAPPROVED、S050、採点・公開観測は試験値である。
+
+FX-AC01〜15は独立解答の匿名化・改変や混入の検知、時系列、集計、パス・容量・静的検査と再実行を確認する。両スイートはフルCIのPHPUnitから実行する。

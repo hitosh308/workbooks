@@ -9,4 +9,6 @@
     <file>config/Seeds/</file>
     <file>src/</file>
     <file>tests/</file>
+    <file>tools/content/</file>
+    <file>bin/content-toolkit</file>
 </ruleset>

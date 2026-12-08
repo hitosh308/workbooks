@@ -35,8 +35,12 @@ function publication(array $doc, array $state, string $env, array $receipt): arr
     scoped($doc, $state, $env);
     demand(instant($doc['observed_at'] ?? null) >= instant($receipt['registered_at']), '公開確認日時が登録前です');
     $export = $doc['export'] ?? [];
-    demand(($export['format'] ?? null) === 'authoring-1' && is_array($export['questions'] ?? null)
-        && is_array($export['exam_questions'] ?? null), 'authoring-1の版・収録一覧が必要です');
+    demand(
+        ($export['format'] ?? null) === 'authoring-1'
+            && is_array($export['questions'] ?? null) && array_is_list($export['questions'])
+            && is_array($export['exam_questions'] ?? null) && array_is_list($export['exam_questions']),
+        'authoring-1の版・収録一覧が必要です',
+    );
     $active = [];
     foreach ($export['exam_questions'] as $row) {
         if (
@@ -49,46 +53,40 @@ function publication(array $doc, array $state, string $env, array $receipt): arr
     $versions = [];
     foreach ($export['questions'] as $row) {
         if ($row['certification'] === $state['config']['certification_code']) {
-            $versions[$row['code'] . '/' . $row['version_no']] = $row;
+            uniqueKey($versions, $row['code'] . '/' . $row['version_no'], $row);
         }
     }
-    $published = [];
+    $published = $targets = [];
     foreach ($receipt['questions'] as $id => $q) {
         $key = $q['question_code'] . '/' . $q['version_no'];
         demand(
             isset($versions[$key]) && $versions[$key]['content_hash'] === $q['content_hash'],
             "$key 公開観測の版・ハッシュ不一致",
         );
-        if (isset($active[$key]) && $versions[$key]['status'] === 'PUBLISHED') {
+        $targets[$id] = $q + ['status' => $versions[$key]['status'], 'active' => isset($active[$key])];
+        if ($targets[$id]['active'] && $targets[$id]['status'] === 'PUBLISHED') {
             $published[] = $id;
         }
     }
 
-    return ['observed_at' => $doc['observed_at'], 'published_ids' => $published];
+    return receiptScope($receipt) + ['observed_at' => utc(instant($doc['observed_at'])),
+        'targets' => $targets, 'published_ids' => $published];
 }
 
 /**
  * @param array<string, mixed> $state
+ * @param array<string, mixed> $workflow
  * @return array<string, mixed>
  */
-function overview(string $dir, array $state, string $env): array
+function overview(array $state, string $env, array $workflow): array
 {
-    $base = "$dir/$env";
-    $receipt = is_file("$base/receipt.json") ? document("$base/receipt.json") : null;
-    $snapshots = paths("$base/publications/*.json");
-    $observed = $snapshots ? document(end($snapshots)) : null;
-    $assessed = $files = [];
-    foreach (paths("$base/assessments/*/result.json") as $file) {
-        $entry = document($file);
-        foreach ($entry['results'] as $id => $result) {
-            $assessed[$id] = ['status' => $result['status'], 'score' => $result['unrounded'],
-                'rule_version' => $entry['rule_version']];
-        }
-        if ($entry['file']) {
-            $reviewPath = dirname($file) . '/review.json';
-            demand(hash_file('sha256', $reviewPath) === $entry['file']['sha256'], 'レビュー配布ファイルが変更されています');
-            $files[] = ['path' => substr($reviewPath, strlen($dir) + 1)] + $entry['file'];
-        }
+    $receipt = $workflow['receipt'];
+    $observed = $workflow['publication'];
+    $assessed = $workflow['assessments']['latest'];
+    $files = [];
+    foreach ($workflow['assessments']['files'] as $file) {
+        $file['path'] = "$env/" . $file['path'];
+        $files[] = $file;
     }
     $published = $observed['published_ids'] ?? [];
     $publishedSet = array_fill_keys($published, true);
@@ -133,6 +131,11 @@ function overview(string $dir, array $state, string $env): array
         'review_schema' => 'review-1.0',
             'observed_rule_versions' => array_values(array_unique(array_column($assessed, 'rule_version'))),
         'produced' => count($state['records']),
+        'new_questions' => count(array_filter($state['records'], static fn($r) => $r['existing_code'] === null)),
+        'revised_questions' => count(array_filter($state['records'], static fn($r) => $r['existing_code'] !== null)),
+        'produced_versions' => count($state['records']),
+        'registered_versions' => $receipt ? count($receipt['questions']) : null,
+        'published_versions' => $observed ? count($published) : null,
         'locally_validated' => count($state['records']), 'eligible_for_package' => $eligible,
         'independent_pass' => $statuses['PASS'] ?? 0,
         'failed' => $statuses['FAIL'] ?? 0, 'held' => ($statuses['HELD'] ?? 0) + ($statuses['WARN'] ?? 0),

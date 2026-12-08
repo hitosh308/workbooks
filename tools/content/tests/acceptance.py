@@ -45,6 +45,18 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec='microseconds')
 
 
+def assessment_binding(seal_dir, blind):
+    return dict(distribution_id=blind['distribution_id'],
+                answer_digest=(seal_dir / 'answers.sha256').read_text().strip())
+
+
+def retime(doc):
+    doc['created_at'] = now()
+    for row in doc['reviews']:
+        row['reviewed_at'] = doc['created_at']
+    return doc
+
+
 def suite(tmp, sample_dir=None):
     cfg = tmp / 'config.json'
     src = tmp / 'source.json'
@@ -129,17 +141,20 @@ def suite(tmp, sample_dir=None):
     check(11, refused and rebuilt['package_id'] != release['package_id'] and update['code'] == rec['questions']['L1']['question_code']
           and update['update'] is True and 'local_id' not in update)
     blind = run('blind-export', *args)
-    check(12, all(set(q) == {'question_code','version_no','question_type','body','required_selection_count','choices'}
-                  and all(set(c) == {'code','body'} for c in q['choices']) for q in blind['questions'])
+    check(12, set(blind) == {'schema_version','distribution_id','questions'}
+          and blind['schema_version'] == 'blind-2.0'
+          and all(set(q) == {'question_id','question_type','body','required_selection_count','choices'}
+                  and all(set(c) == {'choice_id','body'} for c in q['choices']) for q in blind['questions'])
           and blind['questions'][1]['required_selection_count'] is None)
-    blind_file = directory/'staging/blind.json'
-    frozen = dict(common, blind_sha256=hashlib.sha256(blind_file.read_bytes()).hexdigest(), answers=[
-        dict(question_code=q['question_code'],version_no=q['version_no'],blind_answer_ids=answer,blind_answered_at='2026-01-02T00:00:00Z')
-        for q,answer in zip(blind['questions'],[['A'],['A','C'],['B']])])
+    blind_file = directory/'staging/distribution/blind.json'
+    frozen = dict(common, schema_version='blind-answer-2.0', distribution_id=blind['distribution_id'],
+                  blind_sha256=hashlib.sha256(blind_file.read_bytes()).hexdigest(), answers=[
+        dict(question_id=q['question_id'], choice_ids=answer, blind_answered_at='2026-01-02T00:00:00Z')
+        for q,answer in zip(blind['questions'],[['C01'],['C01','C03'],['C02']])])
     answer_file = save(tmp/'answers.json', frozen)
     sealed = run('blind-record', *args, answer_file)
     tampered = copy.deepcopy(frozen)
-    tampered['answers'][0]['blind_answer_ids'] = ['B']
+    tampered['answers'][0]['choice_ids'] = ['C02']
     check(13, run('blind-record', *args, save(tmp/'tampered.json',tampered),status=1)
           and run('blind-record', *args, answer_file) == sealed)
     keys = ['accuracy','sources','scope','clarity','choices','learning','difficulty']
@@ -156,7 +171,7 @@ def suite(tmp, sample_dir=None):
             suitability_evidence='TEST-ONLY 形式検査',ratings={k:{'coefficient':changes.get(k,1),'reason':'形式試験値'} for k in keys},
             critical_findings={f'NG-{i:02}':'CLEAR' for i in range(1,11)},
             checks=[dict(check_code='ANSWER_ACCURACY',result='PASS',findings='架空の試験入力',evidence=['TEST-ONLY'])]))
-    review = dict(common,created_at=reviewed,rule_version='TEST-ONLY',reviews=assessments)
+    review = dict(common, **assessment_binding(directory/'staging/independent', blind), created_at=reviewed,rule_version='TEST-ONLY',reviews=assessments)
     def assess(doc, rules=rules_file):
         return run('review-build', *args, save(tmp/'assessment.json',doc),rules)
     scored = assess(review)
@@ -167,11 +182,11 @@ def suite(tmp, sample_dir=None):
     bad['reviews'][1]['critical_findings'].pop('NG-10')
     bad['reviews'][2]['checks'][0]['check_code']='OPTIONAL'
     bad['reviews'][2]['checks'][0]['result']='NOT_CHECKED'
-    blocked=assess(bad)
+    blocked=assess(retime(bad))
     negative = copy.deepcopy(review)
     for row, result in zip(negative['reviews'], ['FAIL','NOT_CHECKED','WARN']):
         row['checks'][0]['result'] = result
-    flags=assess(negative)
+    flags=assess(retime(negative))
     check(15, [r['status'] for r in blocked['results'].values()] == ['FAIL','HELD','HELD']
           and [r['status'] for r in flags['results'].values()] == ['FAIL','FAIL','WARN'])
     out = directory/'staging/assessments/000001/review.json'
@@ -191,13 +206,10 @@ def suite(tmp, sample_dir=None):
     run('blind-export',store,release_id,'production')
     transfer=run('blind-record',store,release_id,'production',save(tmp/'transfer.json',dict(frozen,environment='production')),status=1)
     check(17, no_receipt and bad_hash and before and transfer)
-    candidate=assess(review,EXAMPLES/'candidate-rules.json')
+    candidate=assess(retime(copy.deepcopy(review)),EXAMPLES/'candidate-rules.json')
     check(18, candidate['file'] is None and all('CNT-122' in r['held'] for r in candidate['results'].values()))
     # A new real assessment in production would require new timestamps and evidence. This suite only simulates staging.
-    review['created_at']=now()
-    for row in review['reviews']:
-        row['reviewed_at']=review['created_at']
-    assess(review)
+    assess(retime(review))
     report=run('report',*args)
     check(19, report['distribution']=={'domain_code':{'OP':5},'knowledge_item_code':{'SIGN':4,'PAUSE':1},
           'difficulty':{'BASIC':4,'STANDARD':1},'question_type':{'SINGLE':3,'MULTIPLE':1,'TRUE_FALSE':1}}
@@ -230,6 +242,7 @@ def suite(tmp, sample_dir=None):
         shutil.copyfile(artifact,sample_dir/'content.zip')
         (sample_dir/'content.json').write_bytes(ZipFile(artifact).read('content.json'))
         shutil.copyfile(blind_file,sample_dir/'blind.json')
+        save(sample_dir/'independent-answers.json',frozen)
         # Published examples do not claim independent review or a production release.
         demo=copy.deepcopy(output)
         for r in demo['reviews']:
@@ -241,7 +254,7 @@ def suite(tmp, sample_dir=None):
         subprocess.run([os.environ.get('PHP_CLI','php'),'-r','define("ROOT",$argv[1]);require ROOT."/vendor/autoload.php"; App\\Service\\Content\\ImportPackage::readReview($argv[2]);',str(BASE.parents[1]),str(sample_dir/'review.json')],check=True)
         clean=tmp/'unobserved'/release_id
         clean.mkdir(parents=True)
-        for f in ['release.json','content.zip']:
+        for f in ['release.json','release.sha256','content.zip']:
             shutil.copyfile(directory/f,clean/f)
         save(sample_dir/'report.json',run('report',clean.parent,release_id,'staging'))
         save(sample_dir/'release-manifest.json',run('release-manifest',clean.parent,release_id))

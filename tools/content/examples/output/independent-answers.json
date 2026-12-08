@@ -1,0 +1,31 @@
+{
+  "environment": "staging",
+  "registration_package_id": "a6230caf-470a-4d92-a960-263ec89412ea",
+  "schema_version": "blind-answer-2.0",
+  "distribution_id": "3c50556f-3e12-497a-98c2-0d76a0343de9",
+  "blind_sha256": "047cf45c9e7251f16c2f5879500766474fc1c7cd3bd65b65ec3601b579025965",
+  "answers": [
+    {
+      "question_id": "Q001",
+      "choice_ids": [
+        "C01"
+      ],
+      "blind_answered_at": "2026-01-02T00:00:00Z"
+    },
+    {
+      "question_id": "Q002",
+      "choice_ids": [
+        "C01",
+        "C03"
+      ],
+      "blind_answered_at": "2026-01-02T00:00:00Z"
+    },
+    {
+      "question_id": "Q003",
+      "choice_ids": [
+        "C02"
+      ],
+      "blind_answered_at": "2026-01-02T00:00:00Z"
+    }
+  ]
+}
