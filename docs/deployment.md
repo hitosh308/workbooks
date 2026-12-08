@@ -597,6 +597,65 @@ STG01時点で実機確認に残った項目の進捗は、以下の実機証跡
 5. ログ秘匿、停止と排出、配備経路、DB再照合・個別承認の各条件を満たした後、現行の整合バックアップを取得し、暗号化・読戻し・復元可能性を確認する。上位の書込み停止を維持して `check` → `dry-run` → 差分の `review`・承認 → `apply` → `status` の既存手順を使う。初回Basic認証の先行設定に必要な `review` は `check` の前に実施する。配備・投入・削除の都度DBと閉鎖を再検査し、未達があれば操作を停止する。[Basic認証の先行設定](#検証用basic認証と書込み停止) · [初回配備・日常更新](#初回配備日常更新)
 6. 配備後も閉鎖したままスモーク結果を保全する。オーナーが検証利用を承認してから、検証側の書込み停止だけを解除し、Basic認証・非公開パス拒否・主要アプリ動作を架空データで検証する。CSP、通常Safari、承認後のcronを確認する。本番の閉鎖・公開・復元ゲートは既存の本番手順で管理する。
 
+## 検証環境のGoogle会員ログイン
+
+対象は `staging-shikakumo.heibon-salaryman.com` のBasic認証下にあるオーナー限定の検証環境。Google Auth PlatformとOAuthクライアントはオーナーが検証専用プロジェクトに作成済み。検証の承認済み配備、下記の規約登録、実機ログ秘匿の確認を済ませてから、オーナーが有効にする。
+
+### 実Googleを有効にする前のログ確認
+
+2026年12月8日の診断 `shikakumo-logcheck-20261208T104406` ではBasic認証成功204、認証失敗401、架空のOAuth callback 303を観測した。対応するアクセスログ・エラーログは12月9日以降に照合予定。認可コードなどの非記録は未確認。[認証ログの確認記録](#認証ログの確認記録)
+
+1. OAuthを無効にしたまま、診断の検証Host・JSTの時刻・パス・応答ステータスを記録する。再試験が必要な場合は、使い捨てBasic認証情報と、`code`・`state`・診断用Cookieにそれぞれ異なる架空値を使う。同じ時間帯に認証付きの204、認証なしの401、認証付きの `/account/login/callback` の303を観測する。実Googleへの遷移や実認可コードの採取は保留する。
+2. 検証Hostと時刻、パス、ステータスを手掛かりに、さくらのアクセス・エラー、TLS終端・プロキシ、Apache、PHP、Cakeのログと転送先を照合する。架空値、Basic認証情報のBase64形、URLエンコード形、`Authorization`、`Cookie`、`Set-Cookie`、callbackのクエリ、トークンや秘密値を含み得るリクエスト・応答ダンプが保存されていないことを確認する。場所・時刻・対応件数・判定を記録し、実値やログ原文は共有資料から除く。対応行を識別できない場合や事業者内部のログを観測できない場合は未確認として残す。
+3. アプリのcallbackはGETで、通常の応答に `Referrer-Policy: no-referrer` と `Cache-Control: private, no-store` を設定し、通常のリダイレクト先にはcallbackのクエリを引き継がない。Googleとの通信エラーは汎用の案内に変換する。Cakeの既存 `PrivateErrorLogger` は例外の型・ソース名・行を記録し、リクエスト情報・例外本文・トレースを除外する。これらの制御と、PHPを呼ぶ前にさくら側で付くアクセス・エラーログの制御はそれぞれ確認する。
+4. クエリ等が記録される場合は、さくらに検証Host単位の除外可否と、前段・エラー・転送経路も含む適用範囲を確認する。管理可能なApacheではcallback用のアクセスログをメソッド・パス・ステータスなどに限定する。書式では `%U` を使い、リクエスト行 `%r`、クエリ `%q`、Refererや認証・Cookieのヘッダーを含めない。callbackだけをアクセスログの対象外にする案では、他の診断経路の記録と除外設定の根拠を確認し、エラー・前段側でも再試験する。同居ブログに及ぶログ設定の変更はオーナー判断を要する。
+5. 検証Host単位の制御や事業者の非記録の裏付けを取れない場合は、有効化を保留して模擬認証を継続するか、ログを管理できる別の検証環境を用意するかをオーナーが判断する。別環境では前段も管理対象に含め、Basic認証、検証専用DBと資格情報、固定callbackの許可リスト、Google側の登録を改めて設計・承認する。
+
+### 検証専用規約の登録
+
+1. オーナーが[利用規約・プライバシーポリシー文案](dev-021.md#検証専用規約の文案)を確認し、確定した各本文をUTF-8テキストとして私有領域に保存する。対象は検証専用。検証側の書込み停止・cron排出と更新前バックアップを済ませ、既存の `bin/deploy check` で検証用の配置とDB接続を照合する。MySQLにも検証専用アカウントで接続し、`SELECT DATABASE(), @@server_uuid, CURRENT_USER(), @@hostname, @@port;` を[個別承認記録](#さくら共有mysqlの個別承認)と照合する。
+2. 各本文のSHA-256を `sha256 -q <本文ファイルのパス>` で求める。実体ディレクトリ `$PRIVATE/policies`（0700）に、本文のバイト列を変えず `<小文字64桁のSHA-256>.txt` として置く。同じディレクトリに0600の一時ファイルを作り、内容・ハッシュを照合してから `ln` で新規パスを作り、一時ファイルを除去する。既に同名ファイルがあれば、単一リンクの正規ファイル・0600・同一ハッシュを確認して再利用する。不一致は作業を止めて来歴を確認する。
+3. `policy_versions` の `policy_type`、`version_no`、`effective_from`、`requires_reconsent`、`LOWER(HEX(content_hash))` を確認する。以下の版名は初版の例。再実行時に両版が登録済みで、承認した本文のハッシュ・発効時刻・再同意フラグが一致し、両方が現行なら登録済みとして扱う。片方だけ存在する、内容が異なる、別の発効予定版がある場合はオーナーと照合する。改定時は別の版名で登録する。
+
+両版が未登録なら、同じ接続で次のトランザクションを実行する。2つのプレースホルダーを各本文のSHA-256に置き換える。`ROW_COUNT()` が2で、本文のハッシュと発効日時を再照合できた場合に `COMMIT` する。異常時は `ROLLBACK` し、既存版・同意履歴は保持する。`requires_reconsent=1` により、旧版に同意した検証会員にも新しい文面を提示する。
+
+```sql
+START TRANSACTION;
+SET @effective_at = UTC_TIMESTAMP(6);
+INSERT INTO policy_versions
+    (policy_type, version_no, effective_from, requires_reconsent, content_hash, created, modified)
+SELECT draft.kind, 'staging-oauth01-v1', @effective_at, 1, UNHEX(draft.digest), @effective_at, @effective_at
+FROM (
+    SELECT 'TERMS' AS kind, '<TERMS_SHA256>' AS digest
+    UNION ALL
+    SELECT 'PRIVACY', '<PRIVACY_SHA256>'
+) AS draft
+WHERE DATABASE() = 'heibon-salaryman_workbooks_stg';
+SELECT ROW_COUNT();
+SELECT policy_type, version_no, effective_from, requires_reconsent, LOWER(HEX(content_hash)) AS sha256
+FROM policy_versions
+WHERE policy_type IN ('TERMS', 'PRIVACY') AND effective_from <= UTC_TIMESTAMP(6)
+ORDER BY policy_type, effective_from DESC, id DESC;
+```
+
+### 設定、切替と実機試験
+
+1. 承認済みの検証checkoutで、`/home/heibon-salaryman/.staging.workbooks-private/environment.json` の私有コピーに以下の4キーを追記する。2つのプレースホルダーはオーナー保管の検証専用クライアントIDとシークレットで置き換える。Google側ではWebクライアントと許可済みテストユーザーを確認し、承認済みリダイレクトURIを完全一致させる。スコープは `openid email`。資格情報はコマンド引数・履歴・チケット・チャットに転記せず、端末の記録を止めて編集する。
+
+   ```json
+   {
+     "MEMBER_GOOGLE_STAGING_ENABLED": "1",
+     "MEMBER_GOOGLE_CLIENT_ID": "<検証専用クライアントID>",
+     "MEMBER_GOOGLE_CLIENT_SECRET": "<検証専用クライアントシークレット>",
+     "MEMBER_GOOGLE_CALLBACK_URL": "https://staging-shikakumo.heibon-salaryman.com/account/login/callback"
+   }
+   ```
+
+2. 既存キー、0700／0600、実体パスを確認し、[既存の設定置換手順](#検証環境の初回設定)で4キーを同時に反映する。既定は無効。フラグは文字列 `"0"` または未設定で無効、`"1"` で有効。無効時はOAuthの3キーを省略するか空文字にそろえる。部分設定、型・形式・callbackの不一致、Web・CLI・cronの上書き競合は起動前に拒否される。検証以外での `"1"` は拒否される。IDと秘密の組み合わせおよび所属プロジェクトは、オーナーがGoogle側の同一クライアントで照合する。
+3. 書込み停止中は `php bin/deploy check <配備済みSHA>`、`php bin/deploy status` と `php bin/cake.php --help` を検証checkoutで実行する。cron再開前に同じ検証設定で `php bin/backup staging manual` の結果を確認する。
+4. オーナー承認後に検証側の書込み停止を解除し、`/account/login` がBasic認証なしで401、認証ありでログインボタンを表示することを確認する。Basic認証を維持したブラウザーで検証用Googleアカウントを使い、規約2件の表示と未同意時の登録拒否、同意後の登録、本人のみの学習履歴、ゲスト履歴の確認付き移行、ログアウトと再ログイン、別ブラウザーのセッション分離、Google側の取消を確認する。応答ヘッダーとログの秘匿、GA4・広告・メール・PoCの停止、退会・復元ゲート、本番の閉鎖も照合する。判定は対象SHA・日時・環境・結果のみ記録する。
+5. 設定異常やログ秘匿の未達が判明したら、検証側の書込みを停止し、フラグを `"0"` に変更すると同時にOAuthの3キーを取り除く。`check` と `status` を実行し、承認を得て検証を再開する場合はBasic認証とログインボタンの非表示を再確認する。既存セッションは従来の期限・失効手順で扱い、漏洩時は該当資格の失効・変更と影響確認を行う。
+
 ## 日次バックアップ
 
 DEV-021-BKP01は、検証・本番のDB、公開画像、質問の非公開画像、規約文書を、D21-02Aで承認した環境別のサーバー内resticリポジトリへ暗号化保存する。検証から受け入れる。本番での実行・cron有効化は本番の復元ゲート、全入口の排出と運用条件の確認、オーナー承認まで保留する。現行の本番構成ではCLIも復元ゲートで停止する。[D21-02Aと残存リスク](dev-021.md#d21-02a-日次バックアップのサーバー内保管)
@@ -682,7 +741,7 @@ PATH=/usr/local/bin:/usr/bin:/bin
 0 3 * * * umask 077 && cd /home/heibon-salaryman/staging.workbooks && php -d display_errors=0 -d log_errors=0 bin/backup staging daily >> /home/heibon-salaryman/.staging.workbooks-private/backup-cron.log 2>/dev/null
 ```
 
-stdoutと `backup-status.json` は対象環境、モード、開始・終了（JST）、結果、失敗工程、取得できた場合のスナップショットID、日次の最終成功日時、終了コードを記録する。モニターは環境別の `backup-status.json` の `last_success_at` を読み、未記録・期待した実行窓を越えた欠測・失敗を確認する。手動取得では日次の最終成功日時を更新しない。排他を取れなかった実行はcronの要約に記録される。ログを0600で保持し、保存期間に従ってローテーションする。
+stdoutと `backup-status.json` は対象環境、モード、開始・終了（JST）、結果、失敗工程、取得できた場合のスナップショットID、日次の最終成功日時、終了コードを記録する。D21-07Aにより、MVPでは外部監視・アラートを延期し、オーナーが環境別の `backup-status.json` の `last_success_at` と `backup-cron.log` を手動で読み、未記録・期待した実行窓を越えた欠測・失敗を確認する。障害・バックアップ失敗の発見遅延は残存リスクとし、サービス成長後に再評価する。手動取得では日次の最終成功日時を更新しない。排他を取れなかった実行はcronの要約に記録される。ログを0600で保持し、保存期間に従ってローテーションする。[D21-07A](dev-021.md#d21-07a-mvpの外部監視アラート延期)
 
 異常時は結果の工程、DBの照合記録、配備の進行、媒体の存在と権限、空き容量、resticのスナップショット一覧を順に確認する。失敗後の復元候補は成功記録のIDに照合する。resticの保持工程だけが失敗した場合も、新規IDと失敗を記録し、日次の最終成功日時は前回値を維持する。原因解消後に再実行する。作業領域の平文は終了時に削除する。強制終了・電源断で残った場合は、配備ロックと子プロセスの停止を確認し、次回実行で残存物を清掃する。PHPにpcntlがある場合はSIGTERM・SIGINTでも後始末を行う。
 
