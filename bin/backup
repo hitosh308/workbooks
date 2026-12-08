@@ -1,0 +1,535 @@
+#!/usr/bin/env php
+<?php
+declare(strict_types=1);
+
+use App\Service\Deletion\MemberAdmission;
+use Cake\Core\Configure;
+use Cake\Core\Configure\Engine\PhpConfig;
+use Cake\Database\Connection;
+use Cake\Database\Driver\Mysql;
+use Cake\Datasource\ConnectionManager;
+
+final class DailyBackup
+{
+    private const HOME = '/home/heibon-salaryman';
+    private const PRODUCTION_HOST = 'mysql3120.db.sakura.ne.jp';
+    private const SESSION_TABLES = ['admin_sessions', 'member_sessions'];
+    private const WORK_FILES = ['client.cnf', 'database.sql', 'manifest.json', 'paths', 'result'];
+    private const SHA = '/\A[0-9a-f]{40}\z/';
+    private const SNAPSHOT = '/\A[0-9a-f]{64}\z/';
+
+    private string $root;
+    private string $private;
+    private string $public;
+    private string $work;
+    private int $uid;
+    private bool $staging;
+    private string $started;
+    private string $phase = 'layout';
+    private ?string $snapshot = null;
+    private ?string $lastSuccess = null;
+    private int $signal = 0;
+    private $lock = null;
+    private bool $locked = false;
+    private bool $workReady = false;
+
+    public function __construct(private readonly string $environment, private readonly string $mode)
+    {
+        $this->staging = $environment === 'staging';
+        $site = $this->staging ? 'staging.workbooks' : 'workbooks';
+        $this->root = self::HOME . '/' . $site;
+        $this->private = self::HOME . '/.' . $site . '-private';
+        $this->public = self::HOME . '/www/' . $site;
+        $this->work = $this->private . '/backup-work';
+    }
+
+    private static function need(bool $condition): void
+    {
+        if (!$condition) {
+            throw new RuntimeException();
+        }
+    }
+
+    private static function exists(string $path): bool
+    {
+        return file_exists($path) || is_link($path);
+    }
+
+    private function privatePath(string $path, bool $directory = false): void
+    {
+        clearstatcache(true, $path);
+        $stat = lstat($path);
+        self::need(realpath($path) === $path && $stat !== false && $stat['uid'] === $this->uid
+            && ($stat['mode'] & 07777) === ($directory ? 0700 : 0600)
+            && ($directory ? is_dir($path) : (is_file($path) && $stat['nlink'] === 1)));
+    }
+
+    private function record(string $path, int $limit = 16384): array
+    {
+        $this->privatePath($path);
+        self::need(filesize($path) <= $limit);
+        $data = json_decode(file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
+        self::need(is_array($data));
+
+        return $data;
+    }
+
+    private static function now(): string
+    {
+        return (new DateTimeImmutable('now', new DateTimeZone('Asia/Tokyo')))->format(DateTimeInterface::ATOM);
+    }
+
+    private static function json(array $record): string
+    {
+        return json_encode($record, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES) . "\n";
+    }
+
+    private function acquireLock(): void
+    {
+        // FreeBSD flock(2), also used by bin/deploy. lockf(1) uses a different lock.
+        $path = $this->private . '/deploy.lock';
+        if (!self::exists($path)) {
+            $new = fopen($path, 'xb');
+            if ($new !== false) {
+                fclose($new);
+            }
+        }
+        $this->privatePath($path);
+        $this->lock = fopen($path, 'r+b');
+        self::need(is_resource($this->lock) && flock($this->lock, LOCK_EX | LOCK_NB));
+        $this->locked = true;
+    }
+
+    private function clearWork(): void
+    {
+        $removed = true;
+        foreach (self::WORK_FILES as $file) {
+            $path = $this->work . '/' . $file;
+            // Unlink only known names and never follow a stale symlink.
+            if (self::exists($path) && !unlink($path)) {
+                $removed = false;
+            }
+        }
+        self::need(rmdir($this->work) && $removed);
+        $this->workReady = false;
+    }
+
+    private function command(array $args, $output = null, ?string $directory = null): void
+    {
+        self::need($this->signal === 0);
+        $process = proc_open($args, [
+            ['file', '/dev/null', 'r'],
+            $output ?? ['file', '/dev/null', 'w'],
+            ['file', '/dev/null', 'w'],
+            // Keep the same open-file lock in the child if the launcher is killed.
+            $this->lock,
+        ], $pipes, $directory ?? $this->root, [
+            'PATH' => (string)getenv('PATH'),
+            'HOME' => $this->work,
+            'TMPDIR' => $this->work,
+            'MYSQL_TEST_LOGIN_FILE' => $this->work . '/.mylogin.cnf',
+            'TZ' => 'Asia/Tokyo',
+        ]);
+        self::need(is_resource($process));
+        self::need(proc_close($process) === 0 && $this->signal === 0);
+    }
+
+    private function deployedSha(): string
+    {
+        self::need(!self::exists($this->private . '/deployment.json'));
+        $sha = $this->record($this->private . '/success.json')['commit'] ?? null;
+        self::need(is_string($sha) && preg_match(self::SHA, $sha) === 1);
+        $out = fopen($this->work . '/result', 'x+b');
+        try {
+            $git = ['git', '--no-optional-locks', '-c', 'core.hooksPath=/dev/null'];
+            $this->command([...$git, 'rev-parse', 'HEAD'], $out);
+            self::need(rewind($out) && stream_get_contents($out) === "$sha\n");
+            self::need(ftruncate($out, 0) && rewind($out));
+            $this->command([...$git, 'status', '--porcelain'], $out);
+            self::need(rewind($out) && stream_get_contents($out) === '');
+        } finally {
+            fclose($out);
+            unlink($this->work . '/result');
+        }
+
+        return $sha;
+    }
+
+    private function database(): Connection
+    {
+        $this->privatePath($this->private . '/environment.json');
+        $local = $this->root . '/config/app_local.php';
+        if (self::exists($local)) {
+            $this->privatePath($local);
+        }
+        require_once $this->root . '/config/environment.php';
+        $origin = $this->staging ? WORKBOOKS_STAGING_ORIGIN : 'https://shikakumo.heibon-salaryman.com';
+        self::need(getenv('APP_ENV') === $this->environment && getenv('APP_FULL_BASE_URL') === $origin
+            && getenv('APP_WWW_ROOT') === $this->public && getenv('DEBUG') === 'false');
+        // Composer's platform check otherwise writes directly to STDERR when display_errors is off.
+        ini_set('display_errors', '1');
+        try {
+            require $this->root . '/vendor/autoload.php';
+        } finally {
+            ini_set('display_errors', '0');
+        }
+        $this->phase = 'restore-gate';
+        // Production needs a provisioned drain boundary. The existing isolated gate fails closed there.
+        self::need($this->staging || MemberAdmission::drainRequired());
+        $this->phase = 'database-configuration';
+        // Load the same datasource settings as Cake without starting its logging or session services.
+        require $this->root . '/config/paths.php';
+        Configure::config('default', new PhpConfig());
+        Configure::load('app', 'default', false);
+        if (self::exists($local)) {
+            Configure::load('app_local', 'default');
+        }
+        if ($this->staging) {
+            require_once $this->root . '/config/staging.php';
+        }
+        self::need(Configure::read('debug') === false && Configure::read('App.fullBaseUrl') === $origin
+            && Configure::read('App.wwwRoot') === WWW_ROOT && WWW_ROOT === $this->public . '/');
+        ConnectionManager::setConfig(Configure::consume('Datasources'));
+
+        return ConnectionManager::get('default');
+    }
+
+    private function verifyDatabase(Connection $db): array
+    {
+        if ($this->staging) {
+            $profile = WorkbooksStaging::profile();
+            WorkbooksStaging::database($db, $profile, checkGrants: true);
+
+            return $profile;
+        }
+        $profile = [
+            'database' => getenv('DEPLOY_DB_NAME'), 'host' => getenv('DEPLOY_DB_HOST'),
+            'user' => getenv('DEPLOY_DB_USER'), 'port' => getenv('DEPLOY_DB_PORT'), 'uuid' => getenv('DEPLOY_DB_UUID'),
+        ];
+        self::need($profile['database'] === 'heibon-salaryman_workbooks' && $profile['host'] === self::PRODUCTION_HOST
+            && is_string($profile['user']) && $profile['user'] !== WORKBOOKS_STAGING_DATABASE
+            && preg_match('/\A[A-Za-z0-9_.-]+\z/', $profile['user']) === 1
+            && is_string($profile['port']) && ctype_digit($profile['port'])
+            && (int)$profile['port'] >= 1 && (int)$profile['port'] <= 65535
+            && is_string($profile['uuid'])
+            && preg_match('/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/', $profile['uuid']) === 1);
+        $writer = $db->getWriteDriver();
+        $reader = $db->getReadDriver();
+        $drivers = $reader === $writer ? [$writer] : [$reader, $writer];
+        foreach ($drivers as $driver) {
+            $config = $driver->config();
+            self::need($driver instanceof Mysql && $config['database'] === $profile['database']
+                && $config['host'] === $profile['host'] && (string)$config['port'] === $profile['port']
+                && $config['username'] === $profile['user'] && empty($config['unix_socket'])
+                && empty($config['init']) && !isset($config['flags'][PDO::MYSQL_ATTR_INIT_COMMAND]));
+        }
+        foreach ($drivers as $driver) {
+            $identity = $driver->execute("SELECT DATABASE(), @@server_uuid, SUBSTRING_INDEX(CURRENT_USER(),'@',1)")
+                ->fetch('num');
+            self::need($identity === [$profile['database'], $profile['uuid'], $profile['user']]);
+        }
+
+        return $profile;
+    }
+
+    private function clientOptions(array $profile, array $config): string
+    {
+        $socket = $profile['socket'] ?? '';
+        // PDO can implicitly use its default Unix socket for localhost.
+        self::need($socket !== '' || strtolower($profile['host']) !== 'localhost');
+        $options = [
+            'user' => $profile['user'], 'password' => $config['password'],
+            'host' => $profile['host'], 'port' => $profile['port'],
+            'protocol' => $socket === '' ? 'TCP' : 'SOCKET',
+        ];
+        if ($socket !== '') {
+            $options['socket'] = $socket;
+        }
+        // Preserve any explicitly configured Cake/PDO TLS material and certificate checking.
+        $verify = $config['flags'][PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT] ?? null;
+        foreach ([
+            'ssl-ca' => [PDO::MYSQL_ATTR_SSL_CA, 'ssl_ca'],
+            'ssl-cert' => [PDO::MYSQL_ATTR_SSL_CERT, 'ssl_cert'],
+            'ssl-key' => [PDO::MYSQL_ATTR_SSL_KEY, 'ssl_key'],
+            'ssl-capath' => [PDO::MYSQL_ATTR_SSL_CAPATH, ''],
+            'ssl-cipher' => [PDO::MYSQL_ATTR_SSL_CIPHER, ''],
+        ] as $option => [$flag, $field]) {
+            $value = $config[$field] ?? $config['flags'][$flag] ?? '';
+            if ($value !== '') {
+                $options[$option] = $value;
+            }
+        }
+        if ($verify || isset($options['ssl-ca']) || isset($options['ssl-capath'])) {
+            $options['ssl-mode'] = 'VERIFY_IDENTITY';
+        } elseif (isset($options['ssl-cert']) || isset($options['ssl-key']) || isset($options['ssl-cipher'])) {
+            $options['ssl-mode'] = 'REQUIRED';
+        }
+        $text = "[client]\n";
+        foreach ($options as $key => $value) {
+            self::need(is_string($value) && preg_match('/[\x00-\x07\x0b\x0c\x0e-\x1f\x7f]/', $value) === 0);
+            $text .= $key . '="' . strtr($value, [
+                "\\" => "\\\\", '"' => '\\"', "\n" => '\\n', "\r" => '\\r', "\t" => '\\t', "\x08" => '\\b',
+            ]) . "\"\n";
+        }
+
+        return $text;
+    }
+
+    private function dump(Connection $db, array $profile): void
+    {
+        $writer = $db->getWriteDriver();
+        $tables = $writer->execute('SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES'
+            . ' WHERE TABLE_SCHEMA = DATABASE()')->fetchAll('num');
+        $names = array_column($tables, 0);
+        self::need(array_unique(array_column($tables, 1)) === ['InnoDB']
+            && !array_diff(self::SESSION_TABLES, $names));
+        $credentials = $this->work . '/client.cnf';
+        $this->write($credentials, $this->clientOptions($profile, $writer->config()));
+        $database = $profile['database'];
+        $args = [
+            'mysqldump', '--defaults-file=' . $credentials, '--single-transaction',
+            '--no-tablespaces', '--set-gtid-purged=OFF', '--skip-lock-tables',
+        ];
+        $sql = $this->work . '/database.sql';
+        try {
+            $this->write($sql, '');
+            $output = ['file', $sql, 'ab'];
+            // Keep a restorable schema without saving live authentication rows.
+            $this->command([...$args, '--no-data', $database, ...self::SESSION_TABLES], $output);
+            $ignored = array_map(static fn ($table) => "--ignore-table=$database.$table", self::SESSION_TABLES);
+            $this->command([...$args, ...$ignored, $database], $output);
+            clearstatcache(true, $sql);
+            self::need(filesize($sql) > 0);
+        } finally {
+            self::need(unlink($credentials));
+        }
+    }
+
+    private function write(string $path, string $data): void
+    {
+        $handle = fopen($path, 'xb');
+        self::need(is_resource($handle));
+        try {
+            self::need(fwrite($handle, $data) === strlen($data) && fflush($handle));
+        } finally {
+            fclose($handle);
+        }
+    }
+
+    private function addFiles($list, string $directory, string $pattern, bool $recursive): void
+    {
+        self::need(is_dir($directory) && realpath($directory) === $directory);
+        $entries = new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS);
+        $files = new RecursiveIteratorIterator($entries);
+        $files->setMaxDepth($recursive ? -1 : 0);
+        foreach ($files as $file) {
+            if (preg_match($pattern, $file->getFilename()) !== 1) {
+                continue;
+            }
+            $path = $file->getPathname();
+            self::need($file->isFile() && !$file->isLink() && realpath($path) === $path);
+            $relative = substr($path, strlen(self::HOME) + 1) . "\0";
+            self::need(lstat($path)['nlink'] === 1 && fwrite($list, $relative) === strlen($relative));
+        }
+    }
+
+    private function sources(string $sha): void
+    {
+        // Match the deployed layout. Select only published images and immutable policy documents.
+        $media = getenv('QUESTION_MEDIA_ROOT');
+        $policies = getenv('MEMBER_POLICY_ROOT');
+        self::need($media === false || $media === $this->private . '/media');
+        self::need($policies === false || $policies === $this->private . '/policies');
+        foreach ([$media, $policies] as $directory) {
+            if ($directory !== false) {
+                $this->privatePath($directory, directory: true);
+            }
+        }
+        $media = $media === false ? $this->root . '/storage/question-media' : $media;
+        $policies = $policies === false ? $this->root . '/resources/policies' : $policies;
+        $this->write($this->work . '/manifest.json', self::json([
+            'environment' => $this->environment, 'deployed_sha' => $sha,
+            'started_at' => $this->started, 'session_tables_schema_only' => self::SESSION_TABLES,
+        ]));
+        $list = fopen($this->work . '/paths', 'xb');
+        try {
+            $relative = substr($this->work, strlen(self::HOME) + 1);
+            $fixed = "$relative/database.sql\0$relative/manifest.json\0";
+            self::need(fwrite($list, $fixed) === strlen($fixed));
+            $image = '/\A[A-Za-z0-9_-]+\.(?:png|jpe?g|webp)\z/i';
+            $this->addFiles($list, $this->public . '/img', $image, true);
+            if (self::exists($media . '/images')) {
+                $this->addFiles($list, $media . '/images', $image, false);
+            }
+            $this->addFiles($list, $policies, '/\A(?:[a-f0-9]{64}|terms-draft|privacy-draft)\.txt\z/', false);
+        } finally {
+            fclose($list);
+        }
+    }
+
+    private function snapshot(string $sha): void
+    {
+        $this->phase = 'sources';
+        $this->sources($sha);
+        $this->phase = 'repository';
+        $repository = $this->private . '/restic-repository';
+        $password = $this->private . '/restic-password';
+        $this->privatePath($repository, directory: true);
+        $this->privatePath($password);
+        $tool = self::HOME . '/.shikakumo-tools/bin/restic';
+        self::need(realpath($tool) === $tool && is_file($tool) && is_executable($tool));
+        $restic = [$tool, '--repo', $repository, '--password-file', $password, '--no-cache'];
+        $tag = 'workbooks-' . $this->mode;
+        $this->phase = 'restic-backup';
+        $result = fopen($this->work . '/result', 'x+b');
+        try {
+            $this->command([
+                ...$restic, '--json', 'backup', '--files-from-raw', $this->work . '/paths',
+                '--host', 'workbooks-' . $this->environment, '--tag', $this->environment . ',' . $tag,
+                '--group-by', 'host,tags',
+            ], $result, self::HOME);
+            self::need(rewind($result));
+            while (($line = fgets($result)) !== false) {
+                $event = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+                if (($event['message_type'] ?? null) === 'summary') {
+                    $id = $event['snapshot_id'] ?? null;
+                    self::need(is_string($id) && preg_match(self::SNAPSHOT, $id) === 1);
+                    $this->snapshot = $id;
+                }
+            }
+            self::need($this->snapshot !== null);
+        } finally {
+            fclose($result);
+        }
+        if ($this->mode === 'daily') {
+            $this->phase = 'restic-retention';
+            $this->command([
+                ...$restic, 'forget', '--host', 'workbooks-' . $this->environment,
+                '--tag', $this->environment . ',' . $tag, '--group-by', '', '--keep-within', '30d', '--prune',
+            ]);
+        }
+    }
+
+    private function lastSuccess(string $path): ?string
+    {
+        if (!self::exists($path)) {
+            return null;
+        }
+        $record = $this->record($path);
+        $last = $record['last_success_at'] ?? null;
+        self::need(($record['environment'] ?? null) === $this->environment
+            && ($last === null || (is_string($last)
+                && preg_match('/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+09:00\z/', $last) === 1)));
+
+        return $last;
+    }
+
+    public function run(): int
+    {
+        $this->started = self::now();
+        if (function_exists('pcntl_async_signals')) {
+            pcntl_async_signals(true);
+            $handler = function (int $signal): void {
+                $this->signal = $signal;
+            };
+            pcntl_signal(SIGINT, $handler);
+            pcntl_signal(SIGTERM, $handler);
+        }
+        $code = 1;
+        $status = $this->private . '/backup-status.json';
+        // Buffer any bootstrap output. Only the fixed status record is printed.
+        ob_start(static fn () => '');
+        try {
+            self::need(getcwd() === $this->root && realpath($this->root) === $this->root
+                && is_dir($this->root . '/.git'));
+            $identity = tmpfile();
+            self::need(is_resource($identity));
+            $this->uid = fstat($identity)['uid'];
+            fclose($identity);
+            $this->privatePath($this->private, directory: true);
+            $this->lastSuccess = $this->lastSuccess($status);
+            $this->phase = 'deploy-lock';
+            $this->acquireLock();
+            $this->lastSuccess = $this->lastSuccess($status);
+            $this->phase = 'work-directory';
+            if (self::exists($this->work)) {
+                $this->privatePath($this->work, directory: true);
+                $this->clearWork();
+            }
+            self::need(mkdir($this->work, 0700));
+            $this->workReady = true;
+            $this->phase = 'deployed-sha';
+            $sha = $this->deployedSha();
+            $this->phase = 'database-configuration';
+            $db = $this->database();
+            $this->phase = 'restore-gate';
+            MemberAdmission::drainBoundary($db, function () use ($db, $sha): void {
+                $this->phase = 'database-identity';
+                $profile = $this->verifyDatabase($db);
+                $this->phase = 'mysqldump';
+                $this->dump($db, $profile);
+                $this->snapshot($sha);
+            });
+            $code = 0;
+        } catch (Throwable) {
+            // Neither PHP exceptions nor subprocess diagnostics may reach cron or the status file.
+        } finally {
+            try {
+                if ($this->workReady) {
+                    $this->clearWork();
+                }
+            } catch (Throwable) {
+                $this->phase = 'cleanup';
+                $code = 1;
+            }
+            ob_end_clean();
+        }
+        if ($this->signal !== 0) {
+            $code = 128 + $this->signal;
+        }
+        $finished = self::now();
+        $result = [
+            'environment' => $this->environment, 'mode' => $this->mode,
+            'started_at' => $this->started, 'finished_at' => $finished,
+            'result' => $code === 0 ? 'success' : 'failure', 'phase' => $code === 0 ? 'complete' : $this->phase,
+            'snapshot_id' => $this->snapshot, 'last_success_at' => $this->lastSuccess, 'exit_code' => $code,
+        ];
+        if ($code === 0 && $this->mode === 'daily') {
+            $result['last_success_at'] = $finished;
+        }
+        if ($this->locked) {
+            $temporary = $this->private . '/.backup-status.tmp';
+            try {
+                if (self::exists($temporary)) {
+                    self::need(unlink($temporary));
+                }
+                $this->write($temporary, self::json($result));
+                self::need(rename($temporary, $status));
+            } catch (Throwable) {
+                if (self::exists($temporary)) {
+                    unlink($temporary);
+                }
+                $code = 1;
+                $result = array_replace($result, [
+                    'result' => 'failure', 'phase' => 'status', 'last_success_at' => $this->lastSuccess, 'exit_code' => $code,
+                ]);
+            } finally {
+                fclose($this->lock);
+            }
+        }
+        echo self::json($result);
+
+        return $code;
+    }
+}
+
+umask(0077);
+ini_set('display_errors', '0');
+ini_set('log_errors', '0');
+error_reporting(0);
+if (PHP_SAPI !== 'cli' || $argc !== 3 || !in_array($argv[1], ['staging', 'production'], true)
+    || !in_array($argv[2], ['daily', 'manual'], true)) {
+    fwrite(STDERR, "Usage: php bin/backup {staging|production} {daily|manual}\n");
+    exit(2);
+}
+exit((new DailyBackup($argv[1], $argv[2]))->run());
