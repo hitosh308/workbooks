@@ -14,6 +14,7 @@ final class GuestDatabase
     public const LIVE = 'heibon-salaryman_workbooks';
     public const RESTORE = 'heibon-salaryman_workbooks_rst';
     private const HOST = 'mysql3120.db.sakura.ne.jp';
+    private const SHARED_RESTORE_UUID = 'a8cb78c3-e172-11f1-a547-5254008f6afc';
 
     /** Load the separately approved profile for the one named operation.
      *
@@ -31,6 +32,7 @@ final class GuestDatabase
             || !preg_match('/\A[A-Za-z0-9_.-]{1,255}\z/', $profile['server_hostname'] ?? '')
             || !preg_match('/\A[1-9][0-9]{0,4}\z/', $profile['port'] ?? '') || (int)$profile['port'] > 65535
             || !in_array($profile['allow_unescaped_grant'] ?? '', ['yes', 'no'], true)
+            || ($restore && $profile['allow_unescaped_grant'] === 'yes' && !self::sharedRestoreIdentity($profile))
             || !preg_match('/\A[A-Za-z0-9_.-]+\z/', $profile['user'] ?? '')
             || in_array($profile['user'], ['heibon-salaryman_workbooks_stg', $excludedUser], true)
             || !preg_match('/\A' . $accountPrefix . '@[A-Za-z0-9_.:%-]+\z/', $profile['account'] ?? '')
@@ -118,8 +120,11 @@ final class GuestDatabase
         $database = $profile['database'];
         $scope = $literal ? $database : strtr($database, ['_' => '\\_', '%' => '\\%']);
         $scopes = [$scope];
-        // Production shared-host exception is limited to the exact audited two-row form.
-        if (!$literal && $profile['allow_unescaped_grant'] === 'yes' && $database === self::LIVE) {
+        // The wildcard spelling is only accepted for the exact audited two-row form.
+        if (
+            !$literal && $profile['allow_unescaped_grant'] === 'yes'
+            && ($database === self::LIVE || self::sharedRestoreIdentity($profile))
+        ) {
             $scopes[] = $database;
         }
         $recipient = "`$user`@`$host`";
@@ -137,5 +142,17 @@ final class GuestDatabase
         if (!$valid || !hash_equals($profile['grants'], hash('sha256', implode("\n", $grants) . "\n"))) {
             throw new RuntimeException('Guest database grants mismatch.');
         }
+    }
+
+    /**
+     * Limit the restored database's wildcard exception to the reported Sakura account and server.
+     *
+     * @param array<string,string> $profile Approved database profile.
+     */
+    private static function sharedRestoreIdentity(array $profile): bool
+    {
+        return ($profile['database'] ?? '') === self::RESTORE && ($profile['user'] ?? '') === self::RESTORE
+            && ($profile['account'] ?? '') === self::RESTORE . '@%' && ($profile['host'] ?? '') === self::HOST
+            && ($profile['uuid'] ?? '') === self::SHARED_RESTORE_UUID;
     }
 }

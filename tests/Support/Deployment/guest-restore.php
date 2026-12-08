@@ -7,6 +7,7 @@ use App\Service\Practice\GuestStore;
 use App\Service\Practice\OperationContext;
 // Run only against the fixture-owned socket prepared by the isolated MySQL runner.
 use App\Service\Release\GuestBackupRecord;
+use App\Service\Release\GuestDatabase;
 use App\Service\Release\GuestDataInventory;
 use App\Service\Release\GuestInvalidation;
 use App\Service\Release\GuestRestoreSql;
@@ -54,6 +55,21 @@ umask(0077);
 try {
     $version = $writer->execute('SELECT VERSION()')->fetchColumn(0);
     if ($argv[1] === 'capture') {
+        $grants = file("$work/shared-grants.txt", FILE_IGNORE_NEW_LINES);
+        $require($grants !== false, 'shared grant fixture unavailable');
+        sort($grants, SORT_STRING);
+        $profile = [
+            'database' => GuestDatabase::RESTORE, 'user' => GuestDatabase::RESTORE,
+            'account' => GuestDatabase::RESTORE . '@%', 'host' => 'mysql3120.db.sakura.ne.jp',
+            'uuid' => 'a8cb78c3-e172-11f1-a547-5254008f6afc',
+            'allow_unescaped_grant' => 'yes', 'grants' => hash('sha256', implode("\n", $grants) . "\n"),
+        ];
+        GuestDatabase::verifyGrants($profile, $grants, false);
+        $deny(
+            static fn() => GuestDatabase::verifyGrants(['allow_unescaped_grant' => 'no'] + $profile, $grants, false),
+            'unapproved shared grant accepted',
+        );
+        echo "MySQL $version. Shared restore GRANT and live/staging access refusal PASS.\n";
         $migrate = new Migrations();
         foreach ([16 => 20261206000006, 17 => 20261208000001] as $count => $target) {
             $require($migrate->migrate(['target' => $target]), 'fixture migrations');
@@ -111,8 +127,8 @@ try {
         );
     } elseif ($argv[1] === 'restore') {
         $db = new Connection([
-            'driver' => Mysql::class, 'unix_socket' => $socket, 'host' => 'localhost', 'database' => 'guest03_restore',
-            'username' => 'guest03_restore', 'password' => getenv('GUEST03_RESTORE_PASSWORD'),
+            'driver' => Mysql::class, 'unix_socket' => $socket, 'host' => 'localhost', 'database' => GuestDatabase::RESTORE,
+            'username' => GuestDatabase::RESTORE, 'password' => getenv('GUEST03_RESTORE_PASSWORD'),
             'timezone' => '+00:00', 'encoding' => 'utf8mb4',
         ]);
         $restore = $db->getWriteDriver();

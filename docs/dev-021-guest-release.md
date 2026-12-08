@@ -284,3 +284,11 @@ GUEST02の1許可のDB照会は、接続同定1（別readerなら2）、表・�
 本番の1許可ではDB同定・GRANT・可視DBを各接続で照合し、履歴1、メタデータ5、存在1を実行する。readerとwriterが同じインスタンスなら計10、別なら計13。履歴は取得結果を再利用し、ネストしたWeb/CLIの共有許可では再照会しない。インベントリを時間キャッシュで省略しない。静的も同じ境界を通るため、実際のページと資産の並列負荷をGUEST04で測る。
 
 約50 KiBの架空SQL・画像・規約で、隔離のrestic取得／読戻し／SQL適用を含む検証・失効試験は8.0.46で0.65／0.60／0.61秒、8.4.13で0.75／0.70／0.42秒。実機RPO/RTOは未計測。隔離の暗号化・SQL復元・Cookie/文脈失効は `GUEST03_RESTIC=/絶対パス/restic bin/codex-dev exec bash tests/Support/Deployment/run-guest-restore.sh 8.0.46`（8.4は末尾 `8.4.13`）で再試験できる。
+
+
+## DEV-021-GUEST03-REV01のレビュー対応
+
+- STG-J03/J04と同じ考え方で、`partial_revokes=0` の専用復元DBにも、固定ホスト・UUID・認証アカウントと承認済み2行のGRANTに限る例外を用意した。既定ではエスケープ付きの範囲を確認する。実機の採否、可視DB、本番・検証DB拒否、将来のDB名衝突リスクはGUEST04の個別承認に残す。[復元DB例外の照合手順](dev-021-guest04-runbook.md#専用復元dbの共有mysql例外)
+- 全回帰CIの既存databaseジョブに `guest_restore` を追加した。MySQL 8.0.46を先に実行し、8.4.13も同じ必須ステップで実行する。両版で実MySQLの専用アカウントのGRANT・可視DB、本番と検証に相当するスキーマへの接続拒否、暗号化した取得物の復元と失効を検査する。
+- 旧bootstrap試験は起点 `c5fb7a4` とレビュー前HEAD `7483f52` で、試験の `bin/cake.php migrations migrate` が失敗した。初回配備済みの形を作る試験だったが、fixtureにGUEST02から必須の `APP_RELEASE_MODE` がなく、設定を補っても通常の本番CLIは入場を拒否する。試験専用のループバックDBを同定して事前にスキーマを作る方式に改めた。それ以降も、旧bootstrapの `Apply cache` が通常の本番CLIを呼んで拒否されることを起点とレビュー前HEADの両方で再現した。影響は旧bootstrapランナーの完成経路に限られる。コード上の安全制御を維持し、中断時の閉鎖と、開始・完了記録がある場合の再実行拒否を隔離試験にした。
+- 通常配備、閉鎖、署名、再開の隔離試験は `tests/Support/Deployment/run-guest-deploy.sh` に保全した。実障害時の中断記録、専用DBと本番適用の判断、失効、閉鎖内確認と再開は手動手順を使う。[隔離試験の再実行](deployment.md#ゲスト配備と復元の隔離試験) · [障害時の手動復旧](dev-021-guest04-runbook.md#障害時の手動復旧)

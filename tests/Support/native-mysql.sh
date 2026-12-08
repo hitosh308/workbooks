@@ -14,6 +14,9 @@ start_native_mysql() {
     local scope=${7:-strict} account_host=localhost
     [[ "$database" =~ ^[a-z0-9_-]+$ && "$db_user" =~ ^[a-z0-9_-]+$ ]] || return 1
     local grant_scope=$database
+    if [[ "$scope" == guest-deploy ]]; then
+        [[ "$database" == guest03_live && "$db_user" == "$database" && -n "$tcp_port" ]] || return 1
+    fi
     if [[ "$scope" == shared ]]; then
         [[ "$database" == heibon-salaryman_workbooks_stg && "$db_user" == "$database" && -n "$tcp_port" ]] || return 1
         account_host=%
@@ -61,6 +64,8 @@ SQL
     fi
     if [[ "$scope" == shared ]]; then
         echo 'CREATE DATABASE `heibon-salaryman_workbooks_rst`;' >>"$run_dir/accounts.sql"
+    fi
+    if [[ "$scope" == shared || "$scope" == guest-deploy ]]; then
         cat >"$run_dir/admin.cnf" <<CNF
 [client]
 user=root

@@ -38,9 +38,23 @@ cd /home/heibon-salaryman/workbooks
 | --- | --- |
 | `database`, `host`, `port` | 本番 `heibon-salaryman_workbooks` と専用 `heibon-salaryman_workbooks_rst`。現在の承認ホストは `mysql3120.db.sakura.ne.jp`。検証 `heibon-salaryman_workbooks_stg` と資格を分ける |
 | `uuid`, `server_hostname`, `user`, `account` | `@@server_uuid`、`@@hostname`、設定ログイン名、`CURRENT_USER()` の認証済みアカウント。reader・writerを個別に確認する |
-| `grants`, `allow_unescaped_grant` | Cロケールでソートした `SHOW GRANTS` の値を各行LF付きでSHA-256化する。原則 `no`。本番で既存のSTG-J03/J04相当の例外が個別承認された時だけ `yes`。専用DBはリテラルスコープを照合する |
+| `grants`, `allow_unescaped_grant` | Cロケールでソートした `SHOW GRANTS` の値を各行LF付きでSHA-256化する。原則 `no`。STG-J03/J04相当の個別承認がある対象だけ `yes`。`partial_revokes=0` で既定の照合はエスケープ付きのDB範囲 |
 
 両接続のUTC、`CURRENT_ROLE()=NONE`、`partial_revokes`、GRANT・可視DBを別途照合する。他スキーマに権限がある、実際のプロバイダ構成で専用DBを分離できない、あるいは対象MySQLのメタデータに合わない場合は中止。専用DBのパスワードは `restore-credentials.json` に `password` と `profile`（`"$PHP" "$CANDIDATE/bin/guest-release" restore-profile` が返すダイジェスト）のみ置く。権限はDBごとに固定し、通常運用中の運営者直書きと権限変更は止める。
+
+### 専用復元DBの共有MySQL例外
+
+GUEST04でオーナーが例外の採否を承認する。対象は `mysql3120.db.sakura.ne.jp`、UUID `a8cb78c3-e172-11f1-a547-5254008f6afc`、DB・ログイン名 `heibon-salaryman_workbooks_rst`、実認証アカウント `heibon-salaryman_workbooks_rst@%`。ポートと実サーバー名も承認記録と実測を照合する。`partial_revokes=0` では次の2行の全文と、ソート済み全文ハッシュが一致する場合に限り、`allow_unescaped_grant=yes` を使う。
+
+```sql
+GRANT USAGE ON *.* TO `heibon-salaryman_workbooks_rst`@`%`
+GRANT ALL PRIVILEGES ON `heibon-salaryman_workbooks_rst`.* TO `heibon-salaryman_workbooks_rst`@`%`
+```
+
+`CURRENT_ROLE()=NONE` と、可視DBが復元DBと `information_schema`、`performance_schema` の範囲であることを確認する。本番・検証DBへの接続は拒否されることを専用資格で照合する。実機の個別承認には承認者、日時、実測証跡と対象プロファイルのハッシュを残し、`restore.json` の `destination` にそのハッシュを署名する。
+
+ワイルドカード扱いの `_` に一致する将来のDB名との衝突リスクが残る。DB名・権限の追加や変更は作業窓の外でも台帳で事前照合し、該当パターンの新設を避ける。追加の可視DB、追加GRANT、ロール、権限変更、接続先の不一致を検知したら閉鎖を維持して作業を停止する。既存の実機権限はオーナー確認の対象。
+
 
 `lineage.json` では `continuous_closure`、`drained`、`legacy_media`、`member_history`、`owner_acceptance` に対応する証跡のSHA-256を文字列で記録する。初回配備とDBの同定記録は関連証跡に含める。 `initial-binding` の値、対象と証跡を所有者側の別端末・別保管先と照合する。下記の署名方法で `initialize.json` と `witness.json` を発行し、`initialize` を実行する。 `bootstrap-success.json` と `lifecycle.json` が作られ、状態はCLOSEDを維持する。作成途中の記録、欠落、巻戻りはオーナーが独立保全と照合するまで作業を止める。
 
@@ -99,3 +113,45 @@ JST 03:00に `bin/backup production daily`。日次の30日保持はresticのタ
 ## 13. 公開前の確認と独立再開
 
 GUEST04終了時はCLOSEDを記録し親子閉鎖を維持する。DEV-024の公開・再開承認では、確定した閉鎖世代の `binding` と `snapshot` に `result=passed` を加え `inspection.json` として保全する。検査内容には上位全入口、別回線、ゲスト・管理・旧文脈拒否、正規静的ハッシュ、休止ジョブ、法務・外部設定を含める。 `open.json` は `binding`、`snapshot`、`catalogue`、`inspection`（検査ファイルのSHA-256）を期限付きで署名する。承認窓で `"$PHP" bin/guest-release open` を実行し、外向け上位閉鎖を最後にオーナーが解除する。別回線で正規HTTPSと別Host拒否を確認後、ゲストcronだけを再開する。失敗したら上位閉鎖を直ちに再適用し、`"$PHP" bin/guest-release close` を実行して世代を更新する。共有処理やdeploy.lockの排出を待たずCLOSEDにでき、その後で作業を排出する。
+
+## 障害時の手動復旧
+
+対象は本番の `/home/heibon-salaryman/workbooks` と `$PRIVATE`。この手順のデータ変更・資格変更・再開はオーナーの別承認と作業窓を必要とする。障害対応中は通常運用のcron、ワーカー、別端末のSQL・媒体作業を停止する。
+
+### 1. 停止と証跡保全
+
+1. 対象サイトの上位閉鎖を先に適用し、本番cwdで `"$PHP" bin/guest-release close` を実行する。配備途中のため稼働コードを信用できない場合は、承認済み候補checkoutの `"$PHP" "$CANDIDATE/bin/guest-release" close` を使う。初期ドメイン・別名、未認証・静的・API・管理の拒否と、既存ブログの正常応答を別回線から照合する。
+2. `umask 077` で私有の障害記録領域を作る。`deployment.json`、`success.json`、フェンス、最新ライフサイクル、バックアップ目録・復元検査記録、配備・失効関連の記録を保全する。GitのHEAD・変更の有無、Composer lock、DBの同定と適用済み履歴、資産と媒体のハッシュ、障害開始と閉鎖時刻を保存する。非機密の世代・SHA・結果はオーナーの別保全先に記録する。
+3. `bin/deploy status` は中断した工程を表示して非0で終了する。通常の `binding`、`restore`、`invalidate`、`open` は、`deployment.json` がある間や、HEADと `success.json` が食い違う間は拒否される。ジャーナルを退避しただけで作業を進めない。PHPの要求と終了処理、配備・restic・mysqldumpの子プロセス、DBトランザクションの終了を確認する。ロックを保持したプロセスがいないことを確認し、手動作業でも `deploy.lock` → 排出済みゲスト排他の順を守る。子の実行や書込み可否が不明なら停止する。
+
+### 2. 配備の中断点に応じて復旧経路を選ぶ
+
+| 中断点 | 確認と処置 |
+| --- | --- |
+| Git更新前 | HEAD、Composer、DB履歴、上位・公開側の制御、配備済み資産が直前の成功点と一致するかを確認する。一致した場合はオーナーの承認を得て、中断記録をハッシュ付きで私有領域に退避し、通常の配備 preflight を閉鎖中に再開する |
+| Git、Composer、キャッシュ、公開資産・制御 | 対象main SHAと全回帰、依存・配置、DB履歴とスキーマを照合する。直前の成功点のコードと資産を承認済みのGit・Composer lock・控えから閉鎖中に再構成でき、DBと媒体が同じ成功点に適合する場合はその点に戻す。前進復旧は、承認済みSHAのコード・依存・資産とDB・媒体を全工程で照合し、手動復旧完了記録を作る。途中工程のまま完了扱いにしない |
+| Migration以降でDBの一部変更、DB障害、媒体欠落 | DBを自動で下げたり上書きしたりせず、以下の専用DB試験と承認済みの復旧経路に進む。目録・SQL・媒体が合わない、または復元可能なスキーマ世代を選べない場合は閉鎖を継続する |
+
+完了記録を再構成する場合は、現在のHEAD、メインCI成功、Composer lockとインストール結果、DBの識別・migration・関係制約、画像と規約の全参照、公開資産と制御、閉鎖証跡をオーナーが確認する。その後、同一FSで旧 `success.json` と `deployment.json` を保全して、中断記録を私有の障害記録領域に退避する。HEADが既存の `success.json` と一致する復旧では成功記録を再利用する。前進復旧で新しい成功記録が必要な場合は、上記の検証記録とオーナー承認に基づき、完全コミットと完了時刻を `bin/deploy` と同じ形式で原子的に記録する。初回の開始・承認・成功の保全記録を維持する。 `"$PHP" bin/deploy status` で一致を再確認し、異常なら閉鎖のまま復旧判断に戻る。
+
+### 3. 専用DBの検証から本番適用まで
+
+1. オーナーの独立保全と `guest-release` にある現行ライフサイクル、取得時点・固定DBの識別・鍵世代、候補SHAと目録を突き合わせる。専用復元DB `heibon-salaryman_workbooks_rst` の個別資格で接続し、DB名、認証済みユーザー、UUID、GRANT、見えるDBを確認する。未使用または別途承認して空にした状態で、手順10の専用DB復元を行う。
+2. 稼働DBが壊れている、または中断記録との不一致で手順10が実行できない場合は、閉鎖・排出下でオーナーが専用DBを手動で検証復元する。 候補ランナーの `guest-release snapshot "$ID"` で目録を参照する。このコマンドは稼働DBに接続せず、ライフサイクルとIDを確認する。承認済みのresticバイナリを `RESTIC` に設定し、`"$RESTIC" --repo "$PRIVATE/restic-repository" --password-file "$PRIVATE/restic-password" --no-cache restore "$ID" --verify --target "$READBACK"` で新規の0700領域に読み戻す。 `$READBACK/.workbooks-private/backup-work/` 内のmanifest、SQLと媒体目録のSHA-256、配置された媒体ファイルの集合と各ハッシュを目録と照合する。専用TCP接続を `GuestDatabase::profile(..., restore: true)` と `GuestDatabase::verify()` で同定し、空であることを確認する。照合後、対応コードの `GuestRestoreSql::inspect()` と `GuestRestoreSql::import()` を専用接続に使用する。直接mysql入力に渡す運用は行わない。 `GuestSchema::verify()`、`GuestDataInventory::check()`、`GuestBackupRecord::counts()` と `media()` で世代、FK、会員ゼロ、代表件数、画像・規約参照を突き合わせる。この手動検査の結果は障害記録に保全し、自動の復元証明ファイルとして書き換えない。
+3. 事業オーナーが、復元対象フルID、復旧先、消える可能性のある更新範囲、DB・コード・媒体の対応とロールバック条件を個別承認する。現在のコードの固定稼働先は `heibon-salaryman_workbooks`。同じDB名で復旧する場合は、障害時のDB・媒体・設定を可能な範囲で別に保全し、その回収方法とデータへの影響を確認した後に、オーナーが承認した空の本番DBを準備する。読戻し済みの同一SQLだけを、対象名・UUID・稼働側の認証済みアカウント・権限・可視DB・空状態を再確認した本番接続へ、上記と同じSQL検査・適用と整合検査で手動適用する。中断・非空・想定外のDB・来歴不明なら作業を停止してオーナーに戻す。
+4. 別のDBへ接続先を切り替える案は、固定DBプロファイルとライフサイクルの独立証跡を変更するため、別レビューと承認を行ってから実施する。検証専用DBをそのまま稼働先に転用したり、`DATABASE_URL` だけを書き換えたりする手順は用いない。旧スナップショットは元のDB・ライフサイクルに結び付けたまま保全する。
+5. 復元時SHAに対応する資産、公開制御、規約・画像を整合した一組として戻す。ハッシュを照合できた媒体だけを非公開の復旧作業先から配置し、旧媒体は保全してから切り替える。Session、旧設定、OAuthキャッシュ、作業ファイル、鍵類は復元しない。16履歴の取得点を17履歴対応コードへ戻す場合はAFF01の承認済み更新を閉鎖下で適用し、適用後の世代を再検査する。
+
+### 4. 失効・閉鎖内確認・再開
+
+本番のコード・接続・スキーマ・媒体が整合し、配備成功と中断記録を確認した後、手順10を新しい閉鎖世代で再実行し、現行の `binding` に対応する専用DB検証を取得する。続けて手順11の `invalidate` を別途承認して実行し、`admin_sessions` の空、両epoch・署名鍵・saltの更新、旧Session・取込領域の退避を確認する。 `invalidation-in-progress.json` が残った場合は、その中断点とDB・設定・退避先をオーナーが照合して失効を完了させ、証跡を保全する。旧Cookie、旧CSRF・操作文脈、旧ワーカーの更新が通らず、新規認証とゲスト学習ができることを閉鎖内で確認する。その後、別の署名承認で手順13に従って再開する。障害宣言、使用した取得点、復旧確認済みの再開時刻を実測として残す。
+
+失効の途中で中断した場合は、旧セッションや旧設定を戻さない。たとえば `tmp/sessions` の退避後に新しいフォルダの作成が失敗した場合は、退避先を確認し、所定の位置に空の0700ディレクトリを作り直す。中断記録・退避先・現在設定を保全した後、オーナーが中断窓を終了し、新しい閉鎖世代で専用DBの検証と失効を再承認する。保全済みの旧失効ジャーナルを退避したら、新世代の `invalidate` の成功と再検査まで閉鎖を継続する。
+
+### GUEST04の実測項目
+
+- FreeBSD上の共有・排他ロック、PHP後処理、配備・取得の子プロセス、DBトランザクションの排出
+- さくら実機の `mysqldump` 8.0.35とMySQLサーバー8.0.46の組み合わせで取得・読戻し・SQL照合
+- 静的資産を含めた正規HTTPSの実レスポンス性能と上位直配信の有無
+- 専用復元DBを含む実機の接続権限、可視DB、接続拒否と例外の採否
+- 実データ量での取得・復元時の空き容量と実機RPO/RTO

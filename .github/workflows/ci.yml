@@ -148,6 +148,23 @@ jobs:
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && contains(matrix.required, 'foundation') }}
         run: bash tests/Support/Dev004/run-mysql.sh
 
+      - name: Guest backup and dedicated restore (MySQL 8.0.46 and 8.4.13)
+        id: guest_restore
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && contains(matrix.required, 'guest_restore') }}
+        run: |
+          archive="$RUNNER_TEMP/restic_0.20.0_linux_amd64.bz2"
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
+            https://github.com/restic/restic/releases/download/v0.20.0/restic_0.20.0_linux_amd64.bz2
+          printf '%s  %s\n' '0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7' "$archive" | sha256sum --check
+          export GUEST03_RESTIC="$RUNNER_TEMP/restic-0.20.0"
+          bzip2 -dc "$archive" > "$GUEST03_RESTIC"
+          chmod 700 "$GUEST03_RESTIC"
+          for version in 8.0.46 8.4.13; do
+            echo "::group::Isolated backup and restore MySQL $version"
+            bash tests/Support/Deployment/run-guest-restore.sh "$version"
+            echo '::endgroup::'
+          done
+
       - name: Set up Chromium test dependencies
         id: browser_setup
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && contains(matrix.required, 'browser_setup') }}

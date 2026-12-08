@@ -757,6 +757,25 @@ DB内の業務行はInnoDBの `--single-transaction` の整合点から取得す
 
 既存の二重閉鎖、初回記録、ゲスト専用の独立証跡を照合した後、オーナーが非公開の候補checkoutから通常更新を行う。取得、検証済み専用DB読戻し、上位閉鎖、運用署名と公開ファイル差分を同じ窓に固定する。実機での適用と公開の判定は別工程。[GUEST04 実機受入手順](dev-021-guest04-runbook.md)
 
+### ゲスト配備と復元の隔離試験
+
+リポジトリ直下で実行する。復元試験はDockerとrestic 0.20.0を使用し、隔離MySQLの実SQL、専用アカウントの拒否条件、媒体と失効を確認する。全回帰CIでは両MySQL版を必須ステップに含める。
+
+```sh
+GUEST03_RESTIC=/確認済みの絶対パス/restic bin/codex-dev exec bash tests/Support/Deployment/run-guest-restore.sh 8.0.46
+GUEST03_RESTIC=/確認済みの絶対パス/restic bin/codex-dev exec bash tests/Support/Deployment/run-guest-restore.sh 8.4.13
+```
+
+通常配備は既存のnative MySQL 8.4.13、`rsync`、同じPHP版を読み込むローカルApacheを使う。 `DEPLOY_TEST_HTTPD` と `DEPLOY_TEST_MODULES` にApacheとモジュールの絶対パスを渡し、必要に応じて `DEPLOY_TEST_PHP_MODULE` を設定する。GitHubの応答は試験用で、HTTP・TLSとApache Basic、MySQL・resticは実処理。初回と2回目の通常配備、署名、排出、スモーク、明示的再開を一時checkoutで検査する。
+
+```sh
+GUEST03_RESTIC=/確認済みの絶対パス/restic bin/codex-dev exec bash tests/Support/Deployment/run-guest-deploy.sh
+DEPLOY_TEST_MODE=bootstrap bin/codex-dev exec bash tests/Support/Deployment/run.sh
+DEPLOY_TEST_MODE=bootstrap DEPLOY_TEST_BOOTSTRAP_ABORT=1 bin/codex-dev exec bash tests/Support/Deployment/run.sh
+```
+
+bootstrapの2実行は旧キャッシュ工程と中断後の閉鎖・再実行拒否を検査する。[レビュー対応の記録](dev-021-guest-release.md#dev-021-guest03-rev01のレビュー対応) · [障害時の手動復旧](dev-021-guest04-runbook.md#障害時の手動復旧)
+
 ### DEV-021-AFF01 教材リンク形式の追加
 
 承認済みの通常更新で `dry-run` の未適用migration `20261208000001` を確認する。整合バックアップを取得し、適用後は履歴と47表412列、既存URL行の `affiliate_html IS NULL`、対象HTML行の原本と対応URLを照合する。初回構築で使用した固定migration基準と本番の公開ゲートは従来どおり。初回構築の再実行は行わない。

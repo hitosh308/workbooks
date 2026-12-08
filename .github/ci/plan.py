@@ -18,7 +18,7 @@ def groups(profile):
         raise ValueError(f"Unknown profile: {profile}")
     return {
         "static": [*static, "phpunit"],
-        "database": ["foundation"],
+        "database": ["foundation", "guest_restore"],
         "learning": ["bookmark_review", "mypage", "mock_tests", "effective_review", "learning_statistics"],
         "auth": ["guest_practice", "account_settings", "operations"],
         **{f"admission-{part}": ["admission"] for part in range(1, 5)},
