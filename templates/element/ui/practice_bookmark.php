@@ -10,6 +10,7 @@ $fields += $operationFields($bookmarked ? 'remove' : 'register', $fields, $code)
     'data-context-url' => $this->Url->build('/api/v1/operation-contexts'),
     'data-bookmark-url' => $this->Url->build('/api/v1/bookmarks/' . $target),
     'data-item-url' => $this->Url->build('/api/v1/learning-sessions/' . $sessionId . '/items/' . $position),
+    'data-review-url' => $reviewUrl ?? null,
 ]) ?>
 <?= $this->element('ui/practice_fields', ['fields' => $fields]) ?>
 <button type="submit" class="practice-bookmark-button" aria-pressed="<?= $bookmarked ? 'true' : 'false' ?>"

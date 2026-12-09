@@ -5,6 +5,7 @@ $this->Html->script(['/vendor/katex-0.19.1/katex.min.js', 'question-content', 'm
 ]);
 $url = '/learning/' . $session['id'];
 $fields = ['actor' => $actor, 'revision' => $session['revision']];
+$questionNavigation = compact('navigation', 'session', 'actor', 'exerciseUrl');
 $drafts = $session['drafts'] ?? [];
 $draft = $drafts[$position] ?? [];
 $available = array_filter($session['slots'], static fn(array $slot): bool => !$slot['excluded']);
@@ -17,6 +18,7 @@ $unanswered = count($available) - $answered;
 <?= $this->element('ui/question', [
     'title' => '実力テスト', 'position' => $position, 'total' => count($session['slots']),
     'prompt' => $question['body'], 'markdown' => $markdown,
+    'questionNavigation' => $questionNavigation,
 ]) ?>
 <p class="practice-tally">回答済み <?= h($answered) ?>問 ／ 未回答 <?= h($unanswered) ?>問</p>
 <?php if (isset($answerError)) : ?>
@@ -43,16 +45,8 @@ $unanswered = count($available) - $answered;
 </div>
 <?= $this->Form->end() ?>
 <p class="small text-body-secondary mt-2" id="mock-unsaved" role="status">選択を変更した場合は、移動や提出の前に仮回答を保存してください。</p>
+<?= $this->element('ui/practice_navigation', $questionNavigation + ['placement' => 'bottom']) ?>
 <section aria-label="問題間の移動" class="my-3">
-    <?php foreach (['前の問題' => $position - 1, '次の問題' => $position + 1] as $label => $number) : ?>
-        <?php if (isset($available[$number])) : ?>
-            <?= $this->element('ui/practice_post', [
-                'url' => $url . '/navigate', 'label' => $label, 'variant' => 'secondary',
-                'operationKind' => 'navigate', 'operationTarget' => $session['id'],
-                'fields' => $fields + ['position' => $number],
-            ]) ?>
-        <?php endif; ?>
-    <?php endforeach; ?>
     <h2 class="h5 mt-4">問題番号一覧</h2>
     <ol class="list-unstyled practice-number-list">
     <?php foreach ($session['slots'] as $number => $slot) : ?>

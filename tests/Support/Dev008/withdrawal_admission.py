@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from playwright.sync_api import sync_playwright
 
-from browser import api_request, mysql, signed_update, sql
+from browser import api_request, mysql, question_navigation, signed_update, sql
 from rev02 import setup_media
 
 
@@ -372,7 +372,7 @@ def run(origin, container, executable, fixtures):
             mock_id = mock["session_id"]
             assert owner.goto(origin + f"/mock-test/{mock_id}").ok
             mock_ui = f"/learning/{mock_id}"
-            capture_form(mock_ui + "/navigate", owner.get_by_role("button", name="次の問題", exact=True))
+            capture_form(mock_ui + "/navigate", question_navigation(owner, "top").get_by_role("button", name="次の問題"))
             second_item = api_request(owner.context, origin, f"/learning-sessions/{mock_id}/items/2", actor=actor)
             assert second_item.ok
             for choice in correct_choices(second_item.json()["data"]["item"]):
@@ -460,7 +460,7 @@ def run(origin, container, executable, fixtures):
                 mock_screen = origin + f"/mock-test/{unused_id}"
                 mock_submit = f"/learning/{unused_id}"
                 assert owner.goto(mock_screen).ok
-                capture_form(mock_submit + "/navigate", owner.get_by_role("button", name="次の問題", exact=True),
+                capture_form(mock_submit + "/navigate", question_navigation(owner, "top").get_by_role("button", name="次の問題"),
                              reserve_only=True)
                 for choice in correct_choices(item):
                     owner.locator(f'#mock-draft .ui-choices input[value="{choice}"]').check()
@@ -1072,7 +1072,8 @@ def run(origin, container, executable, fixtures):
                 if case == "B2-41":
                     client.get_by_text("提出内容を確認", exact=True).click()
                     client.get_by_label("未回答の問題があることを確認しました").check()
-                return form_request(client.get_by_role("button", name=label, exact=True))
+                scope = question_navigation(client, "top") if case == "B2-39" else client
+                return form_request(scope.get_by_role("button", name=label, exact=True))
             if case == "B2-27":
                 return "GET", f"/mock-test/{session_id}", None, {}
             if case in ("B2-28", "B2-29"):

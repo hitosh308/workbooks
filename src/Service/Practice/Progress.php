@@ -36,6 +36,40 @@ final class Progress
     }
 
     /**
+     * Find the adjacent positions that can be opened from the displayed question.
+     *
+     * @param array<string,mixed> $session Exercise after applying publication restrictions.
+     * @param int $position Displayed position.
+     * @return array{previous:?int,next:?int}
+     */
+    public static function navigation(array $session, int $position): array
+    {
+        $neighbors = ['previous' => null, 'next' => null];
+        $mock = $session['mode'] === Practice::MOCK_TEST;
+        $active = $session['status'] === 'IN_PROGRESS';
+        if (!$active && ($session['status'] !== 'COMPLETED' || ($mock && !isset($session['test_result'])))) {
+            return $neighbors;
+        }
+
+        $answered = isset($session['answers'][$position]);
+        $unanswered = $active && !$mock && $answered ? self::next($session) : null;
+        foreach ($session['slots'] as $number => $slot) {
+            if ($slot['excluded']) {
+                continue;
+            }
+            $canReview = $mock || isset($session['answers'][$number]);
+            if ($number < $position && $canReview) {
+                $neighbors['previous'] = $number;
+            } elseif ($number > $position && ($mock || $answered) && ($canReview || $number === $unanswered)) {
+                $neighbors['next'] = $number;
+                break;
+            }
+        }
+
+        return $neighbors;
+    }
+
+    /**
      * Calculate results for the exercise mode.
      *
      * @param array<string, mixed> $session Stored exercise snapshot.

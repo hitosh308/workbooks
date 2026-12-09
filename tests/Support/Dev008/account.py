@@ -20,7 +20,7 @@ from jsonschema import Draft202012Validator
 from playwright.sync_api import expect, sync_playwright
 import yaml
 
-from browser import api_request, mysqldump, sql, uuid4
+from browser import api_request, mysqldump, question_navigation, sql, uuid4
 from withdrawal_crashes import exercise_crashes, exercise_update_races, exercise_wait_deadline
 from withdrawal_transitions import exercise_transitions
 
@@ -844,7 +844,7 @@ def run(origin, container, executable, output):
         newcomer_page.locator("#question-answer .ui-choices input").first.check()
         newcomer_page.locator('input[name=confidence][value=HIGH]').check()
         newcomer_page.get_by_role("button", name="回答する").click()
-        newcomer_page.get_by_role("button", name="次の問題").click()
+        question_navigation(newcomer_page, "top").get_by_role("button", name="次の問題").click()
         choice_order = newcomer_page.locator("#question-answer .ui-choices input").evaluate_all(
             "choices => choices.map(choice => choice.value)"
         )

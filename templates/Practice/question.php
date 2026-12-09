@@ -2,9 +2,15 @@
 $this->assign('title', $explaining ? '正解・解説' : '問題演習');
 $this->Html->script(['/vendor/katex-0.19.1/katex.min.js', 'question-content'], ['block' => true, 'defer' => true]);
 $this->Html->script('practice-bookmark', ['block' => true, 'defer' => true]);
+if (!$explaining) {
+    $this->Html->script('practice-navigation', ['block' => true, 'defer' => true]);
+}
 $learningUrl = '/learning/' . $session['id'];
 $fields = ['actor' => $actor, 'revision' => $session['revision']];
+$questionNavigation = compact('navigation', 'session', 'actor', 'exerciseUrl');
 $active = $session['status'] === 'IN_PROGRESS';
+$earlierCompletedAnswer = $session['status'] === 'COMPLETED' && $session['position'] !== $position
+    && $session['mode'] !== \App\Service\Practice\Practice::MOCK_TEST;
 $this->start('exerciseControls');
 if ($active) {
     foreach (['pause' => '中断', 'terminate' => '途中終了'] as $action => $label) {
@@ -26,8 +32,10 @@ $this->end();
 <?= $this->element('ui/question', [
     'title' => $explaining ? '正解・解説' : '問題演習', 'position' => $position,
     'total' => $exercise['total'], 'prompt' => $question['body'], 'markdown' => $markdown,
+    'questionNavigation' => $questionNavigation,
     'bookmark' => ['code' => $question['code'], 'bookmarked' => $bookmarked, 'actor' => $actor,
-        'sessionId' => $session['id'], 'position' => $position],
+        'sessionId' => $session['id'], 'position' => $position,
+        'reviewUrl' => $earlierCompletedAnswer ? $exerciseUrl . '/explanation/' . $position : null],
 ]) ?>
 <?php if (!$explaining) : ?>
     <?php if (isset($answerError)) : ?>
@@ -85,16 +93,10 @@ $this->end();
             <?= count($videos) === 1 ? '解説動画を読み込む' : '解説動画 ' . ($index + 1) . ' を読み込む' ?>
         </button>
     <?php endforeach; ?>
-    <?php if ($active && $next !== null) : ?>
-        <?= $this->element('ui/practice_post', [
-            'url' => $learningUrl . '/navigate', 'label' => '次の問題',
-            'operationKind' => 'navigate', 'operationTarget' => $session['id'],
-            'fields' => $fields + ['position' => $next],
-        ]) ?>
-    <?php elseif ($session['status'] === 'COMPLETED') : ?>
-        <?= $this->Html->link('演習結果を見る', ($session['mode'] === 'MOCK_TEST' ? '/mock-test/' : '/practice/') . $session['id'] . '/result',
-            ['class' => 'btn btn-primary']) ?>
-    <?php endif; ?>
+<?php endif; ?>
+<?= $this->element('ui/practice_navigation', $questionNavigation + ['placement' => 'bottom']) ?>
+<?php if ($session['mode'] === \App\Service\Practice\Practice::MOCK_TEST && $navigation['next'] !== null) : ?>
+    <?= $this->element('ui/button', ['label' => '演習結果を見る', 'url' => $exerciseUrl . '/result']) ?>
 <?php endif; ?>
 <?php if (!\App\Service\Release\ReleaseMode::guest() && $explaining && !empty($memberLogoutContext)) : ?>
     <div class="practice-tools">

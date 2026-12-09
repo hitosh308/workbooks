@@ -13,8 +13,8 @@
     const retryMessage = 'ブックマークを更新できませんでした。もう一度お試しください。';
     const statusMessage = 'ブックマークの状態を確認できませんでした。ボタンを押して再確認してください。';
     const pendingMessage = 'ブックマーク操作の結果を確認できませんでした。ボタンを押して同じ操作を再試行してください。';
+    const reviewUrl = form.dataset.reviewUrl;
     const headers = {
-        Accept: 'application/json',
         'X-Actor-Context': form.elements.actor.value,
         'X-CSRF-Token': form.elements._csrfToken.value,
     };
@@ -33,6 +33,7 @@
                 signal: controller.signal,
                 headers: {
                     ...headers,
+                    Accept: url === reviewUrl ? 'text/html' : 'application/json',
                     ...(body ? { 'Content-Type': 'application/json' } : {}),
                     ...(context ? { 'X-Operation-Context': context } : {}),
                 },
@@ -53,18 +54,30 @@
     }
 
     async function reconcile() {
-        const { response, json } = await request(form.dataset.itemUrl, 'GET');
-        const item = json?.data?.item;
-        if (!response.ok || item?.question_code !== form.dataset.practiceBookmark || typeof item.bookmarked !== 'boolean') {
+        const { response, json } = await request(reviewUrl || form.dataset.itemUrl, 'GET');
+        if (!response.ok) {
             throw new Error(statusMessage);
         }
-        showBookmark(item.bookmarked);
+        let code = json?.data?.item?.question_code;
+        let bookmarked = json?.data?.item?.bookmarked;
+        if (reviewUrl) {
+            // The item API still serves only the current position in ordinary practice.
+            const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+            const reviewed = page.querySelector('[data-practice-bookmark]');
+            const pressed = reviewed?.querySelector('button')?.getAttribute('aria-pressed');
+            code = reviewed?.dataset.practiceBookmark;
+            bookmarked = pressed === 'true' || pressed === 'false' ? pressed === 'true' : undefined;
+        }
+        if (code !== form.dataset.practiceBookmark || typeof bookmarked !== 'boolean') {
+            throw new Error(statusMessage);
+        }
+        showBookmark(bookmarked);
         if (pending.needsReplay) {
             error.textContent = pending.message || pendingMessage;
             tooltip.textContent = '同じブックマーク操作を再試行する';
             return;
         }
-        error.textContent = item.bookmarked === pending.desired ? '' : pending.message;
+        error.textContent = bookmarked === pending.desired ? '' : pending.message;
         pending = null;
     }
 

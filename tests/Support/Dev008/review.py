@@ -7,7 +7,7 @@ import sys
 from playwright.sync_api import expect, sync_playwright
 
 from browser import (api_request, bookmark_button, check_bookmark_interruption, check_bookmark_order,
-                     fictional_metadata, signed_update, sql, uuid4)
+                     check_navigation, fictional_metadata, question_navigation, signed_update, sql, uuid4)
 
 
 def check_bookmark_form_order(browser, page, origin, item_path, actor, label):
@@ -52,6 +52,114 @@ def check_bookmark_form_order(browser, page, origin, item_path, actor, label):
         assert no_js.request.post(form_url, form=fields, max_redirects=0).status == 303
         assert read() == before
     print(f"CNT-112-I03-REV01 F02 PASS {label}: SSR/API in both orders, no-JS CSRF and replay")
+
+
+def check_review_navigation(origin, container, page, actor, other):
+    context = page.context
+
+    def api(path, method="GET", payload=None):
+        return api_request(context, origin, path, method, payload, actor)
+
+    for number in range(1, 4):
+        assert api(f"/bookmarks/practice-example-{number}", "PUT", {"operation_id": uuid4()}).ok
+    settings = {"operation_id": uuid4(), "certification_code": "sample-ai", "exam_version_code": "2026",
+                "mode": "REVIEW_BOOKMARK", "question_count": 5}
+    offer = api("/learning-sessions", "POST", settings)
+    assert offer.status == 409 and offer.json()["error"]["details"]["available_count"] == 3, offer.text()
+    started = api("/learning-sessions", "POST", settings | {"accept_adjusted_count": True})
+    assert started.ok, started.text()
+    sid = started.json()["data"]["session_id"]
+    path = "/learning-sessions/" + sid
+    url = origin + "/practice/" + sid
+    assert page.goto(url).ok
+
+    def choose_correct(position):
+        choices = sql(container, f"""
+            SELECT c.id FROM question_choices c JOIN learning_session_items i
+                ON i.question_version_id=c.question_version_id
+            WHERE i.learning_session_id='{sid}' AND i.position={position} AND c.is_correct=1
+        """).splitlines()
+        for choice in choices:
+            page.locator(f'#question-answer input[value="{choice}"]').check()
+        page.get_by_role("button", name="回答する").click()
+        expect(page.get_by_role("heading", name="正解・解説")).to_be_visible()
+
+    choose_correct(1)
+    first = api(path + "/items/1").json()["data"]
+    positions = dict(enumerate(sql(container, f"""
+        SELECT q.code FROM learning_session_items i JOIN exam_questions e ON e.id=i.exam_question_id
+        JOIN questions q ON q.id=e.question_id WHERE i.learning_session_id='{sid}' ORDER BY i.position
+    """).splitlines(), start=1))
+    assert len(positions) == 3
+    stopped = positions[2]
+    sql(container, f"UPDATE questions SET status='SUSPENDED' WHERE code='{stopped}';")
+    try:
+        assert page.reload().ok
+        check_navigation(page, None, 3)
+        forward = question_navigation(page, "top").locator("form")
+        fields = forward.evaluate("form => Object.fromEntries(new FormData(form))")
+        navigate = origin + forward.get_attribute("action")
+        bookmark = origin + page.locator("[data-practice-bookmark]").get_attribute("data-bookmark-url")
+
+        def let_navigation_save_first(route):
+            moved = page.request.post(navigate, form=fields, max_redirects=0)
+            assert moved.status == 303, moved.text()
+            route.continue_()
+
+        page.route(bookmark, let_navigation_save_first)
+        with page.expect_response(lambda response: response.url == bookmark and response.request.method == "DELETE") as removal:
+            bookmark_button(page, True).click()
+        assert removal.value.ok
+        page.unroute(bookmark, let_navigation_save_first)
+        assert page.goto(url).ok
+        check_navigation(page, 1, None)
+        third = api(path + "/items/3").json()["data"]
+        assert third["item"]["question_code"] == positions[3] and third["item"]["bookmarked"]
+        question_navigation(page, "bottom").get_by_role("button", name="前の問題").click()
+        assert page.url == url + "/explanation/1"
+        returned = api(path + "/items/1").json()["data"]
+        assert returned["explanation"] == first["explanation"]
+        assert returned["item"] == first["item"] | {"revision": returned["item"]["revision"], "bookmarked": False}
+        assert api(path + "/answers", "POST", {
+            "answer_id": uuid4(), "revision": returned["item"]["revision"], "position": 1,
+            "selected_choice_ids": returned["item"]["selected_choice_ids"], "confidence": "LOW",
+        }).status == 409
+        assert other.request.get(page.url).status == 404
+        question_navigation(page, "top").get_by_role("button", name="次の問題").click()
+        choose_correct(3)
+        completed = api(path).json()["data"]
+        assert completed["status"] == "COMPLETED" and completed["excluded_count"] == 1
+        check_navigation(page, "1", "result")
+        question_navigation(page, "bottom").get_by_role("link", name="前の問題").click()
+        check_navigation(page, None, "3")
+        assert page.request.get(url + "/explanation/2").status in (404, 410)
+        assert other.request.get(page.url).status == 404
+        assert api(path + "/items/1").status == 404
+
+        # Recover a lost response on an earlier completed explanation through that page's SSR state.
+        attempts = []
+
+        def lose_first_response(route):
+            attempts.append(route.request.post_data_json["operation_id"])
+            if len(attempts) == 1:
+                assert route.fetch(max_redirects=0).ok
+                route.abort("connectionreset")
+            else:
+                route.continue_()
+
+        page.route(bookmark, lose_first_response)
+        with page.expect_response(lambda response: response.url == page.url and response.request.resource_type == "fetch") as read:
+            bookmark_button(page, False).click()
+        assert read.value.ok and len(attempts) == 2 and attempts[0] == attempts[1]
+        bookmark_button(page, True)
+        expect(page.locator("#practice-bookmark-error")).to_be_empty()
+        page.unroute(bookmark, lose_first_response)
+        assert api(path).json()["data"] == completed
+        assert api(path + "/result").json()["data"]["correct_count"] == 2
+        assert sql(container, f"SELECT COUNT(*) FROM answers WHERE learning_session_id='{sid}'").strip() == "2"
+    finally:
+        sql(container, f"UPDATE questions SET status='PUBLISHED' WHERE code='{stopped}';")
+    print("CNT-112-I02 PASS: member review navigation, suspended position, bookmark race and immutable answers")
 
 
 def run(origin, container, executable, fixtures, screenshots):
@@ -236,6 +344,7 @@ def run(origin, container, executable, fixtures, screenshots):
         assert pinned["item"]["choices"] == current["item"]["choices"]
         assert current["item"]["question_code"] == question
         expect(page.locator("main")).to_contain_text("登録総数 0件")
+        check_review_navigation(origin, container, member_page, member_actor, other_page)
         device.close()
         other.close()
         sql(container, "UPDATE member_sessions SET revoked_at=UTC_TIMESTAMP(6) WHERE member_id=(SELECT MIN(id) FROM members);")

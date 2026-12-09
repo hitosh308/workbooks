@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import expect
 
-from browser import sql
+from browser import question_navigation, sql
 
 
 RAKUTEN_URL = "https://hb.afl.rakuten.co.jp/ichiba/dev-021-aff01.fixture/?pc=https%3A%2F%2Fshop.invalid%2Fbook&link_type=text&ut=fixture"
@@ -259,7 +259,7 @@ def verify(origin, container, manager, password, learner):
     replay = second.request.post(origin + endpoint, form=dict(values), max_redirects=0)
     assert replay.status == 303, replay.status
     assert "cw_event_" not in replay.headers.get("set-cookie", "")
-    second.get_by_role("link", name="演習結果を見る").click()
+    question_navigation(second, "bottom").get_by_role("link", name="演習結果を見る").click()
     expect(second.locator('li[data-placement="S011"] > a')).to_have_count(1)
     second.reload()
     second.goto(origin + "/mock-test/setup?certification_code=sample-ai&exam_version_code=2026")
@@ -300,6 +300,22 @@ def verify(origin, container, manager, password, learner):
     second.get_by_role("button", name="演習を開始").click()
     second.get_by_role("button", name="1問で開始").click()
     measured_once("review_start")
+
+    second.goto(detail_url)
+    second.get_by_role("button", name="クイック演習（全分野から5問）").click()
+    correct_option = second.locator("#question-answer .ui-choices input").first
+    correct_option.check()
+    if correct_option.get_attribute("type") == "checkbox":
+        second.locator("#question-answer .ui-choices input").nth(1).check()
+    second.get_by_role("button", name="回答する").click()
+    measured_once("answer_submit", 2)
+    for placement, label in (("top", "次の問題"), ("bottom", "前の問題"), ("top", "次の問題")):
+        with second.expect_response(lambda response: response.url.endswith("/navigate")) as navigation:
+            question_navigation(second, placement).get_by_role("button", name=label).click()
+        assert navigation.value.status == 303 and "cw_event_" not in navigation.value.headers.get("set-cookie", "")
+    measured_once("answer_submit", 2)
+    measured_once("practice_complete")
+
     learner.reload()  # The guest identity was created by starting practice in the other tab.
     preference(0)
     expect(second.locator('iframe[src="/analytics/frame"]')).to_have_count(0)

@@ -16,8 +16,9 @@ from urllib.request import Request, urlopen
 from playwright.sync_api import expect, sync_playwright
 import yaml
 
-from browser import (api_request, bookmark_button, bulk_catalog, check_answer_choices, check_reflow, choice_order,
-                     fictional_metadata, mysql, signed_update, sql, uuid4)
+from browser import (api_request, bookmark_button, bulk_catalog, capture_navigation, check_answer_choices,
+                     check_navigation, check_reflow, choice_order, fictional_metadata, mysql, question_navigation,
+                     signed_update, sql, uuid4)
 from rev02 import setup_media, validator
 
 SETUP = "/mock-test/setup?certification_code=sample-ai&exam_version_code=2026"
@@ -112,24 +113,47 @@ def run(origin, container, executable, fixture):
         assert api(guest, guest_path) == state and migration_file.read_bytes() == saved_guest
         check_reflow(page)
         assert page.evaluate("document.documentElement.scrollWidth === window.innerWidth")
+        check_navigation(page, None, 2)
+        if screenshot_dir := os.environ.get("DEV008_SCREENSHOTS"):
+            output = Path(screenshot_dir)
+            output.mkdir(parents=True, exist_ok=True)
+            capture_navigation(page, output, "mock-before")
         required = item["item"]["required_selection_count"] or 1
         for index in range(required):
             page.locator("#mock-draft .ui-choices input").nth(index).check()
-        page.get_by_role("button", name="次の問題").click()
-        expect(page.get_by_role("status")).to_contain_text("未保存の変更")
+        for placement in ("top", "bottom"):
+            question_navigation(page, placement).get_by_role("button", name="次の問題").click()
+            expect(page.get_by_role("status")).to_contain_text("未保存の変更")
+        page.get_by_text("提出内容を確認", exact=True).click()
+        page.get_by_label("未回答の問題があることを確認しました").check()
+        page.get_by_role("button", name="提出する", exact=True).click()
+        assert page.url.endswith("/mock-test/" + guest_id)
         assert api(guest, guest_path)["revision"] == state["revision"]
         page.get_by_role("button", name="仮回答を保存").click()
         assert api(guest, guest_path)["answered_count"] == 1
         assert "question-choice-result" not in page.content()
         assert api(guest, guest_path + "/items/1")["explanation"] is None
         assert page.request.get(origin + f"/mock-test/{guest_id}/explanation/1").status == 404
-        page.get_by_role("button", name="次の問題").focus()
+        question_navigation(page, "top").get_by_role("button", name="次の問題").focus()
         with page.expect_navigation() as navigation:
             page.keyboard.press("Enter")
         assert navigation.value.ok, (navigation.value.status, page.locator("main").inner_text())
         assert api(guest, guest_path)["current_position"] == 2
-        page.get_by_role("button", name="前の問題").click()
+        if state["question_count"] > 2:
+            question_navigation(page, "bottom").get_by_role("button", name="次の問題").click()
+            assert api(guest, guest_path)["current_position"] == 3
+            question_navigation(page, "top").get_by_role("button", name="前の問題").click()
+        question_navigation(page, "bottom").get_by_role("button", name="前の問題").click()
         expect(page.locator("#mock-draft .ui-choices input:checked")).to_have_count(required)
+        last = state["question_count"]
+        page.locator(".practice-number-list").get_by_role("button", name=f"{last}問目 未回答", exact=True).click()
+        check_navigation(page, last - 1, None)
+        assert api(guest, guest_path)["status"] == "IN_PROGRESS"
+        api(guest, guest_path + "/result", status=409)
+        page.locator(".practice-number-list").get_by_role("button", name="1問目 回答済み", exact=True).click()
+        page.locator('input[name=confidence][value="HIGH"]').check()
+        page.get_by_role("button", name="仮回答を保存").click()
+        assert api(guest, guest_path + "/items/1")["item"]["confidence"] == "HIGH"
         page.get_by_role("button", name="回答を解除").click()
         assert api(guest, guest_path)["answered_count"] == 0
         page.get_by_role("button", name="中断", exact=True).click()
@@ -162,10 +186,24 @@ def run(origin, container, executable, fixture):
         expect(page.locator(".ui-status")).to_have_text("未回答")
         check_answer_choices(page, order, [], correct_ids(item["item"]))
         check_reflow(page)
-        if screenshot_dir := os.environ.get("DEV008_SCREENSHOTS"):
-            output = Path(screenshot_dir)
-            output.mkdir(parents=True, exist_ok=True)
+        check_navigation(page, None, "2")
+        if screenshot_dir:
+            capture_navigation(page, output, "mock-after")
             page.screenshot(path=output / "mock-explanation-unanswered-mobile.png", full_page=True)
+        frozen = api(guest, guest_path)
+        question_navigation(page, "top").get_by_role("link", name="次の問題").click()
+        assert page.url.endswith("/explanation/2")
+        expect(page.locator(".ui-status")).to_have_text("未回答")
+        expect(page.locator("#mock-draft")).to_have_count(0)
+        question_navigation(page, "bottom").get_by_role("link", name="前の問題").click()
+        assert page.url == explanation_url and api(guest, guest_path) == frozen
+        assert api(guest, guest_path + "/result") == guest_score
+        page.get_by_role("link", name="演習結果を見る").click()
+        expect(page.get_by_role("heading", name="実力テスト結果")).to_be_visible()
+        page.get_by_role("link", name=f"{last}問目 未回答", exact=True).click()
+        check_navigation(page, str(last - 1), "result")
+        question_navigation(page, "top").get_by_role("link", name="演習結果を見る").click()
+        expect(page.get_by_role("heading", name="実力テスト結果")).to_be_visible()
         assert page.goto(origin + "/mypage").ok
         expect(page.get_by_text("実力テスト", exact=False).first).to_be_visible()
 
@@ -453,11 +491,26 @@ def run(origin, container, executable, fixture):
             item = api(device, pinned_path + f"/items/{pinned['position']}")["item"]
             assert item["choices"] == pinned["choices"] and item["question_version"] == 1
             api(device, pinned_path + f"/items/{to_stop['position']}", status=410)
+            excluded = to_stop["position"]
+            start_at = excluded - 1 if excluded > 1 else 2
+            pinned_page, _ = device
+            pinned_url = origin + "/mock-test/" + pinned_test["session_id"]
+            assert pinned_page.goto(pinned_url).ok
+            if api(device, pinned_path)["current_position"] != start_at:
+                state_label = "回答済み" if start_at == pinned["position"] else "未回答"
+                pinned_page.locator(".practice-number-list").get_by_role(
+                    "button", name=f"{start_at}問目 {state_label}", exact=True).click()
+            previous = next((n for n in range(start_at - 1, 0, -1) if n != excluded), None)
+            following = next((n for n in range(start_at + 1, len(slots) + 1) if n != excluded), None)
+            check_navigation(pinned_page, previous, following)
+            pinned_test = api(owner, pinned_path)
             pinned_result = api(owner, pinned_path + "/submit", "POST", {
                 "revision": pinned_test["revision"], "confirmed_unanswered": True,
             })
             assert pinned_result["excluded_count"] == 1 and pinned_result["correct_count"] == 1
             assert pinned_result["answered_count"] == 1
+            assert pinned_page.goto(pinned_url + f"/explanation/{start_at}").ok
+            check_navigation(pinned_page, str(previous) if previous else None, str(following) if following else "result")
         finally:
             query("UPDATE questions SET status='PUBLISHED' WHERE code='practice-example-2'")
 

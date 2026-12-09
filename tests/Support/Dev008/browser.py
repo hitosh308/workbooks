@@ -49,7 +49,7 @@ def signed_update(ctx, origin, path, method, payload, actor):
         else:
             operation = "answer" if key == "answer_id" else parts[3]
             target = {"session_id": parts[2]}
-            if key == "answer_id":
+            if key == "answer_id" or operation == "navigate":
                 target["position"] = payload["position"]
             if operation == "drafts":
                 operation = "draft"
@@ -178,6 +178,46 @@ def check_reflow(page):
 
 def choice_order(inputs):
     return inputs.evaluate_all("inputs => inputs.map(input => [input.value, input.type])")
+
+
+def question_navigation(page, placement):
+    return page.locator(f'[data-question-navigation="{placement}"]')
+
+
+def check_navigation(page, previous, following):
+    """Assert matching endpoints, order, and button styles in both navigation regions."""
+    for placement in ("top", "bottom"):
+        nav = question_navigation(page, placement)
+        for side, (label, target, style) in enumerate((
+            ("前の問題", previous, "btn-outline-secondary"),
+            ("演習結果を見る" if following == "result" else "次の問題", following, "btn-primary"),
+        )):
+            control = nav.get_by_text(label, exact=True)
+            expect(control).to_have_class(f"btn {style}")
+            assert control.evaluate("el => [...el.closest('nav').children].indexOf(el.closest('nav > div'))") == side
+            if target is None:
+                expect(control).to_be_disabled()
+            elif isinstance(target, int):
+                expect(control).to_be_enabled()
+                expect(control.locator("..").locator('input[name="position"]')).to_have_value(str(target))
+            else:
+                suffix = "/result" if target == "result" else f"/explanation/{target}"
+                expect(control).to_have_attribute("href", re.compile(re.escape(suffix) + "$"))
+
+
+def capture_navigation(page, output, name):
+    original = page.viewport_size
+    for device, width, height in (("pc", 1280, 900), ("mobile", 390, 844)):
+        page.set_viewport_size({"width": width, "height": height})
+        for placement in ("top", "bottom"):
+            nav = question_navigation(page, placement)
+            left, right = [control.bounding_box() for control in nav.locator(".btn").all()]
+            assert left["x"] + left["width"] <= right["x"], (device, placement, left, right)
+        check_reflow(page)
+        page.evaluate("window.scrollTo(0, 0)")
+        page.mouse.move(0, 0)
+        page.screenshot(path=output / f"navigation-{name}-{device}.png", full_page=True)
+    page.set_viewport_size(original)
 
 
 def check_answer_choices(page, order, selected, correct):
@@ -379,6 +419,8 @@ def run(origin, screenshots, executable, container):
         assert not page.locator(".ui-bottom-nav, iframe, [data-ad-slot]").count()
         check_reflow(page)
         page.screenshot(path=screenshots / "02-question.png", full_page=True)
+        check_navigation(page, None, None)
+        capture_navigation(page, screenshots, "question")
         check_bookmark_order(page, origin, path + "/items/1", actor)
         narrow_boxes = {}
         for width in (320, 365, 390):
@@ -394,6 +436,9 @@ def run(origin, screenshots, executable, container):
         button.hover()
         tooltip = page.get_by_role("tooltip")
         expect(tooltip).to_have_text("ブックマークに登録する")
+        tooltip_bounds = tooltip.bounding_box()
+        next_bounds = question_navigation(page, "top").get_by_role("button", name="次の問題").bounding_box()
+        assert tooltip_bounds["y"] + tooltip_bounds["height"] <= next_bounds["y"]
         button.focus()
         page.keyboard.press("Escape")
         expect(tooltip).to_be_hidden()
@@ -488,6 +533,8 @@ def run(origin, screenshots, executable, container):
         check_answer_choices(page, order, selected, selected)
         check_reflow(page)
         page.screenshot(path=screenshots / "03-explanation.png", full_page=True)
+        check_navigation(page, None, 2)
+        capture_navigation(page, screenshots, "explanation")
         page.get_by_role("button", name="中断", exact=True).click()
         expect(page.get_by_role("heading", name="演習を続ける")).to_be_visible()
         persistent.close()
@@ -502,8 +549,55 @@ def run(origin, screenshots, executable, container):
         page.get_by_role("button", name="再開", exact=True).click()
         assert page.url == explanation_url
         check_answer_choices(page, order, selected, selected)
-        page.get_by_role("button", name="次の問題").click()
-        for _ in range(4):
+        question_navigation(page, "top").get_by_role("button", name="次の問題").click()
+        check_navigation(page, 1, None)
+        assert page.request.get(practice_url + "/explanation/2").status == 404
+        assert api_request(persistent, origin, path + "/items/3", actor=actor).status == 404
+        second_item = api_request(persistent, origin, path + "/items/2", actor=actor).json()["data"]
+        assert second_item["explanation"] is None
+        skip = {"operation_id": uuid4(), "position": 3, "revision": second_item["item"]["revision"]}
+        headers, failure = signed_update(persistent, origin, path + "/navigate", "POST", skip, actor)
+        assert failure is None, failure.text() if failure else ""
+        assert page.request.post(origin + "/learning/" + practice_url.rsplit("/", 1)[-1] + "/navigate",
+                                 form=skip | {"actor": actor, "_csrfToken": headers["X-CSRF-Token"],
+                                              "operation_context": headers["X-Operation-Context"]},
+                                 max_redirects=0).status == 409
+
+        answer_form = page.locator("#question-answer")
+        second_choice = answer_form.locator(".ui-choices input").first
+        second_choice.check()
+        confidence = answer_form.locator('input[name=confidence][value="LOW"]')
+        confidence.check()
+        page.once("dialog", lambda dialog: dialog.dismiss())
+        question_navigation(page, "top").get_by_role("button", name="前の問題").click()
+        assert page.url == practice_url
+        expect(second_choice).to_be_checked()
+        expect(confidence).to_be_checked()
+
+        previous = question_navigation(page, "bottom").locator("form")
+        retry_url = origin + previous.get_attribute("action")
+        retry = previous.evaluate("form => Object.fromEntries(new FormData(form))")
+        stale = question_navigation(page, "top").locator("form").evaluate(
+            "form => Object.fromEntries(new FormData(form))")
+        page.once("dialog", lambda dialog: dialog.accept())
+        previous.get_by_role("button").click()
+        assert page.url == explanation_url
+        expect(answer_form).to_have_count(0)
+        check_answer_choices(page, order, selected, selected)
+        reviewed = api_request(persistent, origin, path + "/items/1", actor=actor).json()["data"]
+        assert reviewed["explanation"] == api_item["explanation"]
+        assert reviewed["item"] == api_item["item"] | {"revision": reviewed["item"]["revision"]}
+        same_navigation = page.request.post(retry_url, form=retry, max_redirects=0)
+        assert same_navigation.status == 303 and same_navigation.headers["location"] == unquote(
+            explanation_url.removeprefix(origin))
+        assert page.request.post(retry_url, form=stale, max_redirects=0).status == 409
+        assert api_request(persistent, origin, path + "/items/1", actor=actor).json()["data"] == reviewed
+        question_navigation(page, "bottom").get_by_role("button", name="次の問題").click()
+        expect(answer_form.locator("input:checked")).to_have_count(0)
+        later = api_request(persistent, origin, path + "/items/2", actor=actor).json()["data"]
+        assert later["item"] == second_item["item"] | {"revision": later["item"]["revision"]}
+
+        for position in range(2, 6):
             answer = page.locator("#question-answer .ui-choices").first
             inputs = answer.locator("input")
             inputs.first.check()
@@ -514,15 +608,38 @@ def run(origin, screenshots, executable, container):
             page.get_by_role("button", name="回答する").click()
             expect(page.get_by_role("heading", name="正解・解説")).to_be_visible()
             check_answer_choices(page, order, selected, selected)
-            next_item = page.get_by_role("button", name="次の問題")
-            if next_item.count():
+            if position == 2:
+                question_navigation(page, "top").get_by_role("button", name="前の問題").click()
+                assert page.url == explanation_url
+                capture_navigation(page, screenshots, "returned")
+                question_navigation(page, "bottom").get_by_role("button", name="次の問題").click()
+                assert page.url == practice_url + "/explanation/2"
+                check_answer_choices(page, order, selected, selected)
+            next_item = question_navigation(page, "top").get_by_role("button", name="次の問題")
+            if position < 5:
                 next_item.click()
-        page.get_by_role("link", name="演習結果を見る").click()
+        check_navigation(page, "4", "result")
+        capture_navigation(page, screenshots, "final")
+        final_explanation = page.url
+        [active_guest_file] = set(storage.glob("sess_*")) - previous_files
+        saved_completion = active_guest_file.read_bytes()
+        state = api_request(persistent, origin, path, actor=actor).json()["data"]
+        question_navigation(page, "top").get_by_role("link", name="前の問題").click()
+        assert page.url.endswith("/explanation/4")
+        check_navigation(page, "3", "5")
+        assert api_request(persistent, origin, path + "/items/4", actor=actor).status == 404
+        question_navigation(page, "bottom").get_by_role("link", name="次の問題").click()
+        assert page.url == final_explanation
+        assert page.request.get(explanation_url).ok
+        assert api_request(persistent, origin, path, actor=actor).json()["data"] == state
+        assert active_guest_file.read_bytes() == saved_completion
+        question_navigation(page, "bottom").get_by_role("link", name="演習結果を見る").click()
         expect(page.get_by_role("heading", name="演習結果")).to_be_visible()
         result = api_request(persistent, origin, path + "/result", actor=actor).json()["data"]
         assert (result["correct_count"], result["answered_count"], result["accuracy"]) == (5, 5, 100)
         check_reflow(page)
         page.screenshot(path=screenshots / "04-result.png", full_page=True)
+        print("CNT-112-I02 PASS: guest navigation, discard and cancel, signed skip rejection, replay and read-only review")
         [guest_file] = set(storage.glob("sess_*")) - previous_files
         saved = json.loads(subprocess.check_output(
             ["php", str(Path(__file__).with_name("guest-state.php")), str(guest_file)], text=True))
@@ -569,10 +686,10 @@ def run(origin, screenshots, executable, container):
             if choices.first.get_attribute("type") == "checkbox":
                 choices.nth(1).check()
             page.get_by_role("button", name="回答する").click()
-            next_item = page.get_by_role("button", name="次の問題")
-            if next_item.count():
+            next_item = question_navigation(page, "top").get_by_role("button", name="次の問題")
+            if next_item.count() and next_item.is_enabled():
                 next_item.click()
-        page.get_by_role("link", name="演習結果を見る").click()
+        question_navigation(page, "bottom").get_by_role("link", name="演習結果を見る").click()
         expect(page.get_by_role("heading", name="演習結果")).to_be_visible()
         print("C PASS: クイック演習5問・結果")
 
@@ -580,6 +697,7 @@ def run(origin, screenshots, executable, container):
         assert page.request.get(page.url).headers["x-robots-tag"] == "noindex"
         assert not page.get_by_text("正しい選択肢です。", exact=True).count()
         page.get_by_role("button", name="この問題を解く").click()
+        check_navigation(page, None, None)
         practice_url = page.url
         path = "/learning-sessions/" + practice_url.rsplit("/", 1)[-1]
         actor = page.locator("#question-answer input[name=actor]").input_value()
@@ -628,7 +746,8 @@ def run(origin, screenshots, executable, container):
         print("D PASS: Chromiumの2タブによる同時送信・同一ID再送・異内容拒否")
         page.goto(practice_url + "/explanation/1")
         expect(page.get_by_role("heading", name="正解・解説")).to_be_visible()
-        page.get_by_role("link", name="演習結果を見る").click()
+        check_navigation(page, None, "result")
+        question_navigation(page, "bottom").get_by_role("link", name="演習結果を見る").click()
         finished_url = page.url
         finished_path = path
         page.get_by_role("link", name="資格詳細に戻る").click()
