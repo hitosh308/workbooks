@@ -2,7 +2,7 @@
 
 ## 現在の作業状況
 
-- CNT-122はGENAI-PASSPORT／2027-02の正式版を `CNT122-1.0` として整備。Workの最終再評価には資格横断の重複照合証跡が必要。Q006・Q015は既存のWARN受容手続きへ引き継ぐ。 [設定・検証・操作手順](cnt-122.md)
+- CNT-122（PR #77）はGENAI-PASSPORT／2027-02の正式版を `CNT122-1.0` として整備。REV01で未公開の最新版を初公開できるようにした。Workの最終再評価には資格横断の重複照合証跡が必要。Q006・Q015は既存のWARN受容手続きへ引き継ぐ。 [設定・検証・操作手順](cnt-122.md)
 - CNT-104-FIX03はPR #71でR04重点再レビュー待ち。台帳v4の6工程、実配布時刻、復元手順は[制作CLIのREADME](../tools/content/README.md)を参照。
 
 - OPT-001（PR #39）とCI-001（PR #40）は `main` に統合済み。公開済みCodex Cloud環境を再利用する。[環境の使い方](../README.md#codex-cloud) · [CI運用](../README.md#github-actions)

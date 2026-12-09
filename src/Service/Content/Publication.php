@@ -27,11 +27,15 @@ final class Publication
         foreach ($ids as [$id]) {
             $row = $this->record((int)$id, false);
             $row['configured'] = self::requiredChecks($row) !== [];
+            $row['can_publish_initially'] = $row['status'] === 'VERIFIED' && !$row['record']['scope_only']
+                && $row['inclusion_state']['current_version'] === null
+                && $this->canPublishInitially((int)$row['question_version_id'], false);
             $reviews[] = $row;
         }
 
         $group = is_string($group) && preg_match('/^[a-f0-9-]{36}$/D', $group) ? $group : null;
         $members = $group === null ? [] : $this->db->execute("SELECT q.code,v.version_no,r.id AS review_id,
+            v.id AS version_id,v.status AS version_status,
             r.reviewed_at,c.code AS certification,e.code AS exam,LOWER(HEX(a.content_hash)) AS digest,a.reason
             FROM publication_events a JOIN quality_reviews r
             ON r.id=JSON_EXTRACT(IF(JSON_VALID(a.reason),a.reason,NULL),'$.review')
@@ -45,8 +49,20 @@ final class Publication
             'SELECT * FROM publication_events WHERE id<? ORDER BY id DESC LIMIT 100',
             [$beforeEvent],
         )->fetchAll('assoc');
+        $initialBlocked = false;
+        foreach ($members as $member) {
+            $decision = json_decode($member['reason'], true, flags: JSON_THROW_ON_ERROR);
+            if (
+                $decision['change'] === 'INITIAL' && $member['version_status'] === 'APPROVED'
+                && !$this->canPublishInitially((int)$member['version_id'], false)
+            ) {
+                $initialBlocked = true;
+                break;
+            }
+        }
 
-        return ['reviews' => $reviews, 'group' => $group, 'members' => $members, 'events' => $events];
+        return ['reviews' => $reviews, 'group' => $group, 'members' => $members, 'events' => $events,
+            'initialBlocked' => $initialBlocked];
     }
 
     /** @return array<string,mixed> Stored review, its frozen target and current workflow revision. */
@@ -232,6 +248,31 @@ final class Publication
         return ['id' => (int)$this->db->execute('SELECT LAST_INSERT_ID()')->fetchColumn(0)];
     }
 
+    /** An initial publication requires the latest revision of a question with no publication history. */
+    private function canPublishInitially(int $version, bool $lock): bool
+    {
+        // Writers already hold the parent question lock used by both registration and publication.
+        $readLock = $lock ? ' FOR SHARE' : '';
+
+        return (bool)$this->db->execute(
+            "SELECT v.id FROM question_versions v
+            JOIN questions q ON q.id=v.question_id
+            LEFT JOIN question_versions p ON p.id=v.predecessor_version_id AND p.question_id=v.question_id
+            WHERE v.id=? AND q.status='DRAFT'
+            AND ((v.version_no=1 AND v.predecessor_version_id IS NULL)
+                OR (p.version_no+1=v.version_no AND v.change_type IN ('MINOR','SCORING')
+                    AND TRIM(v.change_reason)<>''))
+            AND NOT EXISTS (SELECT 1 FROM question_versions other WHERE other.question_id=q.id
+                AND (other.version_no>v.version_no OR other.status IN ('PUBLISHED','SUSPENDED','ARCHIVED')
+                    OR EXISTS (SELECT 1 FROM publication_events e
+                        WHERE e.target_type='question_versions' AND e.target_id=other.id
+                        AND e.action IN ('publish','republish')$readLock))$readLock)
+            AND NOT EXISTS (SELECT 1 FROM exam_questions i WHERE i.question_id=q.id
+                AND i.status IN ('ACTIVE','SUPERSEDED','SUSPENDED')$readLock)$readLock",
+            [$version],
+        )->fetchColumn(0);
+    }
+
     /**
      * @param array<string,mixed> $r Locked review.
      * @param array<string,mixed> $input Decisions for the selected versions.
@@ -255,18 +296,32 @@ final class Publication
             $approved = $r;
         } else {
             if (
-                (string)$prior !== ($input['prior'][$id] ?? null) || $prior !== (int)$t['predecessor_version_id']
+                (string)$prior !== ($input['prior'][$id] ?? null)
                 || !in_array($change, $prior ? ['MINOR', 'SCORING'] : ['INITIAL'], true)
                 || !in_array($inherit, $change === 'MINOR' ? ['0', '1'] : ['0'], true)
-                || ($prior && !$this->db->execute('SELECT id FROM question_versions WHERE id=? AND question_id=?
-                    AND version_no<? FOR SHARE', [$prior, $t['question_id'], $t['version_no']])->fetch())
+                || ($prior && ($prior !== (int)$t['predecessor_version_id'] || !$this->db->execute(
+                    'SELECT id FROM question_versions WHERE id=? AND question_id=? AND version_no<? FOR SHARE',
+                    [$prior, $t['question_id'], $t['version_no']],
+                )->fetch()))
             ) {
                 throw new AdminDenied('実際の置換前版・修正区分・継承判断を確認してください。', 409);
+            }
+            if ($prior === 0 && !$this->canPublishInitially((int)$t['id'], true)) {
+                throw new AdminDenied('初公開には、公開履歴のない問題の最新版を選択してください。', 409);
+            }
+            $changeType = $prior ? $change : null;
+            if ($prior === 0 && $r['predecessor_version_id'] !== null) {
+                $changeType = $r['change_type'];
+                $meta['production_revision'] = [
+                    'predecessor_version_id' => (int)$r['predecessor_version_id'],
+                    'change_type' => $changeType,
+                    'change_reason' => $r['change_reason'],
+                ];
             }
             $this->db->execute(
                 "UPDATE question_versions SET approved_quality_review_id=?,change_type=?,inherits_history=?,
                 status='APPROVED',modified=UTC_TIMESTAMP(6) WHERE id=?",
-                [$id, $prior ? $change : null, $inherit, $t['id']],
+                [$id, $changeType, $inherit, $t['id']],
             );
             $approved = $this->record($id, true);
         }
@@ -297,6 +352,9 @@ final class Publication
                 throw new AdminDenied('承認対象または状態が変更されました。', 409);
             }
             $target = $this->eligible($r);
+            if ($fixed['change'] === 'INITIAL' && !$this->canPublishInitially((int)$target['id'], true)) {
+                throw new AdminDenied('承認後に問題の最新版または公開履歴が変更されました。', 409);
+            }
             if (
                 $target['active'] !== $fixed['active']
                 || $target['rules_hash'] !== $fixed['rules_hash']
