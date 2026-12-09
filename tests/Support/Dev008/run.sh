@@ -42,6 +42,9 @@ export MEMBER_LOGIN_SESSION_BASE="$sandbox"
 mkdir -m 700 "$MEMBER_LOGIN_SESSION_BASE/member-login"
 
 export APP_ENV=dev004-isolated DEBUG=false
+# Fixture databases reuse member IDs, so each run needs its own issuance counter keys.
+export SECURITY_SALT
+SECURITY_SALT=$(php -r 'echo bin2hex(random_bytes(32));')
 export DEV004_MYSQL_SOCKET="$sandbox/socket/mysql.sock"
 export DEV004_MYSQL_PASSWORD
 DEV004_MYSQL_PASSWORD=$(php -r 'echo bin2hex(random_bytes(20));')
@@ -55,15 +58,9 @@ export DATABASE_URL="mysql://dev004_sandbox:${DEV004_MYSQL_PASSWORD}@localhost/d
 if [[ -n "${WORKBOOKS_MYSQL_ROOT:-}" ]]; then
     source tests/Support/native-mysql.sh
     container=
-    export SECURITY_SALT
-    SECURITY_SALT=$(php -r 'echo bin2hex(random_bytes(32));')
     start_native_mysql "$sandbox"
     export DEV008_NATIVE_MYSQL_CONFIG="$native_mysql_client"
 else
-    if [[ "${DEV021_GUEST_RELEASE:-0}" == 1 ]]; then
-        export SECURITY_SALT
-        SECURITY_SALT=$(php -r 'echo bin2hex(random_bytes(32));')
-    fi
     chmod 777 "$sandbox/socket"
     docker run --rm -d --name "$container" --network none --tmpfs /var/lib/mysql:rw,size=512m \
         --env MYSQL_RANDOM_ROOT_PASSWORD=yes --env MYSQL_DATABASE=dev004_sandbox \
