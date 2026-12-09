@@ -10,7 +10,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 from playwright.sync_api import expect, sync_playwright
 import yaml
 
-from browser import api_request, fictional_metadata, signed_update, sql, uuid4
+from browser import api_request, check_external_popup, fictional_metadata, signed_update, sql, uuid4
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -35,13 +35,15 @@ def setup_media(container):
     sql(container, f"""
         SET @v1={V1};
         UPDATE question_versions SET
-            body=CONCAT(body, '\\n\\n![問題図](media:problem-diagram)'),
+            body=CONCAT(body, '\\n\\n![問題図](media:problem-diagram) [問題文の資料](https://example.invalid/prompt)'),
             explanation=CONCAT(explanation, '\\n\\nREV02_EXPLANATION_V1\\n\\n',
+                '[解説本文の資料](https://example.invalid/explanation) ',
                 '![解説図](media:explanation-diagram) ![動画](media:explanation-video) ',
                 '![権利停止](media:stopped-diagram) ![別版](media:foreign-diagram) ',
                 '![無許可](media:unapproved-video) ![不正](javascript:alert(1)) <iframe src="https://example.invalid">')
             WHERE id=@v1;
-        UPDATE question_choices SET body=CONCAT(body, '\\n\\n![選択肢図](media:choice-diagram)')
+        UPDATE question_choices SET body=CONCAT(body, '\\n\\n![選択肢図](media:choice-diagram) ',
+            '[選択肢の資料](https://example.invalid/choice)')
             WHERE question_version_id=@v1 AND code='c1';
         INSERT INTO media_assets (code, media_type, storage_path, content_hash, alt_text,
             mime_type, external_provider, external_media_id, rights_notes, status, created, modified)
@@ -149,6 +151,17 @@ def run(origin, spec_path, container, executable, screenshots):
             assert page.request.get(practice + "/media/1/" + code).status == 404
         expect(page.get_by_role("img", name="問題図")).to_be_visible()
         expect(page.get_by_role("img", name="選択肢図")).to_be_visible()
+        choice = page.locator("#question-answer .ui-choices input").last
+        confidence = page.locator('input[name=confidence][value=HIGH]')
+        choice.check()
+        confidence.check()
+        for label, path_suffix in (("問題文の資料", "prompt"), ("選択肢の資料", "choice")):
+            check_external_popup(page, page.get_by_role("link", name=label, exact=True),
+                                 f"https://example.invalid/{path_suffix}")
+            expect(choice).to_be_checked()
+            expect(confidence).to_be_checked()
+            assert get(path, actor) == before
+        print("CNT-112-ISSUE-011 PASS: Markdown prompt and choice links retain unsaved inputs and the saved session")
 
         other = browser.new_context()
         other_page = other.new_page()
@@ -256,6 +269,8 @@ def run(origin, spec_path, container, executable, screenshots):
             page.get_by_role("link", name="検証専用の架空根拠資料（別タブ）").click()
         popup.value.close()
         assert page.url == practice + "/explanation/1"
+        check_external_popup(page, page.get_by_role("link", name="解説本文の資料", exact=True),
+                             "https://example.invalid/explanation")
         assert "REV02_EXPLANATION_V2" not in page.content() and "新版の架空根拠" not in page.content()
         for code in ("foreign-diagram", "stopped-diagram", "unapproved-video"):
             assert page.request.get(practice + "/media/1/" + code).status == 404

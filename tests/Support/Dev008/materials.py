@@ -325,10 +325,16 @@ def verify(origin, container, manager, password, learner):
     tag_offline = True
     preference(1)
     assert second.goto(origin + "/certifications/sample-ai").ok
+    offer = second.get_by_role("link", name="fixture", exact=True)
+    expect(offer).to_have_attribute("target", "_blank")
+    expect(offer).to_have_attribute("rel", "sponsored noopener noreferrer")
+    expect(offer).to_have_accessible_description("別タブで開きます")
+    original = second.url
     with context.expect_page() as popup:
-        second.get_by_role("link", name="fixture", exact=True).click()
+        offer.click()
     popup.value.wait_for_url("https://shop.invalid/book")
     popup.value.close()
+    assert second.url == original
     second.goto(origin + "/questions/practice-example-1")
     second.get_by_role("button", name="この問題を解く").click()
     expect(second.locator("#question-answer")).to_be_visible()

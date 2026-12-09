@@ -10,7 +10,7 @@ import urllib.request
 
 from playwright.sync_api import expect
 
-from browser import api_request, fictional_metadata, sql, uuid4
+from browser import api_request, check_external_popup, fictional_metadata, sql, uuid4
 from rev02 import setup_media
 
 
@@ -244,6 +244,8 @@ def verify(origin, container, directory, manager, password, learner, second, sec
     show(f"/admin/questions?cert={cert}&id={sample}")
     asset = f"/admin/questions/media/{version}/problem-diagram"
     expect(manager.locator(f'img[src="{asset}"]')).to_have_attribute("alt", "問題図")
+    check_external_popup(manager, manager.get_by_role("link", name="検証専用の架空根拠資料", exact=True),
+                         "https://example.invalid/dev004", "noopener noreferrer")
     image = manager.request.get(origin + asset)
     assert image.ok and image.body() == (directory / "media/images/prompt.png").read_bytes()
     assert learner.request.get(origin + asset).status == 401

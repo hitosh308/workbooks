@@ -188,16 +188,24 @@ def check_navigation(page, previous, following):
     """Assert matching endpoints, order, and button styles in both navigation regions."""
     for placement in ("top", "bottom"):
         nav = question_navigation(page, placement)
-        for side, (label, target, style) in enumerate((
-            ("前の問題", previous, "btn-outline-secondary"),
-            ("演習結果を見る" if following == "result" else "次の問題", following, "btn-primary"),
-        )):
+        expect(nav).to_have_count(int(previous is not None or following is not None))
+        expect(nav.locator(".btn")).to_have_count(sum(target is not None for target in (previous, following)))
+        for label, target in (("前の問題", previous), ("次の問題", following if following != "result" else None),
+                              ("演習結果を見る", following if following == "result" else None)):
             control = nav.get_by_text(label, exact=True)
-            expect(control).to_have_class(f"btn {style}")
-            assert control.evaluate("el => [...el.closest('nav').children].indexOf(el.closest('nav > div'))") == side
             if target is None:
-                expect(control).to_be_disabled()
-            elif isinstance(target, int):
+                expect(control).to_have_count(0)
+                continue
+            style = "btn-primary" if target == "result" else "btn-outline-secondary"
+            expect(control).to_have_class(f"btn {style}")
+            bounds = control.bounding_box()
+            region = nav.bounding_box()
+            if label == "前の問題":
+                assert abs(bounds["x"] - region["x"]) < 1, (placement, label, bounds, region)
+            else:
+                assert abs(bounds["x"] + bounds["width"] - region["x"] - region["width"]) < 1, (
+                    placement, label, bounds, region)
+            if isinstance(target, int):
                 expect(control).to_be_enabled()
                 expect(control.locator("..").locator('input[name="position"]')).to_have_value(str(target))
             else:
@@ -209,15 +217,45 @@ def capture_navigation(page, output, name):
     original = page.viewport_size
     for device, width, height in (("pc", 1280, 900), ("mobile", 390, 844)):
         page.set_viewport_size({"width": width, "height": height})
+        bookmark = page.locator(".practice-bookmark-button")
         for placement in ("top", "bottom"):
-            nav = question_navigation(page, placement)
-            left, right = [control.bounding_box() for control in nav.locator(".btn").all()]
-            assert left["x"] + left["width"] <= right["x"], (device, placement, left, right)
+            controls = question_navigation(page, placement).locator(".btn").all()
+            if len(controls) == 2:
+                left, right = [control.bounding_box() for control in controls]
+                assert left["x"] + left["width"] <= right["x"], (device, placement, left, right)
+        if bookmark.count():
+            bookmark.hover()
+            tip = page.get_by_role("tooltip").bounding_box()
+            top_controls = question_navigation(page, "top").locator(".btn").all()
+            if top_controls:
+                for control in top_controls:
+                    assert tip["y"] + tip["height"] <= control.bounding_box()["y"], (device, name, tip)
+            else:
+                assert tip["y"] + tip["height"] <= bookmark.bounding_box()["y"], (device, name, tip)
+            page.mouse.move(0, 0)
         check_reflow(page)
         page.evaluate("window.scrollTo(0, 0)")
         page.mouse.move(0, 0)
         page.screenshot(path=output / f"navigation-{name}-{device}.png", full_page=True)
     page.set_viewport_size(original)
+
+
+def check_external_popup(page, link, url, rel="noopener"):
+    expect(link).to_have_attribute("target", "_blank")
+    expect(link).to_have_attribute("rel", rel)
+    expect(link).to_have_accessible_description("別タブで開きます")
+    assert "↗" in link.evaluate("el => getComputedStyle(el, '::after').content")
+    original = page.url
+    page.context.route(url, lambda route: route.fulfill(status=200, content_type="text/html", body="fixture"))
+    try:
+        with page.expect_popup() as popup:
+            link.click()
+        popup.value.wait_for_url(url)
+        assert popup.value.evaluate("window.opener === null")
+        popup.value.close()
+        assert page.url == original
+    finally:
+        page.context.unroute(url)
 
 
 def check_answer_choices(page, order, selected, correct):
@@ -316,8 +354,8 @@ def check_bookmark_order(page, origin, item_path, actor):
     second = context.new_page()
     assert second.goto(page.url).ok
     with second.expect_request(lambda request: request.method == "PUT" and request.url.endswith(endpoint)) as recorded:
-        bookmark_button(second, False).click()
-    bookmark_button(second, True).click()
+        bookmark_button(second, False).locator("svg").click()
+    bookmark_button(second, True).locator("[data-bookmark-label]").click()
     bookmark_button(second, False)
     sent = recorded.value
     assert context.request.put(sent.url, data=sent.post_data_json, headers={
@@ -453,7 +491,11 @@ def run(origin, screenshots, executable, container):
         page.get_by_role("button", name="検索").click()
         page.locator('a[href="/certifications/sample-ai"]').first.click()
         check_reflow(page)
-        page.get_by_role("link", name="演習設定").click()
+        check_external_popup(page, page.get_by_role("link", name="公式サイト", exact=True), "https://example.invalid/")
+        internal = page.get_by_role("link", name="演習設定")
+        assert internal.get_attribute("target") is None
+        internal.click()
+        assert len(persistent.pages) == 1
         expect(page.locator('select[name="question_count"]')).to_have_value("10")
         page.locator('select[name="question_count"]').select_option("5")
         page.locator('select[name="order"]').select_option("REGISTERED")
@@ -477,24 +519,29 @@ def run(origin, screenshots, executable, container):
         check_navigation(page, None, None)
         capture_navigation(page, screenshots, "question")
         check_bookmark_order(page, origin, path + "/items/1", actor)
+        expect(page.get_by_role("button", name="回答する")).to_have_class("btn btn-primary")
         narrow_boxes = {}
         for width in (320, 365, 390):
             page.set_viewport_size({"width": width, "height": 844})
             narrow_boxes[width] = bookmark_button(page, False).bounding_box()
-            assert narrow_boxes[width]["height"] >= 44
+            assert min(narrow_boxes[width]["height"], narrow_boxes[width]["width"]) >= 44
             check_reflow(page)
         page.set_viewport_size({"width": 1280, "height": 900})
         button = bookmark_button(page, False)
         desktop_box = button.bounding_box()
+        heading = page.locator(".practice-question-heading").bounding_box()
+        assert abs(desktop_box["x"] + desktop_box["width"] - heading["x"] - heading["width"]) < 1
         assert page.locator("form[action*='/learning-bookmarks/']").count() == 1
         assert not page.locator(".practice-tools form[action*='/learning-bookmarks/']").count()
         button.hover()
         tooltip = page.get_by_role("tooltip")
         expect(tooltip).to_have_text("ブックマークに登録する")
-        tooltip_bounds = tooltip.bounding_box()
-        next_bounds = question_navigation(page, "top").get_by_role("button", name="次の問題").bounding_box()
-        assert tooltip_bounds["y"] + tooltip_bounds["height"] <= next_bounds["y"]
         button.focus()
+        page.keyboard.press("Shift+Tab")
+        page.keyboard.press("Tab")
+        expect(button).to_be_focused()
+        expect(button).to_have_css("outline-style", "solid")
+        expect(tooltip).to_be_visible()
         page.keyboard.press("Escape")
         expect(tooltip).to_be_hidden()
         answer = page.locator("#question-answer .ui-choices").first
@@ -505,8 +552,9 @@ def run(origin, screenshots, executable, container):
         page.locator('input[name=confidence][value=HIGH]').check()
         page.evaluate("window.scrollTo(0, 0)")
         page.mouse.move(0, 0)
-        background = "button => getComputedStyle(button, '::before').backgroundColor"
-        assert bookmark_button(page, False).evaluate(background) == "rgb(255, 255, 255)"
+        expect(button).to_have_css("background-color", "rgba(0, 0, 0, 0)")
+        expect(button).to_have_css("border-width", "0px")
+        assert button.evaluate("el => getComputedStyle(el, '::before').content") == "none"
         page.screenshot(path=screenshots / "desktop-unregistered.png")
         page.set_viewport_size({"width": 1280, "height": 500})
         form = page.locator("[data-practice-bookmark]")
@@ -537,7 +585,10 @@ def run(origin, screenshots, executable, container):
         page.set_viewport_size({"width": 1280, "height": 900})
         page.evaluate("window.scrollTo(0, 0)")
         assert bookmark_button(page, True).bounding_box() == desktop_box
-        assert bookmark_button(page, True).evaluate(background) == "rgb(239, 244, 248)"
+        registered = bookmark_button(page, True)
+        expect(registered).to_have_css("background-color", "rgba(0, 0, 0, 0)")
+        expect(registered).to_have_css("border-width", "0px")
+        capture_navigation(page, screenshots, "question-registered")
         page.screenshot(path=screenshots / "desktop-registered.png")
         # Drop the first response after the server has saved this exact form.
         answer_action = page.locator("#question-answer").evaluate("form => form.action")
@@ -606,6 +657,7 @@ def run(origin, screenshots, executable, container):
         check_answer_choices(page, order, selected, selected)
         question_navigation(page, "top").get_by_role("button", name="次の問題").click()
         check_navigation(page, 1, None)
+        capture_navigation(page, screenshots, "second-question")
         assert page.request.get(practice_url + "/explanation/2").status == 404
         assert api_request(persistent, origin, path + "/items/3", actor=actor).status == 404
         second_item = api_request(persistent, origin, path + "/items/2", actor=actor).json()["data"]

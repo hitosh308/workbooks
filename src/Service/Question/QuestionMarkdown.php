@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Question;
 
+use App\View\ExternalLink;
 use Cake\Routing\Asset;
 use League\CommonMark\Environment\Environment;
 use League\CommonMark\Extension\CommonMark\CommonMarkCoreExtension;
@@ -74,6 +75,10 @@ final class QuestionMarkdown
                     $node->insertBefore($child);
                 }
                 $node->detach();
+            } elseif ($node instanceof Link) {
+                foreach (ExternalLink::attributes($node->getUrl()) as $name => $value) {
+                    $node->data->set('attributes/' . $name, $value);
+                }
             } elseif ($node instanceof Code && str_starts_with($node->getLiteral(), 'math: ')) {
                 $node->setLiteral(substr($node->getLiteral(), 6));
                 $node->data->set('attributes/data-math', 'inline');
