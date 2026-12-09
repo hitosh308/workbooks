@@ -15,6 +15,7 @@ final class ContentCatalog
     public const SCREENS = [
         'certifications' => '資格管理', 'exam-versions' => '試験版管理', 'questions' => '問題管理',
     ];
+    private const TREE_PAGE_SIZE = 50;
 
     /** Use the same connection as the administrator session. */
     public function __construct(private Connection $db, private LocatorInterface $tables)
@@ -28,9 +29,6 @@ final class ContentCatalog
      */
     public function search(string $screen, string $text, int $offset): array
     {
-        if (!isset(self::SCREENS[$screen])) {
-            throw new AdminDenied('管理画面を確認してください。', 404);
-        }
         $sql = match ($screen) {
             'certifications' => 'SELECT c.id,c.id AS cert,c.name,c.code,c.status,
                 (SELECT COUNT(*) FROM exam_versions e WHERE e.certification_id=c.id) AS exams,
@@ -38,20 +36,14 @@ final class ContentCatalog
                  ON i.exam_version_id=e.id
                  JOIN questions q ON q.id=i.question_id AND q.certification_id=c.id
                  WHERE e.certification_id=c.id AND i.status=\'ACTIVE\') AS included FROM certifications c',
-            'exam-versions' => 'SELECT e.id,c.id AS cert,e.name,e.code,e.status,c.name AS certification,
-                e.test_enabled,e.default_test_count,c.default_exam_version_id,
-                (SELECT COUNT(*) FROM exam_questions i JOIN questions q ON q.id=i.question_id
-                 WHERE i.exam_version_id=e.id AND q.certification_id=c.id AND i.status=\'ACTIVE\') AS included
-                FROM exam_versions e JOIN certifications c ON c.id=e.certification_id',
             'questions' => 'SELECT q.id,c.id AS cert,q.code,q.status,c.name AS certification,
                 (SELECT COUNT(*) FROM question_versions v WHERE v.question_id=q.id) AS versions
                 FROM questions q JOIN certifications c ON c.id=q.certification_id',
+            default => throw new AdminDenied('管理画面を確認してください。', 404),
         };
-        $field = match ($screen) {
-            'certifications' => 'CONCAT_WS(\' \',c.code,c.name,c.status)',
-            'exam-versions' => 'CONCAT_WS(\' \',e.code,e.name,c.name,e.status)',
-            'questions' => 'CONCAT_WS(\' \',q.code,c.name,q.status)',
-        };
+        $field = $screen === 'certifications'
+            ? "CONCAT_WS(' ',c.code,c.name,c.status)"
+            : "CONCAT_WS(' ',q.code,c.name,q.status)";
         $where = "LOCATE(?, $field)>0";
         $params = [$text];
         if ($screen === 'questions') {
@@ -60,11 +52,112 @@ final class ContentCatalog
             $params[] = $text;
         }
         $rows = $this->db->execute("$sql WHERE $where ORDER BY id LIMIT 51 OFFSET $offset", $params)->fetchAll('assoc');
-        if ($screen === 'exam-versions') {
-            $counts = (new PublicQuestions($this->tables))->counts(array_map('intval', array_column($rows, 'id')));
-            foreach ($rows as &$row) {
-                $row['available'] = $counts[$row['id']] ?? 0;
-            }
+
+        return array_values($rows);
+    }
+
+    /**
+     * Page the matching certifications first, then load only the requested exam-version page.
+     *
+     * @param string $text Validated keyword.
+     * @param int $page Certification page.
+     * @param int|null $expanded Explicit certification ID, 0 to close, null to allow automatic expansion.
+     * @param int $examPage Exam-version page.
+     * @return array<string,mixed>
+     */
+    public function examVersionTree(string $text, int $page, ?int $expanded, int $examPage): array
+    {
+        $certMatch = $text === '' ? '1' : '(LOCATE(?,c.name)>0 OR LOCATE(?,c.code)>0)';
+        // Keep the legacy combined search, including phrases that span its fields.
+        $examMatch = $text === '' ? '1' : "(
+            LOCATE(?,CONCAT_WS(' ',e.code,e.name,c.name,e.status))>0
+            OR LOCATE(?,CASE e.status WHEN 'PUBLISHED' THEN '公開中' WHEN 'DRAFT' THEN '下書き 非公開'
+                WHEN 'SUSPENDED' THEN '停止中' ELSE '' END)>0
+        )";
+        $examParams = $text === '' ? [] : [$text, $text];
+        $params = $text === '' ? [] : [$text, $text, ...$examParams];
+        $grouped = "SELECT c.id,c.name,c.code,c.status,$certMatch AS certification_match,
+            COUNT(e.id) AS total_exams,COUNT(CASE WHEN $examMatch THEN e.id END) AS matching_children
+            FROM certifications c LEFT JOIN exam_versions e ON e.certification_id=c.id
+            GROUP BY c.id HAVING certification_match OR matching_children>0";
+        $matchingExams = 'IF(certification_match,total_exams,matching_children)';
+        $totals = $this->db->execute("SELECT COUNT(*) AS certification_count,
+            COALESCE(SUM($matchingExams),0) AS exam_count FROM ($grouped) grouped", $params)->fetch('assoc');
+        $certificationCount = (int)($totals['certification_count'] ?? 0);
+        $examCount = (int)($totals['exam_count'] ?? 0);
+        $pageCount = max(1, (int)ceil($certificationCount / self::TREE_PAGE_SIZE));
+        $page = min($page, $pageCount);
+        $limit = self::TREE_PAGE_SIZE;
+        $offset = ($page - 1) * $limit;
+        $certifications = $certificationCount === 0 ? [] : $this->db->execute(
+            "SELECT *, $matchingExams AS matching_exams FROM ($grouped) grouped
+            ORDER BY name,id LIMIT $limit OFFSET $offset",
+            $params,
+        )->fetchAll('assoc');
+
+        $selected = array_column($certifications, null, 'id')[$expanded ?? 0] ?? null;
+        if ($selected === null && $expanded !== 0 && $text !== '' && $certificationCount === 1) {
+            $selected = $certifications[0];
+            $examPage = 1;
+        }
+        $expanded = $selected === null ? null : (int)$selected['id'];
+        $examPageCount = max(1, (int)ceil((int)($selected['matching_exams'] ?? 0) / $limit));
+        $examPage = $selected === null ? 1 : min($examPage, $examPageCount);
+        $exams = [];
+        if ($expanded !== null && (int)$selected['matching_exams'] > 0) {
+            $all = (bool)$selected['certification_match'];
+            $exams = $this->examVersionPage(
+                $all ? '1' : $examMatch,
+                [$expanded, ...($all ? [] : $examParams)],
+                ($examPage - 1) * $limit,
+            );
+        }
+
+        return compact(
+            'certifications',
+            'certificationCount',
+            'examCount',
+            'page',
+            'pageCount',
+            'expanded',
+            'examPage',
+            'examPageCount',
+            'exams',
+        );
+    }
+
+    /**
+     * @param string $condition Internally constructed match expression.
+     * @param list<int|string> $params Certification ID followed by match parameters.
+     * @return list<array<string,mixed>>
+     */
+    private function examVersionPage(string $condition, array $params, int $offset): array
+    {
+        $limit = self::TREE_PAGE_SIZE;
+        $rows = $this->db->execute(
+            "SELECT e.id,e.certification_id AS cert,e.name,e.code,e.status,
+            e.test_enabled,e.default_test_count,c.default_exam_version_id
+            FROM exam_versions e JOIN certifications c ON c.id=e.certification_id
+            WHERE e.certification_id=? AND $condition ORDER BY e.name DESC,e.id LIMIT $limit OFFSET $offset",
+            $params,
+        )->fetchAll('assoc');
+        $ids = array_map('intval', array_column($rows, 'id'));
+        if (!$ids) {
+            return [];
+        }
+        $placeholders = implode(',', array_fill(0, count($ids), '?'));
+        $included = $this->db->execute(
+            "SELECT i.exam_version_id,COUNT(*) AS total
+            FROM exam_questions i JOIN questions q ON q.id=i.question_id
+            WHERE q.certification_id=? AND i.status='ACTIVE' AND i.exam_version_id IN ($placeholders)
+            GROUP BY i.exam_version_id",
+            [$params[0], ...$ids],
+        )->fetchAll('assoc');
+        $included = array_column($included, 'total', 'exam_version_id');
+        $available = (new PublicQuestions($this->tables))->counts($ids);
+        foreach ($rows as &$row) {
+            $row['included'] = $included[$row['id']] ?? 0;
+            $row['available'] = $available[$row['id']] ?? 0;
         }
 
         return array_values($rows);

@@ -1,5 +1,5 @@
 <?php if ($totalPages > 1) : ?>
-<nav aria-label="ページ切り替え" class="d-flex flex-wrap align-items-center gap-2">
+<nav aria-label="<?= h($label ?? 'ページ切り替え') ?>" class="d-flex flex-wrap align-items-center gap-2">
     <?php if ($page > 1 && isset($previousUrl)) : ?>
         <?= $this->element('ui/button', ['label' => '前へ', 'variant' => 'secondary', 'url' => $previousUrl]) ?>
     <?php endif; ?>

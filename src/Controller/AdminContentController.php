@@ -50,6 +50,16 @@ final class AdminContentController extends AdminController
                 if (!is_string($q) || mb_strlen($q) > 200 || $page < 1 || $page > 1000000) {
                     throw new AdminDenied('検索条件を確認してください。', 422);
                 }
+                if ($section === 'exam-versions') {
+                    $expanded = $this->request->getQuery('expanded');
+                    $expanded = $expanded === null ? null : ContentChanges::id($expanded);
+                    $examPage = ContentChanges::id($this->request->getQuery('examPage', '1'));
+                    if (!mb_check_encoding($q, 'UTF-8') || $examPage < 1 || $examPage > 1000000) {
+                        throw new AdminDenied('検索条件を確認してください。', 422);
+                    }
+
+                    return ['q' => $q, 'tree' => $this->catalog->examVersionTree($q, $page, $expanded, $examPage)];
+                }
                 $rows = $this->catalog->search($section, $q, ($page - 1) * 50);
                 $more = count($rows) > 50;
 
@@ -57,7 +67,11 @@ final class AdminContentController extends AdminController
             });
             $this->set($data + ['section' => $section]);
 
-            return $this->render(isset($data['detail']) ? 'detail' : 'index');
+            return $this->render(match (true) {
+                isset($data['detail']) => 'detail',
+                isset($data['tree']) => 'exam_versions',
+                default => 'index',
+            });
         } catch (AdminDenied $error) {
             return $this->rejected($error);
         }
