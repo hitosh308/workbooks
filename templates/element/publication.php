@@ -30,13 +30,19 @@
 <?php if ($record['scope_only']) : ?>
 <label><input type="checkbox" name="change[<?= $id ?>]" value="ADD"> 同じ公開版をこの試験版に追加する。別の試験版の学習履歴は継承しない</label>
 <input type="hidden" name="prior[<?= $id ?>]" value="0"><input type="hidden" name="inherit[<?= $id ?>]" value="0">
-<?php else : ?>
-<?php if ($r['inclusion_state']['current_version']) : ?>
+<?php elseif ($r['inclusion_state']['current_version']) : ?>
 <p>現在の有効収録は第<?= (int)$r['inclusion_state']['current_no'] ?>版（問題版ID <?= (int)$r['inclusion_state']['current_version'] ?>）です。<br><code class="text-break"><?= h($r['inclusion_state']['current_hash']) ?></code></p>
-<?php else : ?><p>この試験版での初回収録です。</p><?php endif; ?>
-<label>確認した置換前の問題版ID（初版は0） <input type="number" min="0" name="prior[<?= $id ?>]"></label>
-<label>修正区分 <select name="change[<?= $id ?>]"><option value="">選択</option><option value="INITIAL">初版</option><option value="MINOR">軽微</option><option value="SCORING">採点影響</option></select></label>
+<label>確認した置換前の問題版ID <input type="number" min="1" name="prior[<?= $id ?>]"></label>
+<label>修正区分 <select name="change[<?= $id ?>]"><option value="">選択</option><option value="MINOR">軽微</option><option value="SCORING">採点影響</option></select></label>
 <label>過去の学習履歴 <select name="inherit[<?= $id ?>]"><option value="">選択</option><option value="0">継承しない</option><option value="1">継承する</option></select></label>
+<?php elseif ($r['can_publish_initially']) : ?>
+<?php if ($r['predecessor_version_id'] !== null) : ?>
+<p>制作時の改訂 <?= h($r['change_type']) ?> · 前版ID <?= (int)$r['predecessor_version_id'] ?> · <?= h($r['change_reason']) ?></p>
+<?php endif; ?>
+<label><input type="checkbox" name="change[<?= $id ?>]" value="INITIAL"> この版を初公開する（履歴継承なし）</label>
+<input type="hidden" name="prior[<?= $id ?>]" value="0"><input type="hidden" name="inherit[<?= $id ?>]" value="0">
+<?php else : ?>
+<p class="alert alert-warning">初公開には、公開履歴のない問題の最新版を選択してください。</p>
 <?php endif; ?>
 <?php endif; ?>
 </fieldset>
@@ -71,15 +77,24 @@
     $decision = json_decode($member['reason'], true);
     ?>
 <li><?= h($member['certification'] . ' / ' . $member['exam'] . ' · ' . $member['code'] . ' 第' . $member['version_no'] . '版') ?>
- · レビュー #<?= (int)$member['review_id'] ?> · <?= h($decision['change']) ?> · <?= $decision['inherit'] === '1' ? '履歴継承あり' : '履歴継承なし' ?> · <?= h($decision['reason']) ?><br>
+ · レビュー #<?= (int)$member['review_id'] ?> · <?= $decision['change'] === 'INITIAL' ? '初公開' : h($decision['change']) ?> · <?= $decision['inherit'] === '1' ? '履歴継承あり' : '履歴継承なし' ?> · <?= h($decision['reason']) ?><br>
+<?php if (isset($decision['production_revision'])) :
+    $production = $decision['production_revision'];
+    ?>
+制作時の改訂 <?= h($production['change_type']) ?> · 前版ID <?= (int)$production['predecessor_version_id'] ?> · <?= h($production['change_reason']) ?><br>
+<?php endif; ?>
 <code class="text-break"><?= h($member['digest']) ?></code></li>
 <?php endforeach; ?></ul>
+<?php if ($initialBlocked) : ?>
+<p class="alert alert-warning">承認後に問題の最新版または公開履歴が変わったため、このセットは公開できません。</p>
+<?php else : ?>
 <?= $this->Form->create(null, ['url' => '/admin/quality/actions/publish']) ?>
 <?= $this->Form->hidden('group', ['value' => $group]) ?>
 <?= $this->Form->control('reason', ['label' => '公開理由', 'required' => true, 'maxlength' => 500]) ?>
 <?= $this->Form->control('current', ['label' => '本人のパスワード', 'type' => 'password', 'required' => true]) ?>
 <button class="btn btn-primary my-2">承認セットを公開</button>
 <?= $this->Form->end() ?>
+<?php endif; ?>
 <?php endif; ?>
 <h2>公開操作の監査履歴</h2>
 <ul><?php foreach ($events as $event) :

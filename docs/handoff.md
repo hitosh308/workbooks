@@ -2,6 +2,7 @@
 
 ## 現在の作業状況
 
+- CNT-122（PR #77）はGENAI-PASSPORT／2027-02の正式版を `CNT122-1.0` として整備。REV01で未公開の最新版を初公開できるようにした。Workの最終再評価には資格横断の重複照合証跡が必要。Q006・Q015は既存のWARN受容手続きへ引き継ぐ。 [設定・検証・操作手順](cnt-122.md)
 - CNT-104-FIX03はPR #71でR04重点再レビュー待ち。台帳v4の6工程、実配布時刻、復元手順は[制作CLIのREADME](../tools/content/README.md)を参照。
 
 - OPT-001（PR #39）とCI-001（PR #40）は `main` に統合済み。公開済みCodex Cloud環境を再利用する。[環境の使い方](../README.md#codex-cloud) · [CI運用](../README.md#github-actions)
@@ -18,7 +19,7 @@
 
 - DEV-017（PR #49）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47632538001)は3分34秒で成功。S050、ADM01〜03、TB43、登録Schema・生成AIパスポート例を実装。現行39表338列。PR #49の[初回CI](https://github.com/hitosh308/workbooks/actions/runs/47630852758)は3分58秒で成功。別IDの完全重複拒否と本文一致警告を追加し、本文が異なる問題の類似条件・閾値は判断待ち。制作向けエクスポート、取消・再送・異常終了、旧媒体を含む[試験と判断事項](dev-017.md)を参照。
 
-- DEV-018（PR #50）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47637336865)は4分22秒で成功。S051、ADM04〜06、TB21、セット承認・公開と収録切替を実装。DEV-018適用時は40表349列。CNTの正式な必須項目・配点・重大不備条件は判断待ち。[受入条件・検証記録](dev-018.md)
+- DEV-018（PR #50）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47637336865)は4分22秒で成功。S051、ADM04〜06、TB21、セット承認・公開と収録切替を実装。DEV-018適用時は40表349列。 [受入条件・検証記録](dev-018.md)
 
 - DEV-019（PR #51）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47640532747)は3分47秒で成功。S007/S018/S045/S053/S055、API18/19、TB38/39/45/46を追加し、44表386列。[受入条件・通知・退会と判断事項](dev-019.md)
 

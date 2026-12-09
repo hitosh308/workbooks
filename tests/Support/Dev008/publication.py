@@ -3,6 +3,7 @@ import copy
 import hashlib
 import json
 import os
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -111,6 +112,10 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
         return v, result
 
     rejected_version, rejected = related("excluded")
+    if not guest_release:
+        fixture = directory / "cnt122-review.json"
+        fixture.write_text(json.dumps(rejected), encoding="utf-8")
+        subprocess.run(["php", "tests/Support/Dev008/cnt122-review.php", str(fixture)], check=True)
     rejected["reviews"][0]["score"] = 0
     rejected_review = ingest(rejected)
     sibling_version, other = related("sibling")
@@ -124,7 +129,18 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
     action("verify", selection(ingest(missing)), 409)
     other["reviews"][0]["checks"].append({"check_code": "fixture_optional", "result": "N/A",
         "findings": "", "evidence": [], "reason": "この試験例では適用外"})
+    other["reviews"][0]["checks"][1]["result"] = "WARN"
     other_review = ingest(other)
+    other_selection = selection(other_review)
+    other_warn = query(f"SELECT id FROM quality_review_items WHERE quality_review_id={other_review} AND result='WARN'")
+    acceptance = other_selection | {"item": {other_review: other_warn}}
+    action("verify", other_selection, 409)
+    if guest_release:
+        action("accept-warn", acceptance | {"current": "wrong test password"}, 401)
+        action("verify", other_selection, 409)
+    action("accept-warn", acceptance)
+    assert query(f"SELECT result,resolved_by IS NOT NULL,resolved_at IS NOT NULL FROM quality_review_items "
+                 f"WHERE id={other_warn}") == "WARN\t1\t1"
     action("verify", selection(other_review))
     review = review_doc(1, digest, package_id)
     previewed = preview("reviews", review)
@@ -178,7 +194,7 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
     assert manager.goto(origin + "/admin/quality?group=" + group).ok
     report = manager.locator('form[action="/admin/quality/actions/publish"]')
     assert report.locator('input[name="group"]').input_value() == group
-    assert manager.get_by_text(f"レビュー #{good} · INITIAL", exact=False).count() == 1
+    assert manager.get_by_text(f"レビュー #{good} · 初公開", exact=False).count() == 1
     media = directory / "media" / query("SELECT storage_path FROM media_assets WHERE code='import-figure'")
     image = media.read_bytes()
     try:
@@ -206,7 +222,23 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
                  "WHERE a.action='quality-publish' AND a.target_type='publication_event' AND e.action='publish'") == "1"
     assert query(f"SELECT status FROM question_versions WHERE id={rejected_version}") == "REJECTED"
     assert query(f"SELECT status FROM question_versions WHERE id={sibling_version}") == "PUBLISHED"
+    revised_initial = verify_revised_first_publication(
+        origin, query, preview, commit, action, selection, review_doc, ingest, manager, password,
+        manifest, excluded, inclusion,
+    )
     if guest_release:
+        first_code, accepted_body = revised_initial
+        assert learner.goto(origin + "/questions/" + first_code).ok
+        assert learner.get_by_text(accepted_body, exact=True).is_visible()
+        learner.get_by_role("button", name="この問題を解く").click()
+        assert learner.get_by_text(accepted_body, exact=True).is_visible()
+        actor = learner.locator("input[name=actor]").first.input_value()
+        public_item = api_request(learner.context, origin,
+            "/learning-sessions/" + learner.url.rsplit("/", 1)[-1] + "/items/1", actor=actor)
+        assert public_item.ok, public_item.text()
+        item = public_item.json()["data"]["item"]
+        assert (item["question_code"], item["question_version"]) == (first_code, 2)
+        print("PASS REV01-AC08 guest exercise uses only the adopted revision")
         assert learner.goto(origin + "/practice/setup?certification_code=publication-test&exam_version_code=first").ok
         print("GUEST02 PASS: quality review, approval, publication and guest visibility")
         return
@@ -316,6 +348,11 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
     third["reviews"][0]["checks"][1]["result"] = "PASS"
     rid3 = ingest(third)
     action("verify", selection(rid3))
+    stop(inclusion2, "maintenance", "stop-inclusion")
+    action("approve", selection(rid3) | {"prior": {rid3: "0"}, "change": {rid3: "INITIAL"},
+                                        "inherit": {rid3: "0"}}, 409)
+    action("republish", selection(rid))
+    assert query(f"SELECT status FROM exam_questions WHERE id={inclusion2}") == "ACTIVE"
     selected = selection(rid3) | {"prior": {rid3: version2}, "change": {rid3: "SCORING"}}
     action("approve", selected | {"inherit": {rid3: "1"}}, 409)
     action("approve", selected | {"inherit": {rid3: "0"}})
@@ -342,4 +379,133 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
     action("republish", selection(scope_id), 409)
     stop(version, "rights")
     assert not api_request(learner.context, public, pinned, actor=actor).ok
+    print("PASS REV01-AC07 replacement, MINOR/SCORING history and stopped publication")
     print("PASS DEV-018 isolated review, gate, atomic approval/publication, replay, replacement and pinned exercise")
+
+
+def verify_revised_first_publication(origin, query, preview, commit, action, selection, review_doc, ingest,
+                                     manager, password, manifest, question, inclusion):
+    def register(title, number=1, code=None):
+        package = str(uuid4())
+        fields = question | {"body": f"{title}・第{number}版"}
+        if code is None:
+            code = "Q-" + hashlib.sha256((package + "/" + fields["local_id"]).encode()).hexdigest()[:32]
+            address = fields["local_id"]
+        else:
+            address = code
+            del fields["local_id"]
+            fields.update(code=code, version_no=number, update=True, change_type="MINOR" if number == 2 else "SCORING",
+                          change_reason="未公開の独立レビューを受けた修正")
+        content = preview("imports", {"manifest": manifest | {"package_id": package}, "questions": [fields],
+            "exam_questions": [inclusion | {"question": address, "version_no": number}]})
+        assert content["status"] == "VALIDATED", content
+        commit("imports", content)
+        version, digest, status = query(
+            f"SELECT v.id,LOWER(HEX(v.content_hash)),v.status FROM question_versions v JOIN questions q "
+            f"ON q.id=v.question_id WHERE q.code='{code}' AND v.version_no={number}").split("\t")
+        assert status == "DRAFT", status
+        review = review_doc(number, digest, package)
+        review["reviews"][0]["question_code"] = code
+        review["reviews"][0]["checks"][1]["result"] = "PASS"
+        return code, version, fields, review
+
+    def initial(review_id):
+        return selection(review_id) | {"prior": {review_id: "0"}, "change": {review_id: "INITIAL"},
+                                       "inherit": {review_id: "0"}}
+
+    def approval(version):
+        group, metadata = query(
+            f"SELECT approval_group_uuid,reason FROM publication_events WHERE action='approve' AND target_id={version}"
+        ).split("\t")
+        return group, json.loads(metadata)
+
+    code, v1, original, old_review = register("未公開のまま改訂する隔離問題")
+    _, v2, edited, new_review = register("未公開のまま改訂する隔離問題", 2, code)
+    assert query(f"SELECT status FROM question_versions WHERE id={v1}") == "DRAFT"
+    print("PASS REV01-AC01 unpublished DRAFT revision registered as MINOR")
+    assert query(f"SELECT body FROM question_versions WHERE id={v1}") == original["body"]
+
+    wrong = copy.deepcopy(old_review)
+    wrong["package_id"] = str(uuid4())
+    wrong["reviews"][0]["version_no"] = 2
+    assert preview("reviews", wrong)["status"] == "INVALID"
+    old_id = ingest(old_review)
+    action("verify", selection(old_id))
+    assert manager.locator(f'input[name="change[{old_id}]"][value="INITIAL"]').count() == 0
+    action("approve", initial(old_id), 409)
+    preserved_v1 = query(f"SELECT status,body,version_no,LOWER(HEX(content_hash)) FROM question_versions WHERE id={v1}")
+    preserved_evidence = query(f"SELECT reviewed_at,result,LOWER(HEX(content_hash)) FROM quality_reviews WHERE id={old_id}")
+    package = old_review["reviews"][0]["registration_package_id"]
+    receipt = query(f"SELECT validation_result FROM import_batches WHERE package_uuid='{package}' AND status='COMMITTED'")
+
+    review_id = ingest(new_review)
+    action("verify", selection(review_id))
+    candidate = initial(review_id)
+    action("approve", candidate | {"inherit": {review_id: "1"}}, 409)
+    action("approve", candidate | {"change": {review_id: "MINOR"}}, 409)
+    form = manager.locator('form[action="/admin/quality/actions/approve"]')
+    form.locator(f'input[name="selected[]"][value="{review_id}"]').check()
+    choice = form.locator(f'input[name="change[{review_id}]"][value="INITIAL"]')
+    assert choice.is_visible()
+    assert form.get_by_text(f"制作時の改訂 MINOR · 前版ID {v1}", exact=False).is_visible()
+    choice.check()
+    form.locator('[name="reason"]').fill("改訂した隔離問題の初公開")
+    form.locator('[name="current"]').fill(password)
+    form.get_by_role("button", name="選択セットを承認").click()
+    group, decision = approval(v2)
+    assert manager.goto(origin + "/admin/quality?group=" + group).ok
+    assert manager.get_by_text(f"レビュー #{review_id} · 初公開 · 履歴継承なし", exact=False).is_visible()
+    publish = manager.locator('form[action="/admin/quality/actions/publish"]')
+    publish.locator('[name="reason"]').fill("隔離問題の公開")
+    publish.locator('[name="current"]').fill(password)
+    publish.get_by_role("button", name="承認セットを公開").click()
+    assert query(f"SELECT status FROM question_versions WHERE id={v2}") == "PUBLISHED"
+    print("PASS REV01-AC02 independent S051 review, verification, approval and publication")
+
+    assert query(f"SELECT v.version_no,i.status FROM exam_questions i JOIN question_versions v "
+                 f"ON v.id=i.question_version_id JOIN questions q ON q.id=i.question_id "
+                 f"WHERE q.code='{code}' ORDER BY v.version_no") == "1\tDRAFT\n2\tACTIVE"
+    assert query(f"SELECT COUNT(*) FROM publication_events WHERE target_type='question_versions' "
+                 f"AND target_id={v1} AND action IN ('approve','publish','republish')") == "0"
+    print("PASS REV01-AC03 only version 2 is active")
+
+    assert query(f"SELECT status,body,version_no,LOWER(HEX(content_hash)) FROM question_versions WHERE id={v1}") == preserved_v1
+    assert query(f"SELECT reviewed_at,result,LOWER(HEX(content_hash)) FROM quality_reviews WHERE id={old_id}") == preserved_evidence
+    assert query(f"SELECT validation_result FROM import_batches WHERE package_uuid='{package}' AND status='COMMITTED'") == receipt
+    assert query(f"SELECT predecessor_version_id,change_type,change_reason FROM question_versions WHERE id={v2}") == (
+        f"{v1}\tMINOR\t{edited['change_reason']}")
+    assert decision["production_revision"] == {
+        "predecessor_version_id": int(v1), "change_type": "MINOR", "change_reason": edited["change_reason"],
+    }
+    print("PASS REV01-AC04 prior content, registration, review and revision lineage preserved")
+    assert decision["change"] == "INITIAL" and decision["inherit"] == "0" and decision["active"] is None
+    assert query(f"SELECT approved_quality_review_id,inherits_history FROM question_versions WHERE id={v2}") == f"{review_id}\t0"
+    print("PASS REV01-AC05 independent review belongs to the adopted version and no history is inherited")
+
+    stale_code, _, _, _ = register("承認後に改訂する隔離問題")
+    _, stale_v2, _, stale_review = register("承認後に改訂する隔離問題", 2, stale_code)
+    stale_id = ingest(stale_review)
+    action("verify", selection(stale_id))
+    action("approve", initial(stale_id))
+    stale_group, stale_decision = approval(stale_v2)
+    _, v3, latest, latest_review = register("承認後に改訂する隔離問題", 3, stale_code)
+    assert manager.goto(origin + "/admin/quality?group=" + stale_group).ok
+    assert manager.get_by_text("このセットは公開できません。", exact=False).is_visible()
+    assert manager.get_by_role("button", name="承認セットを公開").count() == 0
+    action("publish", {"group": stale_group}, 409)
+    assert approval(stale_v2) == (stale_group, stale_decision)
+    assert query(f"SELECT status FROM question_versions WHERE id={stale_v2}") == "APPROVED"
+    assert query(f"SELECT COUNT(*) FROM exam_questions i JOIN questions q ON q.id=i.question_id "
+                 f"WHERE q.code='{stale_code}' AND i.status='ACTIVE'") == "0"
+    latest_id = ingest(latest_review)
+    action("verify", selection(latest_id))
+    action("approve", initial(latest_id))
+    latest_group, _ = approval(v3)
+    action("publish", {"group": latest_group})
+    action("publish", {"group": stale_group}, 409)
+    assert query(f"SELECT v.version_no,i.status FROM exam_questions i JOIN question_versions v "
+                 f"ON v.id=i.question_version_id JOIN questions q ON q.id=i.question_id "
+                 f"WHERE q.code='{stale_code}' ORDER BY v.version_no") == "1\tDRAFT\n2\tDRAFT\n3\tACTIVE"
+    assert query(f"SELECT change_type,change_reason FROM question_versions WHERE id={v3}") == f"SCORING\t{latest['change_reason']}"
+    print("PASS REV01-AC06 old version cannot be approved or published, post-approval revision requires a new group")
+    return code, edited["body"]
