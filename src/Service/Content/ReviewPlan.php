@@ -31,9 +31,21 @@ final class ReviewPlan
     /** Validate without changing question or review history. */
     public function __construct(private Connection $db, private ImportPackage $package)
     {
+        $version = $package->data['rule_version'];
+        $cnt122 = $version === Cnt122QualityRule::VERSION;
         foreach ($package->data['reviews'] as $i => $r) {
             $path = "reviews/$i";
             try {
+                if ($version === Cnt122QualityRule::CANDIDATE) {
+                    throw new AdminDenied('候補ルールは登録できません。', 422);
+                }
+                if (
+                    $cnt122 && (!Cnt122QualityRule::matchesWebEnvironment($package->data['environment'] ?? null)
+                    || $r['certification'] !== Cnt122QualityRule::CERTIFICATION
+                    || $r['exam'] !== Cnt122QualityRule::EXAM)
+                ) {
+                    throw new AdminDenied('CNT122-1.0の承認範囲または登録先環境が一致しません。', 422);
+                }
                 $target = ReviewTarget::inspect($db, $r);
                 $id = (int)$target['id'];
                 $addition = $target['status'] === 'PUBLISHED' && $target['approved_quality_review_id'] !== null
@@ -60,6 +72,9 @@ final class ReviewPlan
                 ) {
                     throw new AdminDenied('項目コードまたは実際のレビュー日時を確認してください。', 422);
                 }
+                if ($cnt122 && $this->hasReviewAtOrAfter($id, (int)$target['inclusion'], $reviewed)) {
+                    throw new AdminDenied('同じ収録先に同時刻またはより新しいレビューがあります。', 409);
+                }
                 foreach ($r['checks'] as $check) {
                     if (
                         in_array($check['result'], ['PASS', 'WARN', 'FAIL'], true)
@@ -70,7 +85,17 @@ final class ReviewPlan
                     if ($check['result'] === 'N/A' && !trim($check['reason'])) {
                         throw new AdminDenied('適用外理由を入力してください。', 422);
                     }
+                    if (
+                        $cnt122 && !Cnt122QualityRule::allowsResult(
+                            $check['check_code'],
+                            $check['result'],
+                            $target['has_media'],
+                        )
+                    ) {
+                        throw new AdminDenied('必須項目または媒体の適用外判定を確認してください。', 422);
+                    }
                 }
+                unset($target['has_media']);
                 $this->targets[$id] = $target + ['scope_only' => $addition];
                 $changes = [['field' => 'score', 'from' => '', 'to' => $r['score']]];
                 foreach ($r['checks'] as $check) {
@@ -91,6 +116,21 @@ final class ReviewPlan
                     'message' => $e->getMessage()];
             }
         }
+    }
+
+    /** ReviewTarget holds the version lock during preview and commit. */
+    private function hasReviewAtOrAfter(int $version, int $inclusion, DateTimeImmutable $reviewedAt): bool
+    {
+        $reviewedUtc = $reviewedAt->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d H:i:s.u');
+
+        return (bool)$this->db->execute(
+            "SELECT r.id FROM quality_reviews r JOIN import_batches b ON b.id=r.import_batch_id
+            WHERE r.question_version_id=? AND r.reviewed_at>=?
+            AND CAST(JSON_UNQUOTE(JSON_EXTRACT(b.validation_result,
+                CONCAT('$.reviews.\"',r.id,'\".inclusion_id'))) AS UNSIGNED)=?
+            LIMIT 1 FOR UPDATE",
+            [$version, $reviewedUtc, $inclusion],
+        )->fetchColumn(0);
     }
 
     /** Include workflow changes and every resolved target in the confirmation. */
@@ -148,6 +188,9 @@ final class ReviewPlan
             }
             $records[$id] = $r + ['scope_hash' => $target['scope_hash'], 'inclusion_id' => (int)$target['inclusion'],
                 'scope_only' => $target['scope_only']];
+            if ($this->package->data['rule_version'] === Cnt122QualityRule::VERSION) {
+                $records[$id]['environment'] = $this->package->data['environment'];
+            }
         }
 
         return $records;

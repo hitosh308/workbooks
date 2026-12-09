@@ -400,7 +400,8 @@ final class Publication
         $rule = $rules[$record['certification']][$record['exam']] ?? null;
         $required = $rule['required_checks'] ?? null;
         if (
-            ($rule['version'] ?? null) !== $review['rule_version'] || !is_array($required)
+            ($rule['version'] ?? null) !== $review['rule_version']
+            || $review['rule_version'] === Cnt122QualityRule::CANDIDATE || !is_array($required)
             || !array_is_list($required)
         ) {
             return [];
@@ -409,6 +410,13 @@ final class Publication
             if (!is_string($code) || !preg_match('/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/D', $code)) {
                 return [];
             }
+        }
+        if (
+            $review['rule_version'] === Cnt122QualityRule::VERSION
+            && (!Cnt122QualityRule::matches($record['certification'], $record['exam'], $required)
+            || !Cnt122QualityRule::matchesWebEnvironment($record['environment'] ?? null))
+        ) {
+            return [];
         }
 
         return $required;

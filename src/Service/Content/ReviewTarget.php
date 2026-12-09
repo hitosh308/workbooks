@@ -69,6 +69,7 @@ final class ReviewTarget
             WHERE r.question_version_id=? ORDER BY r.id FOR SHARE', [$id])->fetchAll('assoc');
         $assets = $db->execute('SELECT m.* FROM question_version_media r JOIN media_assets m ON m.id=r.media_asset_id
             WHERE r.question_version_id=? ORDER BY m.id FOR SHARE', [$id])->fetchAll('assoc');
+        $row['has_media'] = (bool)$assets;
         foreach ($assets as $asset) {
             if (!in_array($asset['status'], ['DRAFT', 'PUBLISHED'], true) || !trim($asset['rights_notes'])) {
                 throw new AdminDenied('媒体の権利・状態を確認してください。', 409);

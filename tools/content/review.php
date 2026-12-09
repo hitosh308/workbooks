@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace ContentToolkit;
 
+use App\Service\Content\Cnt122QualityRule;
 use App\Service\Content\ImportPackage;
 use Cake\Utility\Text;
 use DomainException;
@@ -38,7 +39,7 @@ function qualityScore(array $ratings): array
  */
 function qualityRules(array $rules, array $state, string $env, string $version): ?array
 {
-    if (($rules['status'] ?? null) !== 'APPROVED') {
+    if (($rules['status'] ?? null) !== 'APPROVED' || $version === Cnt122QualityRule::CANDIDATE) {
         return null;
     }
     demand(
@@ -56,6 +57,12 @@ function qualityRules(array $rules, array $state, string $env, string $version):
         uniqueKey($unique, code($item), true);
     }
     demand(!isset($unique['SYSTEM_BODY_MATCH']), 'システム予約コードです');
+    if ($version === Cnt122QualityRule::VERSION) {
+        demand(
+            Cnt122QualityRule::matches($rules['certification'], $rules['exam'], $required),
+            'CNT122-1.0の承認範囲・必須14項目と一致しません',
+        );
+    }
 
     return $required;
 }
@@ -67,8 +74,13 @@ function qualityRules(array $rules, array $state, string $env, string $version):
  * @param list<string>|null $required
  * @return array<string, mixed>
  */
-function assess(array $r, array $answers, array $correct, ?array $required): array
-{
+function assess(
+    array $r,
+    array $answers,
+    array $correct,
+    ?array $required,
+    ?bool $cnt122HasMedia,
+): array {
     demand(is_array($r['ratings'] ?? null), '7項目の評価が必要です');
     $score = qualityScore($r['ratings']);
     $major = $unknown = [];
@@ -95,6 +107,9 @@ function assess(array $r, array $answers, array $correct, ?array $required): arr
         demand($name !== 'SYSTEM_BODY_MATCH', '予約コードは入力できません');
         $result = $check['result'] ?? null;
         demand(in_array($result, ['PASS', 'WARN', 'FAIL', 'N/A', 'NOT_CHECKED'], true), '判定値不正');
+        if ($cnt122HasMedia !== null) {
+            demand(Cnt122QualityRule::allowsResult($name, $result, $cnt122HasMedia), "$name の適用外判定が不正です");
+        }
         uniqueKey($checked, $name, $result);
         if (in_array($check['result'], ['PASS','WARN','FAIL'], true)) {
             demand(is_array($check['evidence'] ?? null) && array_filter(
@@ -311,7 +326,7 @@ function reviewBuild(
         );
     }
 
-    $answers = $correct = [];
+    $answers = $correct = $hasMedia = [];
     foreach ($blind['answers'] as $i => $answer) {
         $target = $workflow['distribution']['binding']['targets'][$answer['question_id']];
         $id = $target['production_id'];
@@ -323,6 +338,7 @@ function reviewBuild(
             $package['questions'][$i]['choices'],
             static fn($choice) => $choice['is_correct'],
         ), 'code');
+        $hasMedia[$id] = !empty($package['questions'][$i]['media']);
     }
     $records = $outputs = $duplicates = $duplicateTimes = $ids = [];
     $latest = $history['latest'];
@@ -358,7 +374,13 @@ function reviewBuild(
             array_key_exists('model_name', $r) && array_key_exists('suitability_evidence', $r),
             'モデル・収録適合根拠キー必須',
         );
-        $summary = assess($r, $a['blind_answer_ids'], $correct[$id], $required);
+        $summary = assess(
+            $r,
+            $a['blind_answer_ids'],
+            $correct[$id],
+            $required,
+            $version === Cnt122QualityRule::VERSION ? $hasMedia[$id] : null,
+        );
         $records[$id] = $summary + ['input' => $r];
         $outputs[$id] = $target + $a + ['registration_package_id' => $state['package_id'],
             'certification' => $state['config']['certification_code'],
@@ -379,9 +401,12 @@ function reviewBuild(
     }
 
     $id = sprintf('%06d', count($history['requests']) + 1);
-    $write = function ($tmp) use (&$entry, $outputs, $doc, $version): void {
+    $write = function ($tmp) use (&$entry, $outputs, $doc, $version, $env): void {
         $review = ['schema_version' => 'review-1.0', 'package_id' => Text::uuid(),
             'created_at' => $doc['created_at'], 'rule_version' => $version, 'reviews' => array_values($outputs)];
+        if ($version === Cnt122QualityRule::VERSION) {
+            $review['environment'] = $env;
+        }
         // Validate held rows as well, but do not produce import artifacts for held assessments.
         freeze("$tmp/check.json", encode($review));
         ImportPackage::readReview("$tmp/check.json");

@@ -1,0 +1,24 @@
+{
+  "status": "APPROVED",
+  "environment": "production",
+  "certification": "GENAI-PASSPORT",
+  "exam": "2027-02",
+  "version": "CNT122-1.0",
+  "required_checks": [
+    "ANSWER_ACCURACY",
+    "ANSWER_UNIQUENESS",
+    "EXPLANATION_ACCURACY",
+    "SOURCE_VALIDITY",
+    "SYLLABUS_ALIGNMENT",
+    "QUESTION_CLARITY",
+    "CHOICE_QUALITY",
+    "LEARNING_EFFECT",
+    "DIFFICULTY",
+    "KNOWLEDGE_ALIGNMENT",
+    "DUPLICATION",
+    "COPYRIGHT",
+    "CONTENT_CURRENCY",
+    "MEDIA_VALIDITY"
+  ],
+  "approval_reference": "2026-12-09 事業オーナー承認 CNT122-J01・J02・J03（docs/cnt-122.md）"
+}

@@ -19,6 +19,9 @@
       "minLength": 1,
       "maxLength": 64
     },
+    "environment": {
+      "enum": ["staging", "production"]
+    },
     "reviews": {
       "type": "array",
       "items": {
@@ -199,5 +202,15 @@
     "rule_version",
     "reviews"
   ],
-  "additionalProperties": false
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {"rule_version": {"const": "CNT122-1.0"}}
+      },
+      "then": {
+        "required": ["environment"]
+      }
+    }
+  ]
 }

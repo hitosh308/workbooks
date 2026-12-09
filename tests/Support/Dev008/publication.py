@@ -3,6 +3,7 @@ import copy
 import hashlib
 import json
 import os
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -111,6 +112,10 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
         return v, result
 
     rejected_version, rejected = related("excluded")
+    if not guest_release:
+        fixture = directory / "cnt122-review.json"
+        fixture.write_text(json.dumps(rejected), encoding="utf-8")
+        subprocess.run(["php", "tests/Support/Dev008/cnt122-review.php", str(fixture)], check=True)
     rejected["reviews"][0]["score"] = 0
     rejected_review = ingest(rejected)
     sibling_version, other = related("sibling")
@@ -124,7 +129,18 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
     action("verify", selection(ingest(missing)), 409)
     other["reviews"][0]["checks"].append({"check_code": "fixture_optional", "result": "N/A",
         "findings": "", "evidence": [], "reason": "この試験例では適用外"})
+    other["reviews"][0]["checks"][1]["result"] = "WARN"
     other_review = ingest(other)
+    other_selection = selection(other_review)
+    other_warn = query(f"SELECT id FROM quality_review_items WHERE quality_review_id={other_review} AND result='WARN'")
+    acceptance = other_selection | {"item": {other_review: other_warn}}
+    action("verify", other_selection, 409)
+    if guest_release:
+        action("accept-warn", acceptance | {"current": "wrong test password"}, 401)
+        action("verify", other_selection, 409)
+    action("accept-warn", acceptance)
+    assert query(f"SELECT result,resolved_by IS NOT NULL,resolved_at IS NOT NULL FROM quality_review_items "
+                 f"WHERE id={other_warn}") == "WARN\t1\t1"
     action("verify", selection(other_review))
     review = review_doc(1, digest, package_id)
     previewed = preview("reviews", review)
