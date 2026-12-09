@@ -1271,8 +1271,14 @@ final class Practice
             $remaining += !$slot['excluded'];
         }
         unset($slot);
-        if (!$remaining && !Progress::terminal($session['status'])) {
+        if (
+            !Progress::terminal($session['status'])
+            && (!$remaining || ($session['status'] === 'IN_PROGRESS' && $session['mode'] !== self::MOCK_TEST
+                && Progress::next($session) === null))
+        ) {
             $this->end($session, 'TERMINATED', 'PUBLICATION_STOPPED');
+
+            return;
         }
         if (!empty($session['slots'][$session['position']]['excluded'])) {
             $next = Progress::next($session);

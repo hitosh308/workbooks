@@ -39,6 +39,9 @@
                 },
                 body: body ? JSON.stringify(body) : undefined,
             });
+            if (url === reviewUrl) {
+                return { response, html: response.ok ? await response.text() : '' };
+            }
             const json = response.headers.get('Content-Type')?.includes('application/json')
                 ? await response.json() : null;
             return { response, json };
@@ -54,7 +57,7 @@
     }
 
     async function reconcile() {
-        const { response, json } = await request(reviewUrl || form.dataset.itemUrl, 'GET');
+        const { response, json, html } = await request(reviewUrl || form.dataset.itemUrl, 'GET');
         if (!response.ok) {
             throw new Error(statusMessage);
         }
@@ -62,7 +65,7 @@
         let bookmarked = json?.data?.item?.bookmarked;
         if (reviewUrl) {
             // The item API still serves only the current position in ordinary practice.
-            const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+            const page = new DOMParser().parseFromString(html, 'text/html');
             const reviewed = page.querySelector('[data-practice-bookmark]');
             const pressed = reviewed?.querySelector('button')?.getAttribute('aria-pressed');
             code = reviewed?.dataset.practiceBookmark;

@@ -183,6 +183,13 @@ def run(origin, container, executable, fixture):
         bookmark_button(page, True).click()
         bookmark_button(page, False)
         assert page.url == explanation_url and api(guest, guest_path + "/result") == guest_score
+        with browser.new_context(java_script_enabled=False, storage_state=page.context.storage_state()) as fallback:
+            no_js = fallback.new_page()
+            assert no_js.goto(explanation_url).ok
+            bookmark_button(no_js, False).click()
+            assert no_js.url == explanation_url
+            bookmark_button(no_js, True).click()
+            assert no_js.url == explanation_url
         expect(page.locator(".ui-status")).to_have_text("未回答")
         check_answer_choices(page, order, [], correct_ids(item["item"]))
         check_reflow(page)

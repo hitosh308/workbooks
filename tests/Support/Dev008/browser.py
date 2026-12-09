@@ -249,6 +249,61 @@ def bookmark_button(page, bookmarked):
     return button
 
 
+def check_completed_bookmark_recovery(browser, page, origin):
+    explanation = page.url
+    bookmark = origin + page.locator("[data-practice-bookmark]").get_attribute("data-bookmark-url")
+    attempts = []
+
+    def lose_first_response(route):
+        attempts.append(route.request.post_data_json["operation_id"])
+        if len(attempts) == 1:
+            assert route.fetch(max_redirects=0).ok
+            route.abort("connectionreset")
+        else:
+            route.continue_()
+
+    page.clock.install()
+    page.evaluate("""(explanation) => {
+        const fetchResponse = window.fetch;
+        window.fetch = async (url, options) => {
+            const response = await fetchResponse(url, options);
+            if (new URL(url, location.href).href !== explanation || window.reviewHeadersReceived) {
+                return response;
+            }
+            window.reviewHeadersReceived = response.ok;
+            void response.body.cancel();
+            const body = new ReadableStream({start(stream) {
+                stream.enqueue(new TextEncoder().encode('<html>'));
+                options.signal.addEventListener('abort', () => {
+                    window.reviewBodyAborted = true;
+                    stream.error(options.signal.reason);
+                }, {once: true});
+            }});
+            return new Response(body, {status: response.status, headers: {'Content-Type': 'text/html'}});
+        };
+    }""", explanation)
+    page.route(bookmark, lose_first_response)
+    bookmark_button(page, False).click()
+    page.wait_for_function("window.reviewHeadersReceived === true")
+    page.clock.fast_forward(10_001)
+    assert page.evaluate("window.reviewBodyAborted === true"), "HTML body outlived the request timeout"
+    error = page.locator("#practice-bookmark-error")
+    expect(error).to_contain_text("ブックマークの状態を確認できませんでした")
+    expect(bookmark_button(page, False)).to_be_enabled()
+    bookmark_button(page, False).click()
+    bookmark_button(page, True)
+    expect(error).to_be_empty()
+    assert page.url == explanation and len(attempts) == 2 and attempts[0] == attempts[1]
+    page.unroute(bookmark, lose_first_response)
+
+    with browser.new_context(java_script_enabled=False, storage_state=page.context.storage_state()) as fallback:
+        no_js = fallback.new_page()
+        assert no_js.goto(explanation).ok
+        bookmark_button(no_js, True).click()
+        assert no_js.url == explanation
+        bookmark_button(no_js, False)
+
+
 def check_bookmark_order(page, origin, item_path, actor):
     context = page.context
     before = api_request(context, origin, item_path, actor=actor).json()["data"]
@@ -633,6 +688,10 @@ def run(origin, screenshots, executable, container):
         assert page.request.get(explanation_url).ok
         assert api_request(persistent, origin, path, actor=actor).json()["data"] == state
         assert active_guest_file.read_bytes() == saved_completion
+        assert page.goto(practice_url + "/explanation/4").ok
+        with chromium.launch(**launch) as fallback_browser:
+            check_completed_bookmark_recovery(fallback_browser, page, origin)
+        assert page.goto(final_explanation).ok
         question_navigation(page, "bottom").get_by_role("link", name="演習結果を見る").click()
         expect(page.get_by_role("heading", name="演習結果")).to_be_visible()
         result = api_request(persistent, origin, path + "/result", actor=actor).json()["data"]

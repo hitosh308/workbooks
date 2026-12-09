@@ -35,6 +35,7 @@ $this->end();
     'questionNavigation' => $questionNavigation,
     'bookmark' => ['code' => $question['code'], 'bookmarked' => $bookmarked, 'actor' => $actor,
         'sessionId' => $session['id'], 'position' => $position,
+        'reviewPosition' => $explaining && $session['status'] === 'COMPLETED' ? $position : null,
         'reviewUrl' => $earlierCompletedAnswer ? $exerciseUrl . '/explanation/' . $position : null],
 ]) ?>
 <?php if (!$explaining) : ?>

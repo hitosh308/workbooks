@@ -2,7 +2,7 @@
 
 ## 現在の作業状況
 
-- CNT-112-I02 は `feature/cnt-112-i02` で通常演習・復習・個別演習・実力テストの上下に共通の前後ナビゲーションを追加。進行中は署名付き操作を再利用し、完了後は読み取り専用で解説を閲覧できる。次回はPRの全回帰とレビューを確認する。[隔離環境の画面キャプチャ](ui-design/cnt-112-i02/README.md)
+- CNT-112-I02（PR #80）は通常演習・復習・個別演習・実力テストの上下に前後ナビゲーションを追加。REV01で残りの未回答がすべて公開停止された通常演習・復習を `PUBLICATION_STOPPED` の結果へ誘導し、HTML本文の受信停止でもブックマーク状態の再照合を再開できるようにした。JavaScript無効時も、完了済み演習の閲覧中の解説へ戻る。次回はREV01の全回帰とレビューを確認する。[修正前HEADの全回帰](https://github.com/hitosh308/workbooks/actions/runs/48264979954) · [画面キャプチャ](ui-design/cnt-112-i02/README.md)
 - CNT-112-I03（PR #79）はmainに統合済み。共通演習・解説画面のブックマークを非同期化。REV01で同一署名・UUIDによる再送とフォーム・API共通の競合判定を追加し、REV02で確定拒否後の保留解除に対応。REV03は試験ランナー起動ごとにソルトを生成し、DockerでDBを再作成しても操作文脈の発行カウンターを試験間で引き継がないようにした。[main全回帰](https://github.com/hitosh308/workbooks/actions/runs/48260461925) · [PC](ui-design/cnt-112-i03/desktop-registered.png) · [スマートフォン](ui-design/cnt-112-i03/mobile-registered.png)
 - CNT-112-I01（PR #78）はmainに統合済み。共通解説画面に保存済みの選択状態と選択肢ごとの正誤を表示する。回答確定前・実力テスト提出前の開示条件は既存の判定に従う。[PCの複数選択](ui-design/cnt-112-i01/desktop-multiple-1280.png) · [スマートフォンの単一選択](ui-design/cnt-112-i01/mobile-single-320.png) · [実力テストの未回答](ui-design/cnt-112-i01/mobile-mock-unanswered-390.png)
 - CNT-122（PR #77）はGENAI-PASSPORT／2027-02の正式版を `CNT122-1.0` として整備。REV01で未公開の最新版を初公開できるようにした。Workの最終再評価には資格横断の重複照合証跡が必要。Q006・Q015は既存のWARN受容手続きへ引き継ぐ。 [設定・検証・操作手順](cnt-122.md)

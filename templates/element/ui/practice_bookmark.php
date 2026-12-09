@@ -1,6 +1,9 @@
 <?php
 $target = rawurlencode($code);
 $fields = ['actor' => $actor, 'enabled' => (int)!$bookmarked, 'session_id' => $sessionId];
+if (isset($reviewPosition)) {
+    $fields['review_position'] = $reviewPosition;
+}
 $fields += $operationFields($bookmarked ? 'remove' : 'register', $fields, $code);
 ?>
 <?= $this->Form->create(null, [

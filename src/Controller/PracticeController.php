@@ -312,6 +312,13 @@ final class PracticeController extends AppController
         $number = Practice::number($position);
         try {
             [$session, $bookmarks] = $this->practice->read($id);
+            if (
+                $session['reason'] === 'PUBLICATION_STOPPED' && $session['mode'] !== Practice::MOCK_TEST
+                && $number === $session['position'] && isset($session['answers'][$number])
+                && !$session['slots'][$number]['excluded']
+            ) {
+                return $this->response->withStatus(303)->withLocation($this->destination($session));
+            }
 
             return $this->memberView($this->questionPage($session, $bookmarks, $number, true));
         } catch (ServiceUnavailableException $exception) {
@@ -493,9 +500,21 @@ final class PracticeController extends AppController
         }
         $id = Practice::uuid($input['session_id'] ?? null);
         [$session] = $this->practice->read($id);
+        $destination = $this->destination($session);
+        if ($session['status'] === 'COMPLETED' && isset($input['review_position'])) {
+            $position = Practice::number($input['review_position']);
+            $slot = $session['slots'][$position] ?? null;
+            if (
+                $slot !== null && !$slot['excluded']
+                && (isset($session['answers'][$position]) || isset($session['test_result']))
+                && $slot['question'] === $this->practice->catalog->bookmarkIdentity($code)
+            ) {
+                $destination = $this->exerciseUrl($session) . '/explanation/' . $position;
+            }
+        }
         $this->practice->bookmark($code, $enabled, $input, $base);
 
-        return $this->response->withStatus(303)->withLocation($this->destination($session));
+        return $this->response->withStatus(303)->withLocation($destination);
     }
 
     /**

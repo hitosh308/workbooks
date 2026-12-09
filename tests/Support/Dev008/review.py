@@ -7,7 +7,8 @@ import sys
 from playwright.sync_api import expect, sync_playwright
 
 from browser import (api_request, bookmark_button, check_bookmark_interruption, check_bookmark_order,
-                     check_navigation, fictional_metadata, question_navigation, signed_update, sql, uuid4)
+                     check_completed_bookmark_recovery, check_navigation, fictional_metadata,
+                     question_navigation, signed_update, sql, uuid4)
 
 
 def check_bookmark_form_order(browser, page, origin, item_path, actor, label):
@@ -54,7 +55,67 @@ def check_bookmark_form_order(browser, page, origin, item_path, actor, label):
     print(f"CNT-112-I03-REV01 F02 PASS {label}: SSR/API in both orders, no-JS CSRF and replay")
 
 
-def check_review_navigation(origin, container, page, actor, other):
+def check_publication_exhaustion(origin, container, page, actor, mode):
+    def api(path, method="GET", body=None):
+        return api_request(page.context, origin, path, method, body, actor)
+
+    settings = {"operation_id": uuid4(), "certification_code": "sample-ai", "exam_version_code": "2026",
+                "mode": mode, "question_count": 5}
+    if mode == "REVIEW_BOOKMARK":
+        for number in range(1, 4):
+            assert api(f"/bookmarks/practice-example-{number}", "PUT", {"operation_id": uuid4()}).ok
+    started = api("/learning-sessions", "POST", settings)
+    if started.status == 409:
+        started = api("/learning-sessions", "POST", settings | {"accept_adjusted_count": True})
+    assert started.ok, started.text()
+    session = started.json()["data"]
+    sid = session["session_id"]
+    path = "/learning-sessions/" + sid
+    url = origin + "/practice/" + sid
+    assert page.goto(url).ok
+    item = api(path + "/items/1").json()["data"]["item"]
+    selected = sql(container, f"""
+        SELECT c.id FROM question_choices c JOIN question_versions v ON v.id=c.question_version_id
+        JOIN questions q ON q.id=v.question_id WHERE q.code='{item['question_code']}'
+        AND v.version_no={item['question_version']} AND c.is_correct=1
+    """).splitlines()
+    for choice in selected:
+        page.locator(f'#question-answer .ui-choices input[value="{choice}"]').check()
+    answer_form = page.locator("#question-answer")
+    answer_url = origin + answer_form.get_attribute("action")
+    with page.expect_request(answer_url) as answer:
+        page.get_by_role("button", name="回答する").click()
+    assert page.url == url + "/explanation/1"
+    navigation = question_navigation(page, "top").locator("form")
+    navigate_url = origin + navigation.get_attribute("action")
+    navigate_fields = navigation.evaluate("form => Object.fromEntries(new FormData(form))")
+    stopped = sql(container, f"""
+        SELECT DISTINCT q.id FROM questions q JOIN exam_questions i ON i.question_id=q.id
+        JOIN exam_versions e ON e.id=i.exam_version_id JOIN certifications cert ON cert.id=e.certification_id
+        WHERE e.code='2026' AND cert.code='sample-ai' AND q.status='PUBLISHED' AND q.code<>'{item['question_code']}'
+    """).splitlines()
+    ids = ",".join(stopped)
+    sql(container, f"UPDATE questions SET status='SUSPENDED' WHERE id IN ({ids})")
+    try:
+        assert page.reload().ok and page.url == url + "/result", f"Stalled explanation at {page.url}"
+        expect(page.get_by_role("status")).to_contain_text("対象の公開が停止されたため演習を終了しました。")
+        saved = page.request.post(navigate_url, form=navigate_fields, max_redirects=0)
+        assert saved.status == 303 and saved.headers["location"] == f"/practice/{sid}/result"
+        assert "cw_event_" not in saved.headers.get("set-cookie", "")
+        replay = page.request.post(answer_url, data=answer.value.post_data, max_redirects=0,
+                                   headers={"Content-Type": answer.value.headers["content-type"]})
+        assert replay.status == 303 and "cw_event_" not in replay.headers.get("set-cookie", "")
+        state = api(path).json()["data"]
+        assert state["status"] == "TERMINATED" and state["end_reason"] == "PUBLICATION_STOPPED"
+        result = api(path + "/result").json()["data"]
+        assert (result["answered_count"], result["correct_count"], result["unanswered_count"], result["denominator"]) == (1, 1, 0, 1)
+        assert result["excluded_count"] == session["question_count"] - 1
+    finally:
+        sql(container, f"UPDATE questions SET status='PUBLISHED' WHERE id IN ({ids})")
+    assert api(path).json()["data"] == state
+
+
+def check_review_navigation(browser, origin, container, page, actor, other):
     context = page.context
 
     def api(path, method="GET", payload=None):
@@ -80,7 +141,7 @@ def check_review_navigation(origin, container, page, actor, other):
             WHERE i.learning_session_id='{sid}' AND i.position={position} AND c.is_correct=1
         """).splitlines()
         for choice in choices:
-            page.locator(f'#question-answer input[value="{choice}"]').check()
+            page.locator(f'#question-answer .ui-choices input[value="{choice}"]').check()
         page.get_by_role("button", name="回答する").click()
         expect(page.get_by_role("heading", name="正解・解説")).to_be_visible()
 
@@ -136,24 +197,7 @@ def check_review_navigation(origin, container, page, actor, other):
         assert other.request.get(page.url).status == 404
         assert api(path + "/items/1").status == 404
 
-        # Recover a lost response on an earlier completed explanation through that page's SSR state.
-        attempts = []
-
-        def lose_first_response(route):
-            attempts.append(route.request.post_data_json["operation_id"])
-            if len(attempts) == 1:
-                assert route.fetch(max_redirects=0).ok
-                route.abort("connectionreset")
-            else:
-                route.continue_()
-
-        page.route(bookmark, lose_first_response)
-        with page.expect_response(lambda response: response.url == page.url and response.request.resource_type == "fetch") as read:
-            bookmark_button(page, False).click()
-        assert read.value.ok and len(attempts) == 2 and attempts[0] == attempts[1]
-        bookmark_button(page, True)
-        expect(page.locator("#practice-bookmark-error")).to_be_empty()
-        page.unroute(bookmark, lose_first_response)
+        check_completed_bookmark_recovery(browser, page, origin)
         assert api(path).json()["data"] == completed
         assert api(path + "/result").json()["data"]["correct_count"] == 2
         assert sql(container, f"SELECT COUNT(*) FROM answers WHERE learning_session_id='{sid}'").strip() == "2"
@@ -344,7 +388,11 @@ def run(origin, container, executable, fixtures, screenshots):
         assert pinned["item"]["choices"] == current["item"]["choices"]
         assert current["item"]["question_code"] == question
         expect(page.locator("main")).to_contain_text("登録総数 0件")
-        check_review_navigation(origin, container, member_page, member_actor, other_page)
+        for mode in ("PRACTICE", "REVIEW_BOOKMARK"):
+            check_publication_exhaustion(origin, container, page, actor, mode)
+            check_publication_exhaustion(origin, container, member_page, member_actor, mode)
+        print("CNT-112-I02-REV01 F01 PASS: guest/member practice and review publication exhaustion")
+        check_review_navigation(browser, origin, container, member_page, member_actor, other_page)
         device.close()
         other.close()
         sql(container, "UPDATE member_sessions SET revoked_at=UTC_TIMESTAMP(6) WHERE member_id=(SELECT MIN(id) FROM members);")
