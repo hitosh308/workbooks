@@ -16,8 +16,8 @@ from urllib.request import Request, urlopen
 from playwright.sync_api import expect, sync_playwright
 import yaml
 
-from browser import (api_request, bulk_catalog, check_answer_choices, check_reflow, choice_order, fictional_metadata,
-                     mysql, signed_update, sql, uuid4)
+from browser import (api_request, bookmark_button, bulk_catalog, check_answer_choices, check_reflow, choice_order,
+                     fictional_metadata, mysql, signed_update, sql, uuid4)
 from rev02 import setup_media, validator
 
 SETUP = "/mock-test/setup?certification_code=sample-ai&exam_version_code=2026"
@@ -96,6 +96,7 @@ def run(origin, container, executable, fixture):
         assert item["explanation"] is None
         assert "correct_choice_ids" not in page.content()
         assert "question-choice-result" not in page.content()
+        expect(page.locator("[data-practice-bookmark]")).to_have_count(0)
         order = choice_order(page.locator("#mock-draft .ui-choices").first.locator("input"))
         media_item = next(
             item["item"] for item in (api(guest, guest_path + f"/items/{pos}")
@@ -148,6 +149,16 @@ def run(origin, container, executable, fixture):
         assert reviewed["sources"] and reviewed["verified_at"] == "2026-11-30T15:00:00.123456Z"
         assert query(f"SELECT COUNT(*) FROM learning_sessions WHERE id='{guest_id}'") == "0"
         page.get_by_role("link", name="1問目 未回答", exact=True).click()
+        page.wait_for_load_state("domcontentloaded")
+        explanation_url = page.url
+        with page.expect_response(
+            lambda response: "/api/v1/bookmarks/" in response.url and response.request.method == "PUT"
+        ) as registration:
+            bookmark_button(page, False).click()
+        assert registration.value.ok, registration.value.status
+        bookmark_button(page, True).click()
+        bookmark_button(page, False)
+        assert page.url == explanation_url and api(guest, guest_path + "/result") == guest_score
         expect(page.locator(".ui-status")).to_have_text("未回答")
         check_answer_choices(page, order, [], correct_ids(item["item"]))
         check_reflow(page)

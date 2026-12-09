@@ -94,6 +94,7 @@ final class PracticeActor
      * Issue a context after the controller has authorized the target.
      *
      * @param array<string,mixed> $input Target fields.
+     * @param mixed $id Target identifier.
      * @return array{operation_id:string,operation_context:string,expires_at:string}
      */
     public function issue(string $operation, array $input, mixed $id = null): array
@@ -108,7 +109,7 @@ final class PracticeActor
             }
         }
 
-        return $this->operations->issue($subject, $operation, OperationContext::target($operation, $input, $id));
+        return $this->issueContext($subject, $operation, $input, $id);
     }
 
     /**
@@ -120,11 +121,7 @@ final class PracticeActor
     public function formFields(string $operation, array $input, mixed $id = null): array
     {
         try {
-            $issued = $this->operations->issue(
-                $this->subject($this->formActor),
-                $operation,
-                OperationContext::target($operation, $input, $id),
-            );
+            $issued = $this->issueContext($this->subject($this->formActor), $operation, $input, $id);
         } catch (ServiceUnavailableException | ForbiddenException) {
             return [];
         }
@@ -136,13 +133,32 @@ final class PracticeActor
     }
 
     /**
+     * Bind both rendered forms and API contexts to the latest receipt for their bookmark target.
+     *
+     * @param array{string,string,?string} $subject Resolved learner.
+     * @param string $operation Approved operation.
+     * @param array<string,mixed> $input Target fields.
+     * @param mixed $id Target identifier.
+     * @return array{operation_id:string,operation_context:string,expires_at:string}
+     */
+    private function issueContext(array $subject, string $operation, array $input, mixed $id): array
+    {
+        $target = OperationContext::target($operation, $input, $id);
+        $bookmarkBase = in_array($operation, ['register', 'remove'], true)
+            ? $this->practice()->bookmarkBase(Practice::code($id)) : null;
+
+        return $this->operations->issue($subject, $operation, $target, $bookmarkBase);
+    }
+
+    /**
      * Bind an update to the actual authenticated actor, route, target and submitted UUID.
      *
      * @param array<string,mixed> $input Submitted operation fields.
+     * @return string|null Signed bookmark base, when present.
      */
-    public function authorize(string $operation, array $input, mixed $token, mixed $id = null): void
+    public function authorize(string $operation, array $input, mixed $token, mixed $id = null): ?string
     {
-        $this->operations->authorize(
+        return $this->operations->authorize(
             $token,
             Practice::uuid($input[$operation === 'answer' ? 'answer_id' : 'operation_id'] ?? null),
             $this->subject(),

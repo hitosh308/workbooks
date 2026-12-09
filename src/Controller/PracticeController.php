@@ -467,25 +467,30 @@ final class PracticeController extends AppController
         $input = (array)$this->request->getData();
         $code = Practice::code($code);
         $enabled = ($input['enabled'] ?? '') === '1';
-        $this->actor->authorize($enabled ? 'register' : 'remove', $input, $input['operation_context'] ?? null, $code);
+        $base = $this->actor->authorize(
+            $enabled ? 'register' : 'remove',
+            $input,
+            $input['operation_context'] ?? null,
+            $code,
+        );
         $return = $input['return_to'] ?? null;
         if ($return === 'bookmarks' && !$enabled) {
             $selection = $this->reviewSelection($input);
             $page = Practice::number($input['page'] ?? 1);
-            $this->practice->bookmark($code, false, $input);
+            $this->practice->bookmark($code, false, $input, $base);
 
             return $this->response->withStatus(303)->withLocation(
                 '/review/bookmarks?' . http_build_query($selection + ['page' => $page]),
             );
         }
         if ($return === 'individual') {
-            $this->practice->bookmark($code, $enabled, $input);
+            $this->practice->bookmark($code, $enabled, $input, $base);
 
             return $this->response->withStatus(303)->withLocation('/questions/' . rawurlencode($code));
         }
         $id = Practice::uuid($input['session_id'] ?? null);
         [$session] = $this->practice->read($id);
-        $this->practice->bookmark($code, $enabled, $input);
+        $this->practice->bookmark($code, $enabled, $input, $base);
 
         return $this->response->withStatus(303)->withLocation($this->destination($session));
     }
@@ -657,9 +662,8 @@ final class PracticeController extends AppController
             if ($action === 'draft') {
                 $input['position'] = Practice::number($position);
             }
-            if ($methods[$action] !== 'get') {
-                $this->actor->authorize($action, $input, $this->request->getHeaderLine('X-Operation-Context'), $id);
-            }
+            $bookmarkBase = $methods[$action] === 'get' ? null
+                : $this->actor->authorize($action, $input, $this->request->getHeaderLine('X-Operation-Context'), $id);
             if ($action === 'start') {
                 $outcome = $this->practice->start($input);
                 if (isset($outcome['available'])) {
@@ -675,7 +679,7 @@ final class PracticeController extends AppController
                 if ($action === 'preferences') {
                     $this->practice->savePreferences($code, $input);
                 } else {
-                    $this->practice->bookmark($code, $action === 'register', $input);
+                    $this->practice->bookmark($code, $action === 'register', $input, $bookmarkBase);
                 }
 
                 return $this->json(['data' => ['operation_id' => $input['operation_id'], 'saved' => true]]);

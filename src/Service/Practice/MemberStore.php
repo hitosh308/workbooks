@@ -110,6 +110,18 @@ final class MemberStore implements PracticeStore
                     }
                 }
             }
+            if (isset($scope['bookmarkHashes'])) {
+                $data['bookmark_base'] = (string)$this->db->execute(
+                    "SELECT operation_uuid FROM operation_receipts
+                     WHERE member_id = ? AND operation_type = 'PREFERENCE' AND request_hash IN (UNHEX(?), UNHEX(?))
+                       AND expires_at > UTC_TIMESTAMP(6)
+                     ORDER BY id DESC LIMIT 1",
+                    [$this->member, ...$scope['bookmarkHashes']],
+                )->fetchColumn(0);
+                if ($snapshot) {
+                    return $this->original = $data;
+                }
+            }
             $history = $scope['history'] ?? null;
             if ($history !== null) {
                 [$ids, $data['history_page'], $data['history_pages'], $data['history_exams']] =

@@ -75,9 +75,10 @@ final class OperationContext
      * @param array{string,string,?string} $subject Resolved actor type, identifier and generation.
      * @param string $operation Approved operation.
      * @param list<string|int|null> $target Canonical target.
+     * @param string|null $bookmarkBase Latest accepted bookmark operation, or an empty string for none.
      * @return array{operation_id:string,operation_context:string,expires_at:string}
      */
-    public function issue(array $subject, string $operation, array $target): array
+    public function issue(array $subject, string $operation, array $target, ?string $bookmarkBase = null): array
     {
         self::requireActor($subject[0], $operation);
         [$active, $epoch] = $this->configuration();
@@ -85,6 +86,9 @@ final class OperationContext
         $expires = $now + ($subject[0] === 'guest' ? 86400 : self::LIFETIME);
         $id = Text::uuid();
         $key = $this->keys[$active];
+        if ($bookmarkBase !== null) {
+            $target[] = $bookmarkBase;
+        }
         $body = rtrim(strtr(base64_encode(json_encode([
             self::FORMAT, $active, $epoch, $id, $subject[0], $this->subjectDigest($subject, $key),
             $operation, $target, $now, $expires,
@@ -149,8 +153,9 @@ final class OperationContext
      * @param array{string,string,?string} $subject Current authenticated actor.
      * @param string $operation Actual operation.
      * @param list<string|int|null> $target Actual target.
+     * @return string|null Signed bookmark base, when the context includes one.
      */
-    public function authorize(mixed $token, string $id, array $subject, string $operation, array $target): void
+    public function authorize(mixed $token, string $id, array $subject, string $operation, array $target): ?string
     {
         self::requireActor($subject[0], $operation);
         [, $epoch] = $this->configuration();
@@ -174,12 +179,15 @@ final class OperationContext
         }
         [$version, $kid, $issuedEpoch, $uuid, $kind, $digest, $action, $scope, $issued, $expires] = $claims;
         $key = $this->keys[$kid] ?? null;
+        $bookmarkBase = in_array($operation, ['register', 'remove'], true) && is_string($scope[1] ?? null)
+            && preg_match('/\A(?:[a-f0-9-]{36})?\z/', $scope[1]) && $scope === [...$target, $scope[1]]
+            ? $scope[1] : null;
         if (
             $version !== self::FORMAT || $key === null
             || !hash_equals(hash_hmac('sha256', 'operation:' . $parts[1], $key), $parts[2])
             || $issuedEpoch !== $epoch || $uuid !== $id || $kind !== $subject[0] || !is_string($digest)
             || !hash_equals($this->subjectDigest($subject, $key), $digest)
-            || $action !== $operation || $scope !== $target
+            || $action !== $operation || ($scope !== $target && $bookmarkBase === null)
             || !is_int($issued) || !is_int($expires) || $issued < 1 || $expires <= $issued
             || $expires - $issued > ($kind === 'guest' ? 86400 : self::LIFETIME)
         ) {
@@ -195,6 +203,8 @@ final class OperationContext
         $this->operationId = $id;
         $this->generation = $subject[2];
         $this->deadline = $expires;
+
+        return $bookmarkBase;
     }
 
     /** Recheck the operation under the storage lock before reading the receipt. */
