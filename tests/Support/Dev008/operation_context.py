@@ -165,10 +165,16 @@ def run(origin, container, executable, fixture):
         encoded = registration["operation_context"].split(".")[0]
         claims = json.loads(urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
         test_key = bytes.fromhex(json.loads(os.environ["OPERATION_CONTEXT_KEYS"])["browser"])
-        for malformed in ([2] + claims[1:], [claims[0], "missing"] + claims[2:], claims[:-1]):
-            body = urlsafe_b64encode(json.dumps(malformed).encode()).rstrip(b"=")
+
+        def signed_claims(data):
+            body = urlsafe_b64encode(json.dumps(data).encode()).rstrip(b"=")
             signature = hmac.digest(test_key, b"operation:" + body, "sha256").hex()
-            send(owner, BOOKMARK, registration | {"operation_context": body.decode() + "." + signature}, status=403)
+            return registration | {"operation_context": body.decode() + "." + signature}
+
+        for malformed in ([2] + claims[1:], [claims[0], "missing"] + claims[2:], claims[:-1]):
+            send(owner, BOOKMARK, signed_claims(malformed), status=403)
+        legacy = signed_claims([*claims[:7], claims[7][:1], *claims[8:]])
+        send(owner, BOOKMARK, legacy, status=409)
         send(stranger, BOOKMARK, registration, status=403)
         send(owner, BOOKMARK, registration, status=403, method="DELETE")
         send(owner, BOOKMARK.replace("-1", "-2"), registration, status=403)
@@ -210,6 +216,7 @@ def run(origin, container, executable, fixture):
         remove = issue(owner, "remove", target, at=now + 1)
         send(owner, BOOKMARK, remove, at=now + 1, method="DELETE")
         send(owner, BOOKMARK, registration, at=now + 1)
+        send(owner, BOOKMARK, legacy, at=now + 1)
         assert count(f"SELECT COUNT(*) FROM bookmarks WHERE member_id={owner_id}") == 0
         saved_settings = query(f"SELECT settings,revision,modified FROM learning_preferences WHERE member_id={owner_id}")
         print("AC18-01/02/03/04/05/15/21: signed UUID, request bindings, device replay, key rotation and unchanged expiry")

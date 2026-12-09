@@ -242,8 +242,20 @@ def check_bookmark_interruption(page, base_url):
     bookmark_url = base_url + form.get_attribute("data-bookmark-url")
     context_url = base_url + form.get_attribute("data-context-url")
     item_url = base_url + form.get_attribute("data-item-url")
+
     def blocked(route):
         route.abort("connectionreset")
+
+    def stored():
+        response = page.request.get(item_url, headers={"X-Actor-Context": form.locator("[name=actor]").input_value()})
+        assert response.ok, response.text()
+        return response.json()["data"]["item"]["bookmarked"]
+
+    def record(route):
+        request = route.request
+        sent.append((request.method, request.post_data_json, {
+            name: value for name, value in request.headers.items() if name.startswith("x-")
+        }))
 
     page.route(context_url, blocked)
     bookmark_button(page, True).click()
@@ -251,35 +263,79 @@ def check_bookmark_interruption(page, base_url):
     bookmark_button(page, True)
     page.unroute(context_url, blocked)
 
-    page.route(bookmark_url, blocked)
+    sent = []
+
+    def miss_first_write(route):
+        record(route)
+        assert stored() is True
+        if len(sent) == 1:
+            blocked(route)
+        else:
+            route.continue_()
+
+    page.route(bookmark_url, miss_first_write)
     bookmark_button(page, True).click()
-    expect(error).to_contain_text("もう一度お試しください")
-    bookmark_button(page, True)
-    page.unroute(bookmark_url, blocked)
+    bookmark_button(page, False)
+    expect(error).to_be_empty()
+    assert len(sent) == 2 and sent[0] == sent[1] and stored() is False
+    page.unroute(bookmark_url, miss_first_write)
+
+    sent.clear()
 
     def lose_committed_response(route):
-        assert route.fetch().ok
-        route.abort("connectionreset")
+        record(route)
+        if len(sent) == 1:
+            assert route.fetch().ok and stored() is True
+            blocked(route)
+        else:
+            route.continue_()
 
     page.route(bookmark_url, lose_committed_response)
     page.route(item_url, blocked)
-    bookmark_button(page, True).click()
+    bookmark_button(page, False).click()
     expect(error).to_contain_text("再確認してください")
-    bookmark_button(page, True)
-    page.unroute(bookmark_url, lose_committed_response)
+    bookmark_button(page, False)
     page.unroute(item_url, blocked)
     with page.expect_request(lambda request: request.url == item_url and request.method == "GET"):
-        bookmark_button(page, True).click()
-    bookmark_button(page, False)
-    expect(error).to_be_empty()
-
-    page.route(bookmark_url, lose_committed_response)
-    bookmark_button(page, False).click()
+        bookmark_button(page, False).click()
     bookmark_button(page, True)
     expect(error).to_be_empty()
+    assert len(sent) == 2 and sent[0] == sent[1] and stored() is True
     page.unroute(bookmark_url, lose_committed_response)
+
+    sent.clear()
+    delayed = []
+    page.clock.install()
+
+    def delay_until_after_read(route):
+        record(route)
+        if len(sent) == 1:
+            delayed.append(route)
+        elif len(sent) == 2:
+            blocked(route)
+        else:
+            route.continue_()
+
+    page.route(bookmark_url, delay_until_after_read)
+    with page.expect_request(bookmark_url):
+        bookmark_button(page, True).click()
+    with page.expect_response(item_url) as early_read:
+        page.clock.fast_forward(10001)
+    assert early_read.value.json()["data"]["item"]["bookmarked"] is True
+    expect(error).to_contain_text("同じ操作を再試行してください")
+    bookmark_button(page, True)
+    [original] = delayed
+    original.abort("timedout")
+    method, payload, headers = sent[0]
+    assert page.request.fetch(bookmark_url, method=method, data=payload, headers=headers).ok
+    assert stored() is False
+    expect(error).to_contain_text("同じ操作を再試行してください")
     bookmark_button(page, True).click()
     bookmark_button(page, False)
+    expect(error).to_be_empty()
+    assert len(sent) == 3 and sent[0] == sent[1] == sent[2] and stored() is False
+    page.unroute(bookmark_url, delay_until_after_read)
+    print("CNT-112-I03-REV01 F01 PASS: write not delivered, response lost after commit, commit after state read")
 
 
 def run(origin, screenshots, executable, container):
@@ -842,6 +898,11 @@ def run(origin, screenshots, executable, container):
                 ctx.add_cookies([old_cookie])
                 again = api_request(ctx, origin, "/learning-sessions", "POST", payload, first_actor)
                 assert again.status == 410 and b'"source_id"' not in expired.read_bytes(), again.text()
+            ctx.add_cookies([old_cookie])
+            assert page.goto(origin + "/questions/practice-example-1").ok
+            with page.expect_response(origin + "/learning-bookmarks/practice-example-1") as expired_form:
+                page.get_by_role("button", name="ブックマーク登録", exact=True).click()
+            assert expired_form.value.status == 410
             page.goto(origin + "/questions/practice-example-1")
             mismatch = api_request(ctx, origin, "/learning-sessions", "POST", payload, first_actor)
             assert mismatch.status == 403 and b'"expired";b:1' in expired.read_bytes()

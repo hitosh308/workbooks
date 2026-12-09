@@ -6,7 +6,52 @@ import sys
 
 from playwright.sync_api import expect, sync_playwright
 
-from browser import api_request, bookmark_button, check_bookmark_order, fictional_metadata, sql, uuid4
+from browser import (api_request, bookmark_button, check_bookmark_interruption, check_bookmark_order,
+                     fictional_metadata, signed_update, sql, uuid4)
+
+
+def check_bookmark_form_order(browser, page, origin, item_path, actor, label):
+    ctx = page.context
+
+    def read():
+        response = api_request(ctx, origin, item_path, actor=actor)
+        assert response.ok, response.text()
+        return response.json()["data"]["item"]
+
+    before = read()
+    endpoint = "/bookmarks/" + before["question_code"]
+    form_url = origin + "/learning-bookmarks/" + before["question_code"]
+    assert not before["bookmarked"]
+
+    def submit(no_js, desired):
+        with no_js.expect_response(lambda response: response.url == form_url and response.request.method == "POST") as sent:
+            bookmark_button(no_js, not desired).click()
+        return sent.value
+
+    with browser.new_context(java_script_enabled=False, storage_state=ctx.storage_state()) as fallback:
+        no_js = fallback.new_page()
+        assert no_js.goto(page.url).ok
+        assert api_request(ctx, origin, endpoint, "PUT", {"operation_id": uuid4()}, actor).ok
+        assert api_request(ctx, origin, endpoint, "DELETE", {"operation_id": uuid4()}, actor).ok
+        stale_form = submit(no_js, True)
+        assert stale_form.status == 409 and read() == before
+
+        assert no_js.goto(page.url).ok
+        delayed = {"operation_id": uuid4()}
+        _, failure = signed_update(ctx, origin, endpoint, "PUT", delayed, actor)
+        assert failure is None
+        form = no_js.locator("[data-practice-bookmark]")
+        fields = {field.get_attribute("name"): field.input_value() for field in form.locator("input[name]").all()}
+        without_csrf = {name: value for name, value in fields.items() if name != "_csrfToken"}
+        assert no_js.request.post(form_url, form=without_csrf, max_redirects=0).status == 403
+        assert read() == before
+        assert submit(no_js, True).status == 303 and read()["bookmarked"]
+        assert submit(no_js, False).status == 303 and read() == before
+        stale_api = api_request(ctx, origin, endpoint, "PUT", delayed, actor)
+        assert stale_api.status == 409 and read() == before
+        assert no_js.request.post(form_url, form=fields, max_redirects=0).status == 303
+        assert read() == before
+    print(f"CNT-112-I03-REV01 F02 PASS {label}: SSR/API in both orders, no-JS CSRF and replay")
 
 
 def run(origin, container, executable, fixtures, screenshots):
@@ -63,6 +108,11 @@ def run(origin, container, executable, fixtures, screenshots):
         assert not page.request.get(origin + "/api/v1" + endpoint).ok
         before = api_request(guest, origin, path + "/items/1", actor=actor).json()["data"]
         assert before["item"]["question_code"] == question and before["explanation"] is None
+        assert api_request(guest, origin, endpoint, "DELETE", {"operation_id": uuid4()}, actor).ok
+        assert page.reload().ok
+        check_bookmark_form_order(browser, page, origin, path + "/items/1", actor, "guest")
+        bookmark_button(page, False).click()
+        bookmark_button(page, True)
         page.get_by_role("button", name="中断", exact=True).click()
         page.goto(origin + "/practice/" + state["session_id"])
         page.get_by_role("button", name="再開", exact=True).click()
@@ -129,6 +179,10 @@ def run(origin, container, executable, fixtures, screenshots):
         bookmark_button(member_page, True).tap()
         bookmark_button(member_page, False)
         check_bookmark_order(member_page, origin, member_path + "/items/1", member_actor)
+        bookmark_button(member_page, False).tap()
+        bookmark_button(member_page, True)
+        check_bookmark_interruption(member_page, origin)
+        check_bookmark_form_order(browser, member_page, origin, member_path + "/items/1", member_actor, "member")
         bookmark_button(member_page, False).tap()
         bookmark_button(member_page, True)
         assert api_request(member, origin, member_path + "/items/1", actor=member_actor).json()["data"] == pinned

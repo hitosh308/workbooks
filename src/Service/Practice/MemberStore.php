@@ -118,6 +118,9 @@ final class MemberStore implements PracticeStore
                      ORDER BY id DESC LIMIT 1",
                     [$this->member, ...$scope['bookmarkHashes']],
                 )->fetchColumn(0);
+                if ($snapshot) {
+                    return $this->original = $data;
+                }
             }
             $history = $scope['history'] ?? null;
             if ($history !== null) {

@@ -95,10 +95,9 @@ final class PracticeActor
      *
      * @param array<string,mixed> $input Target fields.
      * @param mixed $id Target identifier.
-     * @param string|null $bookmarkBase Latest accepted bookmark operation.
      * @return array{operation_id:string,operation_context:string,expires_at:string}
      */
-    public function issue(string $operation, array $input, mixed $id = null, ?string $bookmarkBase = null): array
+    public function issue(string $operation, array $input, mixed $id = null): array
     {
         $subject = $this->subject();
         if ($subject[0] === 'guest') {
@@ -110,12 +109,7 @@ final class PracticeActor
             }
         }
 
-        return $this->operations->issue(
-            $subject,
-            $operation,
-            OperationContext::target($operation, $input, $id),
-            $bookmarkBase,
-        );
+        return $this->issueContext($subject, $operation, $input, $id);
     }
 
     /**
@@ -127,11 +121,7 @@ final class PracticeActor
     public function formFields(string $operation, array $input, mixed $id = null): array
     {
         try {
-            $issued = $this->operations->issue(
-                $this->subject($this->formActor),
-                $operation,
-                OperationContext::target($operation, $input, $id),
-            );
+            $issued = $this->issueContext($this->subject($this->formActor), $operation, $input, $id);
         } catch (ServiceUnavailableException | ForbiddenException) {
             return [];
         }
@@ -140,6 +130,24 @@ final class PracticeActor
             $operation === 'answer' ? 'answer_id' : 'operation_id' => $issued['operation_id'],
             'operation_context' => $issued['operation_context'],
         ];
+    }
+
+    /**
+     * Bind both rendered forms and API contexts to the latest receipt for their bookmark target.
+     *
+     * @param array{string,string,?string} $subject Resolved learner.
+     * @param string $operation Approved operation.
+     * @param array<string,mixed> $input Target fields.
+     * @param mixed $id Target identifier.
+     * @return array{operation_id:string,operation_context:string,expires_at:string}
+     */
+    private function issueContext(array $subject, string $operation, array $input, mixed $id): array
+    {
+        $target = OperationContext::target($operation, $input, $id);
+        $bookmarkBase = in_array($operation, ['register', 'remove'], true)
+            ? $this->practice()->bookmarkBase(Practice::code($id)) : null;
+
+        return $this->operations->issue($subject, $operation, $target, $bookmarkBase);
     }
 
     /**

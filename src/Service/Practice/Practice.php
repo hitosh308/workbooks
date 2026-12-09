@@ -910,6 +910,9 @@ final class Practice
             $data = $this->store->open(expire: false, scope: ['bookmarkHashes' => $hashes, 'snapshot' => true]);
 
             return $this->latestBookmarkOperation($data ?? [], $hashes);
+        } catch (GoneException) {
+            // A rendered form can still submit through the usual guest expiration handling.
+            return '';
         } finally {
             $this->store->abort();
         }
@@ -945,10 +948,10 @@ final class Practice
      * @param string $code Public catalog code.
      * @param bool $enabled Enabled.
      * @param array<string, mixed> $input Submitted operation fields.
-     * @param string|null $base Latest bookmark operation at issuance, when signed by the API.
+     * @param string|null $base Latest bookmark operation at issuance, absent in legacy contexts.
      * @return void
      */
-    public function bookmark(string $code, bool $enabled, array $input, ?string $base = null): void
+    public function bookmark(string $code, bool $enabled, array $input, ?string $base): void
     {
         $op = self::uuid($input['operation_id'] ?? null);
         $hashes = $this->bookmarkHashes($code);
@@ -964,7 +967,7 @@ final class Practice
             $this->withPublicationLock(function () use ($code, $enabled, $data, $op, $base, $hashes): void {
                 $hash = $hashes[(int)$enabled];
                 if ($this->receipt($data, $op, $hash) === null) {
-                    if ($base !== null && $this->latestBookmarkOperation($data, $hashes) !== $base) {
+                    if ($base === null || $this->latestBookmarkOperation($data, $hashes) !== $base) {
                         throw new ConflictException('別の操作でブックマークが更新されました。最新の状態を確認してください。');
                     }
                     if ($enabled) {

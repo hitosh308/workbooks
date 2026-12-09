@@ -467,25 +467,30 @@ final class PracticeController extends AppController
         $input = (array)$this->request->getData();
         $code = Practice::code($code);
         $enabled = ($input['enabled'] ?? '') === '1';
-        $this->actor->authorize($enabled ? 'register' : 'remove', $input, $input['operation_context'] ?? null, $code);
+        $base = $this->actor->authorize(
+            $enabled ? 'register' : 'remove',
+            $input,
+            $input['operation_context'] ?? null,
+            $code,
+        );
         $return = $input['return_to'] ?? null;
         if ($return === 'bookmarks' && !$enabled) {
             $selection = $this->reviewSelection($input);
             $page = Practice::number($input['page'] ?? 1);
-            $this->practice->bookmark($code, false, $input);
+            $this->practice->bookmark($code, false, $input, $base);
 
             return $this->response->withStatus(303)->withLocation(
                 '/review/bookmarks?' . http_build_query($selection + ['page' => $page]),
             );
         }
         if ($return === 'individual') {
-            $this->practice->bookmark($code, $enabled, $input);
+            $this->practice->bookmark($code, $enabled, $input, $base);
 
             return $this->response->withStatus(303)->withLocation('/questions/' . rawurlencode($code));
         }
         $id = Practice::uuid($input['session_id'] ?? null);
         [$session] = $this->practice->read($id);
-        $this->practice->bookmark($code, $enabled, $input);
+        $this->practice->bookmark($code, $enabled, $input, $base);
 
         return $this->response->withStatus(303)->withLocation($this->destination($session));
     }
@@ -542,10 +547,8 @@ final class PracticeController extends AppController
             }
             $this->actor->limitIssuance();
             $id = $this->authorizeIssueTarget($operation, $input);
-            $bookmarkBase = $id !== null && in_array($operation, ['register', 'remove'], true)
-                ? $this->practice->bookmarkBase($id) : null;
 
-            return $this->json(['data' => $this->actor->issue($operation, $input, $id, $bookmarkBase)], 201);
+            return $this->json(['data' => $this->actor->issue($operation, $input, $id)], 201);
         } catch (MemberAuthException $exception) {
             throw $exception;
         } catch (HttpException $exception) {

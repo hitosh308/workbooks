@@ -12,6 +12,7 @@
     const error = document.getElementById('practice-bookmark-error');
     const retryMessage = 'ブックマークを更新できませんでした。もう一度お試しください。';
     const statusMessage = 'ブックマークの状態を確認できませんでした。ボタンを押して再確認してください。';
+    const pendingMessage = 'ブックマーク操作の結果を確認できませんでした。ボタンを押して同じ操作を再試行してください。';
     const headers = {
         Accept: 'application/json',
         'X-Actor-Context': form.elements.actor.value,
@@ -58,8 +59,44 @@
             throw new Error(statusMessage);
         }
         showBookmark(item.bookmarked);
+        if (pending.needsReplay) {
+            error.textContent = pending.message || pendingMessage;
+            tooltip.textContent = '同じブックマーク操作を再試行する';
+            return;
+        }
         error.textContent = item.bookmarked === pending.desired ? '' : pending.message;
         pending = null;
+    }
+
+    async function sendBookmark(intent) {
+        try {
+            return await request(form.dataset.bookmarkUrl, intent.desired ? 'PUT' : 'DELETE', {
+                operation_id: intent.proof.operation_id,
+            }, intent.proof.operation_context);
+        } catch {
+            return null;
+        }
+    }
+
+    function accepted(result, proof) {
+        return result?.response.ok && result.json?.data?.saved === true
+            && result.json.data.operation_id === proof.operation_id;
+    }
+
+    async function recover() {
+        const intent = pending;
+        if (intent.needsReplay) {
+            // A GET may finish before the original write. Replay the exact signed intent before resolving it.
+            const result = await sendBookmark(intent);
+            if (accepted(result, intent.proof)) {
+                intent.needsReplay = false;
+                intent.message = '';
+            } else {
+                intent.message = result?.json?.error?.message || pendingMessage;
+            }
+        }
+        // An accepted replay can refer to an older receipt. Display the current state.
+        await reconcile();
     }
 
     async function update() {
@@ -74,28 +111,24 @@
             return;
         }
 
-        // An interrupted write may already have committed. Re-read the item before offering a new write.
-        pending = { desired, message: retryMessage };
-        let result;
-        try {
-            result = await request(form.dataset.bookmarkUrl, desired ? 'PUT' : 'DELETE', {
-                operation_id: proof.operation_id,
-            }, proof.operation_context);
-        } catch {
-            await reconcile();
-            return;
-        }
-
-        const { response, json } = result;
-        if (response.ok && json?.data?.saved === true && json.data.operation_id === proof.operation_id) {
+        pending = { desired, proof, needsReplay: true, message: '' };
+        const result = await sendBookmark(pending);
+        const status = result?.response.status;
+        if (accepted(result, proof)) {
             pending = null;
             showBookmark(desired);
-        } else if (response.status >= 400 && response.status < 500 && ![408, 409].includes(response.status)) {
-            pending = null;
-            error.textContent = json?.error?.message || retryMessage;
+        } else if (status >= 400 && status < 500 && status !== 408 && result.json?.error) {
+            const message = result.json.error.message || retryMessage;
+            if (status === 409) {
+                pending.needsReplay = false;
+                pending.message = message;
+                await reconcile();
+            } else {
+                pending = null;
+                error.textContent = message;
+            }
         } else {
-            pending.message = json?.error?.message || retryMessage;
-            await reconcile();
+            await recover();
         }
     }
 
@@ -110,14 +143,15 @@
         error.textContent = '';
         try {
             if (pending) {
-                await reconcile();
+                await recover();
             } else {
                 await update();
             }
         } catch {
-            error.textContent = pending ? statusMessage : retryMessage;
+            error.textContent = pending ? (pending.needsReplay ? pendingMessage : statusMessage) : retryMessage;
             if (pending) {
-                tooltip.textContent = 'ブックマークの状態を再確認する';
+                tooltip.textContent = pending.needsReplay ? '同じブックマーク操作を再試行する'
+                    : 'ブックマークの状態を再確認する';
             }
         } finally {
             busy = false;
