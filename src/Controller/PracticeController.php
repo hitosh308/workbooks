@@ -542,8 +542,10 @@ final class PracticeController extends AppController
             }
             $this->actor->limitIssuance();
             $id = $this->authorizeIssueTarget($operation, $input);
+            $bookmarkBase = $id !== null && in_array($operation, ['register', 'remove'], true)
+                ? $this->practice->bookmarkBase($id) : null;
 
-            return $this->json(['data' => $this->actor->issue($operation, $input, $id)], 201);
+            return $this->json(['data' => $this->actor->issue($operation, $input, $id, $bookmarkBase)], 201);
         } catch (MemberAuthException $exception) {
             throw $exception;
         } catch (HttpException $exception) {
@@ -657,9 +659,8 @@ final class PracticeController extends AppController
             if ($action === 'draft') {
                 $input['position'] = Practice::number($position);
             }
-            if ($methods[$action] !== 'get') {
-                $this->actor->authorize($action, $input, $this->request->getHeaderLine('X-Operation-Context'), $id);
-            }
+            $bookmarkBase = $methods[$action] === 'get' ? null
+                : $this->actor->authorize($action, $input, $this->request->getHeaderLine('X-Operation-Context'), $id);
             if ($action === 'start') {
                 $outcome = $this->practice->start($input);
                 if (isset($outcome['available'])) {
@@ -675,7 +676,7 @@ final class PracticeController extends AppController
                 if ($action === 'preferences') {
                     $this->practice->savePreferences($code, $input);
                 } else {
-                    $this->practice->bookmark($code, $action === 'register', $input);
+                    $this->practice->bookmark($code, $action === 'register', $input, $bookmarkBase);
                 }
 
                 return $this->json(['data' => ['operation_id' => $input['operation_id'], 'saved' => true]]);

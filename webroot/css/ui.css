@@ -334,6 +334,82 @@ dialog::backdrop { background: rgb(14 27 49 / 58%); }
 .practice-rules dt { color: var(--bs-secondary-color); font-size: .875rem; }
 .practice-rules dd { margin: 0; }
 .practice-position { font-weight: 700; color: var(--ui-action); }
+.practice-question-heading > h1 { min-inline-size: 5em; }
+.practice-question-actions {
+    display: flex;
+    align-items: center;
+    justify-content: end;
+    gap: .375rem;
+    margin-inline-start: auto;
+}
+.practice-bookmark {
+    position: relative;
+    flex: none;
+}
+.practice-bookmark-button {
+    --practice-bookmark-bg: #fff;
+    --practice-bookmark-hover: #f4f6f8;
+    position: relative;
+    isolation: isolate;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: .25rem;
+    inline-size: 7.75rem;
+    min-block-size: var(--ui-touch);
+    padding: .25rem .375rem;
+    border: 0;
+    border-radius: 2rem;
+    color: var(--ui-text);
+    background: transparent;
+    font-size: .8125rem;
+    font-weight: 650;
+    white-space: nowrap;
+}
+.practice-bookmark-button[aria-pressed="true"] {
+    --practice-bookmark-bg: #eff4f8;
+    --practice-bookmark-hover: #e7eef4;
+}
+.practice-bookmark-button::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: .25rem 0;
+    border: 1px solid #858f99;
+    border-radius: inherit;
+    background: var(--practice-bookmark-bg);
+}
+@media (min-width: 768px) and (hover: hover) and (pointer: fine) {
+    .practice-bookmark-button { min-block-size: 2.25rem; }
+    .practice-bookmark-button::before { inset-block: 0; }
+}
+.practice-bookmark-button:focus-visible::before {
+    background: var(--practice-bookmark-hover);
+}
+.practice-bookmark-button[aria-disabled="true"] { cursor: progress; }
+.practice-bookmark-button[aria-pressed="false"] .practice-bookmark-check { display: none; }
+.practice-bookmark-tooltip {
+    position: absolute;
+    inset-block-start: 100%;
+    inset-inline-end: 0;
+    z-index: 1;
+    visibility: hidden;
+    padding: .25rem .5rem;
+    border-radius: var(--ui-control-radius);
+    background: var(--ui-navy);
+    color: white;
+    font-size: .8125rem;
+    white-space: nowrap;
+}
+.practice-bookmark:not([data-tooltip-dismissed]):has(:focus-visible) .practice-bookmark-tooltip {
+    visibility: visible;
+}
+@media (hover: hover) {
+    .practice-bookmark-button:hover::before { background: var(--practice-bookmark-hover); }
+    .practice-bookmark:not([data-tooltip-dismissed]):hover .practice-bookmark-tooltip { visibility: visible; }
+}
+.practice-bookmark-error { text-align: end; color: var(--bs-danger-text-emphasis); font-size: .875rem; }
+.practice-bookmark-error:empty { margin: 0; }
 .ui-question { margin-bottom: 1.25rem; }
 .ui-question > .question-markdown { font-size: 1.1rem; line-height: 1.8; }
 .question-choice {

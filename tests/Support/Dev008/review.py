@@ -6,7 +6,7 @@ import sys
 
 from playwright.sync_api import expect, sync_playwright
 
-from browser import api_request, fictional_metadata, sql, uuid4
+from browser import api_request, bookmark_button, check_bookmark_order, fictional_metadata, sql, uuid4
 
 
 def run(origin, container, executable, fixtures, screenshots):
@@ -22,8 +22,8 @@ def run(origin, container, executable, fixtures, screenshots):
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=executable, args=["--no-sandbox"])
 
-        def learner(token=None):
-            context = browser.new_context(viewport={"width": 390, "height": 844})
+        def learner(token=None, touch=False):
+            context = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=touch, has_touch=touch)
             if token is not None:
                 context.add_cookies([{"name": "cw_member", "value": token, "url": origin, "httpOnly": True}])
             page = context.new_page()
@@ -106,7 +106,7 @@ def run(origin, container, executable, fixtures, screenshots):
             sql(container, f"UPDATE questions SET status='PUBLISHED' WHERE code='{question}';")
         print("DEV-012 PASS: guest bookmark review, shortage, pause/resume, review answer, suspension and removal")
 
-        member, member_page, member_actor = learner(tokens["owner"])
+        member, member_page, member_actor = learner(tokens["owner"], touch=True)
         device, device_page, device_actor = learner(tokens["device"])
         other, other_page, _ = learner(tokens["other"])
         registration = {"operation_id": uuid4()}
@@ -125,6 +125,14 @@ def run(origin, container, executable, fixtures, screenshots):
         assert start.ok, start.text()
         member_path = "/learning-sessions/" + start.json()["data"]["session_id"]
         pinned = api_request(member, origin, member_path + "/items/1", actor=member_actor).json()["data"]
+        assert member_page.goto(origin + "/practice/" + start.json()["data"]["session_id"]).ok
+        bookmark_button(member_page, True).tap()
+        bookmark_button(member_page, False)
+        check_bookmark_order(member_page, origin, member_path + "/items/1", member_actor)
+        bookmark_button(member_page, False).tap()
+        bookmark_button(member_page, True)
+        assert api_request(member, origin, member_path + "/items/1", actor=member_actor).json()["data"] == pinned
+        print("CNT-112-I03 PASS: 会員の復習、非同期登録・解除、複数タブと古い操作")
         plan = sql(container, f"""
             EXPLAIN SELECT b.question_id FROM bookmarks b
             JOIN questions q ON q.id=b.question_id

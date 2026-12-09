@@ -197,6 +197,91 @@ def check_answer_choices(page, order, selected, correct):
         assert ("bg-danger-subtle" in classes) == (is_selected and not is_correct)
 
 
+def bookmark_button(page, bookmarked):
+    button = page.locator(".practice-question-actions").get_by_role(
+        "button", name="登録済み" if bookmarked else "ブックマーク", exact=True)
+    expect(button).to_have_attribute("aria-pressed", str(bookmarked).lower())
+    check = expect(button.locator(".practice-bookmark-check"))
+    if bookmarked:
+        check.to_be_visible()
+    else:
+        check.to_be_hidden()
+    return button
+
+
+def check_bookmark_order(page, origin, item_path, actor):
+    context = page.context
+    before = api_request(context, origin, item_path, actor=actor).json()["data"]
+    assert not before["item"]["bookmarked"]
+    endpoint = "/bookmarks/" + before["item"]["question_code"]
+    delayed = {"operation_id": uuid4()}
+    _, failure = signed_update(context, origin, endpoint, "PUT", delayed, actor)
+    assert failure is None
+
+    second = context.new_page()
+    assert second.goto(page.url).ok
+    with second.expect_request(lambda request: request.method == "PUT" and request.url.endswith(endpoint)) as recorded:
+        bookmark_button(second, False).click()
+    bookmark_button(second, True).click()
+    bookmark_button(second, False)
+    sent = recorded.value
+    assert context.request.put(sent.url, data=sent.post_data_json, headers={
+        name: value for name, value in sent.headers.items() if name.startswith("x-")
+    }).ok
+    conflict = api_request(context, origin, endpoint, "PUT", delayed, actor)
+    assert conflict.status == 409, conflict.text()
+    assert api_request(context, origin, item_path, actor=actor).json()["data"] == before
+    assert second.reload().ok
+    bookmark_button(second, False)
+    second.close()
+
+
+def check_bookmark_interruption(page, base_url):
+    error = page.locator("#practice-bookmark-error")
+    form = page.locator("[data-practice-bookmark]")
+    bookmark_url = base_url + form.get_attribute("data-bookmark-url")
+    context_url = base_url + form.get_attribute("data-context-url")
+    item_url = base_url + form.get_attribute("data-item-url")
+    def blocked(route):
+        route.abort("connectionreset")
+
+    page.route(context_url, blocked)
+    bookmark_button(page, True).click()
+    expect(error).to_contain_text("もう一度お試しください")
+    bookmark_button(page, True)
+    page.unroute(context_url, blocked)
+
+    page.route(bookmark_url, blocked)
+    bookmark_button(page, True).click()
+    expect(error).to_contain_text("もう一度お試しください")
+    bookmark_button(page, True)
+    page.unroute(bookmark_url, blocked)
+
+    def lose_committed_response(route):
+        assert route.fetch().ok
+        route.abort("connectionreset")
+
+    page.route(bookmark_url, lose_committed_response)
+    page.route(item_url, blocked)
+    bookmark_button(page, True).click()
+    expect(error).to_contain_text("再確認してください")
+    bookmark_button(page, True)
+    page.unroute(bookmark_url, lose_committed_response)
+    page.unroute(item_url, blocked)
+    with page.expect_request(lambda request: request.url == item_url and request.method == "GET"):
+        bookmark_button(page, True).click()
+    bookmark_button(page, False)
+    expect(error).to_be_empty()
+
+    page.route(bookmark_url, lose_committed_response)
+    bookmark_button(page, False).click()
+    bookmark_button(page, True)
+    expect(error).to_be_empty()
+    page.unroute(bookmark_url, lose_committed_response)
+    bookmark_button(page, True).click()
+    bookmark_button(page, False)
+
+
 def run(origin, screenshots, executable, container):
     screenshots.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright, tempfile.TemporaryDirectory(prefix="dev008-browser-") as profile:
@@ -238,14 +323,66 @@ def run(origin, screenshots, executable, container):
         assert not page.locator(".ui-bottom-nav, iframe, [data-ad-slot]").count()
         check_reflow(page)
         page.screenshot(path=screenshots / "02-question.png", full_page=True)
-        page.get_by_role("button", name="ブックマーク登録").click()
-        expect(page.get_by_role("button", name="ブックマーク解除")).to_be_visible()
+        check_bookmark_order(page, origin, path + "/items/1", actor)
+        narrow_boxes = {}
+        for width in (320, 365, 390):
+            page.set_viewport_size({"width": width, "height": 844})
+            narrow_boxes[width] = bookmark_button(page, False).bounding_box()
+            assert narrow_boxes[width]["height"] >= 44
+            check_reflow(page)
+        page.set_viewport_size({"width": 1280, "height": 900})
+        button = bookmark_button(page, False)
+        desktop_box = button.bounding_box()
+        assert page.locator("form[action*='/learning-bookmarks/']").count() == 1
+        assert not page.locator(".practice-tools form[action*='/learning-bookmarks/']").count()
+        button.hover()
+        tooltip = page.get_by_role("tooltip")
+        expect(tooltip).to_have_text("ブックマークに登録する")
+        button.focus()
+        page.keyboard.press("Escape")
+        expect(tooltip).to_be_hidden()
         answer = page.locator("#question-answer .ui-choices").first
         assert "question-choice-result" not in page.content()
         order = choice_order(answer.locator("input"))
         answer.locator("input").first.check()
         selected = [order[0][0]]
         page.locator('input[name=confidence][value=HIGH]').check()
+        page.evaluate("window.scrollTo(0, 0)")
+        page.mouse.move(0, 0)
+        background = "button => getComputedStyle(button, '::before').backgroundColor"
+        assert bookmark_button(page, False).evaluate(background) == "rgb(255, 255, 255)"
+        page.screenshot(path=screenshots / "desktop-unregistered.png")
+        page.set_viewport_size({"width": 1280, "height": 500})
+        form = page.locator("[data-practice-bookmark]")
+        writes = []
+
+        def check_pending(route):
+            expect(page.locator(".practice-bookmark-button")).to_have_attribute("aria-disabled", "true")
+            bookmark_button(page, False)
+            form.evaluate("form => form.requestSubmit()")
+            assert route.request.method == "PUT"
+            assert set(route.request.post_data_json) == {"operation_id"}
+            writes.append(route.request)
+            route.continue_()
+
+        mutation = origin + form.get_attribute("data-bookmark-url")
+        page.route(mutation, check_pending)
+        page.evaluate("window.scrollTo(0, 150)")
+        scroll = page.evaluate("window.scrollY")
+        assert scroll > 0
+        form.evaluate("form => form.requestSubmit()")
+        bookmark_button(page, True)
+        assert len(writes) == 1 and page.url == practice_url and page.evaluate("window.scrollY") == scroll
+        page.unroute(mutation, check_pending)
+        expect(answer.locator("input").first).to_be_checked()
+        expect(page.locator('input[name=confidence][value=HIGH]')).to_be_checked()
+        assert api_request(persistent, origin, path + "/items/1", actor=actor).json()["data"]["item"] == (
+            before.json()["data"]["item"] | {"bookmarked": True})
+        page.set_viewport_size({"width": 1280, "height": 900})
+        page.evaluate("window.scrollTo(0, 0)")
+        assert bookmark_button(page, True).bounding_box() == desktop_box
+        assert bookmark_button(page, True).evaluate(background) == "rgb(239, 244, 248)"
+        page.screenshot(path=screenshots / "desktop-registered.png")
         # Drop the first response after the server has saved this exact form.
         answer_action = page.locator("#question-answer").evaluate("form => form.action")
 
@@ -274,10 +411,25 @@ def run(origin, screenshots, executable, container):
         assert api_item["item"]["confidence"] == "HIGH"
         assert api_item["explanation"]["is_correct"] is True
         check_answer_choices(page, order, selected, selected)
-        page.get_by_role("button", name="ブックマーク解除").click()
-        expect(page.get_by_role("button", name="ブックマーク登録")).to_be_visible()
-        page.get_by_role("button", name="ブックマーク登録").click()
         explanation_url = page.url
+        assert bookmark_button(page, True).bounding_box() == desktop_box
+        for width, box in narrow_boxes.items():
+            page.set_viewport_size({"width": width, "height": 844})
+            page.evaluate("window.scrollTo(0, 0)")
+            assert bookmark_button(page, True).bounding_box() == box
+            check_reflow(page)
+        mobile_box = narrow_boxes[390]
+        page.screenshot(path=screenshots / "mobile-registered.png")
+        check_bookmark_interruption(page, origin)
+        assert page.url == explanation_url and bookmark_button(page, False).bounding_box() == mobile_box
+        page.mouse.move(0, 0)
+        page.screenshot(path=screenshots / "mobile-unregistered.png")
+        bookmark_button(page, False).click()
+        bookmark_button(page, True)
+        page.reload()
+        bookmark_button(page, True)
+        assert api_request(persistent, origin, path, actor=actor).json()["data"] == committed
+        check_answer_choices(page, order, selected, selected)
         check_reflow(page)
         page.screenshot(path=screenshots / "03-explanation.png", full_page=True)
         page.get_by_role("button", name="中断", exact=True).click()
@@ -332,6 +484,9 @@ def run(origin, screenshots, executable, container):
         review_id = page.url.rsplit("/", 1)[-1]
         review_item = api_request(persistent, origin, f"/learning-sessions/{review_id}/items/1", actor=actor)
         assert review_item.json()["data"]["item"]["question_code"] == api_item["item"]["question_code"]
+        bookmark_button(page, True).click()
+        bookmark_button(page, False).click()
+        bookmark_button(page, True)
         page.goto(origin + "/mypage")
         check_reflow(page)
         expect(page.get_by_role("link", name="演習結果へ")).to_have_attribute(
@@ -340,6 +495,7 @@ def run(origin, screenshots, executable, container):
         persistent.close()
         print("GAP-016 PASS: recent certification, lost response and replay, UTC/JST, review and My Page")
         print("A/B PASS: 通常演習・採点・ブックマーク・ブラウザ再起動後の解説復元")
+        print("CNT-112-I03 PASS: PC・モバイル、選択・スクロール維持、再確認、ゲストの複数タブと復習")
 
         browser = chromium.launch(**launch)
         ctx = browser.new_context(viewport=viewport)
@@ -829,11 +985,27 @@ def run(origin, screenshots, executable, container):
             assert saved.ok, saved.text()
         full = api_request(ctx, origin, "/bookmarks/dev008-bulk-101", "PUT", {"operation_id": uuid4()}, actor)
         assert full.status == 409, full.text()
+        page.goto(origin + "/questions/dev008-bulk-101")
+        page.get_by_role("button", name="この問題を解く").click()
+        full_url = page.url
+        bookmark_button(page, False).click()
+        expect(page.locator("#practice-bookmark-error")).to_contain_text("ブックマークは100件までです")
+        bookmark_button(page, False)
+        assert page.url == full_url
         removed = api_request(ctx, origin, "/bookmarks/dev008-bulk-001", "DELETE", {"operation_id": uuid4()}, actor)
         assert removed.ok, removed.text()
         received = api_request(ctx, origin, "/bookmarks/dev008-bulk-001", "PUT", first_registration, actor)
         assert received.ok and not api_request(ctx, origin, first_scope + "/items/1", actor=actor).json()["data"]["item"]["bookmarked"]
         assert api_request(ctx, origin, "/bookmarks/dev008-bulk-101", "PUT", {"operation_id": uuid4()}, actor).ok
+        with browser.new_context(java_script_enabled=False, storage_state=ctx.storage_state()) as fallback:
+            no_js = fallback.new_page()
+            assert no_js.goto(full_url).ok
+            with no_js.expect_response(lambda response: response.request.method == "POST"
+                                       and "/learning-bookmarks/" in response.url) as submission:
+                bookmark_button(no_js, True).click()
+            assert submission.value.status == 303
+            bookmark_button(no_js, False).click()
+            bookmark_button(no_js, True)
         review_url = origin + "/review/bookmarks?certification_code=sample-ai&exam_version_code=bulk"
         page.goto(review_url)
         expect(page.locator("main")).to_contain_text("登録総数 100件")

@@ -2,6 +2,7 @@
 
 ## 現在の作業状況
 
+- CNT-112-I03は `feature/cnt-112-i03` で、PR #78を取り込んだ共通演習・解説画面の問題番号横に非同期ブックマークを追加。応答消失時は設問APIで再確認し、発行後に別の操作が確定した古い更新は既存の操作受付記録で拒否する。次回はPRの全回帰とレビュー結果を確認する。[PC](ui-design/cnt-112-i03/desktop-registered.png) · [スマートフォン](ui-design/cnt-112-i03/mobile-registered.png)
 - CNT-112-I01は `feature/cnt-112-i01` で、共通解説画面に保存済みの選択状態と選択肢ごとの正誤を表示する。回答確定前・実力テスト提出前の開示条件は既存の判定に従う。次回はPRの全回帰とレビュー結果を確認する。[PCの複数選択](ui-design/cnt-112-i01/desktop-multiple-1280.png) · [スマートフォンの単一選択](ui-design/cnt-112-i01/mobile-single-320.png) · [実力テストの未回答](ui-design/cnt-112-i01/mobile-mock-unanswered-390.png)
 - CNT-122（PR #77）はGENAI-PASSPORT／2027-02の正式版を `CNT122-1.0` として整備。REV01で未公開の最新版を初公開できるようにした。Workの最終再評価には資格横断の重複照合証跡が必要。Q006・Q015は既存のWARN受容手続きへ引き継ぐ。 [設定・検証・操作手順](cnt-122.md)
 - CNT-104-FIX03はPR #71でR04重点再レビュー待ち。台帳v4の6工程、実配布時刻、復元手順は[制作CLIのREADME](../tools/content/README.md)を参照。

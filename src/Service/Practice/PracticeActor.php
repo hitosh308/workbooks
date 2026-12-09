@@ -94,9 +94,11 @@ final class PracticeActor
      * Issue a context after the controller has authorized the target.
      *
      * @param array<string,mixed> $input Target fields.
+     * @param mixed $id Target identifier.
+     * @param string|null $bookmarkBase Latest accepted bookmark operation.
      * @return array{operation_id:string,operation_context:string,expires_at:string}
      */
-    public function issue(string $operation, array $input, mixed $id = null): array
+    public function issue(string $operation, array $input, mixed $id = null, ?string $bookmarkBase = null): array
     {
         $subject = $this->subject();
         if ($subject[0] === 'guest') {
@@ -108,7 +110,12 @@ final class PracticeActor
             }
         }
 
-        return $this->operations->issue($subject, $operation, OperationContext::target($operation, $input, $id));
+        return $this->operations->issue(
+            $subject,
+            $operation,
+            OperationContext::target($operation, $input, $id),
+            $bookmarkBase,
+        );
     }
 
     /**
@@ -139,10 +146,11 @@ final class PracticeActor
      * Bind an update to the actual authenticated actor, route, target and submitted UUID.
      *
      * @param array<string,mixed> $input Submitted operation fields.
+     * @return string|null Signed bookmark base, when present.
      */
-    public function authorize(string $operation, array $input, mixed $token, mixed $id = null): void
+    public function authorize(string $operation, array $input, mixed $token, mixed $id = null): ?string
     {
-        $this->operations->authorize(
+        return $this->operations->authorize(
             $token,
             Practice::uuid($input[$operation === 'answer' ? 'answer_id' : 'operation_id'] ?? null),
             $this->subject(),

@@ -1,6 +1,7 @@
 <?php
 $this->assign('title', $explaining ? '正解・解説' : '問題演習');
 $this->Html->script(['/vendor/katex-0.19.1/katex.min.js', 'question-content'], ['block' => true, 'defer' => true]);
+$this->Html->script('practice-bookmark', ['block' => true, 'defer' => true]);
 $learningUrl = '/learning/' . $session['id'];
 $fields = ['actor' => $actor, 'revision' => $session['revision']];
 $active = $session['status'] === 'IN_PROGRESS';
@@ -25,6 +26,8 @@ $this->end();
 <?= $this->element('ui/question', [
     'title' => $explaining ? '正解・解説' : '問題演習', 'position' => $position,
     'total' => $exercise['total'], 'prompt' => $question['body'], 'markdown' => $markdown,
+    'bookmark' => ['code' => $question['code'], 'bookmarked' => $bookmarked, 'actor' => $actor,
+        'sessionId' => $session['id'], 'position' => $position],
 ]) ?>
 <?php if (!$explaining) : ?>
     <?php if (isset($answerError)) : ?>
@@ -93,19 +96,12 @@ $this->end();
             ['class' => 'btn btn-primary']) ?>
     <?php endif; ?>
 <?php endif; ?>
-<div class="practice-tools">
-    <?= $this->element('ui/practice_post', [
-        'url' => '/learning-bookmarks/' . rawurlencode($question['code']),
-        'operationKind' => $bookmarked ? 'remove' : 'register', 'operationTarget' => $question['code'],
-        'label' => $bookmarked ? 'ブックマーク解除' : 'ブックマーク登録', 'variant' => 'secondary',
-        'fields' => ['actor' => $actor, 'enabled' => (int)!$bookmarked,
-            'session_id' => $session['id']],
-    ]) ?>
-    <?php if (!\App\Service\Release\ReleaseMode::guest() && $explaining && !empty($memberLogoutContext)) : ?>
+<?php if (!\App\Service\Release\ReleaseMode::guest() && $explaining && !empty($memberLogoutContext)) : ?>
+    <div class="practice-tools">
         <?= $this->Html->link('この問題の誤りを報告', '/question-reports/new?' . http_build_query([
             'certification_code' => $session['certification_code'], 'exam_version_code' => $session['exam_code'],
             'question_code' => $question['code'], 'question_version' => $question['version_no'],
             'return_to' => $this->getRequest()->getPath(),
         ])) ?>
-    <?php endif; ?>
-</div>
+    </div>
+<?php endif; ?>

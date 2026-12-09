@@ -136,8 +136,9 @@ def run(origin, container, executable, fixture):
         })
         assert set(guest_files.glob("sess_*")) == before_files
         registration = issue(owner, "register", target)
-        independent = issue(owner, "register", target)
-        assert registration["operation_id"] != independent["operation_id"]
+        assert registration["operation_id"] != issue(owner, "register", target)["operation_id"]
+        independent_path = BOOKMARK.replace("-1", "-2")
+        independent = issue(owner, "register", {"question_code": "practice-example-2"})
         assert before == query("SELECT COUNT(*) FROM bookmarks")
 
         # Neither an old format nor a caller-supplied UUID may be admitted or signed.
@@ -218,11 +219,12 @@ def run(origin, container, executable, fixture):
             last_accessed_at=FROM_UNIXTIME({deadline}-120), expires_at=FROM_UNIXTIME({deadline}-120)+INTERVAL 30 DAY
             WHERE member_id IN ({owner_id},{other_id})""")
         send(owner, BOOKMARK, registration, at=deadline - 1)
-        send(owner, BOOKMARK, independent, at=deadline - 1, status=409,
-             extra={"X-Gap007-Test-End": str(deadline)})
+        at_commit = send(owner, independent_path, independent, at=deadline - 1, status=409,
+                         extra={"X-Gap007-Test-End": str(deadline)})
+        assert "有効期限" in at_commit["error"]["message"]
         assert count("SELECT COUNT(*) FROM operation_receipts WHERE " + receipt(independent)) == 0
         assert count(f"SELECT COUNT(*) FROM bookmarks WHERE member_id={owner_id}") == 0
-        send(owner, BOOKMARK, independent, at=deadline, status=409)
+        send(owner, independent_path, independent, at=deadline, status=409)
         send(owner, BOOKMARK, registration, at=deadline, status=409)
         send(owner, SETTINGS, old_settings, at=deadline + 1, status=409, payload=settings)
         assert purge(deadline + 299) == "Eligible operation receipts: 0"
