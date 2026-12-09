@@ -66,12 +66,14 @@ $form = fn($action, $target, $label, $exam = 0) => $this->element('admin_content
         <?php endforeach; ?></ol>
         <h4>全体解説</h4><?= $preview['feedback']->render($v['explanation'])['html'] ?>
         <?php foreach ($preview['videos'] as $url) : ?>
-            <?= $this->Html->link('解説動画を開く', $url, ['target' => '_blank', 'rel' => 'noopener noreferrer']) ?>
+            <?= $this->Ui->externalLink('解説動画を開く', $url, 'noopener noreferrer') ?>
         <?php endforeach; ?>
         <h4>根拠資料</h4>
         <?php if (!$v['sources']) : ?><p>未登録</p><?php endif; ?>
         <?php foreach ($v['sources'] as $s) : ?>
-            <p><?= QuestionMarkdown::isAllowedLink($s['url']) ? $this->Html->link($s['title'], $s['url'], ['target' => '_blank', 'rel' => 'noopener noreferrer']) : h($s['title']) ?> · <?= h($s['purpose']) ?> · <?= h($s['reference_location']) ?></p>
+            <p><?= QuestionMarkdown::isAllowedLink($s['url'])
+                ? $this->Ui->externalLink($s['title'], $s['url'], 'noopener noreferrer')
+                : h($s['title']) ?> · <?= h($s['purpose']) ?> · <?= h($s['reference_location']) ?></p>
         <?php endforeach; ?>
         <?php if ($v['status'] === 'DRAFT') : ?><?= $form('edit-draft', $v['id'], '下書きを保存') ?><?php endif; ?>
         <?php if ($v['status'] === 'PUBLISHED') : ?>

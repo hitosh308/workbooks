@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Test\TestCase\Service\Question;
 
 use App\Service\Question\QuestionMarkdown;
+use Cake\Routing\Router;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -47,6 +48,27 @@ MARKDOWN);
         ) {
             self::assertStringContainsString($html, $result['html']);
         }
+    }
+
+    public function testExternalLinksOpenInNewTabAndSameOriginLinksStayInPlace(): void
+    {
+        $base = Router::fullBaseUrl();
+        Router::fullBaseUrl('https://workbooks.example');
+        try {
+            $result = (new QuestionMarkdown())->render(<<<'MARKDOWN'
+[**外部資料**](https://example.org/ "参照先")
+[サイト内](https://WORKBOOKS.example:443/certifications)
+MARKDOWN);
+        } finally {
+            Router::fullBaseUrl($base);
+        }
+
+        self::assertSame([], $result['violations']);
+        self::assertStringContainsString('target="_blank"', $result['html']);
+        self::assertStringContainsString('rel="noopener"', $result['html']);
+        self::assertStringContainsString('aria-description="別タブで開きます"', $result['html']);
+        self::assertStringContainsString('title="参照先"><strong>外部資料</strong></a>', $result['html']);
+        self::assertStringContainsString('<a href="https://WORKBOOKS.example:443/certifications">サイト内</a>', $result['html']);
     }
 
     #[DataProvider('rejectedContent')]

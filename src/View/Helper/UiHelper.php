@@ -3,11 +3,13 @@ declare(strict_types=1);
 
 namespace App\View\Helper;
 
+use App\View\ExternalLink;
 use Cake\View\Helper;
 
 /**
  * @extends \Cake\View\Helper<\App\View\AppView>
  * @property \Cake\View\Helper\FormHelper $Form
+ * @property \Cake\View\Helper\HtmlHelper $Html
  */
 final class UiHelper extends Helper
 {
@@ -16,7 +18,7 @@ final class UiHelper extends Helper
      *
      * @var array<string>
      */
-    protected array $helpers = ['Form'];
+    protected array $helpers = ['Form', 'Html'];
 
     /**
      * @param string $name Form field name.
@@ -55,5 +57,16 @@ final class UiHelper extends Helper
 
         return filter_var($url, FILTER_VALIDATE_URL) !== false && ($parts['scheme'] ?? null) === 'https'
             && !isset($parts['user']) && !isset($parts['pass']) && !str_contains($url, '\\');
+    }
+
+    /**
+     * @param string $label Visible link text.
+     * @param string $url Destination already accepted by the caller's URL policy.
+     * @param string $rel Existing link relationship tokens.
+     * @return string
+     */
+    public function externalLink(string $label, string $url, string $rel = ''): string
+    {
+        return $this->Html->link($label, $url, ExternalLink::attributes($url, $rel));
     }
 }

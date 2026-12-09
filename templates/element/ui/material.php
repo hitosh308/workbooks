@@ -35,8 +35,7 @@ if (
                             <?php // Materials has verified the exact source against the approved href. ?>
                             <?= $link['html'] ?>
                         <?php else : ?>
-                            <?= $this->Html->link($link['label'], $link['url'], ['target' => '_blank',
-                                'rel' => 'sponsored noopener noreferrer']) ?>
+                            <?= $this->Ui->externalLink($link['label'], $link['url'], 'sponsored noopener noreferrer') ?>
                         <?php endif; ?>
                     </li>
                 <?php endforeach; ?></ul>

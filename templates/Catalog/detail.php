@@ -34,7 +34,7 @@ $official = $certification['official_url'];
         <?php if ($certification['organization']) : ?><p>実施団体　<?= h($certification['organization']) ?></p><?php endif; ?>
         <?php if ($official && filter_var($official, FILTER_VALIDATE_URL)
             && in_array(parse_url($official, PHP_URL_SCHEME), ['https', 'http'], true)) : ?>
-            <p><?= $this->Html->link('公式サイト', $official) ?></p>
+            <p><?= $this->Ui->externalLink('公式サイト', $official) ?></p>
         <?php endif; ?>
         <?php if ($version && !$stopped && $standard && $version['id'] !== $standard['id']
             && array_search($version['id'], array_keys($versions), true)
