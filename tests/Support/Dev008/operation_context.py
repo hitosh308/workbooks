@@ -14,10 +14,10 @@ from urllib.parse import unquote
 from urllib.request import Request, urlopen
 
 from jsonschema import Draft202012Validator
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 import yaml
 
-from browser import mysql, mysqldump, sql, uuid4
+from browser import bookmark_button, mysql, mysqldump, sql, uuid4
 
 
 SETUP = "/practice/setup?certification_code=sample-ai&exam_version_code=2026"
@@ -126,6 +126,116 @@ def run(origin, container, executable, fixture):
                 headers_by_request[id(ctx)] = headers(ctx, at, Cookie=jar)
             with ThreadPoolExecutor(max_workers=len(requests)) as pool:
                 return list(pool.map(fetch, requests))
+
+        def check_rejected_replay(learner, expired, member_id=None):
+            context, page, _ = learner
+            assert page.goto(origin + "/questions/practice-example-1").ok
+            page.get_by_role("button", name="この問題を解く").click()
+            exercise_url = page.url
+            form = page.locator("[data-practice-bookmark]")
+            item_url = origin + form.get_attribute("data-item-url")
+            bookmark_url = origin + BOOKMARK
+            issue_url = origin + ISSUE
+            initial = form.locator("button").get_attribute("aria-pressed") == "true"
+            error = page.locator("#practice-bookmark-error")
+            writes = []
+            issued = []
+            temporary_message = "一時的に操作できません。"
+            if expired:
+                temporary_status, temporary_code = 503, "SERVICE_UNAVAILABLE"
+            elif member_id is not None:
+                temporary_status, temporary_code = 429, "RATE_LIMIT_EXCEEDED"
+            else:
+                temporary_status, temporary_code = 409, "REVISION_CONFLICT"
+                temporary_message = "ブックマークは100件までです。登録済みの問題を解除してください。"
+
+            def record_issuance(request):
+                if request.url == issue_url and request.method == "POST":
+                    issued.append(request)
+
+            def intercept(route):
+                request = route.request
+                writes.append((request.method, request.post_data_json["operation_id"],
+                               request.headers["x-operation-context"]))
+                if len(writes) == 1:
+                    route.abort("timedout")
+                elif len(writes) == 2:
+                    route.fulfill(status=temporary_status, json={"error": {
+                        "code": temporary_code, "message": temporary_message, "request_id": uuid4(),
+                    }})
+                else:
+                    route.continue_()
+
+            page.on("request", record_issuance)
+            page.route(bookmark_url, intercept)
+            with page.expect_response(issue_url) as first_proof:
+                bookmark_button(page, initial).click()
+            expect(error).to_contain_text(temporary_message)
+            bookmark_button(page, initial)
+            assert len(writes) == 2 and writes[0] == writes[1] and len(issued) == 1
+
+            confirmed = initial
+            if expired:
+                deadline = int(datetime.fromisoformat(first_proof.value.json()["data"]["expires_at"]).timestamp())
+                if member_id is not None:
+                    query(f"""UPDATE member_sessions SET authenticated_at=FROM_UNIXTIME({deadline}-120),
+                        last_accessed_at=FROM_UNIXTIME({deadline}-120),
+                        expires_at=FROM_UNIXTIME({deadline}-120)+INTERVAL 30 DAY WHERE member_id={member_id}""")
+                page.set_extra_http_headers({"X-Gap007-Test-Time": str(deadline)})
+                message = "操作文脈の有効期限が切れました"
+            else:
+                second = context.new_page()
+                assert second.goto(exercise_url).ok
+                bookmark_button(second, initial).click()
+                confirmed = not initial
+                if member_id is None:
+                    bookmark_button(second, confirmed).click()
+                    confirmed = initial
+                bookmark_button(second, confirmed)
+                second.close()
+                message = "別の操作でブックマークが更新されました"
+
+            def block_read(route):
+                route.abort("connectionreset")
+
+            def reject_replay():
+                with page.expect_response(bookmark_url) as denied:
+                    bookmark_button(page, initial).click()
+                assert denied.value.status == 409 and message in denied.value.json()["error"]["message"]
+
+            if expired:
+                page.route(item_url, block_read)
+                reject_replay()
+                expect(error).to_contain_text("ブックマークの状態を確認できませんでした")
+                page.unroute(item_url, block_read)
+                with page.expect_response(item_url) as current:
+                    bookmark_button(page, initial).click()
+            else:
+                with page.expect_response(item_url) as current:
+                    reject_replay()
+            assert current.value.ok and current.value.json()["data"]["item"]["bookmarked"] is confirmed
+            bookmark_button(page, confirmed)
+            if confirmed == initial:
+                expect(error).to_contain_text(message)
+            else:
+                expect(error).to_be_empty()
+            assert len(issued) == 1 and len(writes) == 3 and all(write == writes[0] for write in writes)
+
+            bookmark_button(page, confirmed).click()
+            bookmark_button(page, not confirmed)
+            expect(error).to_be_empty()
+            assert len(issued) == 2 and len(writes) == 4 and writes[-1][1] != writes[0][1]
+            page.unroute(bookmark_url, intercept)
+            page.remove_listener("request", record_issuance)
+            print(f"CNT-112-I03-REV02 F03 PASS {'member' if member_id else 'guest'}: {message}")
+
+        for learner_data, member_id in ((learner(), None), (learner(tokens["owner"]), owner_id)):
+            try:
+                check_rejected_replay(learner_data, expired=False, member_id=member_id)
+                check_rejected_replay(learner_data, expired=True, member_id=member_id)
+            finally:
+                learner_data[0].close()
+        query(baseline)
 
         target = {"question_code": "practice-example-1"}
         before = query("SELECT COUNT(*) FROM bookmarks")

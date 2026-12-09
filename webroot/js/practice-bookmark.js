@@ -83,19 +83,32 @@
             && result.json.data.operation_id === proof.operation_id;
     }
 
+    function replayRejected(result) {
+        if (result?.response.status !== 409) {
+            return false;
+        }
+        const { code, message } = result.json?.error ?? {};
+        // The guest bookmark limit also returns REVISION_CONFLICT, but may change before a delayed write arrives.
+        return code === 'DUPLICATE_CONFLICT' || (code === 'REVISION_CONFLICT' && [
+            '別の操作でブックマークが更新されました。最新の状態を確認してください。',
+            '操作文脈の有効期限が切れました。最新の状態を確認してください。',
+            'この操作IDの有効期限が切れました。最新の状態を確認してください。',
+            '同じ操作IDに異なる内容が指定されました。',
+        ].includes(message));
+    }
+
     async function recover() {
         const intent = pending;
         if (intent.needsReplay) {
             // A GET may finish before the original write. Replay the exact signed intent before resolving it.
             const result = await sendBookmark(intent);
-            if (accepted(result, intent.proof)) {
+            const saved = accepted(result, intent.proof);
+            if (saved || replayRejected(result)) {
                 intent.needsReplay = false;
-                intent.message = '';
-            } else {
-                intent.message = result?.json?.error?.message || pendingMessage;
             }
+            intent.message = saved ? '' : result?.json?.error?.message || pendingMessage;
         }
-        // An accepted replay can refer to an older receipt. Display the current state.
+        // A replay can refer to an older receipt or be rejected. Display the current state before a new write.
         await reconcile();
     }
 

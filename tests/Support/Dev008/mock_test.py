@@ -149,8 +149,13 @@ def run(origin, container, executable, fixture):
         assert reviewed["sources"] and reviewed["verified_at"] == "2026-11-30T15:00:00.123456Z"
         assert query(f"SELECT COUNT(*) FROM learning_sessions WHERE id='{guest_id}'") == "0"
         page.get_by_role("link", name="1問目 未回答", exact=True).click()
+        page.wait_for_load_state("domcontentloaded")
         explanation_url = page.url
-        bookmark_button(page, False).click()
+        with page.expect_response(
+            lambda response: "/api/v1/bookmarks/" in response.url and response.request.method == "PUT"
+        ) as registration:
+            bookmark_button(page, False).click()
+        assert registration.value.ok, registration.value.status
         bookmark_button(page, True).click()
         bookmark_button(page, False)
         assert page.url == explanation_url and api(guest, guest_path + "/result") == guest_score
