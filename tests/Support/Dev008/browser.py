@@ -176,6 +176,27 @@ def check_reflow(page):
     page.set_viewport_size(original)
 
 
+def choice_order(inputs):
+    return inputs.evaluate_all("inputs => inputs.map(input => [input.value, input.type])")
+
+
+def check_answer_choices(page, order, selected, correct):
+    rows = page.locator(".question-choice-result")
+    assert choice_order(rows.locator("input")) == order
+    for index, (choice_id, _) in enumerate(order):
+        row = rows.nth(index)
+        control = row.locator("input")
+        is_correct = choice_id in correct
+        is_selected = choice_id in selected
+        expect(control).to_be_disabled()
+        assert control.is_checked() == is_selected
+        expect(row.get_by_text("あなたの回答", exact=True)).to_have_count(int(is_selected))
+        expect(row.get_by_text("○ 正解" if is_correct else "× 不正解", exact=True)).to_be_visible()
+        classes = row.get_attribute("class").split()
+        assert ("bg-success-subtle" in classes) == is_correct
+        assert ("bg-danger-subtle" in classes) == (is_selected and not is_correct)
+
+
 def run(origin, screenshots, executable, container):
     screenshots.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright, tempfile.TemporaryDirectory(prefix="dev008-browser-") as profile:
@@ -220,7 +241,10 @@ def run(origin, screenshots, executable, container):
         page.get_by_role("button", name="ブックマーク登録").click()
         expect(page.get_by_role("button", name="ブックマーク解除")).to_be_visible()
         answer = page.locator("#question-answer .ui-choices").first
+        assert "question-choice-result" not in page.content()
+        order = choice_order(answer.locator("input"))
         answer.locator("input").first.check()
+        selected = [order[0][0]]
         page.locator('input[name=confidence][value=HIGH]').check()
         # Drop the first response after the server has saved this exact form.
         answer_action = page.locator("#question-answer").evaluate("form => form.action")
@@ -249,6 +273,7 @@ def run(origin, screenshots, executable, container):
         assert api_request(persistent, origin, path, actor=actor).json()["data"] == committed
         assert api_item["item"]["confidence"] == "HIGH"
         assert api_item["explanation"]["is_correct"] is True
+        check_answer_choices(page, order, selected, selected)
         page.get_by_role("button", name="ブックマーク解除").click()
         expect(page.get_by_role("button", name="ブックマーク登録")).to_be_visible()
         page.get_by_role("button", name="ブックマーク登録").click()
@@ -268,6 +293,7 @@ def run(origin, screenshots, executable, container):
         expect(page.get_by_role("button", name="検索")).to_be_visible()
         page.get_by_role("button", name="再開", exact=True).click()
         assert page.url == explanation_url
+        check_answer_choices(page, order, selected, selected)
         page.get_by_role("button", name="次の問題").click()
         for _ in range(4):
             answer = page.locator("#question-answer .ui-choices").first
@@ -275,8 +301,11 @@ def run(origin, screenshots, executable, container):
             inputs.first.check()
             if inputs.first.get_attribute("type") == "checkbox":
                 inputs.nth(1).check()
+            order = choice_order(inputs)
+            selected = inputs.evaluate_all("inputs => inputs.filter(input => input.checked).map(input => input.value)")
             page.get_by_role("button", name="回答する").click()
             expect(page.get_by_role("heading", name="正解・解説")).to_be_visible()
+            check_answer_choices(page, order, selected, selected)
             next_item = page.get_by_role("button", name="次の問題")
             if next_item.count():
                 next_item.click()
@@ -395,6 +424,29 @@ def run(origin, screenshots, executable, container):
         page.goto(origin + "/questions/practice-example-3")
         page.screenshot(path=screenshots / "05-individual.png", full_page=True)
         print("F PASS: 個別問題・1問開始・確定済み解説・資格詳細")
+
+        page.set_viewport_size({"width": 1280, "height": 960})
+        page.goto(origin + "/questions/practice-example-2")
+        page.get_by_role("button", name="この問題を解く").click()
+        answer = page.locator("#question-answer .ui-choices").first
+        inputs = answer.locator('input[type="checkbox"]')
+        bodies = answer.locator(".question-markdown").all_inner_texts()
+        order = choice_order(inputs)
+        selected = []
+        correct = []
+        for index, ((choice_id, _), body) in enumerate(zip(order, bodies, strict=True)):
+            value = body.strip()
+            if value in ("2", "4"):
+                correct.append(choice_id)
+            if value in ("2", "5"):
+                inputs.nth(index).check()
+                selected.append(choice_id)
+        assert len(correct) == len(selected) == 2 and correct != selected
+        page.get_by_role("button", name="回答する").click()
+        check_answer_choices(page, order, selected, correct)
+        check_reflow(page)
+        page.screenshot(path=screenshots / "06-explanation-multiple-desktop.png", full_page=True)
+        page.set_viewport_size(viewport)
 
         setup = origin + "/practice/setup?certification_code=sample-ai&exam_version_code=2026"
         page.goto(setup)

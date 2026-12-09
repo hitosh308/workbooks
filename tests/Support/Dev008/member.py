@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from playwright.sync_api import expect, sync_playwright
 import yaml
 
-from browser import api_request, mysql, signed_update, sql, uuid4
+from browser import api_request, check_answer_choices, choice_order, mysql, signed_update, sql, uuid4
 from rev02 import API03, API04, EXAMPLE, FORMATS, SETUP, VERIFIED, V1, publish_new_fixture, setup_media, validator
 
 
@@ -85,6 +85,8 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         app_url, path, exercise = begin()
         first = item(path)
         assert first["explanation"] is None
+        assert "question-choice-result" not in page.content()
+        order = choice_order(page.locator("#question-answer .ui-choices").first.locator("input"))
         assert page.request.get(app_url + "/explanation/1").status == 404
         assert page.request.get(app_url + "/media/1/explanation-diagram").status == 404
         expect(page.get_by_role("img", name="問題図")).to_be_visible()
@@ -159,6 +161,9 @@ def run(origin, spec_path, container, executable, fixture_path, output_path):
         assert total(f"SELECT COUNT(*) FROM answers WHERE learning_session_id='{exercise}'") == 1
         page.goto(app_url + "/explanation/1")
         page.reload()
+        check_answer_choices(page, order, data["selected_choice_ids"], data["selected_choice_ids"])
+        device_page.goto(app_url + "/explanation/1")
+        check_answer_choices(device_page, order, data["selected_choice_ids"], data["selected_choice_ids"])
         expect(page.get_by_text("問題検証日 2026年12月1日", exact=False)).to_be_visible()
         expect(page.get_by_role("img", name="解説図", exact=True)).to_be_visible()
         assert page.request.get(app_url + "/media/1/explanation-diagram").ok

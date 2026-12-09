@@ -49,6 +49,11 @@ $this->end();
     <?= $this->element('ui/button', ['label' => '回答する', 'submit' => true]) ?>
     <?= $this->Form->end() ?>
 <?php else : ?>
+    <?= $this->element('ui/choices', [
+        'name' => 'selected_choice_ids', 'mode' => $question['type'] === 'MULTIPLE' ? 'multiple' : 'single',
+        'legend' => '選択肢', 'choices' => $explanation['choices'], 'choiceMarkdown' => $markdown,
+        'showResult' => true,
+    ]) ?>
     <?= $this->element('ui/explanation', [
         'confirmed' => true, 'status' => match ($explanation['correct']) { true => 'correct', false => 'incorrect', null => 'unanswered' },
         'explanation' => $explanation['explanation'], 'sources' => $explanation['sources'], 'markdown' => $markdown,

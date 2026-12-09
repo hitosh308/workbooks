@@ -367,6 +367,16 @@ dialog::backdrop { background: rgb(14 27 49 / 58%); }
 }
 .question-choice label:has(:checked) { background: transparent; }
 .question-choice:focus-within { outline: 2px solid var(--ui-focus); outline-offset: 2px; }
+.question-choice-result:has(:checked) { box-shadow: none; }
+.question-choice-result label { cursor: default; }
+.question-choice-result label::after { content: none; }
+.question-choice-result .form-check-input:disabled { opacity: 1; }
+.question-choice-result .question-markdown > :last-child { margin-bottom: 0; }
+.question-choice-feedback { grid-column: 2; }
+@media (min-width: 768px) {
+    .question-choice-result { grid-template-columns: auto minmax(0, 1fr) auto; }
+    .question-choice-feedback { grid-column: 3; }
+}
 .practice-confidence { margin-top: 1.25rem; }
 .practice-confidence label { justify-content: center; padding-inline: .875rem; margin: 0; cursor: pointer; }
 #question-answer > .btn-primary { width: 100%; }
@@ -403,6 +413,7 @@ dialog::backdrop { background: rgb(14 27 49 / 58%); }
 
 @media (max-width: 22rem) {
     .question-choice { grid-template-columns: minmax(0, 1fr); gap: .25rem; }
+    .question-choice-feedback { grid-column: auto; }
 }
 
 /* Learning results, review, and member records */
