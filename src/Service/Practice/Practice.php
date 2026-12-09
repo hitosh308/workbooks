@@ -725,7 +725,15 @@ final class Practice
                 $before = $session;
                 $this->refresh($session, true);
                 $replayed = $this->receipt($data, $op, $hash) !== null;
-                if ($session !== $before && !($mock && $submit)) {
+                $canNavigate = $action === 'navigate' && $session['status'] === 'IN_PROGRESS'
+                    && ($mock ? isset($session['slots'][$position]) && !$session['slots'][$position]['excluded']
+                        : in_array($position, Progress::navigation($session, $session['position']), true));
+                // Persist new exclusions with navigation when the current position and target are still usable.
+                if (
+                    $session !== $before && !($mock && $submit)
+                    && !($canNavigate && !$replayed && $session['position'] === $before['position']
+                        && $session['revision'] === $revision)
+                ) {
                     $session['revision']++;
                     $data['sessions'][$id] = $session;
                     $this->store->save($data, false);
@@ -790,13 +798,9 @@ final class Practice
                     if (Progress::next($session) === null) {
                         $this->end($session, 'COMPLETED', 'ALL_ANSWERED');
                     }
-                } elseif (
-                    $action === 'navigate' && $active
-                    && ($mock ? isset($session['slots'][$position]) && !$session['slots'][$position]['excluded']
-                        : $session['screen'] === 'explanation' && $position === Progress::next($session))
-                ) {
+                } elseif ($canNavigate) {
                     $session['position'] = $position;
-                    $session['screen'] = 'question';
+                    $session['screen'] = !$mock && isset($session['answers'][$position]) ? 'explanation' : 'question';
                 } elseif ($action === 'pause' && $active) {
                     $session['status'] = 'PAUSED';
                 } elseif ($action === 'resume' && $session['status'] === 'PAUSED') {
@@ -1267,8 +1271,14 @@ final class Practice
             $remaining += !$slot['excluded'];
         }
         unset($slot);
-        if (!$remaining && !Progress::terminal($session['status'])) {
+        if (
+            !Progress::terminal($session['status'])
+            && (!$remaining || ($session['status'] === 'IN_PROGRESS' && $session['mode'] !== self::MOCK_TEST
+                && Progress::next($session) === null))
+        ) {
             $this->end($session, 'TERMINATED', 'PUBLICATION_STOPPED');
+
+            return;
         }
         if (!empty($session['slots'][$session['position']]['excluded'])) {
             $next = Progress::next($session);

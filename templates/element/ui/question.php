@@ -13,6 +13,11 @@
     <?php if (isset($bookmark)) : ?>
         <p id="practice-bookmark-error" class="practice-bookmark-error" role="alert"></p>
     <?php endif; ?>
+    <?php if (isset($questionNavigation)) : ?>
+        <?= $this->element('ui/practice_navigation', $questionNavigation + [
+            'placement' => 'top', 'spaceForBookmarkTooltip' => isset($bookmark),
+        ]) ?>
+    <?php endif; ?>
     <?php if (isset($markdown)) : ?>
         <?= $this->element('ui/question_markdown', ['markdown' => $markdown, 'text' => $prompt]) ?>
     <?php else : ?>

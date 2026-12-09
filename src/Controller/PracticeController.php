@@ -284,7 +284,7 @@ final class PracticeController extends AppController
     public function show(string $id): Response
     {
         $this->request->allowMethod(['get', 'head']);
-        [$session] = $this->practice->read($id);
+        [$session, $bookmarks] = $this->practice->read($id);
         if ($session['screen'] !== 'question' || $session['status'] !== 'IN_PROGRESS') {
             if ($session['status'] !== 'PAUSED') {
                 return $this->response->withStatus(303)->withLocation($this->destination($session));
@@ -294,7 +294,7 @@ final class PracticeController extends AppController
             return $this->memberView($this->render('paused'));
         }
 
-        return $this->memberView($this->questionPage($session['id'], $session['position'], false));
+        return $this->memberView($this->questionPage($session, $bookmarks, $session['position'], false));
     }
 
     /**
@@ -311,7 +311,16 @@ final class PracticeController extends AppController
         $id = Practice::uuid($id);
         $number = Practice::number($position);
         try {
-            return $this->memberView($this->questionPage($id, $number, true));
+            [$session, $bookmarks] = $this->practice->read($id);
+            if (
+                $session['reason'] === 'PUBLICATION_STOPPED' && $session['mode'] !== Practice::MOCK_TEST
+                && $number === $session['position'] && isset($session['answers'][$number])
+                && !$session['slots'][$number]['excluded']
+            ) {
+                return $this->response->withStatus(303)->withLocation($this->destination($session));
+            }
+
+            return $this->memberView($this->questionPage($session, $bookmarks, $number, true));
         } catch (ServiceUnavailableException $exception) {
             $this->setResponse($this->response->withStatus(503));
             $this->set([
@@ -344,6 +353,7 @@ final class PracticeController extends AppController
             $session,
             Practice::number($position),
             previousPosition: $previousPosition,
+            reviewCompleted: true,
         );
         $media = new QuestionMedia($this->practice->catalog->connection());
         $asset = $this->visibleMedia($media, $question, $explanation)[$code] ?? null;
@@ -438,12 +448,12 @@ final class PracticeController extends AppController
                 return $this->render('mock_retry');
             }
             $this->set(['answerError' => $exception->getMessage(), 'retry' => $input]);
-            [$current] = $this->practice->read($id);
+            [$current, $bookmarks] = $this->practice->read($id);
             if (
                 $current['screen'] === 'question' && $current['status'] === 'IN_PROGRESS'
                 && ($action === 'submit' || $current['position'] === (int)$input['position'])
             ) {
-                return $this->questionPage($id, $current['position'], false);
+                return $this->questionPage($current, $bookmarks, $current['position'], false);
             }
             $this->set(['continueUrl' => $this->destination($current)]);
 
@@ -490,9 +500,21 @@ final class PracticeController extends AppController
         }
         $id = Practice::uuid($input['session_id'] ?? null);
         [$session] = $this->practice->read($id);
+        $destination = $this->destination($session);
+        if ($session['status'] === 'COMPLETED' && isset($input['review_position'])) {
+            $position = Practice::number($input['review_position']);
+            $slot = $session['slots'][$position] ?? null;
+            if (
+                $slot !== null && !$slot['excluded']
+                && (isset($session['answers'][$position]) || isset($session['test_result']))
+                && $slot['question'] === $this->practice->catalog->bookmarkIdentity($code)
+            ) {
+                $destination = $this->exerciseUrl($session) . '/explanation/' . $position;
+            }
+        }
         $this->practice->bookmark($code, $enabled, $input, $base);
 
-        return $this->response->withStatus(303)->withLocation($this->destination($session));
+        return $this->response->withStatus(303)->withLocation($destination);
     }
 
     /**
@@ -824,15 +846,20 @@ final class PracticeController extends AppController
     /**
      * Render the shared question and explanation screen.
      *
-     * @param string $id Exercise UUID.
+     * @param array<string,mixed> $session Owned exercise with current publication restrictions.
+     * @param array<int,int> $bookmarks Learner's bookmarks.
      * @param int $position One-based exercise position.
      * @param bool $explaining Explaining.
      * @return \Cake\Http\Response
      */
-    private function questionPage(string $id, int $position, bool $explaining): Response
+    private function questionPage(array $session, array $bookmarks, int $position, bool $explaining): Response
     {
-        [$session, $bookmarks] = $this->practice->read($id);
-        [$question, $explanation] = $this->visibleQuestion($session, $position, $explaining);
+        [$question, $explanation] = $this->visibleQuestion(
+            $session,
+            $position,
+            $explaining,
+            reviewCompleted: $explaining,
+        );
         if ($explaining && $explanation === null) {
             throw new NotFoundException('回答確定後に解説を確認できます。');
         }
@@ -862,7 +889,9 @@ final class PracticeController extends AppController
             'explaining' => $explaining, 'explanation' => $explanation,
             'markdown' => new QuestionMarkdown($images, array_map('strval', array_keys($videos))),
             'videos' => array_values($videos),
-            'bookmarked' => isset($bookmarks[$question['id']]), 'next' => Progress::next($session),
+            'bookmarked' => isset($bookmarks[$question['id']]),
+            'navigation' => Progress::navigation($session, $position),
+            'exerciseUrl' => $this->exerciseUrl($session),
             'exercise' => ['certification' => $session['certification'], 'version' => $session['exam'],
                 'completed' => Progress::state($session)['answered_count'], 'total' => count($session['slots'])],
         ]);
@@ -877,6 +906,7 @@ final class PracticeController extends AppController
      * @param int $position One-based exercise position.
      * @param bool $includeExplanation Whether the caller needs a saved explanation.
      * @param int|null $previousPosition Previously accessible position for a direct item or media request.
+     * @param bool $reviewCompleted Allow SSR review of earlier confirmed answers in a completed exercise.
      * @return array{array<string,mixed>,Explanation|null}
      */
     private function visibleQuestion(
@@ -884,6 +914,7 @@ final class PracticeController extends AppController
         int $position,
         bool $includeExplanation = true,
         ?int $previousPosition = null,
+        bool $reviewCompleted = false,
     ): array {
         if (
             ($session['mode'] === Practice::MOCK_TEST || $position === $previousPosition)
@@ -893,8 +924,10 @@ final class PracticeController extends AppController
         }
 
         $mock = $session['mode'] === Practice::MOCK_TEST;
+        $answer = $session['answers'][$position] ?? null;
+        $completedAnswer = $reviewCompleted && $session['status'] === 'COMPLETED' && $answer !== null;
         if (
-            !isset($session['slots'][$position]) || (!$mock && $session['position'] !== $position)
+            !isset($session['slots'][$position]) || (!$mock && !$completedAnswer && $session['position'] !== $position)
             || $session['status'] === 'TERMINATED'
         ) {
             throw new NotFoundException('現在の出題位置を確認してください。');
@@ -904,7 +937,6 @@ final class PracticeController extends AppController
         if ($item === null) {
             throw new ContentSuspended('この問題は公開を停止しました。');
         }
-        $answer = $session['answers'][$position] ?? null;
         if ($session['status'] === 'PAUSED' && $answer === null) {
             throw new ConflictException('演習を再開してください。');
         }
@@ -928,7 +960,7 @@ final class PracticeController extends AppController
      */
     private function destination(array $session): string
     {
-        $url = ($session['mode'] === Practice::MOCK_TEST ? '/mock-test/' : '/practice/') . $session['id'];
+        $url = $this->exerciseUrl($session);
         if ($session['status'] === 'TERMINATED') {
             return $url . '/result';
         }
@@ -937,6 +969,12 @@ final class PracticeController extends AppController
         }
 
         return $session['status'] === 'COMPLETED' ? $url . '/result' : $url;
+    }
+
+    /** @param array<string,mixed> $session Owned exercise. */
+    private function exerciseUrl(array $session): string
+    {
+        return ($session['mode'] === Practice::MOCK_TEST ? '/mock-test/' : '/practice/') . $session['id'];
     }
 
     /**
