@@ -16,7 +16,8 @@ from urllib.request import Request, urlopen
 from playwright.sync_api import expect, sync_playwright
 import yaml
 
-from browser import api_request, bulk_catalog, check_reflow, fictional_metadata, mysql, signed_update, sql, uuid4
+from browser import (api_request, bulk_catalog, check_answer_choices, check_reflow, choice_order, fictional_metadata,
+                     mysql, signed_update, sql, uuid4)
 from rev02 import setup_media, validator
 
 SETUP = "/mock-test/setup?certification_code=sample-ai&exam_version_code=2026"
@@ -94,6 +95,8 @@ def run(origin, container, executable, fixture):
         item = api(guest, guest_path + "/items/1")
         assert item["explanation"] is None
         assert "correct_choice_ids" not in page.content()
+        assert "question-choice-result" not in page.content()
+        order = choice_order(page.locator("#mock-draft .ui-choices").first.locator("input"))
         media_item = next(
             item["item"] for item in (api(guest, guest_path + f"/items/{pos}")
                                       for pos in range(1, state["question_count"] + 1))
@@ -116,6 +119,9 @@ def run(origin, container, executable, fixture):
         assert api(guest, guest_path)["revision"] == state["revision"]
         page.get_by_role("button", name="仮回答を保存").click()
         assert api(guest, guest_path)["answered_count"] == 1
+        assert "question-choice-result" not in page.content()
+        assert api(guest, guest_path + "/items/1")["explanation"] is None
+        assert page.request.get(origin + f"/mock-test/{guest_id}/explanation/1").status == 404
         page.get_by_role("button", name="次の問題").focus()
         with page.expect_navigation() as navigation:
             page.keyboard.press("Enter")
@@ -141,6 +147,14 @@ def run(origin, container, executable, fixture):
         assert reviewed["is_correct"] is None and "REV02_EXPLANATION_V1" in reviewed["explanation"]
         assert reviewed["sources"] and reviewed["verified_at"] == "2026-11-30T15:00:00.123456Z"
         assert query(f"SELECT COUNT(*) FROM learning_sessions WHERE id='{guest_id}'") == "0"
+        page.get_by_role("link", name="1問目 未回答", exact=True).click()
+        expect(page.locator(".ui-status")).to_have_text("未回答")
+        check_answer_choices(page, order, [], correct_ids(item["item"]))
+        check_reflow(page)
+        if screenshot_dir := os.environ.get("DEV008_SCREENSHOTS"):
+            output = Path(screenshot_dir)
+            output.mkdir(parents=True, exist_ok=True)
+            page.screenshot(path=output / "mock-explanation-unanswered-mobile.png", full_page=True)
         assert page.goto(origin + "/mypage").ok
         expect(page.get_by_text("実力テスト", exact=False).first).to_be_visible()
 
