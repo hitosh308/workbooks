@@ -22,10 +22,6 @@ $url = '/admin/' . $section;
     <div>
         <?php if (isset($row['exams'])) : ?> 試験版 <?= (int)$row['exams'] ?>件<?php endif; ?>
         <?php if (isset($row['included'])) : ?> 有効収録 <?= (int)$row['included'] ?>問<?php endif; ?>
-        <?php if (isset($row['available'])) : ?> 演習可能 <?= (int)$row['available'] ?>問
-            · 実力テスト <?= $row['test_enabled'] ? '提供（' . (int)$row['default_test_count'] . '問）' : '停止' ?>
-            <?= $row['default_exam_version_id'] == $row['id'] ? ' · 標準版' : '' ?>
-        <?php endif; ?>
         <?php if (isset($row['versions'])) : ?> 問題版 <?= (int)$row['versions'] ?>件<?php endif; ?>
     </div>
 </li>

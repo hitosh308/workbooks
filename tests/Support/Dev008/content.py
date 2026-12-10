@@ -2,6 +2,8 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+from pathlib import Path
+import re
 import ssl
 import threading
 import urllib.error
@@ -53,7 +55,11 @@ def verify(origin, container, directory, manager, password, learner, second, sec
 
     for section, term in [("certifications", "sample-ai"), ("exam-versions", "2026"), ("questions", code)]:
         show(f"/admin/{section}?q={term}")
-        assert manager.locator("li.list-group-item").count() >= 1
+        if section == "exam-versions":
+            expect(manager.get_by_role("list", name="資格一覧", exact=True)).to_be_visible()
+            assert manager.locator(".admin-tree-toggle").count() >= 1
+        else:
+            assert manager.locator("li.list-group-item").count() >= 1
         assert learner.request.get(origin + "/admin/" + section).status == 401
 
     show(question_url)
@@ -252,3 +258,231 @@ def verify(origin, container, directory, manager, password, learner, second, sec
     for rejected in ("foreign-diagram", "stopped-diagram", "unapproved-video"):
         assert manager.request.get(origin + f"/admin/questions/media/{version}/{rejected}").status == 404
     print("PASS DEV-016 content forms, concurrent drafts, audit rollback, pinned answers, review, history and statistics")
+    tree_manager = manager.context.new_page()
+    tree_owner = second.context.new_page()
+    try:
+        verify_exam_tree(origin, container, tree_manager, tree_owner)
+    finally:
+        tree_manager.close()
+        tree_owner.close()
+
+
+def verify_exam_tree(origin, container, manager, owner):
+    """CNT-112-I05 covers both paging levels, browser history and accessible SSR disclosures."""
+    path = "/admin/exam-versions"
+    fixture_code = "s047-security"
+    fixture_name = "情報セキュリティ基礎認定"
+    screenshots = os.environ.get("CNT112_I05_SCREENSHOTS")
+
+    def query(statement):
+        return sql(container, statement).strip()
+
+    def url(**params):
+        return origin + path + ("?" + urllib.parse.urlencode(params) if params else "")
+
+    def show(browser_page=manager, **params):
+        response = browser_page.goto(url(**params))
+        assert response.ok, (browser_page.url, response.status, response.text()[:300])
+        assert "no-store" in response.headers["cache-control"]
+
+    def totals(certs, exams):
+        expect(manager.get_by_text(f"該当資格 {certs}件", exact=True)).to_be_visible()
+        expect(manager.get_by_text(f"該当試験版 {exams}件", exact=True)).to_be_visible()
+
+    def no_overflow(page):
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), page.viewport_size
+
+    def capture(page, prefix, state):
+        if screenshots:
+            destination = Path(screenshots) / f"{prefix}-{state}.png"
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            page.mouse.move(0, 0)
+            page.screenshot(path=destination, full_page=state in ("initial", "expanded", "paging"), animations="disabled")
+
+    cert = query(f"""
+        INSERT INTO certifications (code,name,status,created,modified)
+        VALUES ('{fixture_code}','{fixture_name}','PUBLISHED',UTC_TIMESTAMP(),UTC_TIMESTAMP());
+        SET @cert = LAST_INSERT_ID();
+        INSERT INTO exam_versions (certification_id,code,name,status,test_enabled,created,modified) VALUES
+        (@cert,'s047-2027','2027年2月対応版','PUBLISHED',1,UTC_TIMESTAMP(),UTC_TIMESTAMP()),
+        (@cert,'s047-draft','次期試験版（準備中）','DRAFT',0,UTC_TIMESTAMP(),UTC_TIMESTAMP()),
+        (@cert,'s047-archive','2026年度対応版','SUSPENDED',0,UTC_TIMESTAMP(),UTC_TIMESTAMP());
+        UPDATE certifications SET default_exam_version_id=
+            (SELECT id FROM exam_versions WHERE certification_id=@cert AND code='s047-2027') WHERE id=@cert;
+        SELECT @cert;
+    """)
+    try:
+        all_certs, all_exams = query(
+            "SELECT (SELECT COUNT(*) FROM certifications),(SELECT COUNT(*) FROM exam_versions)"
+        ).split()
+        show(owner)
+        show()
+        totals(all_certs, all_exams)
+        toggles = manager.locator(".admin-tree-toggle")
+        opened = manager.locator('.admin-tree-toggle[aria-expanded="true"]')
+        toggle = manager.locator(f"#certification-{cert}")
+        leaves = manager.locator(".admin-tree-leaf")
+        expect(opened).to_have_count(0)
+        expect(leaves).to_have_count(0)
+        expect(toggle).to_contain_text(fixture_code)
+        expect(toggle).to_contain_text("公開中")
+        expect(toggle).to_contain_text("試験版 3件")
+        assert toggles.evaluate_all("rows => rows.map(row => row.value)") == query(
+            "SELECT id FROM certifications ORDER BY name,id"
+        ).splitlines()
+        toggle.focus()
+        expect(toggle).to_be_focused()
+        assert toggle.evaluate("button => getComputedStyle(button).outlineStyle") == "solid"
+        manager.keyboard.press("Enter")
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        expect(toggle).to_be_focused()
+        panel = manager.locator("#" + toggle.get_attribute("aria-controls"))
+        expect(panel.get_by_role("listitem")).to_have_count(3)
+        published = panel.get_by_role("listitem").filter(has_text="s047-2027")
+        for text in ("2027年2月対応版", "公開中", "標準版", "有効収録 0問", "演習可能 0問", "実力テスト 提供（20問）"):
+            expect(published).to_contain_text(text)
+        expect(panel.get_by_text("下書き（DRAFT）", exact=True)).to_be_visible()
+        expect(panel.get_by_text("停止中（SUSPENDED）", exact=True)).to_be_visible()
+        expect(panel.get_by_text("実力テスト 停止", exact=True)).to_have_count(2)
+        manager.keyboard.press("Space")
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+        expect(panel).to_be_hidden()
+        toggle.click()
+        toggles.filter(has_text="sample-ai").click()
+        expect(opened).to_have_count(1)
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+        seeded = leaves.filter(has_text="2026年度版")
+        active_count = query("SELECT COUNT(*) FROM exam_questions i JOIN exam_versions e ON e.id=i.exam_version_id "
+                             "JOIN certifications c ON c.id=e.certification_id "
+                             "WHERE c.code='sample-ai' AND e.code='2026' AND i.status='ACTIVE'")
+        expect(seeded).to_contain_text(f"有効収録 {active_count}問")
+        available = re.search(r"演習可能 (\d+)問", seeded.inner_text())
+        assert 0 < int(available[1]) < int(active_count)
+        manager.go_back()
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        detail = published.get_by_role("link", name="2027年2月対応版の詳細を見る")
+        detail_url = detail.get_attribute("href")
+        detail.click()
+        expect(manager.get_by_role("heading", name="2027年2月対応版", exact=True)).to_be_visible()
+        manager.go_back()
+        expect(detail).to_be_visible()
+        foreign = query("SELECT id FROM certifications WHERE code='sample-ai'")
+        assert manager.request.get(origin + detail_url.replace(f"cert={cert}&", f"cert={foreign}&")).status == 404
+
+        for term in (fixture_name, fixture_code):
+            show(q=term)
+            totals(1, 3)
+            expect(toggle).to_have_attribute("aria-expanded", "true")
+            expect(leaves).to_have_count(3)
+        for term in ("2027年2月対応版", "s047-2027", "s047-2027 2027年2月対応版",
+                     "2027年2月対応版 " + fixture_name):
+            show(q=term)
+            totals(1, 1)
+            expect(toggle).to_contain_text("該当 1件 / 全 3件")
+            expect(leaves).to_have_count(1)
+            expect(published).to_be_visible()
+        toggle.click()
+        expect(opened).to_have_count(0)
+        expect(leaves).to_have_count(0)
+        show(q="2027年2月対応版", expanded=foreign, examPage=2)
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        expect(leaves).to_have_count(1)
+        for term in ("PUBLISHED", "停止中", "SUSPENDED", "DRAFT", "非公開"):
+            show(q=term, expanded=cert)
+            expect(toggle).to_have_attribute("aria-expanded", "true")
+            expect(leaves).to_have_count(1)
+        show(q="2026")
+        assert toggles.count() > 1
+        expect(opened).to_have_count(0)
+        for invalid in ("?q[]=x", "?q=%FF", "?q=" + "あ" * 201, "?page=0", "?page[]=1", "?page=1000001",
+                        "?expanded=-1", "?expanded[]=1", "?expanded=99999999999999999999",
+                        "?examPage=0", "?examPage=1000001", "?examPage[]=2"):
+            assert manager.request.get(url() + invalid).status == 422, invalid
+        show(expanded=9223372036854775807, examPage=2)
+        expect(opened).to_have_count(0)
+        show(q="％_ <svg>", expanded=cert, page=9, examPage=2)
+        totals(0, 0)
+        expect(manager.get_by_text("該当する資格・試験版はありません。")).to_be_visible()
+        expect(manager.locator("#q")).to_have_value("％_ <svg>")
+        expect(manager.locator("main svg")).to_have_count(0)
+        manager.get_by_role("link", name="クリア").click()
+        expect(manager).to_have_url(url())
+        expect(manager.locator("#q")).to_have_value("")
+        expect(opened).to_have_count(0)
+
+        for prefix, width, height in (("pc", 1366, 900), ("mobile", 390, 844)):
+            manager.set_viewport_size({"width": width, "height": height})
+            for state, params in (
+                ("initial", {}), ("expanded", {"expanded": cert}),
+                ("search", {"q": "2027年2月対応版"}), ("empty", {"q": "該当しない試験版"}),
+            ):
+                show(**params)
+                no_overflow(manager)
+                capture(manager, prefix, state)
+        for width in (320, 1366):
+            manager.set_viewport_size({"width": width, "height": 900})
+            show(expanded=cert)
+            manager.add_style_tag(content="html { font-size: 200%; }")
+            no_overflow(manager)
+            expect(published.get_by_role("link")).to_be_visible()
+
+        batch_name = "S047 ページング検証"
+        cert_values = ",".join(
+            f"('s047-page-{i:02}', '{batch_name} {min(i, 50):02}', 'DRAFT', NOW(), NOW())" for i in range(52)
+        )
+        query("INSERT INTO certifications (code,name,status,created,modified) VALUES " + cert_values)
+        parent_ids = query("SELECT id FROM certifications WHERE code LIKE 's047-page-%' ORDER BY name,id").splitlines()
+        pinned, other = parent_ids[-2:]
+        exam_values = ",".join(
+            f"({pinned},'s047-child-{i:02}','2027年 演習版 {max(i, 1):02}','DRAFT',NOW(),NOW())" for i in range(52)
+        )
+        query("INSERT INTO exam_versions (certification_id,code,name,status,created,modified) VALUES " + exam_values)
+        query(f"INSERT INTO exam_versions (certification_id,code,name,status,created,modified) "
+              f"VALUES ({other},'s047-other','2026年 演習版','DRAFT',NOW(),NOW())")
+        parent_nav = manager.get_by_role("navigation", name="資格のページ切り替え")
+        child_nav = manager.get_by_role("navigation", name="試験版のページ切り替え")
+        pinned_toggle = manager.locator(f"#certification-{pinned}")
+        show(q=batch_name, expanded=pinned, examPage=2)
+        totals(52, 53)
+        expect(toggles).to_have_count(50)
+        expect(opened).to_have_count(0)
+        parent_nav.get_by_role("link", name="次へ").click()
+        expect(toggles).to_have_count(2)
+        assert toggles.evaluate_all("rows => rows.map(row => row.value)") == [pinned, other]
+        expect(opened).to_have_count(0)
+        pinned_toggle.click()
+        expect(leaves).to_have_count(50)
+        expect(leaves.first).to_contain_text("s047-child-51")
+        expect(leaves.last).to_contain_text("s047-child-02")
+        child_nav.get_by_role("link", name="次へ").click()
+        expect(parent_nav).to_contain_text("2 / 2ページ")
+        expect(child_nav).to_contain_text("2 / 2ページ")
+        expect(pinned_toggle).to_have_attribute("aria-expanded", "true")
+        expect(leaves).to_have_count(2)
+        expect(leaves.first).to_contain_text("s047-child-00")
+        expect(leaves.last).to_contain_text("s047-child-01")
+        expect(manager.locator("#q")).to_have_value(batch_name)
+        for prefix, width, height in (("pc", 1366, 900), ("mobile", 390, 844)):
+            manager.set_viewport_size({"width": width, "height": height})
+            no_overflow(manager)
+            capture(manager, prefix, "paging")
+        manager.go_back()
+        expect(leaves).to_have_count(50)
+        parent_nav.get_by_role("link", name="前へ").click()
+        expect(toggles).to_have_count(50)
+        expect(opened).to_have_count(0)
+        manager.locator("#q").fill("2027年2月対応版")
+        manager.get_by_role("button", name="検索", exact=True).click()
+        expect(manager).to_have_url(url(q="2027年2月対応版"))
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        expect(leaves).to_have_count(1)
+        show(q=batch_name, page=999, expanded=pinned, examPage=999)
+        expect(parent_nav).to_contain_text("2 / 2ページ")
+        expect(child_nav).to_contain_text("2 / 2ページ")
+    finally:
+        manager.set_viewport_size({"width": 320, "height": 740})
+        query("UPDATE certifications SET default_exam_version_id=NULL WHERE code='s047-security';"
+              "DELETE e FROM exam_versions e JOIN certifications c ON c.id=e.certification_id "
+              "WHERE c.code='s047-security' OR c.code LIKE 's047-page-%';"
+              "DELETE FROM certifications WHERE code='s047-security' OR code LIKE 's047-page-%'")
+    print("PASS CNT-112-I05 SSR tree, keyword search, URL state, stable 50-row paging and Chromium layouts")

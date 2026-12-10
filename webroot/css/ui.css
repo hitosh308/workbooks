@@ -686,6 +686,70 @@ dialog::backdrop { background: rgb(14 27 49 / 58%); }
 .admin-filter :is(input,select) { margin-bottom: 0; }
 .admin-pages { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin-block: 1rem; }
 .admin-pages a { padding: .5rem .75rem; }
+.admin-tree { list-style: none; padding: 0; margin: 0; }
+.admin-tree-branch { border: 1px solid var(--ui-border); border-radius: var(--ui-control-radius); margin-bottom: .5rem; }
+.admin-sheet .admin-tree-toggle-form { margin: 0; }
+.admin-tree-toggle {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .35rem .65rem;
+    width: 100%;
+    min-height: var(--ui-touch);
+    padding: .55rem .75rem;
+    color: var(--ui-navy);
+    text-align: start;
+    background: white;
+    border: 0;
+    border-radius: var(--ui-control-radius);
+    scroll-margin-block-start: 1rem;
+}
+.admin-tree-toggle:hover { background: var(--ui-surface); }
+.admin-tree-toggle[aria-expanded="true"] { background: color-mix(in srgb, var(--ui-secondary) 10%, white); }
+.admin-tree-arrow {
+    flex: 0 0 auto;
+    width: .45rem;
+    height: .45rem;
+    border: solid currentColor;
+    border-width: 0 2px 2px 0;
+    transform: rotate(-45deg);
+}
+.admin-tree-toggle[aria-expanded="true"] .admin-tree-arrow { transform: rotate(45deg); }
+.admin-tree-icon { position: relative; flex: 0 0 auto; color: var(--ui-action); border: 1.5px solid; }
+.admin-tree-folder { inline-size: 1.05rem; block-size: .72rem; border-radius: .14rem; }
+.admin-tree-folder::before {
+    content: "";
+    position: absolute;
+    inset: -.28rem auto auto -1.5px;
+    inline-size: .5rem;
+    block-size: .26rem;
+    border: 1.5px solid;
+    border-bottom: 0;
+    border-radius: .14rem .14rem 0 0;
+}
+.admin-tree-file { inline-size: .8rem; block-size: 1rem; margin-top: .3rem; border-radius: .13rem; }
+.admin-tree-file::after {
+    content: "";
+    position: absolute;
+    inset: .3rem .12rem auto;
+    block-size: .23rem;
+    border-block: 1px solid;
+}
+.admin-tree-identity { display: flex; flex: 1 1 10rem; flex-direction: column; min-width: 0; }
+.admin-tree-toggle > .admin-tree-identity { flex-basis: min(60%, 14rem); }
+.admin-tree-identity strong { color: var(--ui-navy); }
+.admin-tree-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .15rem .65rem; }
+.admin-tree-children {
+    margin: .4rem .75rem .6rem clamp(.75rem, 3vw, 1.5rem);
+    padding-inline-start: clamp(.5rem, 2vw, 1rem);
+    border-inline-start: 2px solid var(--ui-border);
+}
+.admin-tree-leaf { display: flex; align-items: flex-start; gap: .65rem; padding-block: .5rem; }
+.admin-tree-leaf + .admin-tree-leaf { border-top: 1px solid var(--ui-border); }
+.admin-tree-leaf-body { display: flex; flex: 1; flex-wrap: wrap; align-items: center; gap: .25rem .75rem; min-width: 0; }
+.admin-tree-detail { display: inline-flex; align-items: center; min-height: var(--ui-touch); }
+.admin-tree-children nav { margin-top: .5rem; padding-bottom: .25rem; }
+.admin-tree + nav { margin-top: 1rem; }
 .admin-sheet .table-responsive { margin-block: 1rem; }
 .admin-sheet table { min-width: 30rem; margin: 0; }
 .admin-sheet th { color: var(--ui-navy); }
