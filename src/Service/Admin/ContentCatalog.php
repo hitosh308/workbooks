@@ -15,6 +15,7 @@ final class ContentCatalog
     public const SCREENS = [
         'certifications' => '資格管理', 'exam-versions' => '試験版管理', 'questions' => '問題管理',
     ];
+    public const EXAM_VERSION_STATUSES = ['DRAFT', 'PUBLISHED', 'SUSPENDED'];
     private const TREE_PAGE_SIZE = 50;
 
     /** Use the same connection as the administrator session. */
@@ -50,10 +51,17 @@ final class ContentCatalog
      * @param int $page Certification page.
      * @param int|null $expanded Explicit certification ID, 0 to close, null to allow automatic expansion.
      * @param int $examPage Exam-version page.
+     * @param list<string> $statuses Validated statuses, empty for no restriction.
      * @return array<string,mixed>
      */
-    public function examVersionTree(string $text, int $page, ?int $expanded, int $examPage): array
-    {
+    public function examVersionTree(
+        string $text,
+        int $page,
+        ?int $expanded,
+        int $examPage,
+        array $statuses = [],
+    ): array {
+        $filtered = $text !== '' || $statuses !== [];
         $certMatch = $text === '' ? '1' : '(LOCATE(?,c.name)>0 OR LOCATE(?,c.code)>0)';
         // Keep the legacy combined search, including phrases that span its fields.
         $examMatch = $text === '' ? '1' : "(
@@ -61,29 +69,36 @@ final class ContentCatalog
             OR LOCATE(?,CASE e.status WHEN 'PUBLISHED' THEN '公開中' WHEN 'DRAFT' THEN '下書き 非公開'
                 WHEN 'SUSPENDED' THEN '停止中' ELSE '' END)>0
         )";
-        $examParams = $text === '' ? [] : [$text, $text];
-        $params = $text === '' ? [] : [$text, $text, ...$examParams];
+        $statusMatch = $statuses === [] ? '1' : 'e.status IN (' .
+            implode(',', array_fill(0, count($statuses), '?')) . ')';
+        $match = "$statusMatch AND ($certMatch OR $examMatch)";
+        $keywordParams = $text === '' ? [] : [$text, $text];
+        $matchParams = [...$statuses, ...$keywordParams, ...$keywordParams];
+        $params = [...$keywordParams, ...$matchParams];
         $grouped = "SELECT c.id,c.name,c.code,c.status,$certMatch AS certification_match,
-            COUNT(e.id) AS total_exams,COUNT(CASE WHEN $examMatch THEN e.id END) AS matching_children
+            COUNT(e.id) AS total_exams,COUNT(CASE WHEN $match THEN e.id END) AS matching_exams
             FROM certifications c LEFT JOIN exam_versions e ON e.certification_id=c.id
-            GROUP BY c.id HAVING certification_match OR matching_children>0";
-        $matchingExams = 'IF(certification_match,total_exams,matching_children)';
-        $totals = $this->db->execute("SELECT COUNT(*) AS certification_count,
-            COALESCE(SUM($matchingExams),0) AS exam_count FROM ($grouped) grouped", $params)->fetch('assoc');
+            GROUP BY c.id";
+        $visible = $statuses === [] ? '(certification_match OR matching_exams>0)' : 'matching_exams>0';
+        $totals = $this->db->execute("SELECT COUNT(CASE WHEN $visible THEN 1 END) AS certification_count,
+            COALESCE(SUM(matching_exams),0) AS exam_count,COUNT(*) AS total_certifications,
+            COALESCE(SUM(total_exams),0) AS total_exams FROM ($grouped) grouped", $params)->fetch('assoc');
         $certificationCount = (int)($totals['certification_count'] ?? 0);
         $examCount = (int)($totals['exam_count'] ?? 0);
+        $totalCertifications = (int)($totals['total_certifications'] ?? 0);
+        $totalExams = (int)($totals['total_exams'] ?? 0);
         $pageCount = max(1, (int)ceil($certificationCount / self::TREE_PAGE_SIZE));
         $page = min($page, $pageCount);
         $limit = self::TREE_PAGE_SIZE;
         $offset = ($page - 1) * $limit;
         $certifications = $certificationCount === 0 ? [] : $this->db->execute(
-            "SELECT *, $matchingExams AS matching_exams FROM ($grouped) grouped
-            ORDER BY name,id LIMIT $limit OFFSET $offset",
+            "SELECT id,name,code,status,total_exams,matching_exams FROM ($grouped) grouped
+            WHERE $visible ORDER BY name,id LIMIT $limit OFFSET $offset",
             $params,
         )->fetchAll('assoc');
 
         $selected = array_column($certifications, null, 'id')[$expanded ?? 0] ?? null;
-        if ($selected === null && $expanded !== 0 && $text !== '' && $certificationCount === 1) {
+        if ($selected === null && $expanded !== 0 && $filtered && $certificationCount === 1) {
             $selected = $certifications[0];
             $examPage = 1;
         }
@@ -92,18 +107,16 @@ final class ContentCatalog
         $examPage = $selected === null ? 1 : min($examPage, $examPageCount);
         $exams = [];
         if ($expanded !== null && (int)$selected['matching_exams'] > 0) {
-            $all = (bool)$selected['certification_match'];
-            $exams = $this->examVersionPage(
-                $all ? '1' : $examMatch,
-                [$expanded, ...($all ? [] : $examParams)],
-                ($examPage - 1) * $limit,
-            );
+            $exams = $this->examVersionPage($match, [$expanded, ...$matchParams], ($examPage - 1) * $limit);
         }
 
         return compact(
             'certifications',
             'certificationCount',
             'examCount',
+            'totalCertifications',
+            'totalExams',
+            'filtered',
             'page',
             'pageCount',
             'expanded',

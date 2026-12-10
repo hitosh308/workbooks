@@ -57,6 +57,7 @@ final class AdminContentController extends AdminController
                     return $this->questionIndex($q, $page);
                 }
                 if ($section === 'exam-versions') {
+                    $statuses = $this->statusFilter(ContentCatalog::EXAM_VERSION_STATUSES, '試験版ステータス');
                     $expanded = $this->request->getQuery('expanded');
                     $expanded = $expanded === null ? null : ContentChanges::id($expanded);
                     $examPage = ContentChanges::id($this->request->getQuery('examPage', '1'));
@@ -64,7 +65,11 @@ final class AdminContentController extends AdminController
                         throw new AdminDenied('検索条件を確認してください。', 422);
                     }
 
-                    return ['q' => $q, 'tree' => $this->catalog->examVersionTree($q, $page, $expanded, $examPage)];
+                    return [
+                        'q' => $q,
+                        'statuses' => $statuses,
+                        'tree' => $this->catalog->examVersionTree($q, $page, $expanded, $examPage, $statuses),
+                    ];
                 }
                 if ($section !== 'certifications') {
                     throw new AdminDenied('管理画面を確認してください。', 404);
@@ -89,19 +94,7 @@ final class AdminContentController extends AdminController
     /** @return array<string,mixed> */
     private function questionIndex(string $q, int $page): array
     {
-        $statuses = $this->request->getQuery('status', []);
-        if (!is_array($statuses) || !array_is_list($statuses) || count($statuses) > count(QuestionTree::STATUSES)) {
-            throw new AdminDenied('問題版ステータスを確認してください。', 422);
-        }
-        foreach ($statuses as $status) {
-            if (!in_array($status, QuestionTree::STATUSES, true)) {
-                throw new AdminDenied('問題版ステータスを確認してください。', 422);
-            }
-        }
-        $statuses = array_values(array_intersect(QuestionTree::STATUSES, $statuses));
-        if ($statuses === QuestionTree::STATUSES) {
-            $statuses = [];
-        }
+        $statuses = $this->statusFilter(QuestionTree::STATUSES, '問題版ステータス');
         $expanded = $this->request->getQuery('expanded');
         $expanded = $expanded === null ? null : ContentChanges::id($expanded);
         $exam = $this->request->getQuery('exam');
@@ -120,6 +113,26 @@ final class AdminContentController extends AdminController
             'statuses' => $statuses,
             'tree' => $this->questionTree->browse($q, $statuses, $page, $expanded, $examPage, $exam, $questionPage),
         ];
+    }
+
+    /**
+     * @param list<string> $allowed Statuses in display order.
+     * @return list<string>
+     */
+    private function statusFilter(array $allowed, string $label): array
+    {
+        $statuses = $this->request->getQuery('status', []);
+        if (!is_array($statuses) || !array_is_list($statuses) || count($statuses) > count($allowed)) {
+            throw new AdminDenied($label . 'を確認してください。', 422);
+        }
+        foreach ($statuses as $status) {
+            if (!in_array($status, $allowed, true)) {
+                throw new AdminDenied($label . 'を確認してください。', 422);
+            }
+        }
+        $selected = array_values(array_intersect($allowed, $statuses));
+
+        return $selected === $allowed ? [] : $selected;
     }
 
     /** Authorize preview media independently of a previous page load. */

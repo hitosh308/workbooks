@@ -285,16 +285,19 @@ def verify_exam_tree(origin, container, manager, owner):
         return sql(container, statement).strip()
 
     def url(**params):
-        return origin + path + ("?" + urllib.parse.urlencode(params) if params else "")
+        if "status" in params:
+            params["status[]"] = params.pop("status")
+        return origin + path + ("?" + urllib.parse.urlencode(params, doseq=True) if params else "")
 
     def show(browser_page=manager, **params):
         response = browser_page.goto(url(**params))
         assert response.ok, (browser_page.url, response.status, response.text()[:300])
         assert "no-store" in response.headers["cache-control"]
 
-    def totals(certs, exams):
-        expect(manager.get_by_text(f"該当資格 {certs}件", exact=True)).to_be_visible()
-        expect(manager.get_by_text(f"該当試験版 {exams}件", exact=True)).to_be_visible()
+    def totals(certs, exams, filtered=True):
+        for label, matching, total in (("資格", certs, all_certs), ("試験版", exams, all_exams)):
+            suffix = f" / 全 {total}件" if filtered else ""
+            expect(manager.get_by_text(f"該当{label} {matching}件{suffix}", exact=True)).to_be_visible()
 
     def no_overflow(page):
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), page.viewport_size
@@ -324,7 +327,7 @@ def verify_exam_tree(origin, container, manager, owner):
         ).split()
         show(owner)
         show()
-        totals(all_certs, all_exams)
+        totals(all_certs, all_exams, filtered=False)
         toggles = manager.locator(".admin-tree-toggle")
         opened = manager.locator('.admin-tree-toggle[aria-expanded="true"]')
         toggle = manager.locator(f"#certification-{cert}")
@@ -433,6 +436,8 @@ def verify_exam_tree(origin, container, manager, owner):
             no_overflow(manager)
             expect(published.get_by_role("link")).to_be_visible()
 
+        verify_exam_status_filter(manager, query, show, totals, cert, fixture_name, fixture_code)
+
         batch_name = "S047 ページング検証"
         cert_values = ",".join(
             f"('s047-page-{i:02}', '{batch_name} {min(i, 50):02}', 'DRAFT', NOW(), NOW())" for i in range(52)
@@ -446,6 +451,7 @@ def verify_exam_tree(origin, container, manager, owner):
         query("INSERT INTO exam_versions (certification_id,code,name,status,created,modified) VALUES " + exam_values)
         query(f"INSERT INTO exam_versions (certification_id,code,name,status,created,modified) "
               f"VALUES ({other},'s047-other','2026年 演習版','DRAFT',NOW(),NOW())")
+        all_certs, all_exams = int(all_certs) + 52, int(all_exams) + 53
         parent_nav = manager.get_by_role("navigation", name="資格のページ切り替え")
         child_nav = manager.get_by_role("navigation", name="試験版のページ切り替え")
         pinned_toggle = manager.locator(f"#certification-{pinned}")
@@ -480,12 +486,46 @@ def verify_exam_tree(origin, container, manager, owner):
         expect(opened).to_have_count(0)
         manager.locator("#q").fill("2027年2月対応版")
         manager.get_by_role("button", name="検索", exact=True).click()
-        expect(manager).to_have_url(url(q="2027年2月対応版"))
+        expect(manager).to_have_url(url(q="2027年2月対応版", status=["DRAFT", "PUBLISHED", "SUSPENDED"]))
         expect(toggle).to_have_attribute("aria-expanded", "true")
         expect(leaves).to_have_count(1)
         show(q=batch_name, page=999, expanded=pinned, examPage=999)
         expect(parent_nav).to_contain_text("2 / 2ページ")
         expect(child_nav).to_contain_text("2 / 2ページ")
+
+        query("INSERT INTO exam_versions (certification_id,code,name,status,created,modified) "
+              "SELECT id,'s047-page-extra','2027年 演習版','DRAFT',NOW(),NOW() FROM certifications "
+              f"WHERE code LIKE 's047-page-%' AND id NOT IN ({pinned},{other})")
+        query(f"INSERT INTO exam_versions (certification_id,code,name,status,created,modified) "
+              f"VALUES ({pinned},'s047-page-published','公開版','PUBLISHED',NOW(),NOW())")
+        all_exams += 51
+        show(q=batch_name, status=["DRAFT", "SUSPENDED"])
+        totals(52, 103)
+        expect(toggles).to_have_count(50)
+        parent_nav.get_by_role("link", name="次へ").click()
+        expect(toggles).to_have_count(2)
+        totals(52, 103)
+        pinned_toggle.click()
+        expect(pinned_toggle).to_contain_text("該当 52件 / 全 53件")
+        expect(leaves).to_have_count(50)
+        child_nav.get_by_role("link", name="次へ").click()
+        expect(leaves).to_have_count(2)
+        expect(parent_nav).to_contain_text("2 / 2ページ")
+        expect(child_nav).to_contain_text("2 / 2ページ")
+        expect(manager.locator("#q")).to_have_value(batch_name)
+        expect(manager.locator("#exam-version-status-filter summary")).to_contain_text("2件選択")
+        totals(52, 103)
+        pinned_toggle.click()
+        expect(opened).to_have_count(0)
+        expect(manager.locator("#exam-version-status-filter summary")).to_contain_text("2件選択")
+        pinned_toggle.click()
+        expect(child_nav).to_contain_text("1 / 2ページ")
+        manager.get_by_role("link", name="クリア").click()
+        expect(manager).to_have_url(url())
+        expect(opened).to_have_count(0)
+        expect(parent_nav).to_contain_text("1 / 2ページ")
+        expect(manager.locator("#exam-version-status-filter summary")).to_contain_text("すべて")
+        measure_exam_tree_queries(batch_name, pinned)
     finally:
         manager.set_viewport_size({"width": 320, "height": 740})
         query("UPDATE certifications SET default_exam_version_id=NULL WHERE code='s047-security';"
@@ -493,6 +533,169 @@ def verify_exam_tree(origin, container, manager, owner):
               "WHERE c.code='s047-security' OR c.code LIKE 's047-page-%';"
               "DELETE FROM certifications WHERE code='s047-security' OR code LIKE 's047-page-%'")
     print("PASS CNT-112-I05 SSR tree, keyword search, URL state, stable 50-row paging and Chromium layouts")
+
+
+def capture_status_filter(page, prefix, state):
+    screenshots = os.environ.get("CNT112_I12_SCREENSHOTS")
+    if screenshots:
+        destination = Path(screenshots) / f"{prefix}-{state}.png"
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        page.mouse.move(0, 0)
+        page.screenshot(path=destination, full_page=True, animations="disabled")
+
+
+def verify_exam_status_filter(manager, query, show, totals, cert, fixture_name, fixture_code):
+    query(f"UPDATE certifications SET status='SUSPENDED' WHERE id={cert}")
+    dropdown = manager.locator("#exam-version-status-filter")
+    summary = dropdown.locator("summary")
+    boxes = dropdown.locator('input[name="status[]"]')
+    search = manager.get_by_role("button", name="検索", exact=True)
+    toggle = manager.locator(f"#certification-{cert}")
+    leaves = manager.locator(".admin-tree-leaf")
+    codes = ["DRAFT", "PUBLISHED", "SUSPENDED"]
+    selected_values = lambda: boxes.evaluate_all("inputs => inputs.filter(input => input.checked).map(input => input.value)")
+    show()
+    initial_url = manager.url
+    initial_rows = manager.locator(".admin-tree-toggle").count()
+    empty_cert = query("SELECT id FROM certifications WHERE code='sample-stopped'")
+    expect(manager.locator(f"#certification-{empty_cert}")).to_contain_text("試験版 0件")
+    expect(summary).to_have_text("試験版ステータス すべて")
+    assert selected_values() == codes
+    summary.focus()
+    manager.keyboard.press("Enter")
+    expect(dropdown).to_have_attribute("open", "")
+    for label in ("下書き（DRAFT）", "公開中（PUBLISHED）", "停止中（SUSPENDED）"):
+        expect(dropdown.get_by_role("checkbox", name=label)).to_be_checked()
+    manager.keyboard.press("Tab")
+    expect(dropdown.get_by_role("button", name="すべて選択")).to_be_focused()
+    manager.keyboard.press("Tab")
+    expect(dropdown.get_by_role("button", name="絞り込み解除")).to_be_focused()
+    manager.keyboard.press("Space")
+    assert selected_values() == []
+    manager.keyboard.press("Tab")
+    expect(boxes.first).to_be_focused()
+    manager.keyboard.press("Space")
+    assert selected_values() == ["DRAFT"]
+    summary.focus()
+    manager.keyboard.press("Space")
+    expect(dropdown).not_to_have_attribute("open", "")
+    expect(summary).to_have_text("試験版ステータス 1件選択")
+    assert manager.url == initial_url
+    expect(manager.locator(".admin-tree-toggle")).to_have_count(initial_rows)
+
+    for action, values in (("すべて選択", codes), ("絞り込み解除", [])):
+        summary.click()
+        dropdown.get_by_role("button", name=action).click()
+        assert selected_values() == values
+        search.click()
+        expect(summary).to_have_text("試験版ステータス すべて")
+        expect(manager.locator(".admin-tree-toggle")).to_have_count(initial_rows)
+        expect(manager.locator(f"#certification-{empty_cert}")).to_be_visible()
+        expect(manager.locator('.admin-tree-toggle[aria-expanded="true"]')).to_have_count(0)
+
+    for status, exam in zip(codes, ("s047-draft", "s047-2027", "s047-archive")):
+        expected = query(f"SELECT COUNT(DISTINCT certification_id),COUNT(*) FROM exam_versions WHERE status='{status}'")
+        certs, exams = expected.split()
+        show(status=[status])
+        totals(certs, exams)
+        expect(manager.locator(f"#certification-{empty_cert}")).to_have_count(0)
+        if int(certs) == 1:
+            expect(toggle).to_have_attribute("aria-expanded", "true")
+        else:
+            toggle.click()
+        expect(toggle).to_contain_text("停止中（SUSPENDED）")
+        expect(leaves).to_have_count(1)
+        expect(leaves.first).to_contain_text(exam)
+        expect(leaves.first).to_contain_text(f"（{status}）")
+
+    for term in (fixture_name, fixture_code):
+        show(q=term, status=["DRAFT", "PUBLISHED"])
+        totals(1, 2)
+        expect(toggle).to_contain_text("該当 2件 / 全 3件")
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        expect(leaves).to_have_count(2)
+        expect(leaves.filter(has_text="s047-archive")).to_have_count(0)
+    toggle.focus()
+    manager.keyboard.press("Space")
+    expect(toggle).to_have_attribute("aria-expanded", "false")
+    expect(summary).to_contain_text("2件選択")
+    expect(manager.locator("#q")).to_have_value(fixture_code)
+    manager.keyboard.press("Enter")
+    expect(toggle).to_have_attribute("aria-expanded", "true")
+    expect(leaves).to_have_count(2)
+    show(q="s047-2027", status=["DRAFT", "PUBLISHED"])
+    totals(1, 1)
+    expect(leaves.first).to_contain_text("s047-2027")
+    show(q="s047-2027", status=["DRAFT", "SUSPENDED"])
+    totals(0, 0)
+    expect(manager.get_by_text("該当する資格・試験版はありません。")).to_be_visible()
+    for invalid in ("status=DRAFT", "status[]=REVIEWING", "status[]=draft", "status[]=", "status[key]=DRAFT",
+                    "status[1]=DRAFT", "status[][]=DRAFT", "status[]=DRAFT&status[]=PUBLISHED&status[]=SUSPENDED&status[]=DRAFT"):
+        response = manager.request.get(initial_url + "?" + invalid)
+        assert response.status == 422, invalid
+        assert "試験版ステータスを確認してください。" in response.text()
+
+    for prefix, width, height in (("pc", 1366, 900), ("mobile", 390, 844)):
+        manager.set_viewport_size({"width": width, "height": height})
+        show()
+        capture_status_filter(manager, prefix, "initial")
+        summary.click()
+        capture_status_filter(manager, prefix, "dropdown")
+        dropdown.get_by_role("checkbox", name="停止中（SUSPENDED）").uncheck()
+        search.click()
+        expect(summary).to_have_text("試験版ステータス 2件選択")
+        expected = query("SELECT COUNT(DISTINCT certification_id),COUNT(*) FROM exam_versions "
+                         "WHERE status IN ('DRAFT','PUBLISHED')")
+        totals(*expected.split())
+        capture_status_filter(manager, prefix, "multi-status")
+        manager.locator("#q").fill(fixture_code)
+        search.click()
+        totals(1, 2)
+        expect(leaves).to_have_count(2)
+        capture_status_filter(manager, prefix, "keyword-status")
+        assert manager.evaluate("document.documentElement.scrollWidth <= innerWidth"), prefix
+
+    for width in (320, 1366):
+        manager.set_viewport_size({"width": width, "height": 900})
+        show(q=fixture_code, status=["DRAFT", "PUBLISHED"])
+        manager.add_style_tag(content="html { font-size: 200%; }")
+        summary.click()
+        expect(dropdown.get_by_role("button", name="絞り込み解除")).to_be_visible()
+        assert manager.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
+    query(f"UPDATE certifications SET status='PUBLISHED' WHERE id={cert}")
+    print("PASS CNT-112-I12 exam status controls, OR/AND, totals, validation, keyboard and Chromium layouts")
+
+
+def measure_exam_tree_queries(keyword, cert):
+    result = subprocess.check_output(["php", "-r", r"""
+        require 'vendor/autoload.php';
+        require 'config/bootstrap.php';
+        $db = Cake\Datasource\ConnectionManager::get('default');
+        $logger = new class extends Psr\Log\AbstractLogger {
+            public array $queries = [];
+            public function log($level, string|Stringable $message, array $context = []): void
+            {
+                $this->queries[] = (string)$message;
+            }
+        };
+        $db->getDriver()->setLogger($logger);
+        $catalog = new App\Service\Admin\ContentCatalog($db, Cake\Datasource\FactoryLocator::get('Table'));
+        $out = [];
+        foreach ([[0,1],[(int)$argv[2],1],[(int)$argv[2],2]] as [$cert,$page]) {
+            $logger->queries = [];
+            $rows = $catalog->examVersionTree($argv[1], 2, $cert, $page, ['DRAFT', 'SUSPENDED']);
+            $out[] = [count($logger->queries), count($rows['certifications']), count($rows['exams']), $logger->queries];
+        }
+        echo json_encode($out, JSON_THROW_ON_ERROR);
+    """, keyword, cert], text=True)
+    measured = json.loads(result)
+    assert [row[:3] for row in measured] == [[2, 2, 0], [5, 2, 50], [5, 2, 2]], measured
+    for _, _, leaves, statements in measured:
+        assert all("exam_questions" not in sql for sql in statements[:2])
+        if leaves:
+            assert "LIMIT 50 OFFSET" in statements[2]
+            assert "GROUP BY i.exam_version_id" in statements[3]
+    print("PASS CNT-112-I12 exam tree SQL counts: collapsed 2, expanded 5 (50 or 2 exams)")
 
 
 def verify_question_tree(origin, container, manager, owner):
@@ -618,6 +821,15 @@ def verify_question_tree(origin, container, manager, owner):
     search = manager.get_by_role("button", name="検索", exact=True)
     show(owner)
     show()
+    if os.environ.get("CNT112_I12_SCREENSHOTS"):
+        viewport = manager.viewport_size
+        for prefix, width, height in (("pc", 1366, 900), ("mobile", 390, 844)):
+            manager.set_viewport_size({"width": width, "height": height})
+            show()
+            dropdown.locator("summary").click()
+            capture_status_filter(manager, prefix, "questions")
+        manager.set_viewport_size(viewport)
+        show()
     totals(all_certs, all_exams, all_questions, filtered=False)
     expect(opened).to_have_count(0)
     expect(leaves).to_have_count(0)
