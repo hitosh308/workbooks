@@ -13,7 +13,10 @@ final class DriveSettings
     public const FOLDER = 'application/vnd.google-apps.folder';
     public const TOKEN_URI = 'https://oauth2.googleapis.com/token';
 
-    private const ID_FIELDS = ['exchange_folder_id', 'pending_folder_id', 'support_file_id', 'results_file_id'];
+    private const FOLDER_ID_FIELDS = [
+        'exchange_folder_id', 'support_folder_id', 'pending_folder_id', 'results_folder_id',
+    ];
+    private const ID_FIELDS = [...self::FOLDER_ID_FIELDS, 'support_file_id', 'results_file_id'];
 
     /** @param array<string,string> $values Private Drive settings. */
     private function __construct(public readonly string $environment, private readonly array $values)
@@ -121,14 +124,26 @@ final class DriveSettings
         return $this->values[$field] ?? '';
     }
 
-    /** @return array{id:string,name:string,mime:string} */
+    /** @return array{id:string,parent:string,name:string,mime:string} */
     public function writable(string $role): array
     {
         return match ($role) {
-            'support' => ['id' => $this->id('support_file_id'), 'name' => 'support.zip', 'mime' => self::ZIP],
-            'results' => ['id' => $this->id('results_file_id'), 'name' => 'results.json', 'mime' => self::JSON],
+            'support' => [
+                'id' => $this->id('support_file_id'), 'parent' => $this->id('support_folder_id'),
+                'name' => 'support.zip', 'mime' => self::ZIP,
+            ],
+            'results' => [
+                'id' => $this->id('results_file_id'), 'parent' => $this->id('results_folder_id'),
+                'name' => 'results.json', 'mime' => self::JSON,
+            ],
             default => throw new DriveFailure('target'),
         };
+    }
+
+    /** Keep configured folder IDs out of file operations. */
+    public function isFolderId(string $id): bool
+    {
+        return in_array($id, array_map($this->id(...), self::FOLDER_ID_FIELDS), true);
     }
 
     /** Allow a Drive ID to be used as a path segment and a list-query value. */

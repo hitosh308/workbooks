@@ -55,9 +55,7 @@ final class DriveClient
                 if (!is_string($id) || !DriveSettings::validId($id) || isset($files[$id])) {
                     throw new DriveFailure('remote_response');
                 }
-                if (
-                    $id === $folder || $id === $this->settings->id('exchange_folder_id') || $this->fixed($id) !== null
-                ) {
+                if ($this->settings->isFolderId($id) || $this->fixed($id) !== null) {
                     throw new DriveFailure('target');
                 }
                 $files[$id] = $this->record($metadata, $id);
@@ -143,18 +141,13 @@ final class DriveClient
     /** Verify the environment and the folder chain before accessing a file. */
     private function checkFolders(string $id): void
     {
-        if (
-            !DriveSettings::validId($id) || in_array($id, [
-            $this->settings->id('exchange_folder_id'), $this->settings->id('pending_folder_id'),
-            ], true)
-        ) {
+        if (!DriveSettings::validId($id) || $this->settings->isFolderId($id)) {
             throw new DriveFailure('target');
         }
         $exchange = $this->settings->id('exchange_folder_id');
         $this->folder($exchange);
-        if ($this->fixed($id) === null) {
-            $this->folder($this->settings->id('pending_folder_id'), $exchange);
-        }
+        $parent = $this->fixed($id)['parent'] ?? $this->settings->id('pending_folder_id');
+        $this->folder($parent, $exchange);
     }
 
     /** Check the identity of a configured Drive folder. */
@@ -183,7 +176,7 @@ final class DriveClient
         }
         $target = $this->fixed($id);
         $mime = $target['mime'] ?? DriveSettings::ZIP;
-        $parent = $this->settings->id($target === null ? 'pending_folder_id' : 'exchange_folder_id');
+        $parent = $target['parent'] ?? $this->settings->id('pending_folder_id');
         $this->identity($metadata, $id, $mime, $parent, $target['name'] ?? null);
 
         $size = $metadata['size'] ?? null;
@@ -218,12 +211,15 @@ final class DriveClient
             throw new DriveFailure('target');
         }
         $properties = $metadata['properties'] ?? [];
-        if (!is_array($properties) || ($properties['workbooks_environment'] ?? null) !== $this->settings->environment) {
+        if (
+            !is_array($properties) || (array_key_exists('workbooks_environment', $properties)
+                && $properties['workbooks_environment'] !== $this->settings->environment)
+        ) {
             throw new DriveFailure('environment');
         }
     }
 
-    /** @return array{id:string,name:string,mime:string}|null */
+    /** @return array{id:string,parent:string,name:string,mime:string}|null */
     private function fixed(string $id): ?array
     {
         foreach (['support', 'results'] as $role) {

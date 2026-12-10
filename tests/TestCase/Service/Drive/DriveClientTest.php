@@ -37,6 +37,7 @@ final class DriveClientTest extends TestCase
     private int $patches = 0;
     private ?Closure $override = null;
     private array $history = [];
+    private ?array $properties = ['workbooks_environment' => 'staging'];
 
     protected function setUp(): void
     {
@@ -45,6 +46,7 @@ final class DriveClientTest extends TestCase
         $this->work = $this->private . '/drive-work';
         self::assertTrue(mkdir($this->work, 0700, true));
         $this->write($this->private . '/deploy.lock', '');
+        $this->write($this->work . '/support.zip', self::PENDING);
         $this->write($this->work . '/results.json', self::UPDATE);
         $this->profile();
 
@@ -86,6 +88,27 @@ final class DriveClientTest extends TestCase
         self::assertSame($list[0], $client->metadata('package1'));
         self::assertSame([DriveTokens::READ], $this->scopes());
         self::assertSame(0, $this->patches);
+    }
+
+    /** @return iterable<string,array{array<string,string>|null}> */
+    public static function unlabelledProperties(): iterable
+    {
+        yield 'properties omitted' => [null];
+        yield 'only an unrelated property' => [['source' => 'fixture']];
+    }
+
+    #[DataProvider('unlabelledProperties')]
+    public function testFilesAndFoldersWithoutEnvironmentProperty(?array $properties): void
+    {
+        $this->properties = $properties;
+        $client = $this->client();
+        self::assertSame(['package1', 'package2'], array_column($client->listPending(), 'id'));
+        self::assertSame('support', $client->metadata('support')['id']);
+        self::assertSame(hash('sha256', self::PENDING), $client->download('package1', 'bundle.zip')['sha256Checksum']);
+        self::assertSame(self::PENDING, file_get_contents($this->work . '/in-bundle.zip'));
+        self::assertSame('updated', $client->update('support')['result']);
+        self::assertSame('updated', $client->update('results')['result']);
+        self::assertSame(2, $this->patches);
     }
 
     public function testPaginationIsBounded(): void
@@ -175,7 +198,6 @@ final class DriveClientTest extends TestCase
 
     public function testSupportIsTheOtherFixedWriteTarget(): void
     {
-        $this->write($this->work . '/support.zip', self::PENDING);
         // Keep the result within the mock's single backing store while verifying the full PATCH contract.
         self::assertSame('updated', $this->client()->update('support')['result']);
         self::assertSame(self::PENDING, $this->results);
@@ -208,6 +230,7 @@ final class DriveClientTest extends TestCase
         yield 'name' => [['name' => 'another.json'], 'target'];
         yield 'trashed' => [['trashed' => true], 'target'];
         yield 'environment' => [['properties' => ['workbooks_environment' => 'production']], 'environment'];
+        yield 'environment present but null' => [['properties' => ['workbooks_environment' => null]], 'environment'];
         yield 'oversize metadata' => [['size' => '999999999999'], 'capacity'];
     }
 
@@ -221,6 +244,58 @@ final class DriveClientTest extends TestCase
         $this->failure($category, fn() => $this->client()->update('results'));
         self::assertSame([DriveTokens::READ], $this->scopes());
         self::assertSame(0, $this->patches);
+    }
+
+    /** @return iterable<string,array{string,string,string}> */
+    public static function misplacedDriveItems(): iterable
+    {
+        yield 'support at exchange root' => ['support', 'support', 'exchange'];
+        yield 'results under support folder' => ['results', 'results', 'support-folder'];
+        yield 'support folder under another root' => ['support', 'support-folder', 'other-exchange'];
+        yield 'results folder under another root' => ['results', 'results-folder', 'other-exchange'];
+    }
+
+    #[DataProvider('misplacedDriveItems')]
+    public function testFixedUpdatesRequireTheConfiguredFolderChain(string $role, string $id, string $wrongParent): void
+    {
+        $this->properties = null;
+        $this->override = fn(RequestInterface $request): ?array => $request->getUri()->getPath() === '/drive/v3/files/' . $id
+            ? [200, ['parents' => [$wrongParent]] + $this->record($id)]
+            : null;
+
+        $this->failure('target', fn() => $this->client()->update($role));
+        self::assertSame([DriveTokens::READ], $this->scopes());
+        self::assertSame(0, $this->patches);
+    }
+
+    public function testPendingDownloadRejectsAnUnlabelledFileOutsideTheQueue(): void
+    {
+        $this->properties = null;
+        $this->override = fn(RequestInterface $request): ?array => $request->getUri()->getPath() === '/drive/v3/files/unrelated'
+            ? [200, ['parents' => ['other-pending']] + $this->record('unrelated')]
+            : null;
+
+        $this->failure('target', fn() => $this->client()->download('unrelated', 'bundle.zip'));
+        self::assertFileDoesNotExist($this->work . '/in-bundle.zip');
+    }
+
+    public function testChildFolderWithOtherEnvironmentStopsAccess(): void
+    {
+        $this->override = fn(RequestInterface $request): ?array => $request->getUri()->getPath() === '/drive/v3/files/pending'
+            ? [200, ['properties' => ['workbooks_environment' => 'production']] + $this->record('pending')]
+            : null;
+
+        $this->failure('environment', fn() => $this->client()->listPending());
+        self::assertNotContains('GET /drive/v3/files', $this->history);
+    }
+
+    public function testConfiguredFoldersAreNotFileTargets(): void
+    {
+        $client = $this->client();
+        foreach (['exchange', 'pending', 'support-folder', 'results-folder'] as $id) {
+            $this->failure('target', fn() => $client->metadata($id));
+        }
+        self::assertSame([], $this->history);
     }
 
     public function testReadRetriesTransportFailureAndHonorsAttemptLimit(): void
@@ -311,12 +386,35 @@ final class DriveClientTest extends TestCase
         $other = $this->private . '/other';
         mkdir($other, 0700);
         $file = $other . '/drive.json';
-        $this->write($file, '{"environment":"production","pending_folder_id":"support"}');
-        $this->failure('environment', fn() => DriveSettings::load($this->private, 'staging', $other));
+        $overlaps = [
+            'pending_folder_id' => 'support',
+            'support_folder_id' => 'pending',
+            'results_folder_id' => 'support-folder',
+            'exchange_folder_id' => 'results-folder',
+        ];
+        foreach ($overlaps as $field => $id) {
+            $this->write($file, json_encode(['environment' => 'production', $field => $id], JSON_THROW_ON_ERROR));
+            $this->failure('environment', fn() => DriveSettings::load($this->private, 'staging', $other));
+        }
         $this->write($file, json_encode(['environment' => 'production', 'service_account_email' => self::EMAIL]));
         $this->failure('environment', fn() => DriveSettings::load($this->private, 'staging', $other));
         $this->write($file, '{"environment":"production","pending_folder_id":"other-pending"}');
         self::assertSame('staging', DriveSettings::load($this->private, 'staging', $other)->environment);
+    }
+
+    public function testBothNewFolderIdsAreRequiredAndDistinct(): void
+    {
+        $invalid = [
+            ['support_folder_id' => ''],
+            ['results_folder_id' => ''],
+            ['support_folder_id' => 'pending'],
+            ['results_folder_id' => 'support-folder'],
+            ['results_folder_id' => 'results'],
+        ];
+        foreach ($invalid as $override) {
+            $this->profile($override);
+            $this->failure('configuration', fn() => DriveSettings::load($this->private, 'staging'));
+        }
     }
 
     public function testDeploymentLockAndMaintenanceMarkers(): void
@@ -440,17 +538,27 @@ final class DriveClientTest extends TestCase
     /** @return array<string,mixed> */
     private function record(string $id): array
     {
-        $meta = ['id' => $id, 'trashed' => false, 'properties' => ['workbooks_environment' => 'staging']];
-        if ($id === 'exchange' || $id === 'pending') {
+        $meta = ['id' => $id, 'trashed' => false];
+        if ($this->properties !== null) {
+            $meta['properties'] = $this->properties;
+        }
+        if ($id === 'exchange') {
+            return $meta + ['mimeType' => DriveSettings::FOLDER];
+        }
+        if (in_array($id, ['support-folder', 'pending', 'results-folder'], true)) {
             return $meta + ['mimeType' => DriveSettings::FOLDER, 'parents' => ['exchange']];
         }
-        $fixed = in_array($id, ['support', 'results'], true);
+        $parent = match ($id) {
+            'support' => 'support-folder',
+            'results' => 'results-folder',
+            default => 'pending',
+        };
         $bytes = $this->bytes($id);
 
         return $meta + [
             'size' => (string)strlen($bytes), 'sha256Checksum' => hash('sha256', $bytes),
             'mimeType' => $id === 'results' ? DriveSettings::JSON : DriveSettings::ZIP,
-            'parents' => [$fixed ? 'exchange' : 'pending'], 'version' => (string)$this->version,
+            'parents' => [$parent], 'version' => (string)$this->version,
             'name' => $id === 'results' ? 'results.json' : ($id === 'support' ? 'support.zip' : 'queued.zip'),
         ];
     }
@@ -466,6 +574,7 @@ final class DriveClientTest extends TestCase
         $this->write($this->private . '/drive.json', json_encode($override + [
             'environment' => 'staging', 'enabled' => '1', 'service_account_email' => self::EMAIL,
             'exchange_folder_id' => 'exchange', 'pending_folder_id' => 'pending',
+            'support_folder_id' => 'support-folder', 'results_folder_id' => 'results-folder',
             'support_file_id' => 'support', 'results_file_id' => 'results',
         ], JSON_THROW_ON_ERROR));
     }
