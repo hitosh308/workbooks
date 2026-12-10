@@ -5,32 +5,8 @@ namespace ContentToolkit;
 
 use App\Service\Content\Cnt122QualityRule;
 use App\Service\Content\ImportPackage;
+use App\Service\Content\QualityScore;
 use Cake\Utility\Text;
-use DomainException;
-
-const WEIGHTS = ['accuracy' => 30, 'sources' => 20, 'scope' => 15, 'clarity' => 10, 'choices' => 10,
-    'learning' => 10, 'difficulty' => 5];
-
-/**
- * @param array<string, array<string, mixed>> $ratings
- * @return array{unrounded: string, score: int}
- */
-function qualityScore(array $ratings): array
-{
-    demand(count($ratings) === count(WEIGHTS), '7項目の評価が必要です');
-    $tenths = 0;
-    foreach (WEIGHTS as $name => $weight) {
-        $rating = $ratings[$name] ?? [];
-        demand(is_string($rating['reason'] ?? null) && trim($rating['reason']) !== '', "$name 評価理由が必要です");
-        $factor = match ($rating['coefficient'] ?? null) {
-            1, 1.0, '1.0' => 10, 0.8, '0.8' => 8, 0.5, '0.5' => 5, 0, 0.0, '0.0' => 0,
-            default => throw new DomainException("$name 係数不正"),
-        };
-        $tenths += $weight * $factor;
-    }
-
-    return ['unrounded' => sprintf('%d.%d', intdiv($tenths, 10), $tenths % 10), 'score' => intdiv($tenths, 10)];
-}
 
 /**
  * @param array<string, mixed> $rules
@@ -82,7 +58,7 @@ function assess(
     ?bool $cnt122HasMedia,
 ): array {
     demand(is_array($r['ratings'] ?? null), '7項目の評価が必要です');
-    $score = qualityScore($r['ratings']);
+    $score = QualityScore::calculate($r['ratings']);
     $major = $unknown = [];
     $ng = $r['critical_findings'] ?? [];
     demand(is_array($ng), '重大不備の評価形式不正');

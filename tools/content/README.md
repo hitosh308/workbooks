@@ -2,6 +2,8 @@
 
 PHP 8.2以上、プロジェクトのComposer依存（Opis、CakePHP、CommonMark）、GD、Zipを使用する。CLIはローカルファイルを読み書きする。DB設定、管理者資格情報、AI APIキーは不要。実環境への登録・検証・承認はS050/S051で行う。
 
+AUT-004の登録前完成ZIPは `php bin/content-toolkit verify-completion ZIP ENVIRONMENT CERTIFICATION EXAM [SUPPORT_ZIP]` で検証できる。候補ルールの整合検証結果とS050互換のパッケージハッシュを返す。[契約・架空標本・検証方法](../../docs/aut-004.md)
+
 ## まず架空標本で試す
 
 リポジトリルートから実行する。出力ストアには制作元と別の新規ディレクトリを使う。ストアには正解・レビュー証跡も入るため、独立解答者には指定のファイルだけを渡す。

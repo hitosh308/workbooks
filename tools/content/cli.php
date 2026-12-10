@@ -3,7 +3,11 @@ declare(strict_types=1);
 
 namespace ContentToolkit;
 
+use App\Service\Content\AutContentPackage;
 use App\Service\Content\ImportPackage;
+use App\Service\Drive\DriveFailure;
+use App\Service\Drive\SupportArchive;
+use DomainException;
 use InvalidArgumentException;
 use RuntimeException;
 
@@ -16,10 +20,14 @@ use RuntimeException;
 function run(array $args): array
 {
     $operation = array_shift($args);
+    if ($operation === 'verify-completion') {
+        return verifyCompletion($args);
+    }
     $arity = ['validate' => 2, 'build' => 4, 'reconcile' => 4, 'blind-export' => 3, 'blind-record' => 4,
         'review-build' => 5, 'report' => 3, 'release-manifest' => 2, 'publication-record' => 4];
     if (!isset($arity[$operation]) || count($args) !== $arity[$operation]) {
-        throw new InvalidArgumentException('See tools/content/README.md (' . implode(', ', array_keys($arity)) . ')');
+        $operations = implode(', ', ['verify-completion', ...array_keys($arity)]);
+        throw new InvalidArgumentException("See tools/content/README.md ($operations)");
     }
     if ($operation === 'validate') {
         return validation(production($args[0], $args[1]));
@@ -119,4 +127,34 @@ function run(array $args): array
     } finally {
         fclose($lock);
     }
+}
+
+/**
+ * Check the candidate ZIP without opening a release store or contacting DB/Drive.
+ *
+ * @param list<string> $args ZIP, environment, certification, exam and optional original support ZIP.
+ * @return array<string,mixed>
+ */
+function verifyCompletion(array $args): array
+{
+    if (count($args) < 4 || count($args) > 5) {
+        throw new InvalidArgumentException('Usage: verify-completion ZIP ENVIRONMENT CERTIFICATION EXAM [SUPPORT_ZIP]');
+    }
+    [$path, $environment, $certification, $exam] = $args;
+    $support = null;
+    if (isset($args[4])) {
+        try {
+            $support = SupportArchive::verify(safePath($args[4]), $environment, EXPORT_LIMIT);
+        } catch (DriveFailure $failure) {
+            throw new DomainException('support.zip の検証に失敗しました (' . $failure->getMessage() . ')。');
+        }
+    }
+    $package = AutContentPackage::verify(safePath($path), $environment, $certification, $exam, $support);
+
+    return [
+        'status' => 'CANDIDATE_VALIDATED', 'registration_eligible' => false,
+        'package_id' => $package->manifest['package_id'], 'rule_version' => $package->manifest['rule_version'],
+        'zip_sha256' => $package->zipSha256, 'content_package_hash' => $package->content->hash,
+        'candidate_passed' => $package->manifest['counts']['passed'], 'original_support_verified' => $support !== null,
+    ];
 }

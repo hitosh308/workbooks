@@ -11,6 +11,7 @@ use ZipArchive;
 final class ImportPackage
 {
     public const MAX_UPLOAD = 8388608;
+    public const MAX_JSON = 2097152;
     public const SECTIONS = ['categories', 'certifications', 'sources', 'knowledge_items', 'exam_versions',
         'exam_domains', 'media_assets', 'questions', 'exam_questions'];
 
@@ -25,7 +26,7 @@ final class ImportPackage
     /** Read a separate, bounded independent review document under its own schema. */
     public static function readReview(string $path): self
     {
-        if (filesize($path) > 2097152) {
+        if (filesize($path) > self::MAX_JSON) {
             throw new AdminDenied('レビューJSONは2 MiB以下にしてください。', 413);
         }
         $json = file_get_contents($path) ?: '';
@@ -88,10 +89,23 @@ final class ImportPackage
                 $zip->close();
             }
         } else {
-            $files['content.json'] = file_get_contents($path) ?: '';
+            return self::readJson(file_get_contents($path) ?: '');
         }
+
+        return self::validateFiles($files);
+    }
+
+    /** Validate an ordinary S050 content.json already read from a bounded container. */
+    public static function readJson(string $json): self
+    {
+        return self::validateFiles(['content.json' => $json]);
+    }
+
+    /** @param array<string,string> $files Archive member bytes. */
+    private static function validateFiles(array $files): self
+    {
         $json = $files['content.json'] ?? '';
-        if (strlen($json) > 2097152) {
+        if (strlen($json) > self::MAX_JSON) {
             throw new AdminDenied('JSONは2 MiB以下にしてください。', 413);
         }
         $value = json_decode($json, false, 64);
