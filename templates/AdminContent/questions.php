@@ -4,7 +4,6 @@ use App\Service\Admin\QuestionTree;
 
 $title = ContentCatalog::SCREENS[$section];
 $this->assign('title', $title);
-$this->Html->script('admin-question-filter', ['block' => true, 'defer' => true]);
 $url = '/admin/questions';
 $filters = ['q' => $q];
 if ($statuses !== []) {
@@ -32,30 +31,18 @@ $pagination = fn(string $label, string $pageKey, array $state, string $anchor = 
 ?>
 <h1><?= h($title) ?></h1>
 <?= $this->element('admin_content_navigation') ?>
-<form method="get" action="<?= h($url) ?>" class="admin-filter admin-question-filter">
+<form method="get" action="<?= h($url) ?>" class="admin-filter admin-status-filter-form">
     <div>
         <label for="q">キーワード</label>
         <input id="q" name="q" value="<?= h($q) ?>" maxlength="200">
     </div>
-    <details class="admin-question-status" id="question-status-filter">
-        <summary class="btn btn-outline-secondary">
-            問題版ステータス <span data-status-summary><?= $statuses === [] ? 'すべて' : count($statuses) . '件選択' ?></span>
-        </summary>
-        <fieldset class="admin-question-status-options">
-            <legend class="visually-hidden">最新版のステータス</legend>
-            <div class="d-flex flex-wrap gap-2" data-status-actions hidden>
-                <button type="button" class="btn btn-outline-secondary btn-sm" data-status-all>すべて選択</button>
-                <button type="button" class="btn btn-outline-secondary btn-sm" data-status-clear>絞り込み解除</button>
-            </div>
-            <?php foreach (QuestionTree::STATUSES as $status) : ?>
-            <label class="admin-question-status-option">
-                <input type="checkbox" name="status[]" value="<?= h($status) ?>" class="form-check-input"
-                    <?= $statuses === [] || in_array($status, $statuses, true) ? 'checked' : '' ?>>
-                <?= $this->element('admin_status', ['status' => $status]) ?>
-            </label>
-            <?php endforeach; ?>
-        </fieldset>
-    </details>
+    <?= $this->element('admin_status_filter', [
+        'id' => 'question-status-filter',
+        'label' => '問題版ステータス',
+        'legend' => '最新版のステータス',
+        'options' => QuestionTree::STATUSES,
+        'statuses' => $statuses,
+    ]) ?>
     <div class="d-flex flex-wrap gap-2">
         <?= $this->element('ui/button', ['label' => '検索', 'submit' => true]) ?>
         <?= $this->element('ui/button', ['label' => 'クリア', 'variant' => 'secondary', 'url' => $url]) ?>

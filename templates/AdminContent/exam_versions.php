@@ -1,26 +1,41 @@
 <?php
-$title = \App\Service\Admin\ContentCatalog::SCREENS[$section];
+use App\Service\Admin\ContentCatalog;
+
+$title = ContentCatalog::SCREENS[$section];
 $this->assign('title', $title);
 $url = '/admin/' . $section;
-$pageUrl = static fn(int $page): string => $url . '?' . http_build_query(['q' => $q, 'page' => $page]);
+$filters = ['q' => $q];
+if ($statuses !== []) {
+    $filters['status'] = $statuses;
+}
+$pageUrl = static fn(int $page): string => $url . '?' . http_build_query($filters + ['page' => $page]);
 $examPageUrl = static fn(int $page): string => $pageUrl($tree['page']) . '&' .
     http_build_query(['expanded' => $tree['expanded'], 'examPage' => $page]) . '#certification-' . $tree['expanded'];
 ?>
 <h1><?= h($title) ?></h1>
 <?= $this->element('admin_content_navigation') ?>
-<form method="get" action="<?= h($url) ?>" class="admin-filter">
+<form method="get" action="<?= h($url) ?>" class="admin-filter admin-status-filter-form">
     <div>
         <label for="q">キーワード</label>
         <input id="q" name="q" value="<?= h($q) ?>" maxlength="200">
     </div>
+    <?= $this->element('admin_status_filter', [
+        'id' => 'exam-version-status-filter',
+        'label' => '試験版ステータス',
+        'legend' => '試験版ステータス',
+        'options' => ContentCatalog::EXAM_VERSION_STATUSES,
+        'statuses' => $statuses,
+    ]) ?>
     <div class="d-flex flex-wrap gap-2">
         <?= $this->element('ui/button', ['label' => '検索', 'submit' => true]) ?>
         <?= $this->element('ui/button', ['label' => 'クリア', 'variant' => 'secondary', 'url' => $url]) ?>
     </div>
 </form>
 <p class="d-flex flex-wrap gap-2 mb-3">
-    <span>該当資格 <strong><?= h($tree['certificationCount']) ?></strong>件</span>
-    <span>該当試験版 <strong><?= h($tree['examCount']) ?></strong>件</span>
+    <span>該当資格 <strong><?= h($tree['certificationCount']) ?></strong>件<?=
+        $tree['filtered'] ? ' / 全 ' . h($tree['totalCertifications']) . '件' : '' ?></span>
+    <span>該当試験版 <strong><?= h($tree['examCount']) ?></strong>件<?=
+        $tree['filtered'] ? ' / 全 ' . h($tree['totalExams']) . '件' : '' ?></span>
 </p>
 <?php if (!$tree['certifications']) : ?>
     <p>該当する資格・試験版はありません。</p>
@@ -32,13 +47,16 @@ $examPageUrl = static fn(int $page): string => $pageUrl($tree['page']) . '&' .
         $toggleId = 'certification-' . $id;
         $panelId = $toggleId . '-exams';
         $open = $id === $tree['expanded'];
-        $countLabel = $q === ''
+        $countLabel = !$tree['filtered']
             ? '試験版 ' . $certification['total_exams'] . '件'
             : '該当 ' . $certification['matching_exams'] . '件 / 全 ' . $certification['total_exams'] . '件';
         ?>
         <li class="admin-tree-branch">
             <form method="get" action="<?= h($url . '#' . $toggleId) ?>" class="admin-tree-toggle-form">
                 <input type="hidden" name="q" value="<?= h($q) ?>">
+                <?php foreach ($statuses as $status) : ?>
+                    <input type="hidden" name="status[]" value="<?= h($status) ?>">
+                <?php endforeach; ?>
                 <input type="hidden" name="page" value="<?= h($tree['page']) ?>">
                 <?= $this->element('admin_tree_toggle', [
                     'toggleId' => $toggleId,

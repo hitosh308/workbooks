@@ -2,7 +2,8 @@
 
 ## 現在の作業状況
 
-- CNT-112-I06は `feature/cnt-112-i06` でS049を資格＞試験版＞問題のツリーに変更。最新版の複数状態検索、収録履歴・未収録の表示、独立ページングを追加。次回はPRの最新HEADの全回帰とオーナーレビューを確認する。[AC01〜42・SQL計測・画面キャプチャ](ui-design/cnt-112-i06/README.md)
+- CNT-112-I12でS047に試験版ステータス検索を追加し、S049とドロップダウン、GETパラメーター検証を共通化。次回はレビュー用PRの最新HEADの全回帰CIとオーナーレビューを確認する。[AC01〜20・SQL計測・画面キャプチャ](ui-design/cnt-112-i12/README.md)
+- CNT-112-I06（PR #83）は `bff92a0` でmainに統合済み。S049の資格＞試験版＞問題のツリー、最新版の複数状態検索、収録履歴と未収録の表示、独立ページングを追加。[AC01〜42・SQL計測・画面キャプチャ](ui-design/cnt-112-i06/README.md)
 - CNT-112-I05（PR #82）は `82b6634` でmainに統合済み。[全回帰CI #255](https://github.com/hitosh308/workbooks/actions/runs/48437202471) は全13ジョブ成功。[S047受入検証・画面キャプチャ](ui-design/cnt-112-i05/README.md)
 - CNT-112-I09（PR #81）はmainに統合済み。ブックマークの簡素化、出題ナビゲーションの表示・配色改善、外部リンクの別タブ対応を実装。基準mainの隔離Chromiumでは根拠資料の別タブ動作を再現済み。検証環境での指摘の原因は未特定。[受入検証と画面キャプチャ](ui-design/cnt-112-i09/README.md)
 - CNT-112-I02（PR #80）はmainに統合済み。通常演習・復習・個別演習・実力テストの上下に前後ナビゲーションを追加。REV01で残りの未回答がすべて公開停止された通常演習・復習を `PUBLICATION_STOPPED` の結果へ誘導し、HTML本文の受信停止でもブックマーク状態の再照合を再開できるようにした。JavaScript無効時も、完了済み演習の閲覧中の解説へ戻る。[main全回帰](https://github.com/hitosh308/workbooks/actions/runs/48268819349) · [画面キャプチャ](ui-design/cnt-112-i02/README.md)

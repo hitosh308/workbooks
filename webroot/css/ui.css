@@ -750,11 +750,11 @@ dialog::backdrop { background: rgb(14 27 49 / 58%); }
 .admin-tree-detail { display: inline-flex; align-items: center; min-height: var(--ui-touch); }
 .admin-tree-children nav { margin-top: .5rem; padding-bottom: .25rem; }
 .admin-tree + nav { margin-top: 1rem; }
-.admin-question-filter:has(details[open]) { align-items: start; }
-.admin-question-status { min-width: 0; max-width: 100%; }
-.admin-question-status > summary { display: list-item; list-style-position: inside; white-space: normal; }
-.admin-question-status[open] > summary { border-color: var(--ui-action); }
-.admin-question-status-options {
+.admin-status-filter-form:has(details[open]) { align-items: start; }
+.admin-status-filter { min-width: 0; max-width: 100%; }
+.admin-status-filter > summary { display: list-item; list-style-position: inside; white-space: normal; }
+.admin-status-filter[open] > summary { border-color: var(--ui-action); }
+.admin-status-filter-options {
     display: grid;
     gap: .25rem;
     min-width: 0;
@@ -764,9 +764,9 @@ dialog::backdrop { background: rgb(14 27 49 / 58%); }
     border: 1px solid var(--ui-border);
     border-radius: var(--ui-control-radius);
 }
-.admin-question-status-options [hidden] { display: none !important; }
-.admin-question-status-option { display: flex; align-items: center; gap: .5rem; min-height: var(--ui-touch); }
-.admin-question-status-option .form-check-input { flex-shrink: 0; margin: 0; }
+.admin-status-filter-options [hidden] { display: none !important; }
+.admin-status-filter-option { display: flex; align-items: center; gap: .5rem; min-height: var(--ui-touch); }
+.admin-status-filter-option .form-check-input { flex-shrink: 0; margin: 0; }
 .admin-question-tree .admin-tree-children { margin-inline-end: .4rem; }
 .admin-question-tree .admin-tree-meta, .admin-question-tree .ui-status { min-width: 0; white-space: normal; }
 .admin-sheet .table-responsive { margin-block: 1rem; }
