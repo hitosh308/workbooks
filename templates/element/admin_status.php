@@ -2,6 +2,7 @@
 [$label, $tone] = match ($status) {
     'DRAFT' => ['下書き', 'secondary'],
     'VALIDATED' => ['登録可能', 'success'],
+    'REVIEWING' => ['レビュー中', 'warning'],
     'VERIFIED' => ['検証済み', 'success'],
     'COMMITTED' => ['登録済み', 'success'],
     'APPROVED' => ['承認済み', 'success'],

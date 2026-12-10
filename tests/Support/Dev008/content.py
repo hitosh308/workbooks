@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import ssl
+import subprocess
 import threading
 import urllib.error
 import urllib.parse
@@ -55,9 +56,14 @@ def verify(origin, container, directory, manager, password, learner, second, sec
 
     for section, term in [("certifications", "sample-ai"), ("exam-versions", "2026"), ("questions", code)]:
         show(f"/admin/{section}?q={term}")
-        if section == "exam-versions":
+        if section in ("exam-versions", "questions"):
             expect(manager.get_by_role("list", name="資格一覧", exact=True)).to_be_visible()
             assert manager.locator(".admin-tree-toggle").count() >= 1
+            if section == "questions":
+                toggle = manager.locator(f"#exam-{exam}")
+                if toggle.get_attribute("aria-expanded") == "false":
+                    toggle.click()
+                expect(manager.get_by_text(code, exact=True)).to_be_visible()
         else:
             assert manager.locator("li.list-group-item").count() >= 1
         assert learner.request.get(origin + "/admin/" + section).status == 401
@@ -262,6 +268,7 @@ def verify(origin, container, directory, manager, password, learner, second, sec
     tree_owner = second.context.new_page()
     try:
         verify_exam_tree(origin, container, tree_manager, tree_owner)
+        verify_question_tree(origin, container, tree_manager, tree_owner)
     finally:
         tree_manager.close()
         tree_owner.close()
@@ -486,3 +493,428 @@ def verify_exam_tree(origin, container, manager, owner):
               "WHERE c.code='s047-security' OR c.code LIKE 's047-page-%';"
               "DELETE FROM certifications WHERE code='s047-security' OR code LIKE 's047-page-%'")
     print("PASS CNT-112-I05 SSR tree, keyword search, URL state, stable 50-row paging and Chromium layouts")
+
+
+def verify_question_tree(origin, container, manager, owner):
+    """S049 uses the same authenticated browser and isolated MySQL as the DEV-016 forms."""
+    path = origin + "/admin/questions"
+    screenshots = os.environ.get("CNT112_I06_SCREENSHOTS")
+
+    def query(statement):
+        return sql(container, statement).strip()
+
+    def show(browser_page=manager, **params):
+        if "status" in params:
+            params["status[]"] = params.pop("status")
+        response = browser_page.goto(path + ("?" + urllib.parse.urlencode(params, doseq=True) if params else ""))
+        assert response.ok, (browser_page.url, response.status, response.text()[:300])
+        assert "no-store" in response.headers["cache-control"]
+
+    def totals(certifications, exams, questions, filtered=True):
+        for label, expected, count, unit in (
+            ("資格", certifications, all_certs, "件"),
+            ("試験版", exams, all_exams, "件"),
+            ("問題", questions, all_questions, "問"),
+        ):
+            suffix = f" / 全 {count}{unit}" if filtered else ""
+            expect(manager.get_by_text(f"該当{label} {expected}{unit}{suffix}", exact=True)).to_be_visible()
+
+    def capture(prefix, state):
+        assert manager.evaluate("document.documentElement.scrollWidth <= innerWidth"), manager.viewport_size
+        if screenshots:
+            destination = Path(screenshots) / f"{prefix}-{state}.png"
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            manager.mouse.move(0, 0)
+            manager.screenshot(path=destination, full_page=state != "paging", animations="disabled")
+
+    statuses = ("DRAFT", "REVIEWING", "REJECTED", "VERIFIED", "APPROVED", "PUBLISHED", "SUSPENDED", "ARCHIVED")
+    cert, first, second, other, foreign = query("""
+        INSERT INTO certifications (code,name,status,created,modified) VALUES
+        ('s049-main','S049 生成AI基礎認定','PUBLISHED',NOW(),NOW()),
+        ('s049-other','S049 管理ステータス検証','DRAFT',NOW(),NOW()),
+        ('s049-empty','S049 問題未登録資格','SUSPENDED',NOW(),NOW());
+        SET @cert=(SELECT id FROM certifications WHERE code='s049-main');
+        SET @other=(SELECT id FROM certifications WHERE code='s049-other');
+        SET @empty=(SELECT id FROM certifications WHERE code='s049-empty');
+        INSERT INTO exam_versions (certification_id,code,name,status,created,modified) VALUES
+        (@cert,'s049-2027','S049 2027年2月対応版','PUBLISHED',NOW(),NOW()),
+        (@cert,'s049-2026','S049 2026年対応版','SUSPENDED',NOW(),NOW()),
+        (@other,'s049-state','S049 状態確認版','DRAFT',NOW(),NOW()),
+        (@empty,'s049-none','S049 問題未登録版','DRAFT',NOW(),NOW());
+        SET @first=(SELECT id FROM exam_versions WHERE certification_id=@cert AND code='s049-2027');
+        SET @second=(SELECT id FROM exam_versions WHERE certification_id=@cert AND code='s049-2026');
+        SET @foreign=(SELECT id FROM exam_versions WHERE certification_id=@other AND code='s049-state');
+        INSERT INTO questions (certification_id,code,status,created,modified) VALUES
+        (@cert,'S049-Q001','PUBLISHED',NOW(),NOW()), (@cert,'S049-Q002','SUSPENDED',NOW(),NOW()),
+        (@cert,'S049-Q003','DRAFT',NOW(),NOW()), (@cert,'S049-Q004','PUBLISHED',NOW(),NOW()),
+        (@cert,'S049-Q005','DRAFT',NOW(),NOW());
+        SET @q1=(SELECT id FROM questions WHERE code='S049-Q001');
+        SET @q2=(SELECT id FROM questions WHERE code='S049-Q002');
+        SET @q3=(SELECT id FROM questions WHERE code='S049-Q003');
+        SET @q4=(SELECT id FROM questions WHERE code='S049-Q004');
+        SET @knowledge=(SELECT MIN(id) FROM knowledge_items);
+        INSERT INTO question_versions
+          (question_id,version_no,knowledge_item_id,question_type,body,explanation,difficulty,shuffle_enabled,
+           status,content_hidden,content_hash,management_title,created,modified)
+        VALUES
+        (@q1,3,@knowledge,'SINGLE','以前の問題文 トークナイザー','解説','BASIC',0,
+         'PUBLISHED',0,UNHEX(SHA2('q1v1',256)),'旧版だけの管理タイトル',NOW(),NOW()),
+        (@q2,1,@knowledge,'SINGLE','制限された本文の例','解説','BASIC',0,
+         'SUSPENDED',1,UNHEX(SHA2('q2v1',256)),'制限されたタイトルの例',NOW(),NOW()),
+        (@q3,1,@knowledge,'SINGLE',CONCAT('**未収録の安全な本文** [参照](https://example.invalid/hidden-url) ',
+           '&lt;img src=x onerror=alert&gt; ',REPEAT('長いテキスト',80)),'解説','BASIC',0,
+         'REVIEWING',0,UNHEX(SHA2('q3v1',256)),NULL,NOW(),NOW()),
+        (@q4,1,@knowledge,'SINGLE','## 生成AIの基本的な特徴','解説','BASIC',0,
+         'PUBLISHED',0,UNHEX(SHA2('q4v1',256)),'',NOW(),NOW()),
+        (@q1,2,@knowledge,'SINGLE','以前の版','解説','BASIC',0,
+         'ARCHIVED',0,UNHEX(SHA2('q1v0',256)),NULL,NOW(),NOW());
+        SET @v1=(SELECT id FROM question_versions WHERE question_id=@q1 AND version_no=3);
+        SET @v2=(SELECT id FROM question_versions WHERE question_id=@q2 AND version_no=1);
+        SET @v3=(SELECT id FROM question_versions WHERE question_id=@q3 AND version_no=1);
+        SET @v4=(SELECT id FROM question_versions WHERE question_id=@q4 AND version_no=1);
+        SET @older=(SELECT id FROM question_versions WHERE question_id=@q1 AND version_no=2);
+        INSERT INTO question_versions
+          (question_id,version_no,knowledge_item_id,question_type,body,explanation,difficulty,shuffle_enabled,
+           status,content_hash,management_title,created,modified)
+        VALUES (@q1,4,@knowledge,'SINGLE','新版の問題文','解説','BASIC',0,
+         'DRAFT',UNHEX(SHA2('q1v2',256)),'ハルシネーションとは',NOW(),NOW());
+        SET @draft=(SELECT id FROM question_versions WHERE question_id=@q1 AND version_no=4);
+        INSERT INTO exam_questions
+          (exam_version_id,question_id,question_version_id,status,sort_order,created,modified)
+        VALUES (@first,@q1,@v1,'ACTIVE',1,NOW(),NOW()), (@first,@q1,@older,'SUPERSEDED',1,NOW(),NOW()),
+        (@first,@q1,@draft,'DRAFT',1,NOW(),NOW()), (@second,@q1,@v1,'SUPERSEDED',1,NOW(),NOW()),
+        (@second,@q2,@v2,'SUSPENDED',2,NOW(),NOW()), (@first,@q4,@v4,'ACTIVE',2,NOW(),NOW()),
+        (@foreign,@q3,@v3,'DRAFT',10,NOW(),NOW());
+        SELECT @cert,@first,@second,@other,@foreign;
+    """).split()
+
+    query("INSERT INTO questions (certification_id,code,status,created,modified) VALUES " + ",".join(
+        f"({other},'S049-STATUS-{status}','DRAFT',NOW(),NOW())" for status in statuses))
+    query(f"""
+        INSERT INTO question_versions
+          (question_id,version_no,knowledge_item_id,question_type,body,explanation,difficulty,shuffle_enabled,
+           status,content_hash,created,modified)
+        SELECT q.id,1,(SELECT MIN(id) FROM knowledge_items),'SINGLE','ステータス検証','解説','BASIC',0,
+           SUBSTRING(q.code,13),UNHEX(SHA2(q.code,256)),NOW(),NOW()
+        FROM questions q WHERE q.certification_id={other};
+        INSERT INTO exam_questions
+          (exam_version_id,question_id,question_version_id,status,sort_order,created,modified)
+        SELECT {foreign},q.id,v.id,'DRAFT',q.id,NOW(),NOW()
+        FROM questions q JOIN question_versions v ON v.question_id=q.id WHERE q.certification_id={other};
+    """)
+    all_certs, all_exams, all_questions = query(
+        "SELECT (SELECT COUNT(*) FROM certifications),(SELECT COUNT(*) FROM exam_versions),"
+        "(SELECT COUNT(*) FROM questions)"
+    ).split()
+    cert_toggle = manager.locator(f"#certification-{cert}")
+    other_toggle = manager.locator(f"#certification-{other}")
+    first_toggle = manager.locator(f"#exam-{first}")
+    second_toggle = manager.locator(f"#exam-{second}")
+    virtual = manager.locator("#exam-unassigned")
+    opened = manager.locator('.admin-tree-toggle[aria-expanded="true"]')
+    leaves = manager.locator(".admin-tree-leaf")
+    dropdown = manager.locator("#question-status-filter")
+    status_boxes = dropdown.get_by_role("checkbox")
+    search = manager.get_by_role("button", name="検索", exact=True)
+    show(owner)
+    show()
+    totals(all_certs, all_exams, all_questions, filtered=False)
+    expect(opened).to_have_count(0)
+    expect(leaves).to_have_count(0)
+    expect(cert_toggle).to_contain_text("S049 生成AI基礎認定")
+    expect(cert_toggle).to_contain_text("s049-main")
+    expect(cert_toggle).to_contain_text("公開中")
+    expect(cert_toggle).to_contain_text("問題 " + query(f"SELECT COUNT(*) FROM questions WHERE certification_id={cert}") + "問")
+
+    cert_toggle.focus()
+    assert cert_toggle.evaluate("button => getComputedStyle(button).outlineStyle") == "solid"
+    manager.keyboard.press("Enter")
+    expect(cert_toggle).to_be_focused()
+    expect(cert_toggle).to_have_attribute("aria-expanded", "true")
+    expect(first_toggle).to_contain_text("S049 2027年2月対応版")
+    expect(first_toggle).to_contain_text("s049-2027")
+    expect(first_toggle).to_contain_text("公開中")
+    expect(first_toggle).to_contain_text("問題 " + query(
+        f"SELECT COUNT(DISTINCT question_id) FROM exam_questions WHERE exam_version_id={first}"
+    ) + "問")
+    expect(second_toggle).to_contain_text("停止中")
+    expect(virtual).to_contain_text("問題 2問")
+    expect(leaves).to_have_count(0)
+    first_toggle.focus()
+    manager.keyboard.press("Space")
+    expect(first_toggle).to_be_focused()
+    expect(first_toggle).to_have_attribute("aria-expanded", "true")
+    expect(manager.locator("#" + first_toggle.get_attribute("aria-controls"))).to_be_visible()
+    expect(leaves).to_have_count(2)
+    split = leaves.filter(has_text="S049-Q001")
+    for text in ("ハルシネーションとは", "最新版 第4版", "下書き", "問題版数 3版", "有効収録版 第3版"):
+        expect(split).to_contain_text(text)
+    expect(leaves.filter(has_text="S049-Q004")).to_contain_text("生成AIの基本的な特徴")
+    split.get_by_role("link", name="S049-Q001の詳細を見る").click()
+    expect(manager.get_by_role("heading", name=re.compile("S049-Q001"))).to_be_visible()
+    manager.go_back()
+    expect(first_toggle).to_have_attribute("aria-expanded", "true")
+    second_toggle.click()
+    expect(opened).to_have_count(2)
+    expect(first_toggle).to_have_attribute("aria-expanded", "false")
+    expect(split).to_contain_text("有効収録なし")
+    hidden = leaves.filter(has_text="S049-Q002")
+    expect(hidden).to_contain_text("停止中")
+    expect(hidden).to_contain_text("本文非表示")
+    expect(hidden).to_contain_text("有効収録なし")
+    expect(hidden).not_to_contain_text("制限された")
+    other_toggle.click()
+    expect(opened).to_have_count(1)
+    expect(cert_toggle).to_have_attribute("aria-expanded", "false")
+    expect(virtual).to_have_count(0)
+    show(expanded=cert, exam=foreign)
+    expect(opened).to_have_count(1)
+    expect(leaves).to_have_count(0)
+    virtual.click()
+    expect(virtual).to_have_attribute("aria-expanded", "true")
+    expect(leaves).to_have_count(2)
+    excerpt = leaves.filter(has_text="S049-Q003")
+    expect(excerpt).to_contain_text("未収録の安全な本文")
+    expect(excerpt).to_contain_text("…")
+    expect(excerpt).not_to_contain_text("**")
+    expect(excerpt).not_to_contain_text("example.invalid")
+    expect(excerpt.locator("img")).to_have_count(0)
+    expect(leaves.filter(has_text="S049-Q005")).to_contain_text("問題版未登録")
+
+    for term in ("S049 生成AI基礎認定", "s049-main"):
+        show(q=term)
+        totals(1, 2, 5)
+        expect(cert_toggle).to_have_attribute("aria-expanded", "true")
+        expect(opened).to_have_count(1)
+    for term in ("S049 2027年2月対応版", "s049-2027"):
+        show(q=term)
+        totals(1, 1, 2)
+        expect(first_toggle).to_have_attribute("aria-expanded", "true")
+        expect(second_toggle).to_have_count(0)
+        expect(virtual).to_have_count(0)
+        expect(leaves).to_have_count(2)
+    first_toggle.click()
+    expect(first_toggle).to_have_attribute("aria-expanded", "false")
+    expect(leaves).to_have_count(0)
+    cert_toggle.click()
+    expect(opened).to_have_count(0)
+    for term in ("S049-Q001", "ハルシネーションとは", "トークナイザー", "旧版だけの管理タイトル",
+                 "S049-Q001 S049 生成AI基礎認定 PUBLISHED"):
+        show(q=term)
+        totals(1, 2, 1)
+        assert first_toggle.count() == second_toggle.count() == 1
+        expect(first_toggle).to_contain_text("該当 1問 / 全 2問")
+    for status in statuses:
+        show(q="S049-STATUS", status=[status])
+        totals(1, 1, 1)
+        expect(leaves).to_have_count(1)
+        expect(leaves.first).to_contain_text(f"S049-STATUS-{status}")
+    for term in ("PUBLISHED", "ARCHIVED"):
+        show(q=term, status=["DRAFT"], expanded=cert, exam=first)
+        expect(split).to_be_visible()
+    show(q="s049-2027", status=["DRAFT"])
+    totals(1, 1, 1)
+    expect(split).to_be_visible()
+    show(q="s049-2027", status=["PUBLISHED"])
+    totals(1, 1, 1)
+    expect(leaves.first).to_contain_text("S049-Q004")
+    show(q="S049-Q003", status=["REVIEWING"])
+    totals(1, 0, 1)
+    expect(virtual).to_have_attribute("aria-expanded", "true")
+    show(q="S049-Q005", status=list(statuses))
+    totals(1, 0, 1)
+    dropdown.locator("summary").click()
+    dropdown.get_by_role("button", name="絞り込み解除").click()
+    search.click()
+    totals(1, 0, 1)
+    expect(leaves.first).to_contain_text("問題版未登録")
+
+    for invalid in ("q[]=x", "q=%FF", "q=" + "あ" * 201, "page=0", "page[]=1", "page=1000001",
+                    "expanded=-1", "expanded[]=1", "expanded=99999999999999999999",
+                    "examPage=0", "examPage=1000001", "exam[]=2", "exam=UNASSIGNED",
+                    "questionPage[]=1", "questionPage=1000001", "status=DRAFT", "status[]=INVALID",
+                    "status[0][]=DRAFT", "status[4]=DRAFT", "status[]=DRAFT&" * 8 + "status[]=DRAFT"):
+        assert manager.request.get(path + "?" + invalid).status == 422, invalid
+    show(q="％_ <svg>", expanded=cert, page=9, examPage=2, questionPage=2)
+    totals(0, 0, 0)
+    expect(manager.get_by_text("該当する問題はありません。")).to_be_visible()
+    expect(manager.locator("#q")).to_have_value("％_ <svg>")
+    expect(manager.locator("main svg")).to_have_count(0)
+    manager.get_by_role("link", name="クリア").click()
+    expect(manager).to_have_url(path)
+    expect(opened).to_have_count(0)
+
+    for prefix, width, height in (("pc", 1366, 900), ("mobile", 390, 844)):
+        manager.set_viewport_size({"width": width, "height": height})
+        for state, params in (
+            ("initial", {}), ("certification", {"expanded": cert}), ("exam", {"expanded": cert, "exam": first}),
+            ("versions", {"expanded": cert, "exam": first, "q": "s049-2027", "status": ["DRAFT"]}),
+            ("unassigned", {"expanded": cert, "exam": "unassigned"}), ("empty", {"q": "該当しない問題"}),
+        ):
+            show(**params)
+            if state == "unassigned":
+                virtual.scroll_into_view_if_needed()
+            capture(prefix, state)
+        show(expanded=cert, exam=first)
+        dropdown.locator("summary").focus()
+        manager.keyboard.press("Enter")
+        expect(dropdown).to_have_attribute("open", "")
+        expect(status_boxes).to_have_count(8)
+        dropdown.get_by_role("button", name="絞り込み解除").click()
+        assert not any(box.is_checked() for box in status_boxes.all())
+        dropdown.get_by_role("button", name="すべて選択").click()
+        assert all(box.is_checked() for box in status_boxes.all())
+        capture(prefix, "status")
+        dropdown.get_by_role("button", name="絞り込み解除").click()
+        draft_box = dropdown.get_by_role("checkbox", name="下書き", exact=False)
+        draft_box.focus()
+        manager.keyboard.press("Space")
+        expect(draft_box).to_be_checked()
+        dropdown.get_by_role("checkbox", name="公開中", exact=False).check()
+        expect(dropdown.locator("summary")).to_contain_text("2件選択")
+        expect(manager.locator("#q")).to_have_value("")
+        expect(opened).to_have_count(2)
+        manager.locator("#q").fill("s049-2027")
+        search.click()
+        totals(1, 1, 2)
+        expect(first_toggle).to_have_attribute("aria-expanded", "true")
+        expect(leaves).to_have_count(2)
+        capture(prefix, "search")
+        first_toggle.click()
+        expect(dropdown.locator("summary")).to_contain_text("2件選択")
+        expect(leaves).to_have_count(0)
+        manager.go_back()
+        expect(leaves).to_have_count(2)
+    for width in (320, 1366):
+        manager.set_viewport_size({"width": width, "height": 900})
+        show(expanded=cert, exam=first)
+        dropdown.locator("summary").click()
+        manager.add_style_tag(content="html { font-size: 200%; }")
+        assert manager.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
+        expect(split.get_by_role("link")).to_be_visible()
+
+    verify_question_tree_pages(query, show, capture, manager, leaves, opened)
+    print("PASS CNT-112-I06 question tree, totals, history, search, status, disclosures and paging")
+
+
+def verify_question_tree_pages(query, show, capture, manager, leaves, opened):
+    batch = "S049-PAGE"
+    query("INSERT INTO certifications (code,name,status,created,modified) VALUES " + ",".join(
+        f"('{batch}-C{i:02}','{batch} {min(i, 49):02}','DRAFT',NOW(),NOW())" for i in range(52)
+    ))
+    parent_ids = query(f"SELECT id FROM certifications WHERE code LIKE '{batch}-C%' ORDER BY name,id").splitlines()
+    pinned, other = parent_ids[-2:]
+    query("INSERT INTO exam_versions (certification_id,code,name,status,created,modified) VALUES " + ",".join(
+        f"({pinned},'{batch}-E{i:02}','{batch} 試験版 {max(i, 2):02}','DRAFT',NOW(),NOW())" for i in range(52)
+    ))
+    first = query(f"SELECT id FROM exam_versions WHERE certification_id={pinned} AND code='{batch}-E00'")
+    last = query(f"SELECT id FROM exam_versions WHERE certification_id={pinned} AND code='{batch}-E01'")
+    query(f"""
+        INSERT INTO questions (certification_id,code,status,created,modified)
+        SELECT c.id,REPLACE(c.code,'-C','-Q'),'DRAFT',NOW(),NOW() FROM certifications c
+        WHERE c.code LIKE '{batch}-C%';
+    """)
+    query("INSERT INTO questions (certification_id,code,status,created,modified) VALUES " + ",".join(
+        f"({pinned},'{batch}-L{i:02}','DRAFT',NOW(),NOW())" for i in range(51)
+    ))
+    query(f"""
+        INSERT INTO question_versions
+          (question_id,version_no,knowledge_item_id,question_type,body,explanation,difficulty,shuffle_enabled,
+           status,content_hash,created,modified)
+        SELECT q.id,1,(SELECT MIN(id) FROM knowledge_items),'SINGLE','ページング検証','解説','BASIC',0,
+           'DRAFT',UNHEX(SHA2(q.code,256)),NOW(),NOW() FROM questions q WHERE q.code LIKE '{batch}-%';
+        INSERT INTO exam_questions
+          (exam_version_id,question_id,question_version_id,status,sort_order,created,modified)
+        SELECT e.id,q.id,v.id,'DRAFT',q.id,NOW(),NOW()
+        FROM exam_versions e JOIN questions q ON q.certification_id=e.certification_id
+        JOIN question_versions v ON v.question_id=q.id
+        WHERE e.certification_id={pinned} AND (e.id={first} OR q.code='{batch}-Q50');
+    """)
+    # Use current database totals after seeding the paging data.
+    show(q=batch, status=["DRAFT", "REVIEWING"], expanded=pinned, examPage=2, exam=last, questionPage=2)
+    expect(manager.get_by_text(re.compile(r"^該当資格 52件 / 全 "))).to_be_visible()
+    expect(manager.get_by_text(re.compile(r"^該当試験版 52件 / 全 "))).to_be_visible()
+    expect(manager.get_by_text(re.compile(r"^該当問題 103問 / 全 "))).to_be_visible()
+    parents = manager.locator(".admin-tree-toggle[name=expanded]")
+    folders = manager.locator(".admin-tree-toggle[name=exam]")
+    parent_nav = manager.get_by_role("navigation", name="資格のページ切り替え")
+    folder_nav = manager.get_by_role("navigation", name="試験版のページ切り替え")
+    leaf_nav = manager.get_by_role("navigation", name="問題のページ切り替え")
+    expect(parents).to_have_count(50)
+    assert parents.evaluate_all("rows => rows.map(row => row.value)") == parent_ids[:50]
+    expect(opened).to_have_count(0)
+    parent_nav.get_by_role("link", name="次へ").click()
+    expect(parents).to_have_count(2)
+    assert parents.evaluate_all("rows => rows.map(row => row.value)") == [pinned, other]
+    manager.locator(f"#certification-{pinned}").click()
+    expect(folders).to_have_count(50)
+    expect(folders.first).to_contain_text(f"{batch}-E51")
+    expect(folders.last).to_contain_text(f"{batch}-E00")
+    manager.locator(f"#exam-{first}").click()
+    expect(leaves).to_have_count(50)
+    assert leaves.locator("strong").all_text_contents() == [f"{batch}-L{i:02}" for i in range(50)]
+    leaf_nav.get_by_role("link", name="次へ").click()
+    expect(parent_nav).to_contain_text("2 / 2ページ")
+    expect(folder_nav).to_contain_text("1 / 2ページ")
+    expect(leaf_nav).to_contain_text("2 / 2ページ")
+    expect(manager.locator("#question-status-filter summary")).to_contain_text("2件選択")
+    expect(leaves).to_have_count(2)
+    assert leaves.locator("strong").all_text_contents() == [f"{batch}-L50", f"{batch}-Q50"]
+    for prefix, width, height in (("pc", 1366, 900), ("mobile", 390, 844)):
+        manager.set_viewport_size({"width": width, "height": height})
+        leaf_nav.scroll_into_view_if_needed()
+        capture(prefix, "paging")
+    folder_nav.get_by_role("link", name="次へ").click()
+    expect(folders).to_have_count(2)
+    expect(folders.first).to_contain_text(f"{batch}-E01")
+    expect(folders.last).to_contain_text(f"{batch}-E02")
+    expect(leaves).to_have_count(0)
+    manager.go_back()
+    expect(leaf_nav).to_contain_text("2 / 2ページ")
+    expect(leaves).to_have_count(2)
+    manager.locator(f"#certification-{other}").click()
+    expect(opened).to_have_count(1)
+    expect(folders).to_have_count(1)
+    expect(leaves).to_have_count(0)
+    show(q=batch, page=999, expanded=pinned, examPage=999, exam=last, questionPage=999)
+    expect(folder_nav).to_contain_text("2 / 2ページ")
+    expect(leaves).to_have_count(1)
+    expect(manager.locator("#q")).to_have_value(batch)
+    manager.get_by_role("link", name="クリア").click()
+    expect(opened).to_have_count(0)
+
+    measure_question_tree_queries(batch, pinned, first)
+
+
+def measure_question_tree_queries(keyword, cert, exam):
+    """Count statements at the read service boundary using Cake's existing query logger."""
+    result = subprocess.check_output(["php", "-r", """
+        require 'vendor/autoload.php';
+        require 'config/bootstrap.php';
+        $db = Cake\\Datasource\\ConnectionManager::get('default');
+        $logger = new class extends Psr\\Log\\AbstractLogger {
+            public array $queries = [];
+            public function log($level, string|Stringable $message, array $context = []): void
+            {
+                $this->queries[] = (string)$message;
+            }
+        };
+        $db->getDriver()->setLogger($logger);
+        $tree = new App\\Service\\Admin\\QuestionTree($db);
+        $out = [];
+        foreach ([[null,null,1],[(int)$argv[2],null,1],[(int)$argv[2],(int)$argv[3],1],
+                  [(int)$argv[2],(int)$argv[3],2]] as [$cert,$exam,$page]) {
+            $logger->queries = [];
+            $rows = $tree->browse($argv[1], [], 2, $cert, 1, $exam, $page);
+            $out[] = [count($logger->queries), count($rows['certifications']), count($rows['exams']),
+                      count($rows['questions']), implode("\\n", $logger->queries)];
+        }
+        echo json_encode($out, JSON_THROW_ON_ERROR);
+    """, keyword, cert, exam], text=True)
+    measured = json.loads(result)
+    assert [row[:4] for row in measured] == [[2, 2, 0, 0], [3, 2, 50, 0], [4, 2, 50, 50], [4, 2, 50, 2]]
+    for amount, _, _, leaf_count, statements in measured:
+        assert (" question_page AS " in statements) == (leaf_count > 0)
+        assert "question_choices" not in statements and "question_version_media" not in statements
+        assert "question_version_sources" not in statements and ".explanation" not in statements
+    print("PASS CNT-112-I06 catalog SQL counts: collapsed 2, certification 3, exam 4 (50 and 2 questions)")

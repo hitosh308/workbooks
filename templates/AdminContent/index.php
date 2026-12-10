@@ -16,13 +16,12 @@ $url = '/admin/' . $section;
 <li class="list-group-item admin-catalog-row">
     <div>
         <strong><?= $this->Html->link(($row['name'] ?? $row['code']) . ' 詳細', $url . '?' . http_build_query(['cert' => $row['cert'], 'id' => $row['id']])) ?></strong>
-        <div class="small text-body-secondary"><?= h($row['certification'] ?? '') ?> <?= h($row['code']) ?></div>
+        <div class="small text-body-secondary"><?= h($row['code']) ?></div>
     </div>
     <div><?= $this->element('admin_status', ['status' => $row['status']]) ?></div>
     <div>
         <?php if (isset($row['exams'])) : ?> 試験版 <?= (int)$row['exams'] ?>件<?php endif; ?>
         <?php if (isset($row['included'])) : ?> 有効収録 <?= (int)$row['included'] ?>問<?php endif; ?>
-        <?php if (isset($row['versions'])) : ?> 問題版 <?= (int)$row['versions'] ?>件<?php endif; ?>
     </div>
 </li>
 <?php endforeach; ?>

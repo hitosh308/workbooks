@@ -1,13 +1,20 @@
-<button type="submit" id="<?= h($toggleId) ?>" name="expanded" value="<?= h($value) ?>"
+<button type="submit" id="<?= h($toggleId) ?>" name="<?= h($parameter ?? 'expanded') ?>" value="<?= h($value) ?>"
+    <?php if (isset($formId, $action)) : ?>
+        form="<?= h($formId) ?>" formaction="<?= h($action) ?>"
+    <?php endif; ?>
     class="admin-tree-toggle" aria-expanded="<?= $open ? 'true' : 'false' ?>" aria-controls="<?= h($panelId) ?>">
     <span class="admin-tree-arrow" aria-hidden="true"></span>
     <span class="admin-tree-icon admin-tree-folder" aria-hidden="true"></span>
     <span class="admin-tree-identity">
-        <strong><?= h($certification['name']) ?></strong>
-        <span class="small text-body-secondary"><?= h($certification['code']) ?></span>
+        <strong><?= h($folder['name']) ?></strong>
+        <?php if (isset($folder['code'])) : ?>
+            <span class="small text-body-secondary"><?= h($folder['code']) ?></span>
+        <?php endif; ?>
     </span>
     <span class="admin-tree-meta">
-        <?= $this->element('admin_status', ['status' => $certification['status']]) ?>
+        <?php if (isset($folder['status'])) : ?>
+            <?= $this->element('admin_status', ['status' => $folder['status']]) ?>
+        <?php endif; ?>
         <span><?= h($countLabel) ?></span>
     </span>
 </button>

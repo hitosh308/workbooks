@@ -45,7 +45,7 @@ $examPageUrl = static fn(int $page): string => $pageUrl($tree['page']) . '&' .
                     'panelId' => $panelId,
                     'open' => $open,
                     'value' => $open ? 0 : $id,
-                    'certification' => $certification,
+                    'folder' => $certification,
                     'countLabel' => $countLabel,
                 ]) ?>
             </form>
