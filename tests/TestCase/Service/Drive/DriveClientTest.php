@@ -1,0 +1,604 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Test\TestCase\Service\Drive;
+
+use App\Service\Drive\DriveClient;
+use App\Service\Drive\DriveFailure;
+use App\Service\Drive\DriveFiles;
+use App\Service\Drive\DriveHttp;
+use App\Service\Drive\DriveRun;
+use App\Service\Drive\DriveSettings;
+use App\Service\Drive\DriveTokens;
+use Closure;
+use Firebase\JWT\JWT;
+use Firebase\JWT\Key;
+use GuzzleHttp\Psr7\Request;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\TestCase;
+use Psr\Http\Message\RequestInterface;
+use RecursiveDirectoryIterator;
+use RecursiveIteratorIterator;
+use RuntimeException;
+
+final class DriveClientTest extends TestCase
+{
+    private const EMAIL = 'fixture@testing.invalid.iam.gserviceaccount.com';
+    private const PENDING = "fixture\x00zip";
+    private const UPDATE = '{"updated":true}';
+
+    private string $private;
+    private string $work;
+    private string $publicKey;
+    private string $results = '{}';
+    private int $version = 1;
+    private bool $disconnect = false;
+    private bool $commit = true;
+    private int $patches = 0;
+    private ?Closure $override = null;
+    private array $history = [];
+    private ?array $properties = ['workbooks_environment' => 'staging'];
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->private = sys_get_temp_dir() . '/aut002-' . bin2hex(random_bytes(16));
+        $this->work = $this->private . '/drive-work';
+        self::assertTrue(mkdir($this->work, 0700, true));
+        $this->write($this->private . '/deploy.lock', '');
+        $this->write($this->work . '/support.zip', self::PENDING);
+        $this->write($this->work . '/results.json', self::UPDATE);
+        $this->profile();
+
+        $key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 2048]);
+        self::assertNotFalse($key);
+        self::assertTrue(openssl_pkey_export($key, $pem));
+        $this->publicKey = openssl_pkey_get_details($key)['key'];
+        $this->write($this->private . '/drive-service-account.json', json_encode([
+            'type' => 'service_account',
+            'client_email' => self::EMAIL,
+            'private_key_id' => str_repeat('a', 40),
+            'private_key' => $pem,
+            'token_uri' => DriveSettings::TOKEN_URI,
+        ], JSON_THROW_ON_ERROR));
+    }
+
+    protected function tearDown(): void
+    {
+        $entries = new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($this->private, RecursiveDirectoryIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST,
+        );
+        foreach ($entries as $entry) {
+            if ($entry->isDir() && !$entry->isLink()) {
+                rmdir($entry->getPathname());
+            } else {
+                unlink($entry->getPathname());
+            }
+        }
+        rmdir($this->private);
+        parent::tearDown();
+    }
+
+    public function testSignedReadonlyTokenAndPagination(): void
+    {
+        $client = $this->client();
+        $list = $client->listPending();
+        self::assertSame(['package1', 'package2'], array_column($list, 'id'));
+        self::assertSame($list[0], $client->metadata('package1'));
+        self::assertSame([DriveTokens::READ], $this->scopes());
+        self::assertSame(0, $this->patches);
+    }
+
+    /** @return iterable<string,array{array<string,string>|null}> */
+    public static function unlabelledProperties(): iterable
+    {
+        yield 'properties omitted' => [null];
+        yield 'only an unrelated property' => [['source' => 'fixture']];
+    }
+
+    #[DataProvider('unlabelledProperties')]
+    public function testFilesAndFoldersWithoutEnvironmentProperty(?array $properties): void
+    {
+        $this->properties = $properties;
+        $client = $this->client();
+        self::assertSame(['package1', 'package2'], array_column($client->listPending(), 'id'));
+        self::assertSame('support', $client->metadata('support')['id']);
+        self::assertSame(hash('sha256', self::PENDING), $client->download('package1', 'bundle.zip')['sha256Checksum']);
+        self::assertSame(self::PENDING, file_get_contents($this->work . '/in-bundle.zip'));
+        self::assertSame('updated', $client->update('support')['result']);
+        self::assertSame('updated', $client->update('results')['result']);
+        self::assertSame(2, $this->patches);
+    }
+
+    public function testPaginationIsBounded(): void
+    {
+        $this->profile(['max_pages' => '1']);
+        $this->failure('page_limit', fn() => $this->client()->listPending());
+    }
+
+    public function testListRejectsFixedIdEvenWithItsCorrectMetadata(): void
+    {
+        $this->override = function (RequestInterface $request): ?array {
+            return $request->getUri()->getPath() === '/drive/v3/files'
+                ? [200, ['files' => [$this->record('results')]]]
+                : null;
+        };
+        $this->failure('target', fn() => $this->client()->listPending());
+    }
+
+    public function testDownloadAndAtomicPublication(): void
+    {
+        $this->write($this->work . '/.drive-part-abandoned', 'partial');
+        $result = $this->client()->download('package1', 'bundle.zip');
+        self::assertSame(hash('sha256', self::PENDING), $result['sha256Checksum']);
+        self::assertSame(self::PENDING, file_get_contents($this->work . '/in-bundle.zip'));
+        self::assertSame(0600, fileperms($this->work . '/in-bundle.zip') & 0777);
+        self::assertSame(['.drive-part-abandoned'], array_map('basename', glob($this->work . '/.drive-part-*')));
+    }
+
+    /** @return iterable<string,array{string,string}> */
+    public static function downloadFailures(): iterable
+    {
+        yield 'truncated' => ['partial', 'integrity'];
+        yield 'same length corrupt' => [str_repeat('x', strlen(self::PENDING)), 'integrity'];
+        yield 'response over limit' => [str_repeat('x', 100), 'capacity'];
+    }
+
+    #[DataProvider('downloadFailures')]
+    public function testFailedDownloadLeavesLastGoodFile(string $body, string $category): void
+    {
+        $this->profile(['max_bytes' => '20']);
+        $this->write($this->work . '/in-bundle.zip', 'earlier verified');
+        $this->override = fn(RequestInterface $request): ?array => $request->getUri()->getQuery() === 'alt=media&supportsAllDrives=true' ? [200, $body] : null;
+
+        $this->failure($category, fn() => $this->client()->download('package1', 'bundle.zip'));
+        self::assertSame('earlier verified', file_get_contents($this->work . '/in-bundle.zip'));
+        self::assertSame([], glob($this->work . '/.drive-part-*'));
+    }
+
+    public function testMetadataChangeDuringDownloadStopsPublication(): void
+    {
+        $this->override = function (RequestInterface $request): ?array {
+            if ($request->getUri()->getQuery() === 'alt=media&supportsAllDrives=true') {
+                $this->version++;
+            }
+
+            return null;
+        };
+        $this->failure('changed', fn() => $this->client()->download('package1', 'bundle.zip'));
+        self::assertFileDoesNotExist($this->work . '/in-bundle.zip');
+    }
+
+    public function testMaintenanceBegunDuringTransferStopsPublication(): void
+    {
+        $this->override = function (RequestInterface $request): ?array {
+            if ($request->getUri()->getQuery() === 'alt=media&supportsAllDrives=true') {
+                $this->write($this->private . '/write-window', '');
+            }
+
+            return null;
+        };
+        $this->failure('maintenance', fn() => $this->client()->download('package1', 'bundle.zip'));
+        self::assertFileDoesNotExist($this->work . '/in-bundle.zip');
+    }
+
+    public function testFixedUpdateAndRepeatWithUnchangedBytes(): void
+    {
+        $client = $this->client();
+        self::assertSame('updated', $client->update('results')['result']);
+        self::assertSame(self::UPDATE, $this->results);
+        self::assertSame('verified', $client->update('results', verifyOnly: true)['result']);
+        self::assertSame('current', $client->update('results')['result']);
+        self::assertSame([DriveTokens::READ, DriveTokens::WRITE], $this->scopes());
+        self::assertSame(1, $this->patches);
+        $this->failure('target', fn() => $client->update('package1'));
+        self::assertSame(1, $this->patches);
+    }
+
+    public function testSupportIsTheOtherFixedWriteTarget(): void
+    {
+        // Keep the result within the mock's single backing store while verifying the full PATCH contract.
+        self::assertSame('updated', $this->client()->update('support')['result']);
+        self::assertSame(self::PENDING, $this->results);
+        self::assertSame(1, $this->patches);
+    }
+
+    public function testAmbiguousUpdateIsReconciledWithoutResend(): void
+    {
+        $this->disconnect = true;
+        self::assertSame('reconciled', $this->client()->update('results')['result']);
+        self::assertSame(self::UPDATE, $this->results);
+        self::assertSame(1, $this->patches);
+    }
+
+    public function testAmbiguousUpdateWithDifferentBytesStopsWithoutResend(): void
+    {
+        $this->disconnect = true;
+        $this->commit = false;
+        $failure = $this->failure('integrity', fn() => $this->client()->update('results'));
+        self::assertTrue($failure->updateUnconfirmed);
+        self::assertSame(1, $this->patches);
+    }
+
+    /** @return iterable<string,array{array<mixed>,string}> */
+    public static function wrongTargets(): iterable
+    {
+        yield 'id' => [['id' => 'unrelated'], 'target'];
+        yield 'parent' => [['parents' => ['other']], 'target'];
+        yield 'type' => [['mimeType' => 'text/plain'], 'target'];
+        yield 'name' => [['name' => 'another.json'], 'target'];
+        yield 'trashed' => [['trashed' => true], 'target'];
+        yield 'environment' => [['properties' => ['workbooks_environment' => 'production']], 'environment'];
+        yield 'environment present but null' => [['properties' => ['workbooks_environment' => null]], 'environment'];
+        yield 'oversize metadata' => [['size' => '999999999999'], 'capacity'];
+    }
+
+    #[DataProvider('wrongTargets')]
+    public function testRejectsMismatchedTarget(array $replace, string $category): void
+    {
+        $this->override = fn(RequestInterface $request): ?array => $request->getUri()->getPath() === '/drive/v3/files/results'
+            ? [200, $replace + $this->record('results')]
+            : null;
+
+        $this->failure($category, fn() => $this->client()->update('results'));
+        self::assertSame([DriveTokens::READ], $this->scopes());
+        self::assertSame(0, $this->patches);
+    }
+
+    /** @return iterable<string,array{string,string,string}> */
+    public static function misplacedDriveItems(): iterable
+    {
+        yield 'support at exchange root' => ['support', 'support', 'exchange'];
+        yield 'results under support folder' => ['results', 'results', 'support-folder'];
+        yield 'support folder under another root' => ['support', 'support-folder', 'other-exchange'];
+        yield 'results folder under another root' => ['results', 'results-folder', 'other-exchange'];
+    }
+
+    #[DataProvider('misplacedDriveItems')]
+    public function testFixedUpdatesRequireTheConfiguredFolderChain(string $role, string $id, string $wrongParent): void
+    {
+        $this->properties = null;
+        $this->override = fn(RequestInterface $request): ?array => $request->getUri()->getPath() === '/drive/v3/files/' . $id
+            ? [200, ['parents' => [$wrongParent]] + $this->record($id)]
+            : null;
+
+        $this->failure('target', fn() => $this->client()->update($role));
+        self::assertSame([DriveTokens::READ], $this->scopes());
+        self::assertSame(0, $this->patches);
+    }
+
+    public function testPendingDownloadRejectsAnUnlabelledFileOutsideTheQueue(): void
+    {
+        $this->properties = null;
+        $this->override = fn(RequestInterface $request): ?array => $request->getUri()->getPath() === '/drive/v3/files/unrelated'
+            ? [200, ['parents' => ['other-pending']] + $this->record('unrelated')]
+            : null;
+
+        $this->failure('target', fn() => $this->client()->download('unrelated', 'bundle.zip'));
+        self::assertFileDoesNotExist($this->work . '/in-bundle.zip');
+    }
+
+    public function testChildFolderWithOtherEnvironmentStopsAccess(): void
+    {
+        $this->override = fn(RequestInterface $request): ?array => $request->getUri()->getPath() === '/drive/v3/files/pending'
+            ? [200, ['properties' => ['workbooks_environment' => 'production']] + $this->record('pending')]
+            : null;
+
+        $this->failure('environment', fn() => $this->client()->listPending());
+        self::assertNotContains('GET /drive/v3/files', $this->history);
+    }
+
+    public function testConfiguredFoldersAreNotFileTargets(): void
+    {
+        $client = $this->client();
+        foreach (['exchange', 'pending', 'support-folder', 'results-folder'] as $id) {
+            $this->failure('target', fn() => $client->metadata($id));
+        }
+        self::assertSame([], $this->history);
+    }
+
+    public function testReadRetriesTransportFailureAndHonorsAttemptLimit(): void
+    {
+        $calls = 0;
+        $this->override = static function (RequestInterface $request) use (&$calls): ?array {
+            if ($request->getUri()->getPath() === '/drive/v3/files/exchange') {
+                $calls++;
+                if ($calls === 1) {
+                    throw new RuntimeException('sensitive response or request');
+                }
+            }
+
+            return null;
+        };
+        self::assertSame('results', $this->client()->metadata('results')['id']);
+        self::assertSame(2, $calls);
+
+        $this->profile(['max_attempts' => '1']);
+        $calls = 0;
+        $failure = $this->failure('transport', fn() => $this->client()->metadata('results'));
+        self::assertNull($failure->getPrevious());
+        self::assertSame(1, $calls);
+    }
+
+    /** @return iterable<string,array{int,string}> */
+    public static function rejectedResponses(): iterable
+    {
+        yield 'credentials' => [400, 'authentication'];
+        yield 'unauthorized' => [401, 'authentication'];
+        yield 'permission' => [403, 'permission'];
+        yield 'redirect' => [302, 'redirect'];
+    }
+
+    #[DataProvider('rejectedResponses')]
+    public function testOAuthRejectionDoesNotLeakOrRetry(int $status, string $category): void
+    {
+        $calls = 0;
+        $this->override = static function () use ($status, &$calls): array {
+            $calls++;
+
+            return [$status, 'private raw response'];
+        };
+        $failure = $this->failure($category, fn() => $this->client()->metadata('results'));
+        self::assertSame($category, $failure->getMessage());
+        self::assertNull($failure->getPrevious());
+        self::assertSame(1, $calls);
+    }
+
+    public function testUnexpectedEndpointIsRejectedBeforeTransport(): void
+    {
+        $settings = DriveSettings::load($this->private, 'staging');
+        $http = new DriveHttp($settings, new DriveFiles($this->work), static function (): void {
+        }, $this->send(...));
+        $request = new Request('GET', 'https://wwwXgoogleapis.com/drive/v3/files');
+        $this->failure('endpoint', fn() => $http->request($request, 1000));
+        $unapproved = new Request('PATCH', DriveHttp::uploadUrl('package1'));
+        $this->failure('endpoint', fn() => $http->request($unapproved, 1000));
+        self::assertSame([], $this->history);
+    }
+
+    public function testDisabledMismatchedAndInsecurePrivateSettings(): void
+    {
+        $path = $this->private . '/drive.json';
+        unlink($path);
+        $this->failure('disabled', fn() => DriveSettings::load($this->private, 'staging'));
+        $this->profile(['enabled' => '0']);
+        $this->failure('disabled', fn() => DriveSettings::load($this->private, 'staging'));
+        $this->profile(['environment' => 'production']);
+        $this->failure('environment', fn() => DriveSettings::load($this->private, 'staging'));
+        $this->profile();
+        chmod($path, 0644);
+        $this->failure('private_configuration', fn() => DriveSettings::load($this->private, 'staging'));
+
+        $this->profile();
+        $key = $this->private . '/drive-service-account.json';
+        chmod($key, 0644);
+        $settings = DriveSettings::load($this->private, 'staging');
+        $this->failure('private_configuration', fn() => $settings->credentials($this->private));
+        chmod($key, 0600);
+        rename($key, $key . '.copy');
+        symlink($key . '.copy', $key);
+        $this->failure('private_configuration', fn() => $settings->credentials($this->private));
+    }
+
+    public function testCounterpartCannotReuseIdsOrServiceAccount(): void
+    {
+        $other = $this->private . '/other';
+        mkdir($other, 0700);
+        $file = $other . '/drive.json';
+        $overlaps = [
+            'pending_folder_id' => 'support',
+            'support_folder_id' => 'pending',
+            'results_folder_id' => 'support-folder',
+            'exchange_folder_id' => 'results-folder',
+        ];
+        foreach ($overlaps as $field => $id) {
+            $this->write($file, json_encode(['environment' => 'production', $field => $id], JSON_THROW_ON_ERROR));
+            $this->failure('environment', fn() => DriveSettings::load($this->private, 'staging', $other));
+        }
+        $this->write($file, json_encode(['environment' => 'production', 'service_account_email' => self::EMAIL]));
+        $this->failure('environment', fn() => DriveSettings::load($this->private, 'staging', $other));
+        $this->write($file, '{"environment":"production","pending_folder_id":"other-pending"}');
+        self::assertSame('staging', DriveSettings::load($this->private, 'staging', $other)->environment);
+    }
+
+    public function testBothNewFolderIdsAreRequiredAndDistinct(): void
+    {
+        $invalid = [
+            ['support_folder_id' => ''],
+            ['results_folder_id' => ''],
+            ['support_folder_id' => 'pending'],
+            ['results_folder_id' => 'support-folder'],
+            ['results_folder_id' => 'results'],
+        ];
+        foreach ($invalid as $override) {
+            $this->profile($override);
+            $this->failure('configuration', fn() => DriveSettings::load($this->private, 'staging'));
+        }
+    }
+
+    public function testDeploymentLockAndMaintenanceMarkers(): void
+    {
+        $run = new DriveRun($this->private, 'staging');
+        self::assertSame('done', $run->exclusive(function () use ($run): string {
+            $this->failure('busy', fn() => $run->exclusive(static fn() => null));
+
+            return 'done';
+        }));
+        foreach (['write-window', 'deployment.json'] as $marker) {
+            $path = $this->private . '/' . $marker;
+            $this->write($path, '');
+            $this->failure('maintenance', fn() => $run->exclusive(static fn() => null));
+            unlink($path);
+        }
+        $production = new DriveRun($this->private, 'production');
+        $this->failure('maintenance', fn() => $production->exclusive(static fn() => null));
+    }
+
+    private function client(): DriveClient
+    {
+        $settings = DriveSettings::load($this->private, 'staging');
+        $files = new DriveFiles($this->work);
+        $run = new DriveRun($this->private, 'staging');
+        $http = new DriveHttp($settings, $files, $run->admit(...), $this->send(...));
+
+        return new DriveClient(
+            $settings,
+            $http,
+            new DriveTokens($settings->credentials($this->private), $http),
+            $files,
+            $run->admit(...),
+        );
+    }
+
+    /** @return list<string> */
+    private function scopes(): array
+    {
+        return array_values(array_intersect($this->history, [DriveTokens::READ, DriveTokens::WRITE]));
+    }
+
+    /** @return array{int,int} */
+    private function send(RequestInterface $request, int $timeout, Closure $write): array
+    {
+        self::assertGreaterThan(0, $timeout);
+        self::assertLessThanOrEqual(20000, $timeout);
+        $path = $request->getUri()->getPath();
+        parse_str($request->getUri()->getQuery(), $query);
+        $method = $request->getMethod();
+        $this->history[] = $method . ' ' . $path;
+        if ($this->override !== null) {
+            $override = ($this->override)($request);
+            if ($override !== null) {
+                [$status, $body] = $override;
+                $write(is_string($body) ? $body : json_encode($body, JSON_THROW_ON_ERROR));
+
+                return [$status, 0];
+            }
+        }
+
+        if ($method === 'POST') {
+            self::assertSame(DriveSettings::TOKEN_URI, (string)$request->getUri());
+            parse_str((string)$request->getBody(), $credentials);
+            self::assertSame('urn:ietf:params:oauth:grant-type:jwt-bearer', $credentials['grant_type']);
+            $jwt = JWT::decode($credentials['assertion'], new Key($this->publicKey, 'RS256'));
+            self::assertSame(DriveSettings::TOKEN_URI, $jwt->aud);
+            self::assertSame(self::EMAIL, $jwt->iss);
+            self::assertContains($jwt->scope, [DriveTokens::READ, DriveTokens::WRITE]);
+            $this->history[] = $jwt->scope;
+            $write(json_encode([
+                'token_type' => 'Bearer', 'expires_in' => 3600,
+                'access_token' => $jwt->scope === DriveTokens::READ ? 'fixture-read' : 'fixture-write',
+            ], JSON_THROW_ON_ERROR));
+
+            return [200, 0];
+        }
+
+        $id = basename($path);
+        if ($method === 'PATCH') {
+            self::assertContains($id, ['support', 'results']);
+            self::assertSame(
+                'https://www.googleapis.com/upload/drive/v3/files/' . $id . '?uploadType=media&supportsAllDrives=true',
+                (string)$request->getUri(),
+            );
+            self::assertSame('Bearer fixture-write', $request->getHeaderLine('Authorization'));
+            self::assertSame($id === 'support' ? DriveSettings::ZIP : DriveSettings::JSON, $request->getHeaderLine('Content-Type'));
+            $this->patches++;
+            if ($this->commit) {
+                $this->results = (string)$request->getBody();
+                $this->version++;
+            }
+            if ($this->disconnect) {
+                throw new RuntimeException('transport failure with secret details');
+            }
+            $write('{}');
+
+            return [200, 0];
+        }
+
+        self::assertSame('GET', $method);
+        self::assertSame('Bearer fixture-read', $request->getHeaderLine('Authorization'));
+        if ($id === 'files') {
+            self::assertSame("'pending' in parents and trashed = false", $query['q']);
+            $value = isset($query['pageToken'])
+                ? ['files' => [$this->record('package2')]]
+                : ['files' => [$this->record('package1')], 'nextPageToken' => 'next+/='];
+            if (isset($query['pageToken'])) {
+                self::assertSame('next+/=', $query['pageToken']);
+            }
+        } elseif (($query['alt'] ?? '') === 'media') {
+            $value = $this->bytes($id);
+        } else {
+            $value = $this->record($id);
+        }
+        $write(is_string($value) ? $value : json_encode($value, JSON_THROW_ON_ERROR));
+
+        return [200, 0];
+    }
+
+    /** @return array<string,mixed> */
+    private function record(string $id): array
+    {
+        $meta = ['id' => $id, 'trashed' => false];
+        if ($this->properties !== null) {
+            $meta['properties'] = $this->properties;
+        }
+        if ($id === 'exchange') {
+            return $meta + ['mimeType' => DriveSettings::FOLDER];
+        }
+        if (in_array($id, ['support-folder', 'pending', 'results-folder'], true)) {
+            return $meta + ['mimeType' => DriveSettings::FOLDER, 'parents' => ['exchange']];
+        }
+        $parent = match ($id) {
+            'support' => 'support-folder',
+            'results' => 'results-folder',
+            default => 'pending',
+        };
+        $bytes = $this->bytes($id);
+
+        return $meta + [
+            'size' => (string)strlen($bytes), 'sha256Checksum' => hash('sha256', $bytes),
+            'mimeType' => $id === 'results' ? DriveSettings::JSON : DriveSettings::ZIP,
+            'parents' => [$parent], 'version' => (string)$this->version,
+            'name' => $id === 'results' ? 'results.json' : ($id === 'support' ? 'support.zip' : 'queued.zip'),
+        ];
+    }
+
+    private function bytes(string $id): string
+    {
+        return in_array($id, ['support', 'results'], true) ? $this->results : self::PENDING;
+    }
+
+    /** @param array<string,string> $override Override synthetic profile values. */
+    private function profile(array $override = []): void
+    {
+        $this->write($this->private . '/drive.json', json_encode($override + [
+            'environment' => 'staging', 'enabled' => '1', 'service_account_email' => self::EMAIL,
+            'exchange_folder_id' => 'exchange', 'pending_folder_id' => 'pending',
+            'support_folder_id' => 'support-folder', 'results_folder_id' => 'results-folder',
+            'support_file_id' => 'support', 'results_file_id' => 'results',
+        ], JSON_THROW_ON_ERROR));
+    }
+
+    private function write(string $path, string $bytes): void
+    {
+        $mask = umask(0077);
+        try {
+            self::assertSame(strlen($bytes), file_put_contents($path, $bytes));
+            self::assertTrue(chmod($path, 0600));
+        } finally {
+            umask($mask);
+        }
+    }
+
+    private function failure(string $category, Closure $operation): DriveFailure
+    {
+        try {
+            $operation();
+            self::fail('Expected Drive failure ' . $category);
+        } catch (DriveFailure $failure) {
+            self::assertSame($category, $failure->category);
+
+            return $failure;
+        }
+    }
+}
