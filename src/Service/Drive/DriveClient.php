@@ -97,10 +97,12 @@ final class DriveClient
     }
 
     /** @return array{file:DriveRecord,result:string} */
-    public function update(string $role, bool $verifyOnly = false): array
+    public function update(string $role, bool $verifyOnly = false, ?string $localName = null): array
     {
         $target = $this->settings->writable($role);
-        $source = Utils::streamFor($this->files->snapshot($target['name'], $this->settings->maxBytes()));
+        $localName ??= $target['name'];
+        $this->files->validateName($localName);
+        $source = Utils::streamFor($this->files->snapshot($localName, $this->settings->maxBytes()));
         try {
             $hash = $this->digest($source);
             $before = $this->metadata($target['id']);

@@ -2,7 +2,8 @@
 
 ## 現在の作業状況
 
-- AUT-002-REV01はPR #87で、Driveの独自プロパティを任意化し、`02_制作支援` と `04_登録結果` を含む承認済みフォルダ構成に対応。初回HEADの全回帰CIは13ジョブ成功（7分08秒）。REV01の全回帰CIとオーナーレビューを確認し、別途承認後に検証環境の受入へ進む。AUT-004はZIP内manifestの環境と実行環境を照合し、AUT-005は登録直前に再照合する。AUT-005の冪等性とAUT-QA-001の正式ルール改訂も後続。[承認・運用・受入結果](aut-002.md) · [PR #87](https://github.com/hitosh308/workbooks/pull/87) · [初回CI #264](https://github.com/hitosh308/workbooks/actions/runs/48500139549)
+- AUT-003は `feature/aut-003` で、全資格・全問題版の整合スナップショット、収録集計、固定 `support.zip` の生成・読戻しを実装。次回はPR最新HEADの全回帰CIとオーナーレビューを確認する。実Drive、配備、日次cronは承認後の工程。AUT-005は同じ比較用ダイジェストで登録直前照合、AUT-007・008は制作中問題と公式公開例題の比較集合を扱う。[出力仕様・試験・障害対応](aut-003.md) · [PR一覧](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Faut-003)
+- AUT-002（PR #87）は `c2e6d2e` でmainに統合済み。独自プロパティを任意化し、承認済みDriveフォルダ構成に対応。[main CI #266](https://github.com/hitosh308/workbooks/actions/runs/48503949520) は全13ジョブ成功（7分24秒）。検証環境の実Drive受入、AUT-004・005の投入ZIP環境照合、AUT-005の冪等性とAUT-QA-001の正式ルール改訂は後続。[承認・運用・受入結果](aut-002.md) · [PR #87](https://github.com/hitosh308/workbooks/pull/87)
 
 - CNT-112-I13は `feature/cnt-112-i13` で公式サイト、根拠資料、Markdown、教材、管理資料の外部リンクアイコンを統一。楽天指定HTMLは原本と別タブの表示案内を維持。次回はPR最新HEADの全回帰CIの結果・実測時間とオーナーレビューを確認する。[PR一覧](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fcnt-112-i13) · [受入検証・画面キャプチャ](ui-design/cnt-112-i13/README.md)
 - CNT-112-I12（PR #84）は `d60e545` でmainに統合済み。S047に試験版ステータス検索を追加し、S049とドロップダウン、GETパラメーター検証を共通化。[全回帰CI #259](https://github.com/hitosh308/workbooks/actions/runs/48445838322) は全13ジョブ成功。[AC01〜20・SQL計測・画面キャプチャ](ui-design/cnt-112-i12/README.md)
