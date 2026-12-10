@@ -1,13 +1,14 @@
 """DEV-020 isolated S047, discovery, public information and consent boundaries."""
 from datetime import datetime, timezone
 from hashlib import sha256
+import os
 from pathlib import Path
 from time import monotonic
 from urllib.parse import urlsplit
 
 from playwright.sync_api import expect
 
-from browser import question_navigation, sql
+from browser import capture_external_links, external_icon_point, question_navigation, sql
 
 
 RAKUTEN_URL = "https://hb.afl.rakuten.co.jp/ichiba/dev-021-aff01.fixture/?pc=https%3A%2F%2Fshop.invalid%2Fbook&link_type=text&ut=fixture"
@@ -171,9 +172,15 @@ def verify(origin, container, manager, password, learner):
         expect(rakuten_link).to_be_visible()
         expect(rakuten_link).to_have_attribute("href", RAKUTEN_URL)
         assert rakuten_link.evaluate("a => a.getAttributeNames()") == ["href", "target", "rel", "style"]
+        assert rakuten_link.evaluate("a => getComputedStyle(a, '::after').maskImage") == "none"
         learner.wait_for_function("window.affiliateStyleBlocked === true")
 
     detail_url = origin + "/certifications/sample-ai"
+    if screenshots := os.environ.get("DEV008_SCREENSHOTS"):
+        output = Path(screenshots)
+        output.mkdir(parents=True, exist_ok=True)
+        assert learner.goto(detail_url).ok
+        capture_external_links(learner, output, "materials")
     basic = learner.request.get(detail_url, headers={"Authorization": "Basic Zml4dHVyZTpmaXh0dXJl"})
     assert basic.ok and 'data-provider="rakuten"' not in basic.text()
     for corruption in ("affiliate_html='<svg></svg>'", "affiliate_html=NULL",
@@ -273,7 +280,8 @@ def verify(origin, container, manager, password, learner):
     second.get_by_role("button", name="提出する", exact=True).click()
     expect(second.locator('li[data-placement="S014"] > a')).to_have_count(1)
     measured_once("test_submit")
-    second.locator('li[data-placement="S014"] > a').click()
+    point = external_icon_point(second.locator('li[data-placement="S014"] > a'))
+    second.mouse.click(point["x"], point["y"])
     measured_once("affiliate_click")
     click = next(e[2] for e in measured if e[1] == "affiliate_click")
     assert click["material"] == "fixture-book" and click["certification"] == "sample-ai"

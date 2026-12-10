@@ -240,16 +240,65 @@ def capture_navigation(page, output, name):
     page.set_viewport_size(original)
 
 
-def check_external_popup(page, link, url, rel="noopener"):
+def external_icon_point(link):
+    link.scroll_into_view_if_needed()
+    return link.evaluate("""el => {
+        const icon = getComputedStyle(el, '::after');
+        const fontSize = parseFloat(icon.fontSize);
+        const size = parseFloat(icon.maskSize);
+        if (!icon.maskImage.endsWith('/img/external-link.png")') || Math.abs(size / fontSize - .85) > .01
+            || icon.backgroundColor !== getComputedStyle(el).color) {
+            throw new Error('Expected the common icon in the link color and font size');
+        }
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const text = Array.from(range.getClientRects()).at(-1);
+        const x = text.right + parseFloat(icon.paddingInlineEnd) - size / 2;
+        const y = (text.top + text.bottom) / 2;
+        if (document.elementFromPoint(x, y)?.closest('a') !== el) {
+            throw new Error('The icon must follow the text on the same line and be clickable');
+        }
+        return {x, y};
+    }""")
+
+
+def capture_external_links(page, output, name, zoom_width=320):
+    original = page.viewport_size
+    root = page.locator("html")
+    original_font = root.evaluate("el => el.style.fontSize")
+    for device, width, height, scale in (("pc", 1280, 900, 100), ("mobile", 390, 844, 100),
+                                         ("mobile-200", zoom_width, 844, 200)):
+        page.set_viewport_size({"width": width, "height": height})
+        root.evaluate("(el, size) => el.style.fontSize = size", f"{scale}%")
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth"), (name, device)
+        links = page.locator("a.ui-external-link:visible").all()
+        assert links, (name, device)
+        for link in links:
+            external_icon_point(link)
+        page.evaluate("window.scrollTo(0, 0)")
+        page.screenshot(path=output / f"external-links-{name}-{device}.png", full_page=True)
+    root.evaluate("(el, size) => el.style.fontSize = size", original_font)
+    page.set_viewport_size(original)
+
+
+def check_external_popup(page, link, url, rel="noopener", keyboard=False):
     expect(link).to_have_attribute("target", "_blank")
     expect(link).to_have_attribute("rel", rel)
     expect(link).to_have_accessible_description("別タブで開きます")
-    assert "↗" in link.evaluate("el => getComputedStyle(el, '::after').content")
+    point = external_icon_point(link)
     original = page.url
     page.context.route(url, lambda route: route.fulfill(status=200, content_type="text/html", body="fixture"))
     try:
         with page.expect_popup() as popup:
-            link.click()
+            if keyboard:
+                link.focus()
+                page.keyboard.press("Shift+Tab")
+                page.keyboard.press("Tab")
+                expect(link).to_be_focused()
+                expect(link).to_have_css("outline-style", "solid")
+                page.keyboard.press("Enter")
+            else:
+                page.mouse.click(point["x"], point["y"])
         popup.value.wait_for_url(url)
         assert popup.value.evaluate("window.opener === null")
         popup.value.close()
@@ -491,9 +540,15 @@ def run(origin, screenshots, executable, container):
         page.get_by_role("button", name="検索").click()
         page.locator('a[href="/certifications/sample-ai"]').first.click()
         check_reflow(page)
-        check_external_popup(page, page.get_by_role("link", name="公式サイト", exact=True), "https://example.invalid/")
+        official = page.get_by_role("link", name="公式サイト", exact=True)
+        check_external_popup(page, official, "https://example.invalid/")
+        check_external_popup(page, official, "https://example.invalid/", keyboard=True)
+        # The guest-only header logo already overflows at 320px with doubled text on main.
+        zoom_width = 390 if os.environ.get("DEV021_GUEST_RELEASE") == "1" else 320
+        capture_external_links(page, screenshots, "certification", zoom_width)
         internal = page.get_by_role("link", name="演習設定")
         assert internal.get_attribute("target") is None
+        assert internal.evaluate("el => getComputedStyle(el, '::after').maskImage") == "none"
         internal.click()
         assert len(persistent.pages) == 1
         expect(page.locator('select[name="question_count"]')).to_have_value("10")

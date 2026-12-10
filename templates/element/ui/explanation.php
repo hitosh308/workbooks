@@ -21,9 +21,7 @@ if (($confirmed ?? false) !== true) {
                 <?php foreach ($sources as $source) : ?>
                     <li>
                         <?php if ($this->Ui->isHttpsUrl($source['url'] ?? '')) : ?>
-                            <?= $this->Html->link($source['title'] . '（別タブ）', $source['url'], [
-                                'target' => '_blank', 'rel' => 'noopener noreferrer',
-                            ]) ?>
+                            <?= $this->Ui->externalLink($source['title'], $source['url'], 'noopener noreferrer') ?>
                         <?php else : ?>
                             <?= h($source['title']) ?>
                         <?php endif; ?>
