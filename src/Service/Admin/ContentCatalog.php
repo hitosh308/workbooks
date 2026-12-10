@@ -27,31 +27,18 @@ final class ContentCatalog
      *
      * @return list<array<string,mixed>>
      */
-    public function search(string $screen, string $text, int $offset): array
+    public function searchCertifications(string $text, int $offset): array
     {
-        $sql = match ($screen) {
-            'certifications' => 'SELECT c.id,c.id AS cert,c.name,c.code,c.status,
+        $rows = $this->db->execute(
+            "SELECT c.id,c.id AS cert,c.name,c.code,c.status,
                 (SELECT COUNT(*) FROM exam_versions e WHERE e.certification_id=c.id) AS exams,
                 (SELECT COUNT(DISTINCT i.question_id) FROM exam_versions e JOIN exam_questions i
                  ON i.exam_version_id=e.id
                  JOIN questions q ON q.id=i.question_id AND q.certification_id=c.id
-                 WHERE e.certification_id=c.id AND i.status=\'ACTIVE\') AS included FROM certifications c',
-            'questions' => 'SELECT q.id,c.id AS cert,q.code,q.status,c.name AS certification,
-                (SELECT COUNT(*) FROM question_versions v WHERE v.question_id=q.id) AS versions
-                FROM questions q JOIN certifications c ON c.id=q.certification_id',
-            default => throw new AdminDenied('管理画面を確認してください。', 404),
-        };
-        $field = $screen === 'certifications'
-            ? "CONCAT_WS(' ',c.code,c.name,c.status)"
-            : "CONCAT_WS(' ',q.code,c.name,q.status)";
-        $where = "LOCATE(?, $field)>0";
-        $params = [$text];
-        if ($screen === 'questions') {
-            $where .= " OR EXISTS (SELECT 1 FROM question_versions v WHERE v.question_id=q.id
-                AND LOCATE(?,CONCAT_WS(' ',v.management_title,v.body,v.status))>0)";
-            $params[] = $text;
-        }
-        $rows = $this->db->execute("$sql WHERE $where ORDER BY id LIMIT 51 OFFSET $offset", $params)->fetchAll('assoc');
+                 WHERE e.certification_id=c.id AND i.status='ACTIVE') AS included FROM certifications c
+            WHERE LOCATE(?,CONCAT_WS(' ',c.code,c.name,c.status))>0 ORDER BY id LIMIT 51 OFFSET $offset",
+            [$text],
+        )->fetchAll('assoc');
 
         return array_values($rows);
     }

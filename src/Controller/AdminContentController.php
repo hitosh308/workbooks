@@ -6,6 +6,7 @@ namespace App\Controller;
 use App\Service\Admin\AdminDenied;
 use App\Service\Admin\ContentCatalog;
 use App\Service\Admin\ContentChanges;
+use App\Service\Admin\QuestionTree;
 use Cake\Datasource\ConnectionManager;
 use Cake\Http\Response;
 
@@ -13,6 +14,7 @@ final class AdminContentController extends AdminController
 {
     private ContentCatalog $catalog;
     private ContentChanges $changes;
+    private QuestionTree $questionTree;
 
     /** @inheritDoc */
     public function initialize(): void
@@ -22,6 +24,7 @@ final class AdminContentController extends AdminController
         $db = ConnectionManager::get('default');
         $this->catalog = new ContentCatalog($db, $this->getTableLocator());
         $this->changes = new ContentChanges($db, $this->catalog);
+        $this->questionTree = new QuestionTree($db);
     }
 
     /** Search the selected collection or preview one scoped record. */
@@ -50,6 +53,9 @@ final class AdminContentController extends AdminController
                 if (!is_string($q) || mb_strlen($q) > 200 || $page < 1 || $page > 1000000) {
                     throw new AdminDenied('検索条件を確認してください。', 422);
                 }
+                if ($section === 'questions') {
+                    return $this->questionIndex($q, $page);
+                }
                 if ($section === 'exam-versions') {
                     $expanded = $this->request->getQuery('expanded');
                     $expanded = $expanded === null ? null : ContentChanges::id($expanded);
@@ -60,7 +66,10 @@ final class AdminContentController extends AdminController
 
                     return ['q' => $q, 'tree' => $this->catalog->examVersionTree($q, $page, $expanded, $examPage)];
                 }
-                $rows = $this->catalog->search($section, $q, ($page - 1) * 50);
+                if ($section !== 'certifications') {
+                    throw new AdminDenied('管理画面を確認してください。', 404);
+                }
+                $rows = $this->catalog->searchCertifications($q, ($page - 1) * 50);
                 $more = count($rows) > 50;
 
                 return compact('page', 'q', 'more') + ['rows' => array_slice($rows, 0, 50)];
@@ -69,12 +78,48 @@ final class AdminContentController extends AdminController
 
             return $this->render(match (true) {
                 isset($data['detail']) => 'detail',
-                isset($data['tree']) => 'exam_versions',
+                isset($data['tree']) => $section === 'questions' ? 'questions' : 'exam_versions',
                 default => 'index',
             });
         } catch (AdminDenied $error) {
             return $this->rejected($error);
         }
+    }
+
+    /** @return array<string,mixed> */
+    private function questionIndex(string $q, int $page): array
+    {
+        $statuses = $this->request->getQuery('status', []);
+        if (!is_array($statuses) || !array_is_list($statuses) || count($statuses) > count(QuestionTree::STATUSES)) {
+            throw new AdminDenied('問題版ステータスを確認してください。', 422);
+        }
+        foreach ($statuses as $status) {
+            if (!in_array($status, QuestionTree::STATUSES, true)) {
+                throw new AdminDenied('問題版ステータスを確認してください。', 422);
+            }
+        }
+        $statuses = array_values(array_intersect(QuestionTree::STATUSES, $statuses));
+        if ($statuses === QuestionTree::STATUSES) {
+            $statuses = [];
+        }
+        $expanded = $this->request->getQuery('expanded');
+        $expanded = $expanded === null ? null : ContentChanges::id($expanded);
+        $exam = $this->request->getQuery('exam');
+        $exam = $exam === null || $exam === QuestionTree::UNASSIGNED ? $exam : ContentChanges::id($exam);
+        $examPage = ContentChanges::id($this->request->getQuery('examPage', '1'));
+        $questionPage = ContentChanges::id($this->request->getQuery('questionPage', '1'));
+        if (
+            !mb_check_encoding($q, 'UTF-8')
+            || min($examPage, $questionPage) < 1 || max($examPage, $questionPage) > 1000000
+        ) {
+            throw new AdminDenied('検索条件を確認してください。', 422);
+        }
+
+        return [
+            'q' => $q,
+            'statuses' => $statuses,
+            'tree' => $this->questionTree->browse($q, $statuses, $page, $expanded, $examPage, $exam, $questionPage),
+        ];
     }
 
     /** Authorize preview media independently of a previous page load. */
