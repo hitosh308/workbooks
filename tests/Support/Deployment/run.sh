@@ -135,6 +135,8 @@ LoadModule authz_user_module "$DEPLOY_TEST_MODULES/mod_authz_user.so"
 RemoteIPHeader X-Deployment-Test-Client
 RemoteIPInternalProxy 127.0.0.1
 LogLevel warn auth_basic:crit authn_file:crit
+LogFormat "%m %U %>s" deploy_test
+CustomLog "$sandbox/apache-access.log" deploy_test
 <Directory "$sandbox/www">
   Options FollowSymLinks
   AllowOverride All
@@ -152,7 +154,8 @@ pid "$sandbox/nginx.pid";
 error_log "$sandbox/nginx.log";
 events {}
 http {
-    access_log off;
+    log_format deploy_test '\$request_method \$uri \$status';
+    access_log "$sandbox/nginx-access.log" deploy_test;
     client_body_temp_path "$sandbox/client_body";
     proxy_temp_path "$sandbox/proxy_temp";
     fastcgi_temp_path "$sandbox/fastcgi_temp";
@@ -165,6 +168,8 @@ http {
         listen 127.0.0.2:$port ssl;
         ssl_certificate "$CURL_CA_BUNDLE";
         ssl_certificate_key "$sandbox/key.pem";
+        # Let Apache/PHP enforce the PoC's 1 MiB upload limit.
+        client_max_body_size 2m;
         location / { proxy_pass http://127.0.0.1:$backend_tls; }
     }
     server {

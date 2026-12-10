@@ -1,15 +1,22 @@
 """Black-box checks on the disposable checkout, HTTPS vhost and MySQL created by run.sh."""
+import base64
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 from datetime import datetime, timedelta, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import secrets
 import shutil
 import subprocess
+from tempfile import NamedTemporaryFile
+from threading import Barrier
 import time
 from urllib.parse import urlsplit
+from uuid import uuid4
+import zipfile
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -66,6 +73,169 @@ def stage_request(path, *options, authenticated=False, port=None, credential=Non
         config = f'user = "{user}:{password}"\n'
     return subprocess.run([*args, *options, address + path], input=config, capture_output=True, text=True,
                           check=True).stdout
+
+
+def make_zip(entries, compression=zipfile.ZIP_DEFLATED):
+    body = io.BytesIO()
+    with zipfile.ZipFile(body, "w", compression=compression) as archive:
+        for name, content in entries:
+            archive.writestr(name, content)
+    return body.getvalue()
+
+
+def verify_poc():
+    endpoint = "/aut-001-c01.php"
+    directory = private / "aut-001-c01"
+    marker = directory / "enabled.json"
+    credential = ("aut-001-c01", secrets.token_hex(24))
+    wrong_credential = (credential[0], secrets.token_hex(24))
+    request_id, same_id, mixed_id = (str(uuid4()) for _ in range(3))
+    entry = "guide/sample.txt"
+    content = secrets.token_hex(24)
+    package = make_zip([("guide/", ""), (entry, content)])
+    alternate_entry, alternate_content = "alternate.txt", "fictional alternative"
+    alternate = make_zip([(alternate_entry, alternate_content)])
+    sensitive = [entry, content, alternate_entry, alternate_content, request_id, same_id, mixed_id]
+    for user, password in (credential, wrong_credential, (probe_user, probe_password)):
+        sensitive.extend((password, base64.b64encode(f"{user}:{password}".encode()).decode()))
+
+    def check_redaction(data):
+        assert all(value.encode() not in data for value in sensitive), "PoC response, receipt or log leaked data"
+
+    def request(expected, *, path=endpoint, auth=credential, body=None, idempotency_key=request_id, digest=None,
+                error=None):
+        if body is None:
+            raw = stage_request(path, "--max-time", "15", credential=auth)
+        else:
+            with NamedTemporaryFile(dir=sandbox) as upload:
+                upload.write(body)
+                upload.flush()
+                raw = stage_request(
+                    path, "--max-time", "15", "--header", "Expect:", "--header", "Content-Type: application/zip",
+                    "--header", f"X-Request-Id: {idempotency_key}",
+                    "--header", f"X-Package-SHA256: {digest or hashlib.sha256(body).hexdigest()}",
+                    "--data-binary", "@" + upload.name, credential=auth,
+                )
+        check_redaction(raw.encode())
+        response, status = raw.rsplit("\n", 1)
+        if expected is not None:
+            assert status == str(expected), ("PoC HTTP status", path, error, expected, status)
+        headers, _, text = response.partition("\n\n")
+        if error is not None or (path == endpoint and status in ("200", "201")):
+            assert "cache-control: private, no-store" in headers.lower()
+            assert "content-type: application/json" in headers.lower()
+            payload = json.loads(text)
+            if error is not None:
+                assert payload == {"error": error}, ("PoC error code", error)
+            return int(status), payload
+        return int(status), None
+
+    def parallel(key, bodies):
+        start = Barrier(len(bodies), timeout=10)
+
+        def send(body):
+            start.wait()
+            return request(None, body=body, idempotency_key=key)
+
+        with ThreadPoolExecutor(max_workers=len(bodies)) as pool:
+            return list(pool.map(send, bodies))
+
+    def enable(seconds_from_now):
+        marker.write_text(json.dumps({"expires_at": str(int(time.time()) + seconds_from_now)}))
+
+    assert (public / endpoint[1:]).read_bytes() == (root / "deployment/staging-aut-001-c01.php").read_bytes()
+    directory.mkdir(mode=0o700)
+    try:
+        password_hash = subprocess.run(
+            ["php", "-r", "echo password_hash(stream_get_contents(STDIN), PASSWORD_BCRYPT);"],
+            input=credential[1], capture_output=True, text=True, check=True,
+        ).stdout
+        (directory / "basic.htpasswd").write_text(f"{credential[0]}:{password_hash}\n")
+        (directory / "receipts.lock").touch()
+        enable(3600)
+        request(503)
+        request(503, body=package)
+        assert not list(directory.glob("receipt-*.json"))
+        window.unlink()
+        marker.unlink()
+        request(403, auth=None)
+        request(403, body=package)
+        enable(-2)
+        request(404, error="disabled")
+        request(404, body=package, error="disabled")
+        enable(3600)
+
+        for rejected in (None, wrong_credential, (probe_user, probe_password)):
+            request(401, auth=rejected)
+            request(401, auth=rejected, body=package)
+        for protected in ("/", "/index.php", "/css/ui.css"):
+            request(401, path=protected)
+        request(200, path="/css/ui.css", auth=(probe_user, probe_password))
+        assert request(200)[1] == {
+            "poc": "AUT-001-C01", "sample": {"id": "fictional-001", "title": "架空の検証データ"},
+        }
+
+        request(422, body=package, digest="0" * 64, error="sha256_mismatch")
+        request(422, body=b"invalid ZIP", error="invalid_zip")
+        request(422, body=package[:-10], error="invalid_zip")
+        corrupted = make_zip([(entry, content)], zipfile.ZIP_STORED)
+        corrupted = corrupted.replace(content.encode(), b"X" * len(content))
+        request(422, body=corrupted, error="invalid_zip_data")
+        request(413, body=make_zip([(entry, b"A" * 1024**2)], zipfile.ZIP_STORED))
+        request(413, body=make_zip([(entry, b"A" * (4 * 1024**2 + 1))]), error="zip_limits")
+        request(413, body=make_zip([(f"{i}.txt", content) for i in range(33)]), error="zip_limits")
+        for name in ("../sample.txt", "/sample.txt", r"guide\sample.txt", "C:/sample.txt"):
+            request(422, body=make_zip([(name, content)]), error="invalid_zip_path")
+        fixtures = set(directory.iterdir())
+        assert {path.name for path in fixtures} == {"basic.htpasswd", "enabled.json", "receipts.lock"}
+
+        accepted = request(201, body=package)[1]
+        assert accepted["outcome"] == "accepted"
+        assert accepted["sha256"] == hashlib.sha256(package).hexdigest() and accepted["bytes"] == len(package)
+        datetime.strptime(accepted["accepted_at"], "%Y-%m-%dT%H:%M:%SZ")
+        initial = snapshot(directory)
+        assert request(200, body=package)[1] == accepted | {"outcome": "replayed"}
+        request(409, body=alternate, error="request_id_conflict")
+        assert snapshot(directory) == initial
+
+        same = parallel(same_id, [package] * 12)
+        assert sorted(status for status, _ in same) == [200] * 11 + [201]
+        mixed_bodies = [package, alternate] * 4
+        mixed = parallel(mixed_id, mixed_bodies)
+        assert sorted(status for status, _ in mixed) == [200] * 3 + [201] + [409] * 4
+        mixed_winner = next(payload for status, payload in mixed if status == 201)
+        for body, (status, _) in zip(mixed_bodies, mixed):
+            assert (status in (200, 201)) == (hashlib.sha256(body).hexdigest() == mixed_winner["sha256"])
+        receipts = set()
+        for key, responses in ((request_id, [(201, accepted)]), (same_id, same), (mixed_id, mixed)):
+            winner = next(payload for status, payload in responses if status == 201)
+            assert all(payload == winner | {"outcome": "replayed"} for status, payload in responses if status == 200)
+            receipt = directory / ("receipt-" + hashlib.sha256(key.encode()).hexdigest() + ".json")
+            receipts.add(receipt)
+            assert not receipt.is_symlink() and receipt.stat().st_mode & 0o777 == 0o600
+            receipt_data = receipt.read_bytes()
+            assert json.loads(receipt_data) == {
+                "outcome": "accepted", "sha256": winner["sha256"], "bytes": str(winner["bytes"]),
+                "accepted_at": winner["accepted_at"],
+            }
+            check_redaction(receipt_data)
+        assert set(directory.iterdir()) == fixtures | receipts
+        request(403, path="/.staging.workbooks-private/aut-001-c01/enabled.json",
+                auth=(probe_user, probe_password))
+
+        marker.unlink()
+        request(403)
+        for name in ("apache-access.log", "nginx-access.log"):
+            log = (sandbox / name).read_bytes()
+            assert f"POST {endpoint} 201".encode() in log and f"POST {endpoint} 401".encode() in log
+            check_redaction(log)
+        for log in (sandbox / "apache.log", sandbox / "nginx.log", *(root / "logs").glob("*.log")):
+            check_redaction(log.read_bytes())
+    finally:
+        window.touch()
+        shutil.rmtree(directory)
+
+    print("PASS AUT-001-C01 HTTPS, Basic, ZIP validation, replay, concurrency, fences, private receipts and logs")
 
 
 def fake(name, body):
@@ -383,6 +553,9 @@ if staging:
         path = root / name
         path.write_text(path.read_text().replace("/home/heibon-salaryman/staging.workbooks", str(root))
                         .replace("https://staging-shikakumo.heibon-salaryman.com", origin))
+    entry = root / "deployment/staging-aut-001-c01.php"
+    entry.write_text(entry.read_text().replace("/home/heibon-salaryman", str(sandbox))
+                     .replace("staging-shikakumo.heibon-salaryman.com", urlsplit(origin).netloc))
     if shared_mysql:
         path = root / "config/staging.php"
         path.write_text(path.read_text().replace("mysql3120.db.sakura.ne.jp", "127.0.0.1")
@@ -706,21 +879,7 @@ deploy("apply", *args)
 run("bin/deploy", "status")
 if staging:
     assert (public / "index.php").read_bytes() == (root / "deployment/staging-index.php").read_bytes()
-    poc = "/aut-001-c01.php"
-    assert (public / poc[1:]).read_bytes() == (root / "deployment/staging-aut-001-c01.php").read_bytes()
-    poc_root = private / "aut-001-c01"
-    poc_root.mkdir(mode=0o700)
-    poc_credential = ("aut-001-c01", secrets.token_hex(24))
-    password_hash = subprocess.run(["php", "-r", "echo password_hash(stream_get_contents(STDIN), PASSWORD_BCRYPT);"],
-                                   input=poc_credential[1], capture_output=True, text=True, check=True).stdout
-    (poc_root / "basic.htpasswd").write_text(f"{poc_credential[0]}:{password_hash}\n")
-    (poc_root / "enabled.json").write_text(json.dumps({"expires_at": str(int(time.time()) + 60)}))
-    try:
-        for method in ("GET", "POST"):
-            status = stage_request(poc, "--request", method, credential=poc_credential).rsplit("\n", 1)[-1]
-            assert status == "503", ("PoC write fence", method, status)
-    finally:
-        shutil.rmtree(poc_root)
+    verify_poc()
     tls = urlsplit(origin)
     file.rename(private / "environment.saved")
     assert stage_request("/", authenticated=True).endswith("\n503")
@@ -744,8 +903,6 @@ if staging:
     assert stage_request("/legacy-probe.php", authenticated=True).endswith("\n503")
     assert stage_request("/", "--header", "Cookie: cw_guest=fake", authenticated=True).endswith("\n503")
     window.unlink()
-    for authenticated in (False, True):
-        assert stage_request(poc, authenticated=authenticated).endswith("\n403")
     assert stage_request("/legacy-probe.php", authenticated=True).endswith("\n403")
     (public / "legacy-probe.php").unlink()
     assert stage_request("/").endswith("\n401")
