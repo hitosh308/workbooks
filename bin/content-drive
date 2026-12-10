@@ -9,6 +9,11 @@ use App\Service\Drive\DriveHttp;
 use App\Service\Drive\DriveRun;
 use App\Service\Drive\DriveSettings;
 use App\Service\Drive\DriveTokens;
+use App\Service\Drive\SupportRefresh;
+use App\Service\Release\GuestDatabase;
+use App\Service\Release\ProductionGuest;
+use Cake\Database\Connection;
+use Cake\Datasource\ConnectionManager;
 
 if (PHP_SAPI !== 'cli') {
     http_response_code(404);
@@ -22,18 +27,23 @@ umask(0077);
 $command = $argv[1] ?? '';
 $id = $argv[2] ?? '';
 if ($command === '--help' && $argc === 2) {
-    echo "Usage: php bin/content-drive {list|metadata ID|download ID LOCAL_NAME|update ROLE|verify ROLE}\n";
+    echo "Usage: php bin/content-drive {list|metadata ID|download ID LOCAL_NAME|update ROLE|verify ROLE|refresh-support}\n";
     echo "Fixed file roles: support, results\n";
     exit(0);
 }
-$expected = ['list' => 2, 'metadata' => 3, 'download' => 4, 'update' => 3, 'verify' => 3];
+$expected = ['list' => 2, 'metadata' => 3, 'download' => 4, 'update' => 3, 'verify' => 3, 'refresh-support' => 2];
 if (!isset($expected[$command]) || $argc !== $expected[$command]) {
     fwrite(STDERR, "Invalid arguments. Use --help.\n");
     exit(2);
 }
 $environment = 'unresolved';
+$started = hrtime(true);
+$counts = null;
+$snapshotId = null;
+$acquiredAt = null;
 $target = match ($command) {
     'list' => 'pending',
+    'refresh-support' => 'support',
     'metadata', 'download' => 'sha256:' . hash('sha256', $id),
     default => in_array($id, ['support', 'results'], true) ? $id : 'invalid-role',
 };
@@ -43,16 +53,37 @@ $audit = static function (
     bool $updateUnconfirmed = false,
 ) use (
     &$environment,
+    &$counts,
+    &$snapshotId,
+    &$acquiredAt,
+    $started,
     $command,
     $target,
 ): void {
-    fwrite(STDERR, json_encode([
+    $record = [
         'time' => gmdate('Y-m-d\TH:i:s\Z'), 'environment' => $environment, 'operation' => $command,
         'target' => $target, 'result' => $result, 'error' => $error, 'update_unconfirmed' => $updateUnconfirmed,
-    ], JSON_THROW_ON_ERROR) . "\n");
+    ];
+    if ($command === 'refresh-support') {
+        $record += [
+            'duration_ms' => (int)((hrtime(true) - $started) / 1000000),
+            'snapshot_id' => $snapshotId, 'acquired_at' => $acquiredAt, 'counts' => $counts,
+        ];
+    }
+    fwrite(STDERR, json_encode($record, JSON_THROW_ON_ERROR) . "\n");
 };
 
-ob_start();
+$finished = false;
+if ($command === 'refresh-support') {
+    register_shutdown_function(static function () use (&$finished, $audit): void {
+        if (!$finished) {
+            $audit('failed', 'interrupted');
+            exit(1);
+        }
+    });
+}
+// Discard bootstrap output even when a bootstrap error terminates the process.
+ob_start(static fn(string $buffer): string => '');
 try {
     $root = dirname(__DIR__);
     require_once $root . '/vendor/autoload.php';
@@ -77,17 +108,59 @@ try {
         $command,
         $id,
         $argv,
+        $root,
+        &$counts,
+        &$snapshotId,
+        &$acquiredAt,
+        $audit,
     ): array {
         $settings = DriveSettings::load($private, $environment, $other);
-        $files = new DriveFiles($private . '/drive-work');
-        $http = new DriveHttp($settings, $files, $run->admit(...));
-        $client = new DriveClient(
-            $settings,
-            $http,
-            new DriveTokens($settings->credentials($private), $http),
-            $files,
-            $run->admit(...),
-        );
+        $work = $private . '/drive-work';
+        $drive = static function () use ($settings, $work, $run, $private): DriveClient {
+            $files = new DriveFiles($work);
+            $http = new DriveHttp($settings, $files, $run->admit(...));
+
+            return new DriveClient(
+                $settings,
+                $http,
+                new DriveTokens($settings->credentials($private), $http),
+                $files,
+                $run->admit(...),
+            );
+        };
+        if ($command === 'refresh-support') {
+            $db = static function () use ($root, $environment): Connection {
+                require_once $root . '/config/bootstrap.php';
+                $connection = ConnectionManager::get('default');
+                if (!$connection instanceof Connection) {
+                    throw new DriveFailure('environment');
+                }
+                $connection->getWriteDriver()->disableQueryLogging();
+                if ($environment === 'production') {
+                    try {
+                        [, , $profile] = ProductionGuest::lifecycle();
+                        GuestDatabase::verify($connection, $profile);
+                    } catch (Throwable) {
+                        throw new DriveFailure('environment');
+                    }
+                }
+
+                return $connection;
+            };
+            $prepared = static function (array $manifest) use (&$counts, &$snapshotId, &$acquiredAt, $audit): void {
+                $counts = $manifest['counts'];
+                $snapshotId = $manifest['snapshot_id'];
+                $acquiredAt = $manifest['acquired_at'];
+                $audit('prepared');
+            };
+
+            return SupportRefresh::run($settings, $run, $work, $db, $drive, $prepared);
+        }
+
+        if ($command === 'update' && $id === 'support' && DriveSettings::exists($work . '/' . SupportRefresh::PENDING)) {
+            throw new DriveFailure('support_pending', updateUnconfirmed: true);
+        }
+        $client = $drive();
 
         return match ($command) {
             'list' => ['files' => $client->listPending()],
@@ -105,8 +178,10 @@ try {
         $failure instanceof DriveFailure ? $failure->category : 'private_configuration',
         $failure instanceof DriveFailure && $failure->updateUnconfirmed,
     );
+    $finished = true;
     exit(1);
 }
 ob_end_clean();
 $audit('succeeded');
 fwrite(STDOUT, $body);
+$finished = true;

@@ -10,6 +10,9 @@ use App\Service\Drive\DriveHttp;
 use App\Service\Drive\DriveRun;
 use App\Service\Drive\DriveSettings;
 use App\Service\Drive\DriveTokens;
+use App\Service\Drive\SupportArchive;
+use App\Service\Drive\SupportRefresh;
+use Cake\Database\Connection;
 use Closure;
 use Firebase\JWT\JWT;
 use Firebase\JWT\Key;
@@ -20,8 +23,9 @@ use Psr\Http\Message\RequestInterface;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
 use RuntimeException;
+use ZipArchive;
 
-final class DriveClientTest extends TestCase
+class DriveClientTest extends TestCase
 {
     private const EMAIL = 'fixture@testing.invalid.iam.gserviceaccount.com';
     private const PENDING = "fixture\x00zip";
@@ -433,6 +437,109 @@ final class DriveClientTest extends TestCase
         }
         $production = new DriveRun($this->private, 'production');
         $this->failure('maintenance', fn() => $production->exclusive(static fn() => null));
+    }
+
+    public function testSupportRefreshIsDisabledByDefaultAndRecoversWithoutAnotherPatch(): void
+    {
+        $run = new DriveRun($this->private, 'staging');
+        $evidence = [];
+        $refresh = function () use ($run, &$evidence): array {
+            return $run->exclusive(function () use ($run, &$evidence): array {
+                return SupportRefresh::run(
+                    DriveSettings::load($this->private, 'staging'),
+                    $run,
+                    $this->work,
+                    static fn() => self::fail('Recovery must not connect to the database.'),
+                    $this->client(...),
+                    static function (array $manifest) use (&$evidence): void {
+                        $evidence[] = $manifest['snapshot_id'];
+                    },
+                );
+            });
+        };
+        $this->failure('disabled', $refresh);
+        self::assertSame([], $this->history);
+        $this->profile(['support_enabled' => '1']);
+        $pending = $this->work . '/' . SupportRefresh::PENDING;
+        $id = str_repeat('a', 32);
+        $this->supportCandidate($pending, $id);
+        $candidate = file_get_contents($pending);
+        self::assertIsString($candidate);
+
+        // A read-back mismatch retains both the candidate and the prior confirmed archive.
+        self::assertTrue($this->failure('integrity', $refresh)->updateUnconfirmed);
+        self::assertSame($candidate, file_get_contents($pending));
+        self::assertSame(self::PENDING, file_get_contents($this->work . '/support.zip'));
+        self::assertSame('{}', $this->results);
+        self::assertSame(0, $this->patches);
+
+        // Simulate a prior PATCH that committed before its caller was interrupted.
+        $this->results = $candidate;
+        $result = $refresh();
+        self::assertSame('verified', $result['result']);
+        self::assertSame($id, $result['snapshot_id']);
+        self::assertSame([$id, $id], $evidence);
+        self::assertFileDoesNotExist($pending);
+        self::assertSame($candidate, file_get_contents($this->work . '/support.zip'));
+        self::assertSame(0, $this->patches);
+    }
+
+    /** Exercise a freshly generated MySQL archive using the same fixture transport as the isolated Drive cases. */
+    protected function assertMysqlArchiveUpdate(Connection $db): void
+    {
+        $this->profile(['support_enabled' => '1']);
+        $settings = DriveSettings::load($this->private, 'staging');
+        $run = new DriveRun($this->private, 'staging');
+        $this->disconnect = true;
+        $result = $run->exclusive(fn(): array => SupportRefresh::run(
+            $settings,
+            $run,
+            $this->work,
+            static fn(): Connection => $db,
+            $this->client(...),
+            function (array $manifest): void {
+                self::assertFileExists($this->work . '/' . SupportRefresh::PENDING);
+                self::assertSame(self::PENDING, file_get_contents($this->work . '/support.zip'));
+                self::assertGreaterThan(0, $manifest['counts']['questions']);
+            },
+        ));
+
+        self::assertSame('reconciled', $result['result']);
+        self::assertSame(1, $this->patches);
+        self::assertFileDoesNotExist($this->work . '/' . SupportRefresh::PENDING);
+        $archive = $this->work . '/support.zip';
+        self::assertSame($this->results, file_get_contents($archive));
+        self::assertSame(hash('sha256', $this->results), $result['file']['sha256Checksum']);
+        $manifest = SupportArchive::verify($archive, 'staging', $settings->maxBytes());
+        self::assertSame($manifest['comparison_digest'], $result['comparison_digest']);
+    }
+
+    private function supportCandidate(string $pending, string $id): void
+    {
+        $authoring = '{"format":"authoring-1","questions":[]}';
+        $coverage = '{"format":"coverage-1"}';
+        $authoringHash = hash('sha256', $authoring);
+        $coverageHash = hash('sha256', $coverage);
+        $manifest = [
+            'format' => SupportArchive::FORMAT,
+            'snapshot_id' => $id,
+            'environment' => 'staging',
+            'acquired_at' => '2026-12-10T00:00:00.000000Z',
+            'generated_at' => '2026-12-10T00:00:01.000000Z',
+            'counts' => ['questions' => 0, 'logical_questions' => 0, 'inclusions' => 0, 'published_active_inclusions' => 0],
+            'files' => [
+                SupportArchive::AUTHORING => ['size' => strlen($authoring), 'sha256' => $authoringHash],
+                SupportArchive::COVERAGE => ['size' => strlen($coverage), 'sha256' => $coverageHash],
+            ],
+            'comparison_digest' => SupportArchive::comparisonDigest($authoringHash, $coverageHash),
+        ];
+        $zip = new ZipArchive();
+        self::assertTrue($zip->open($pending, ZipArchive::CREATE));
+        self::assertTrue($zip->addFromString('manifest.json', json_encode($manifest, JSON_THROW_ON_ERROR)));
+        self::assertTrue($zip->addFromString(SupportArchive::AUTHORING, $authoring));
+        self::assertTrue($zip->addFromString(SupportArchive::COVERAGE, $coverage));
+        self::assertTrue($zip->close());
+        self::assertTrue(chmod($pending, 0600));
     }
 
     private function client(): DriveClient

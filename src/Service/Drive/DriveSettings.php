@@ -152,6 +152,15 @@ final class DriveSettings
         return preg_match('/\A[A-Za-z0-9_-]{1,128}\z/', $id) === 1;
     }
 
+    /** Enable automated support generation separately from the existing Drive commands. */
+    public function requireSupportEnabled(): void
+    {
+        $enabled = $this->values['support_enabled'] ?? '0';
+        if ($enabled !== '1') {
+            throw new DriveFailure($enabled === '0' ? 'disabled' : 'configuration');
+        }
+    }
+
     /** Return the media limit in bytes. */
     public function maxBytes(): int
     {
