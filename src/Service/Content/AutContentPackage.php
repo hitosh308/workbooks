@@ -7,6 +7,7 @@ use App\Service\Admin\AdminDenied;
 use App\Service\Drive\SupportArchive;
 use App\Service\Question\Question;
 use App\Service\Question\QuestionMarkdown;
+use DateInterval;
 use DateTimeImmutable;
 use DateTimeZone;
 
@@ -14,6 +15,8 @@ use DateTimeZone;
 final readonly class AutContentPackage
 {
     public const RULE_VERSION = 'CNT122-PRE-1-CANDIDATE';
+
+    private const SUPPORT_FRESHNESS = 'PT36H';
     private const IDENTITY = [
         'package_id', 'request_id', 'run_id', 'environment', 'certification', 'exam', 'rule_version',
     ];
@@ -168,12 +171,25 @@ final readonly class AutContentPackage
                 ),
             '制作支援データの識別情報またはcomparison_digestが一致しません。',
         );
+        $acquired = self::instant($support['acquired_at']);
+        $generated = self::instant($support['generated_at']);
+        $verified = self::instant($support['verified_at']);
+        $started = self::instant($support['use_started_at']);
+        self::require(
+            $acquired <= $generated && $generated <= $verified && $verified <= $started,
+            '制作支援データの取得・生成・検証・利用開始の時系列が不正です。',
+        );
+        self::require(
+            $started <= $acquired->add(new DateInterval(self::SUPPORT_FRESHNESS)),
+            '制作支援データの取得から利用開始までが36時間を超えています。',
+        );
         if ($trusted !== null) {
             self::require(
                 ($trusted['format'] ?? null) === SupportArchive::FORMAT
                     && ($trusted['environment'] ?? null) === $proof['environment']
                     && ($trusted['snapshot_id'] ?? null) === $support['snapshot_id']
                     && ($trusted['acquired_at'] ?? null) === $support['acquired_at']
+                    && ($trusted['generated_at'] ?? null) === $support['generated_at']
                     && ($trusted['comparison_digest'] ?? null) === $support['comparison_digest']
                     && ($trusted['files'][SupportArchive::AUTHORING]['sha256'] ?? null) === $proof['authoring_sha256']
                     && ($trusted['files'][SupportArchive::COVERAGE]['sha256'] ?? null) === $proof['coverage_sha256']

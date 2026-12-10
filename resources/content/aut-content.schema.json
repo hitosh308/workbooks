@@ -190,9 +190,12 @@
       "properties": {
         "snapshot_id": {"type": "string", "pattern": "^[0-9a-f]{32}$", "maxLength": 32},
         "acquired_at": {"$ref": "#/$defs/instant"},
+        "generated_at": {"$ref": "#/$defs/instant"},
+        "verified_at": {"$ref": "#/$defs/instant"},
+        "use_started_at": {"$ref": "#/$defs/instant"},
         "comparison_digest": {"$ref": "#/$defs/sha256"}
       },
-      "required": ["snapshot_id", "acquired_at", "comparison_digest"],
+      "required": ["snapshot_id", "acquired_at", "generated_at", "verified_at", "use_started_at", "comparison_digest"],
       "additionalProperties": false
     },
     "support_proof": {
@@ -448,7 +451,12 @@
         "revision": {"$ref": "#/$defs/revision"},
         "content_hash": {"$ref": "#/$defs/sha256"},
         "scope_hash": {"$ref": "#/$defs/sha256"},
+        "support_sha256": {"$ref": "#/$defs/sha256"},
         "reason": {"$ref": "#/$defs/text"},
+        "author_id": {"$ref": "#/$defs/code"},
+        "author_context_id": {"$ref": "#/$defs/code"},
+        "reviewer_id": {"$ref": "#/$defs/code"},
+        "reviewer_context_id": {"$ref": "#/$defs/code"},
         "fixed_at": {"$ref": "#/$defs/instant"},
         "distributed_at": {"$ref": "#/$defs/instant"},
         "received_at": {"$ref": "#/$defs/instant"},
@@ -466,6 +474,11 @@
         "revision",
         "content_hash",
         "scope_hash",
+        "support_sha256",
+        "author_id",
+        "author_context_id",
+        "reviewer_id",
+        "reviewer_context_id",
         "fixed_at",
         "distributed_at",
         "received_at",

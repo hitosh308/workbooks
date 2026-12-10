@@ -76,37 +76,78 @@ final class AutContentPackageTest extends TestCase
         AutContentPackage::verify(self::EXAMPLES . '/completion.zip', $environment, $certification, $exam);
     }
 
-    public function testTrustedOriginalSupportMustMatch(): void
+    public static function originalSupportChanges(): array
+    {
+        return [
+            'snapshot id' => ['snapshot_id', str_repeat('8', 32)],
+            'generated at' => ['generated_at', '2026-01-01T00:00:59.000000Z'],
+        ];
+    }
+
+    #[DataProvider('originalSupportChanges')]
+    public function testTrustedOriginalSupportMustMatch(string $field, string $value): void
     {
         $support = $this->support();
-        $support['snapshot_id'] = str_repeat('8', 32);
+        $support[$field] = $value;
         $this->expectException(AdminDenied::class);
         $this->expectExceptionMessage('検証済みsupport.zip');
         $this->verify(self::EXAMPLES . '/completion.zip', $support);
     }
 
-    public function testSupportAcquisitionPrecedesCurrentTargetFreeze(): void
+    public function testExactlyThirtySixHoursIsValidDuringLaterReverification(): void
     {
-        $manifest = &$this->documents['manifest.json'];
-        $evidence = &$this->documents['evidence.json'];
-        $reviews = &$this->documents['reviews.json']['reviews'];
-        $content = $this->documents['content.json'];
-        $manifest['support']['acquired_at'] = '2026-01-01T00:07:00Z';
-        $evidence['support']['identity'] = $manifest['support'];
-        foreach ($reviews as $index => &$review) {
-            $review['target']['scope_hash'] = AutContentPackage::scopeDigest(
-                AutContentPackage::masterDigest($content),
-                $content['questions'][$index],
-                $content['exam_questions'][$index],
-                $manifest,
-            );
-            $evidence['items'][$index]['target'] = $review['target'];
-            $this->sealReview($index);
-        }
-        unset($review);
+        $this->bindSupportTimes(['acquired_at' => '2025-12-30T12:01:30.000000Z']);
+        $archive = $this->pack();
+        $first = $this->verify($archive);
+        $resend = AutContentPackage::verify($archive, ...self::SCOPE, now: new DateTimeImmutable('2026-02-01Z'));
+        self::assertSame($first->zipSha256, $resend->zipSha256);
+        self::assertSame(2, $resend->manifest['counts']['passed']);
+    }
+
+    public function testAcquisitionToUseStartBeyondThirtySixHoursIsRejected(): void
+    {
+        $this->bindSupportTimes(['acquired_at' => '2025-12-30T12:01:29.999999Z']);
         $archive = $this->pack();
         $this->expectException(AdminDenied::class);
-        $this->expectExceptionMessage('取得より前');
+        $this->expectExceptionMessage('36時間');
+        $this->verify($archive);
+    }
+
+    public static function invalidSupportTimes(): array
+    {
+        return [
+            'generation before acquisition' => [['generated_at' => '2025-12-31T23:59:59Z'], '時系列'],
+            'verification before generation' => [['verified_at' => '2026-01-01T00:00:59Z'], '時系列'],
+            'use before verification' => [['use_started_at' => '2026-01-01T00:01:14.999999Z'], '時系列'],
+            'use after initial fixation' => [['use_started_at' => '2026-01-01T00:02:00.000001Z'], '初回制作対象'],
+            'acquisition after initial fixation' => [[
+                'acquired_at' => '2026-01-01T00:02:01.000000Z',
+                'generated_at' => '2026-01-01T00:02:02.000000Z',
+                'verified_at' => '2026-01-01T00:02:03Z',
+                'use_started_at' => '2026-01-01T00:02:04Z',
+            ], '初回制作対象'],
+        ];
+    }
+
+    #[DataProvider('invalidSupportTimes')]
+    public function testSupportTimelinesRejectInvalidTimesEvenBeforeLatestRevision(array $times, string $message): void
+    {
+        $this->revise();
+        $this->bindSupportTimes($times);
+        $archive = $this->pack();
+        $this->expectException(AdminDenied::class);
+        $this->expectExceptionMessage($message);
+        $this->verify($archive);
+    }
+
+    public function testOriginalSupportBindingIsCheckedOnEarlierRevisions(): void
+    {
+        $this->revise();
+        $this->sealReview();
+        $this->documents['evidence.json']['items'][0]['history'][0]['support_sha256'] = str_repeat('a', 64);
+        $archive = $this->pack();
+        $this->expectException(AdminDenied::class);
+        $this->expectExceptionMessage('利用開始日時が改訂の固定証跡');
         $this->verify($archive);
     }
 
@@ -128,6 +169,10 @@ final class AutContentPackageTest extends TestCase
             'evidence required count' => ['evidence', ['items', 1], null, '件数が一致しません'],
             'support mismatch' => ['evidence', ['support', 'identity', 'snapshot_id'], str_repeat('a', 32), '識別情報'],
             'support hash mismatch' => ['evidence', ['support', 'coverage_sha256'], str_repeat('a', 64), 'comparison_digest'],
+            'missing support verification time' => ['manifest', ['support', 'verified_at'], null, 'Schema不一致'],
+            'support use not bound to scope' => [
+                'manifest', ['support', 'use_started_at'], '2026-01-01T00:01:31Z', '識別情報',
+            ],
             'registered corpus count' => ['evidence', ['items', 0, 'duplicate_checks', 'registered', 'count'], 1, '重複照合の範囲'],
             'missing official examples' => ['evidence', ['items', 0, 'duplicate_checks', 'official_examples'], null, 'Schema不一致'],
             'duplicate warning' => ['evidence', ['items', 0, 'duplicate_checks', 'work_in_progress', 'result'], 'WARN', '重複照合に'],
@@ -143,6 +188,18 @@ final class AutContentPackageTest extends TestCase
             'answer embedded in blind' => ['evidence', ['items', 0, 'blind', 'explanation'], '正解の解説', 'Schema不一致'],
             'blind changed' => ['evidence', ['items', 0, 'blind', 'body'], '別の問題文', '正解非開示データ'],
             'answer original' => ['evidence', ['items', 0, 'fixed_answer', 'ids'], ['choice-11'], '固定原票'],
+            'fixed answer reviewer context' => [
+                'evidence', ['items', 0, 'fixed_answer', 'reviewer_context_id'], 'another-context', '固定原票',
+            ],
+            'latest history reviewer id' => [
+                'evidence', ['items', 0, 'history', 0, 'reviewer_id'], 'another-reviewer', '担当・会話識別子',
+            ],
+            'latest history reviewer context' => [
+                'evidence', ['items', 0, 'history', 0, 'reviewer_context_id'], 'another-context', '担当・会話識別子',
+            ],
+            'missing history reviewer context' => [
+                'evidence', ['items', 0, 'history', 0, 'reviewer_context_id'], null, 'Schema不一致',
+            ],
             'bad answer digest' => ['evidence', ['items', 0, 'history', 0, 'answer_sha256'], str_repeat('a', 64), '固定記録'],
             'bad disclosure digest' => ['evidence', ['items', 0, 'history', 0, 'disclosure_sha256'], str_repeat('a', 64), '開示記録'],
             'bad review digest' => ['evidence', ['items', 0, 'history', 0, 'review_sha256'], str_repeat('a', 64), '固定記録'],
@@ -253,8 +310,59 @@ final class AutContentPackageTest extends TestCase
         $this->sealReview();
         $result = $this->verify($this->pack());
         $target = $result->reviews['reviews'][0]['target'];
+        $item = $result->evidence['items'][0];
         self::assertSame(2, $target['production_revision']);
         self::assertSame(1, $target['import_version_no']);
+        self::assertSame(['fixture-reviewer', 'fixture-reviewer'], array_column($item['history'], 'reviewer_id'));
+        self::assertSame(['fixture-review-chat', 'new-review-chat'], array_column($item['history'], 'reviewer_context_id'));
+        self::assertSame('new-review-chat', $item['fixed_answer']['reviewer_context_id']);
+    }
+
+    public static function reusedContexts(): array
+    {
+        return [
+            'previous reviewer' => ['fixture-review-chat', '正解開示済み'],
+            'previous reviewer in different case' => ['FIXTURE-REVIEW-CHAT', '正解開示済み'],
+            'prior author after current author starts a new conversation' => ['fixture-author-chat', '改訂履歴の作問・レビューの会話分離'],
+        ];
+    }
+
+    #[DataProvider('reusedContexts')]
+    public function testRevisionRejectsReusedContextDespiteFreshAnswerAndDigests(string $context, string $message): void
+    {
+        $this->revise();
+        $review = &$this->documents['reviews.json']['reviews'][0];
+        $review['author']['context_id'] = 'new-author-chat';
+        $review['reviewer']['context_id'] = $context;
+        $this->sealReview();
+        $archive = $this->pack();
+        $this->expectException(AdminDenied::class);
+        $this->expectExceptionMessage($message);
+        $this->verify($archive);
+    }
+
+    public function testThirdRevisionCannotReuseTheFirstReviewConversation(): void
+    {
+        $this->revise();
+        $this->sealReview();
+        $this->revise();
+        $this->documents['reviews.json']['reviews'][0]['reviewer']['context_id'] = 'fixture-review-chat';
+        $this->sealReview();
+        $archive = $this->pack();
+        $this->expectException(AdminDenied::class);
+        $this->expectExceptionMessage('正解開示済み');
+        $this->verify($archive);
+    }
+
+    public function testSupportUseStartIsBoundIntoScopeHash(): void
+    {
+        $support = &$this->documents['manifest.json']['support'];
+        $support['use_started_at'] = '2026-01-01T00:01:31Z';
+        $this->documents['evidence.json']['support']['identity'] = $support;
+        $archive = $this->pack();
+        $this->expectException(AdminDenied::class);
+        $this->expectExceptionMessage('収録範囲');
+        $this->verify($archive);
     }
 
     public function testExistingQuestionUsesExplicitS050SuccessorFields(): void
@@ -479,24 +587,28 @@ final class AutContentPackageTest extends TestCase
         $r = &$this->documents['reviews.json']['reviews'][0];
         $item = &$this->documents['evidence.json']['items'][0];
         $question = &$this->documents['content.json']['questions'][0];
-        $prior = $item['history'][0];
-        $prior['archive'] = ['reference' => 'fixture:previous-evidence', 'sha256' => ImportPackage::digest($item)];
-        $question['explanation'] = '架空資料に基づいて補足した解説。';
-        $r['target']['production_revision'] = 2;
+        $revision = count($item['history']) + 1;
+        $minute = $revision === 2 ? '1' : '2';
+        $prior = &$item['history'][$revision - 2];
+        $prior['archive'] = ['reference' => "fixture:previous-evidence-$revision", 'sha256' => ImportPackage::digest($item)];
+        $question['explanation'] = "架空資料に基づいて補足した解説（改訂{$revision}）。";
+        $r['target']['production_revision'] = $revision;
         $r['target']['content_hash'] = QuestionContent::registrationDigest($question);
         $item['target'] = $r['target'];
-        $item['blind']['question_id'] = 'revised-neutral-paper';
-        $item['neutral_mapping']['question_id'] = 'revised-neutral-paper';
-        $r['answered_at'] = '2026-01-01T00:15:00Z';
-        $r['disclosed_at'] = '2026-01-01T00:16:00Z';
-        $r['reviewed_at'] = '2026-01-01T00:17:00Z';
-        $item['rights_checked_at'] = '2026-01-01T00:17:00Z';
-        $item['history'] = [$prior, [
-            'revision' => 2, 'reason' => '解説を補足したため再固定した。',
-            'fixed_at' => '2026-01-01T00:10:00Z', 'distributed_at' => '2026-01-01T00:12:00Z',
-            'received_at' => '2026-01-01T00:14:00Z',
-        ] + $item['history'][0]];
-        $this->documents['manifest.json']['created_at'] = '2026-01-01T00:18:00Z';
+        $item['blind']['question_id'] = "revised-neutral-paper-$revision";
+        $item['neutral_mapping']['question_id'] = $item['blind']['question_id'];
+        $r['reviewer']['context_id'] = $revision === 2 ? 'new-review-chat' : 'third-review-chat';
+        $r['answered_at'] = "2026-01-01T00:{$minute}5:00Z";
+        $r['disclosed_at'] = "2026-01-01T00:{$minute}6:00Z";
+        $r['reviewed_at'] = "2026-01-01T00:{$minute}7:00Z";
+        $item['rights_checked_at'] = $r['reviewed_at'];
+        $item['history'][] = [
+            'revision' => $revision, 'reason' => '解説を補足したため再固定した。',
+            'fixed_at' => "2026-01-01T00:{$minute}0:00Z", 'distributed_at' => "2026-01-01T00:{$minute}2:00Z",
+            'received_at' => "2026-01-01T00:{$minute}4:00Z", 'support_sha256' => $prior['support_sha256'],
+            'decision' => 'PASS',
+        ];
+        $this->documents['manifest.json']['created_at'] = "2026-01-01T00:{$minute}8:00Z";
     }
 
     private function sealReview(int $i = 0): void
@@ -511,7 +623,15 @@ final class AutContentPackageTest extends TestCase
             $history[$key] = $review[$key];
         }
         $history['blind_sha256'] = ImportPackage::digest($item['blind']);
-        $item['fixed_answer']['ids'] = $review['independent_answer_ids'];
+        foreach (['author', 'reviewer'] as $role) {
+            $history[$role . '_id'] = $review[$role]['id'];
+            $history[$role . '_context_id'] = $review[$role]['context_id'];
+        }
+        $item['fixed_answer'] = [
+            'ids' => $review['independent_answer_ids'],
+            'reviewer_id' => $review['reviewer']['id'],
+            'reviewer_context_id' => $review['reviewer']['context_id'],
+        ];
         $review['answer_sha256'] = PreregistrationReview::answerDigest($review, $item, $history);
         $history['answer_sha256'] = $review['answer_sha256'];
         $history['review_sha256'] = ImportPackage::digest($review);
@@ -520,6 +640,33 @@ final class AutContentPackageTest extends TestCase
             $item,
             $this->documents['content.json']['questions'][$i],
         );
+    }
+
+    private function bindSupportTimes(array $times): void
+    {
+        $manifest = &$this->documents['manifest.json'];
+        $evidence = &$this->documents['evidence.json'];
+        $content = $this->documents['content.json'];
+        $manifest['support'] = $times + $manifest['support'];
+        $evidence['support']['identity'] = $manifest['support'];
+        $digest = ImportPackage::digest($manifest['support']);
+        $masters = AutContentPackage::masterDigest($content);
+        foreach ($this->documents['reviews.json']['reviews'] as $i => &$review) {
+            $review['target']['scope_hash'] = AutContentPackage::scopeDigest(
+                $masters,
+                $content['questions'][$i],
+                $content['exam_questions'][$i],
+                $manifest,
+            );
+            $item = &$evidence['items'][$i];
+            $item['target'] = $review['target'];
+            $item['duplicate_checks']['registered']['acquired_at'] = $manifest['support']['acquired_at'];
+            foreach ($item['history'] as &$revision) {
+                $revision['support_sha256'] = $digest;
+            }
+            unset($revision);
+            $this->sealReview($i);
+        }
     }
 
     private function support(): array

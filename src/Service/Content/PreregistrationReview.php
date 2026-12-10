@@ -32,11 +32,9 @@ final class PreregistrationReview
                 && $item['attestation']['separate_conversations'] && $item['attestation']['answer_hidden_until_fixed'],
             '作問・レビューの担当分離、会話分離、解答固定までの非開示を確認してください。',
         );
-        $current = self::verifyHistory($review, $item['history'], $created);
+        $current = self::verifyHistory($review, $item['history'], $support['identity'], $created);
         $fixed = AutContentPackage::instant($current['fixed_at']);
         $reviewed = AutContentPackage::instant($review['reviewed_at']);
-        $acquired = AutContentPackage::instant($support['identity']['acquired_at']);
-        AutContentPackage::require($acquired <= $fixed, '制作支援データ取得より前に制作対象が固定されています。');
         self::verifyAnswer($review, $item, $question, $current);
         self::verifySources($item, $question, $catalog, $fixed, $reviewed);
         self::verifyDuplicateChecks($item['duplicate_checks'], $support, $reviewed);
@@ -54,6 +52,7 @@ final class PreregistrationReview
         return ImportPackage::digest([
             'target' => $review['target'],
             'blind_sha256' => $revision['blind_sha256'],
+            'support_sha256' => $revision['support_sha256'],
             'neutral_mapping' => $item['neutral_mapping'],
             'fixed_answer' => $item['fixed_answer'],
             'fixed_at' => $revision['fixed_at'],
@@ -119,15 +118,28 @@ final class PreregistrationReview
     /**
      * @param array<string,mixed> $review Current review.
      * @param list<array<string,mixed>> $history All production revisions.
+     * @param array<string,mixed> $support Original support identity and time of use.
      * @return array<string,mixed> Current revision record.
      */
-    private static function verifyHistory(array $review, array $history, DateTimeImmutable $created): array
-    {
+    private static function verifyHistory(
+        array $review,
+        array $history,
+        array $support,
+        DateTimeImmutable $created,
+    ): array {
         $target = $review['target'];
         $latest = count($history);
         AutContentPackage::require($latest === $target['production_revision'], '制作改訂と再レビューの履歴件数が一致しません。');
+        $firstFixed = AutContentPackage::instant($history[0]['fixed_at']);
+        AutContentPackage::require(
+            AutContentPackage::instant($support['use_started_at']) <= $firstFixed,
+            '制作支援データの利用開始より前に初回制作対象が固定されています。',
+        );
+        $supportDigest = ImportPackage::digest($support);
         $previousReviewTime = null;
         $distributions = [];
+        $authorContexts = [];
+        $reviewerContexts = [];
         foreach ($history as $index => $entry) {
             $revision = $index + 1;
             $fixed = AutContentPackage::instant($entry['fixed_at']);
@@ -145,10 +157,36 @@ final class PreregistrationReview
                     && $answered < $disclosed && $disclosed <= $reviewed && $reviewed <= $created,
                 '改訂の連番・理由・証跡の保全または制作・解答・開示・レビューの時系列が不正です。',
             );
+            AutContentPackage::require(
+                $entry['support_sha256'] === $supportDigest,
+                '制作支援データの識別情報・利用開始日時が改訂の固定証跡と一致しません。',
+            );
+            AutContentPackage::require(
+                strcasecmp($entry['author_id'], $entry['reviewer_id']) !== 0,
+                '改訂履歴の作問・レビューの担当分離を確認してください。',
+            );
+            $reviewerContext = strtolower($entry['reviewer_context_id']);
+            AutContentPackage::require(
+                !isset($reviewerContexts[$reviewerContext]),
+                '同一問題の再解答には正解開示済みのレビュー会話を再利用できません。',
+            );
             $previousReviewTime = $reviewed;
             $distributions[$entry['blind_sha256']] = true;
+            $authorContexts[strtolower($entry['author_context_id'])] = true;
+            $reviewerContexts[$reviewerContext] = true;
         }
+        AutContentPackage::require(
+            !array_intersect_key($authorContexts, $reviewerContexts),
+            '改訂履歴の作問・レビューの会話分離を確認してください。',
+        );
         $current = $history[$latest - 1];
+        AutContentPackage::require(
+            $current['author_id'] === $review['author']['id']
+                && $current['author_context_id'] === $review['author']['context_id']
+                && $current['reviewer_id'] === $review['reviewer']['id']
+                && $current['reviewer_context_id'] === $review['reviewer']['context_id'],
+            '最新改訂の担当・会話識別子がレビュー原票と一致しません。',
+        );
         AutContentPackage::require(
             $current['content_hash'] === $target['content_hash'] && $current['scope_hash'] === $target['scope_hash']
                 && $current['answered_at'] === $review['answered_at']
