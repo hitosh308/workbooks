@@ -2,6 +2,8 @@
 
 ## 現在の作業状況
 
+- AUT-002は `feature/aut-002` で、環境別のサービスアカウント・Drive一覧／固定更新・SHA-256照合・配備と共用する排他を実装。既定無効。PR最新HEADの全回帰CI結果・実測を確認し、別途オーナー承認後に検証環境の実機受入へ進む。AUT-QA-001の正式ルール改訂とAUT-005の登録直前照合・冪等性は後続。[承認・運用・受入結果](aut-002.md) · [PR一覧](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Faut-002)
+
 - CNT-112-I13は `feature/cnt-112-i13` で公式サイト、根拠資料、Markdown、教材、管理資料の外部リンクアイコンを統一。楽天指定HTMLは原本と別タブの表示案内を維持。次回はPR最新HEADの全回帰CIの結果・実測時間とオーナーレビューを確認する。[PR一覧](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fcnt-112-i13) · [受入検証・画面キャプチャ](ui-design/cnt-112-i13/README.md)
 - CNT-112-I12（PR #84）は `d60e545` でmainに統合済み。S047に試験版ステータス検索を追加し、S049とドロップダウン、GETパラメーター検証を共通化。[全回帰CI #259](https://github.com/hitosh308/workbooks/actions/runs/48445838322) は全13ジョブ成功。[AC01〜20・SQL計測・画面キャプチャ](ui-design/cnt-112-i12/README.md)
 - CNT-112-I06（PR #83）は `bff92a0` でmainに統合済み。S049の資格＞試験版＞問題のツリー、最新版の複数状態検索、収録履歴と未収録の表示、独立ページングを追加。[AC01〜42・SQL計測・画面キャプチャ](ui-design/cnt-112-i06/README.md)

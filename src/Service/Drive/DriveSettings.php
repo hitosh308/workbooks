@@ -1,0 +1,194 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Service\Drive;
+
+use RuntimeException;
+use WorkbooksPrivateJson;
+
+final class DriveSettings
+{
+    public const ZIP = 'application/zip';
+    public const JSON = 'application/json';
+    public const FOLDER = 'application/vnd.google-apps.folder';
+    public const TOKEN_URI = 'https://oauth2.googleapis.com/token';
+
+    private const ID_FIELDS = ['exchange_folder_id', 'pending_folder_id', 'support_file_id', 'results_file_id'];
+
+    /** @param array<string,string> $values Private Drive settings. */
+    private function __construct(public readonly string $environment, private readonly array $values)
+    {
+    }
+
+    /** Load the enabled private profile and check it against the counterpart when present. */
+    public static function load(string $private, string $environment, ?string $otherPrivate = null): self
+    {
+        $file = $private . '/drive.json';
+        try {
+            WorkbooksPrivateJson::directory($private);
+            if (!self::exists($file)) {
+                throw new DriveFailure('disabled');
+            }
+            [$values] = WorkbooksPrivateJson::read($file);
+            if (($values['environment'] ?? '') !== $environment) {
+                throw new DriveFailure('environment');
+            }
+            if (($values['enabled'] ?? '0') === '0') {
+                throw new DriveFailure('disabled');
+            }
+            $settings = new self($environment, $values);
+            $settings->validate();
+            if ($otherPrivate !== null && self::exists($otherPrivate . '/drive.json')) {
+                WorkbooksPrivateJson::directory($otherPrivate);
+                [$other] = WorkbooksPrivateJson::read($otherPrivate . '/drive.json');
+                $settings->checkOtherEnvironment($other);
+            }
+
+            return $settings;
+        } catch (DriveFailure $failure) {
+            throw $failure;
+        } catch (RuntimeException) {
+            throw new DriveFailure('private_configuration');
+        }
+    }
+
+    /** Reject malformed profiles and overlapping IDs before making requests. */
+    private function validate(): void
+    {
+        if (
+            ($this->values['enabled'] ?? '') !== '1'
+            || !preg_match('/\A[a-z0-9_-]+@[a-z0-9.-]+\.iam\.gserviceaccount\.com\z/', $this->email())
+        ) {
+            throw new DriveFailure('configuration');
+        }
+        $ids = [];
+        foreach (self::ID_FIELDS as $field) {
+            $id = $this->id($field);
+            if (!self::validId($id) || isset($ids[$id])) {
+                throw new DriveFailure('configuration');
+            }
+            $ids[$id] = true;
+        }
+        $this->limit('max_bytes', 33554432, 104857600);
+        $this->limit('timeout_seconds', 20, 60);
+        $this->limit('run_timeout_seconds', 120, 600);
+        $this->limit('max_attempts', 3, 4);
+        $this->limit('max_pages', 10, 100);
+    }
+
+    /** @param array<string,string> $other Settings read from the counterpart's fixed private root. */
+    private function checkOtherEnvironment(array $other): void
+    {
+        $expected = $this->environment === 'staging' ? 'production' : 'staging';
+        if (($other['environment'] ?? '') !== $expected || ($other['service_account_email'] ?? '') === $this->email()) {
+            throw new DriveFailure('environment');
+        }
+        foreach (self::ID_FIELDS as $field) {
+            foreach (self::ID_FIELDS as $otherField) {
+                if (($other[$otherField] ?? '') === $this->id($field)) {
+                    throw new DriveFailure('environment');
+                }
+            }
+        }
+    }
+
+    /** @return array<string,string> Only fields used for service-account OAuth signing. */
+    public function credentials(string $private): array
+    {
+        try {
+            [$key] = WorkbooksPrivateJson::read($private . '/drive-service-account.json');
+        } catch (RuntimeException) {
+            throw new DriveFailure('private_configuration');
+        }
+        if (($key['client_email'] ?? '') !== $this->email()) {
+            throw new DriveFailure('environment');
+        }
+        $pem = $key['private_key'] ?? '';
+        if (
+            ($key['type'] ?? '') !== 'service_account' || ($key['token_uri'] ?? '') !== self::TOKEN_URI
+            || !preg_match('/\A[0-9a-f]{40}\z/', $key['private_key_id'] ?? '')
+            || !str_starts_with($pem, "-----BEGIN PRIVATE KEY-----\n")
+        ) {
+            throw new DriveFailure('credentials');
+        }
+
+        return array_intersect_key($key, array_flip(['client_email', 'private_key', 'private_key_id']));
+    }
+
+    /** Read an ID from the validated profile. */
+    public function id(string $field): string
+    {
+        return $this->values[$field] ?? '';
+    }
+
+    /** @return array{id:string,name:string,mime:string} */
+    public function writable(string $role): array
+    {
+        return match ($role) {
+            'support' => ['id' => $this->id('support_file_id'), 'name' => 'support.zip', 'mime' => self::ZIP],
+            'results' => ['id' => $this->id('results_file_id'), 'name' => 'results.json', 'mime' => self::JSON],
+            default => throw new DriveFailure('target'),
+        };
+    }
+
+    /** Allow a Drive ID to be used as a path segment and a list-query value. */
+    public static function validId(string $id): bool
+    {
+        return preg_match('/\A[A-Za-z0-9_-]{1,128}\z/', $id) === 1;
+    }
+
+    /** Return the media limit in bytes. */
+    public function maxBytes(): int
+    {
+        return $this->limit('max_bytes', 33554432, 104857600);
+    }
+
+    /** Return the per-request timeout in seconds. */
+    public function timeout(): int
+    {
+        return $this->limit('timeout_seconds', 20, 60);
+    }
+
+    /** Return the end-to-end HTTP budget in seconds. */
+    public function runTimeout(): int
+    {
+        return $this->limit('run_timeout_seconds', 120, 600);
+    }
+
+    /** Return the maximum attempts per read or token exchange. */
+    public function attempts(): int
+    {
+        return $this->limit('max_attempts', 3, 4);
+    }
+
+    /** Return the maximum number of list pages. */
+    public function maxPages(): int
+    {
+        return $this->limit('max_pages', 10, 100);
+    }
+
+    /** Validate a bounded positive integer from the flat private profile. */
+    private function limit(string $field, int $default, int $maximum): int
+    {
+        $value = $this->values[$field] ?? (string)$default;
+        if (!preg_match('/\A[1-9][0-9]{0,8}\z/', $value) || (int)$value > $maximum) {
+            throw new DriveFailure('configuration');
+        }
+
+        return (int)$value;
+    }
+
+    /** Return the account bound to this environment. */
+    private function email(): string
+    {
+        return $this->values['service_account_email'] ?? '';
+    }
+
+    /** Treat even a dangling marker or settings symlink as present. */
+    public static function exists(string $path): bool
+    {
+        clearstatcache(true, $path);
+
+        return file_exists($path) || is_link($path);
+    }
+}
