@@ -221,7 +221,7 @@ php_value session.save_path "$checkout/tmp/sessions"
 TypesConfig /etc/mime.types
 DocumentRoot "$public"
 $tls
-<FilesMatch "^(index|legacy-probe)\.php$">
+<FilesMatch "^(index|legacy-probe|aut-001-c01)\.php$">
   SetHandler application/x-httpd-php
 </FilesMatch>
 $fences

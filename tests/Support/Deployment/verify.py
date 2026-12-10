@@ -54,15 +54,16 @@ def deploy(action, *extra, ok=True):
     return run("bin/deploy", action, target, *extra, ok=ok)
 
 
-def stage_request(path, *options, authenticated=False, port=None):
+def stage_request(path, *options, authenticated=False, port=None, credential=None):
     url = urlsplit(origin)
     address = origin if port is None else f"http://{url.hostname}:{port}"
     args = [real_curl, "-q", "--noproxy", "*", "--silent", "--include", "--write-out", "\n%{http_code}",
             "--resolve", f"{url.hostname}:{port or url.port}:127.0.0.1"]
     config = None
-    if authenticated:
+    if authenticated or credential:
         args += ["--basic", "--config", "-"]
-        config = f'user = "{probe_user}:{probe_password}"\n'
+        user, password = credential or (probe_user, probe_password)
+        config = f'user = "{user}:{password}"\n'
     return subprocess.run([*args, *options, address + path], input=config, capture_output=True, text=True,
                           check=True).stdout
 
@@ -658,6 +659,8 @@ for key in ("SECURITY_SALT", "OPERATION_CONTEXT_EPOCH", "LEARNING_SESSION_EPOCH"
 deploy("review")
 args = ["--backup", str(private / "backups/fixture.sql"), "--window-confirmed",
         "--approve-public", "index.php", ".htaccess"]
+if staging:
+    args.append("aut-001-c01.php")
 file.write_text(json.dumps(env | {"APP_ENV": "production"}))
 deploy("apply", *args, ok=False)
 assert not (private / "deployment.json").exists()
@@ -703,6 +706,21 @@ deploy("apply", *args)
 run("bin/deploy", "status")
 if staging:
     assert (public / "index.php").read_bytes() == (root / "deployment/staging-index.php").read_bytes()
+    poc = "/aut-001-c01.php"
+    assert (public / poc[1:]).read_bytes() == (root / "deployment/staging-aut-001-c01.php").read_bytes()
+    poc_root = private / "aut-001-c01"
+    poc_root.mkdir(mode=0o700)
+    poc_credential = ("aut-001-c01", secrets.token_hex(24))
+    password_hash = subprocess.run(["php", "-r", "echo password_hash(stream_get_contents(STDIN), PASSWORD_BCRYPT);"],
+                                   input=poc_credential[1], capture_output=True, text=True, check=True).stdout
+    (poc_root / "basic.htpasswd").write_text(f"{poc_credential[0]}:{password_hash}\n")
+    (poc_root / "enabled.json").write_text(json.dumps({"expires_at": str(int(time.time()) + 60)}))
+    try:
+        for method in ("GET", "POST"):
+            status = stage_request(poc, "--request", method, credential=poc_credential).rsplit("\n", 1)[-1]
+            assert status == "503", ("PoC write fence", method, status)
+    finally:
+        shutil.rmtree(poc_root)
     tls = urlsplit(origin)
     file.rename(private / "environment.saved")
     assert stage_request("/", authenticated=True).endswith("\n503")
@@ -726,6 +744,8 @@ if staging:
     assert stage_request("/legacy-probe.php", authenticated=True).endswith("\n503")
     assert stage_request("/", "--header", "Cookie: cw_guest=fake", authenticated=True).endswith("\n503")
     window.unlink()
+    for authenticated in (False, True):
+        assert stage_request(poc, authenticated=authenticated).endswith("\n403")
     assert stage_request("/legacy-probe.php", authenticated=True).endswith("\n403")
     (public / "legacy-probe.php").unlink()
     assert stage_request("/").endswith("\n401")

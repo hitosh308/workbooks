@@ -9,6 +9,20 @@ AuthUserFile "@AUTH_FILE@"
     Require expr "reqenv('HTTPS') == 'on' && req('Host') =~ m#^@HOST_REGEX@$#i"
     Require valid-user
 </RequireAll>
+# The dedicated password file exists only for this exact staging endpoint.
+<Files "aut-001-c01.php">
+    AuthType Basic
+    AuthName "Workbooks AUT-001-C01"
+    AuthBasicProvider file
+    AuthUserFile "@AUT_POC_ROOT@/basic.htpasswd"
+    AuthMerging Off
+    <RequireAll>
+        Require expr "%{REQUEST_URI} == '/aut-001-c01.php' && reqenv('HTTPS') == 'on' && req('Host') =~ m#^@HOST_REGEX@$#i && -f '@AUT_POC_ROOT@/enabled.json'"
+        Require user aut-001-c01
+    </RequireAll>
+    AcceptPathInfo Off
+    LimitRequestBody 1048576
+</Files>
 Header onsuccess unset Cache-Control
 Header always set Cache-Control "private, no-store"
 Header always set X-Robots-Tag "noindex, nofollow, noarchive"
@@ -20,6 +34,7 @@ RewriteCond %{REQUEST_METHOD} ^(?:GET|HEAD)$
 RewriteRule ^__deployment_access_probe__$ - [R=204,END]
 RewriteRule ^$ index.php [END]
 RewriteRule ^index\.php$ - [END]
+RewriteRule ^aut-001-c01\.php$ - [END]
 RewriteCond %{REQUEST_FILENAME} -f
 RewriteRule ^(?:css/[a-zA-Z0-9_/-]+\.css|js/[a-zA-Z0-9_/-]+\.js|img/[a-zA-Z0-9_/-]+\.(?:png|webp|jpe?g)|vendor/[a-zA-Z0-9_-]+-[0-9.]+/(?:[a-zA-Z0-9_-]+(?:\.min)?\.(?:css|js)|LICENSE))$ - [END]
 RewriteCond %{REQUEST_FILENAME} -f [OR]

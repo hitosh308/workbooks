@@ -23,7 +23,7 @@ final class Deploy
     private const STAGING_DB_NAME = 'heibon-salaryman_workbooks_stg';
     private const BOOTSTRAP_MIGRATIONS = 'eb7725be38133f62f338dbbc22611d9f332e276e';
     private const REPOSITORY = 'hitosh308/workbooks';
-    private const CONTROLS = ['index.php', '.htaccess'];
+    private const CONTROLS = ['index.php', '.htaccess', 'aut-001-c01.php'];
     private const CACHES = ['_cake_model_', '_cake_translations_'];
     private const STEPS = ['git', 'composer', 'migrations', 'assets', 'public-controls', 'cache', 'smoke'];
     private const SHA = '~\A[0-9a-f]{40}\z~';
@@ -497,8 +497,12 @@ final class Deploy
                 : strtr($this->blob($target, $template), [
                     '@HOST_REGEX@' => $hostRegex,
                     '@AUTH_FILE@' => $this->private . '/basic.htpasswd',
+                    '@AUT_POC_ROOT@' => $this->private . '/aut-001-c01',
                 ]),
         ];
+        if ($this->staging) {
+            $desired = ['aut-001-c01.php' => $this->blob($target, 'deployment/staging-aut-001-c01.php')] + $desired;
+        }
         $changes = [];
         foreach ($desired as $name => $new) {
             $path = $this->public . '/' . $name;
@@ -1171,7 +1175,7 @@ final class Deploy
                 case '-h':
                 case '--help':
                     echo "Usage: bin/deploy {init|check|dry-run|review|apply|status} [target]\n"
-                        . "       [--window-confirmed] [--backup PATH] [--approve-public index.php .htaccess]\n"
+                        . "       [--window-confirmed] [--backup PATH] [--approve-public index.php .htaccess aut-001-c01.php]\n"
                         . "       Staging: {data-load|data-remove} --window-confirmed --backup PATH\n"
                         . "       Production: init --prepare | {check|dry-run|review|apply} --bootstrap SHA | status\n"
                         . "       Production guest: {check|dry-run|review|apply} SHA [--backup SNAPSHOT_ID] | status\n";
