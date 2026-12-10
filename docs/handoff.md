@@ -2,7 +2,8 @@
 
 ## 現在の作業状況
 
-- CNT-112-I12でS047に試験版ステータス検索を追加し、S049とドロップダウン、GETパラメーター検証を共通化。次回はレビュー用PRの最新HEADの全回帰CIとオーナーレビューを確認する。[AC01〜20・SQL計測・画面キャプチャ](ui-design/cnt-112-i12/README.md)
+- CNT-112-I13は `feature/cnt-112-i13` で公式サイト、根拠資料、Markdown、教材、管理資料の外部リンクアイコンを統一。楽天指定HTMLは原本と別タブの表示案内を維持。次回はPR最新HEADの全回帰CIの結果・実測時間とオーナーレビューを確認する。[PR一覧](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fcnt-112-i13) · [受入検証・画面キャプチャ](ui-design/cnt-112-i13/README.md)
+- CNT-112-I12（PR #84）は `d60e545` でmainに統合済み。S047に試験版ステータス検索を追加し、S049とドロップダウン、GETパラメーター検証を共通化。[全回帰CI #259](https://github.com/hitosh308/workbooks/actions/runs/48445838322) は全13ジョブ成功。[AC01〜20・SQL計測・画面キャプチャ](ui-design/cnt-112-i12/README.md)
 - CNT-112-I06（PR #83）は `bff92a0` でmainに統合済み。S049の資格＞試験版＞問題のツリー、最新版の複数状態検索、収録履歴と未収録の表示、独立ページングを追加。[AC01〜42・SQL計測・画面キャプチャ](ui-design/cnt-112-i06/README.md)
 - CNT-112-I05（PR #82）は `82b6634` でmainに統合済み。[全回帰CI #255](https://github.com/hitosh308/workbooks/actions/runs/48437202471) は全13ジョブ成功。[S047受入検証・画面キャプチャ](ui-design/cnt-112-i05/README.md)
 - CNT-112-I09（PR #81）はmainに統合済み。ブックマークの簡素化、出題ナビゲーションの表示・配色改善、外部リンクの別タブ対応を実装。基準mainの隔離Chromiumでは根拠資料の別タブ動作を再現済み。検証環境での指摘の原因は未特定。[受入検証と画面キャプチャ](ui-design/cnt-112-i09/README.md)

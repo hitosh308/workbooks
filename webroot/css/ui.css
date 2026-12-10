@@ -39,8 +39,12 @@ h1 { font-size: clamp(1.6rem, 1.2rem + 1.5vw, 2.25rem); line-height: 1.35; }
 h2 { font-size: clamp(1.25rem, 1.1rem + .55vw, 1.55rem); }
 legend { font-size: 1rem; }
 .ui-external-link::after {
-    content: "↗" / "";
-    margin-inline-start: .25em;
+    /* A word joiner keeps the inline icon with the end of the link text. */
+    content: "\2060" / "";
+    padding-inline-end: 1.1em;
+    background-color: currentColor;
+    mask: url("../img/external-link.png") right center / .85em .85em no-repeat;
+    forced-color-adjust: preserve-parent-color;
 }
 a:focus-visible, button:focus-visible, .btn:focus-visible, input:focus-visible,
 select:focus-visible, textarea:focus-visible, summary:focus-visible, .form-control:focus-visible,

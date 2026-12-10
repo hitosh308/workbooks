@@ -40,11 +40,12 @@ if (
                     </li>
                 <?php endforeach; ?></ul>
             <?php elseif ($this->Ui->isHttpsUrl($url ?? '')) : ?>
-                <?= $this->Html->link('教材の詳細を見る（外部サイト・別タブ）', $url, [
-                    'class' => 'btn btn-outline-secondary',
-                    'target' => '_blank',
-                    'rel' => 'sponsored noopener noreferrer',
-                ]) ?>
+                <?= $this->Ui->externalLink(
+                    '教材の詳細を見る',
+                    $url,
+                    'sponsored noopener noreferrer',
+                    'btn btn-outline-secondary',
+                ) ?>
             <?php endif; ?>
         </div>
     </div>

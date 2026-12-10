@@ -63,10 +63,16 @@ final class UiHelper extends Helper
      * @param string $label Visible link text.
      * @param string $url Destination already accepted by the caller's URL policy.
      * @param string $rel Existing link relationship tokens.
+     * @param string $class Additional presentation classes.
      * @return string
      */
-    public function externalLink(string $label, string $url, string $rel = ''): string
+    public function externalLink(string $label, string $url, string $rel = '', string $class = ''): string
     {
-        return $this->Html->link($label, $url, ExternalLink::attributes($url, $rel));
+        $attributes = ExternalLink::attributes($url, $rel);
+        if ($class !== '') {
+            $attributes['class'] = trim($class . ' ' . ($attributes['class'] ?? ''));
+        }
+
+        return $this->Html->link($label, $url, $attributes);
     }
 }

@@ -10,7 +10,7 @@ from jsonschema import Draft202012Validator, FormatChecker
 from playwright.sync_api import expect, sync_playwright
 import yaml
 
-from browser import api_request, check_external_popup, fictional_metadata, signed_update, sql, uuid4
+from browser import api_request, capture_external_links, check_external_popup, fictional_metadata, signed_update, sql, uuid4
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -161,6 +161,7 @@ def run(origin, spec_path, container, executable, screenshots):
             expect(choice).to_be_checked()
             expect(confidence).to_be_checked()
             assert get(path, actor) == before
+        capture_external_links(page, screenshots, "question")
         print("CNT-112-ISSUE-011 PASS: Markdown prompt and choice links retain unsaved inputs and the saved session")
 
         other = browser.new_context()
@@ -260,17 +261,13 @@ def run(origin, spec_path, container, executable, screenshots):
         expect(page.get_by_text("正解の根拠", exact=False)).to_be_visible()
         expect(page.get_by_text("選択済み", exact=False).first).to_be_visible()
         expect(page.get_by_role("img", name="解説図", exact=True)).to_be_visible()
-        expect(page.get_by_role("link", name="検証専用の架空根拠資料（別タブ）")).to_have_attribute("target", "_blank")
-        expect(page.get_by_role("link", name="検証専用の架空根拠資料（別タブ）")).to_have_attribute("rel", "noopener noreferrer")
         assert not external and page.locator("iframe").count() == 0
         assert not page.locator('img[src^="javascript:"]').count()
-        ctx.route("https://example.invalid/**", lambda route: route.fulfill(status=200, body="fixture"))
-        with page.expect_popup() as popup:
-            page.get_by_role("link", name="検証専用の架空根拠資料（別タブ）").click()
-        popup.value.close()
-        assert page.url == practice + "/explanation/1"
+        source = page.get_by_role("link", name="検証専用の架空根拠資料", exact=True)
+        check_external_popup(page, source, "https://example.invalid/dev004", "noopener noreferrer")
         check_external_popup(page, page.get_by_role("link", name="解説本文の資料", exact=True),
                              "https://example.invalid/explanation")
+        capture_external_links(page, screenshots, "explanation")
         assert "REV02_EXPLANATION_V2" not in page.content() and "新版の架空根拠" not in page.content()
         for code in ("foreign-diagram", "stopped-diagram", "unapproved-video"):
             assert page.request.get(practice + "/media/1/" + code).status == 404
