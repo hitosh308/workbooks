@@ -27,6 +27,9 @@ CHECKS = ("ANSWER_ACCURACY", "ANSWER_UNIQUENESS", "EXPLANATION_ACCURACY", "SOURC
 WEIGHTS = dict(zip(("accuracy", "sources", "scope", "clarity", "choices", "learning", "difficulty"),
                    (30, 20, 15, 10, 10, 10, 5)))
 NG = {f"NG-{number:02d}" for number in range(1, 11)}
+EVIDENCE_RULE = "AUT010-EVIDENCE-1"
+WORK_PROCESS = "WORK_PROCESS"
+PUBLIC_REFERENCE = "PUBLIC_SOURCE_REVIEW"
 POPULATIONS = {"registered": "ALL_CERTIFICATIONS_ALL_VERSIONS", "work_in_progress": "WORK_IN_PROGRESS",
                "official_examples": "OFFICIAL_EXAMPLES"}
 

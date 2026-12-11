@@ -9,14 +9,20 @@ use App\Service\Drive\DriveSettings;
 
 final readonly class QueueProfile
 {
+    public const WORK_PROCESS = 'WORK_PROCESS';
+    public const PUBLIC_REFERENCE = 'PUBLIC_SOURCE_REVIEW';
+    public const RETAINED_ORIGINAL = 'RETAINED_ORIGINAL';
+    public const EVIDENCE_RULE = 'AUT010-EVIDENCE-1';
+
     public string $environment;
     public string $generation;
     public string $worker;
-    public string $observer;
+    public ?string $observer;
     public string $method;
     public string $digest;
     public string $officialIndex;
-    public string $observerEmail;
+    public ?string $observerEmail;
+    public string $officialMode;
     public int $maxRequested;
 
     /**
@@ -25,19 +31,24 @@ final readonly class QueueProfile
      */
     private function __construct(private array $data, array $driveScope)
     {
-        QueueDocument::check(($data['format'] ?? null) === 'aut-queue-profile-1'
+        $format = $data['format'] ?? null;
+        $method = $data['method'] ?? null;
+        $versioned = $format === 'aut-queue-profile-2'
+            && ($data['evidence_rule'] ?? null) === self::EVIDENCE_RULE
+            && in_array($data['official_mode'] ?? null, [self::RETAINED_ORIGINAL, self::PUBLIC_REFERENCE], true);
+        $legacy = $format === 'aut-queue-profile-1'
+            && !array_key_exists('evidence_rule', $data) && !array_key_exists('official_mode', $data);
+        $work = $versioned && $method === self::WORK_PROCESS;
+        QueueDocument::check(($legacy || $versioned)
+            && ($work
+                ? !array_key_exists('observer', $data) && !array_key_exists('observer_email', $data)
+                : self::independentObserver($data, $driveScope))
             && ($data['environment'] ?? null) === AutQualityRule::ENVIRONMENT
             && QueueDocument::code($data['generation'] ?? null)
-            && QueueDocument::code($data['worker'] ?? null) && QueueDocument::code($data['observer'] ?? null)
-            && $data['worker'] !== $data['observer']
-            && in_array($data['method'] ?? null, ['INDEPENDENT_WITNESS', 'PLATFORM'], true)
+            && QueueDocument::code($data['worker'] ?? null)
             && is_string($data['skill_commit'] ?? null)
             && preg_match('/\A[0-9a-f]{40}\z/', $data['skill_commit']) === 1
             && QueueDocument::digest($data['official_index_sha256'] ?? null)
-            && is_string($data['observer_email'] ?? null)
-            && filter_var($data['observer_email'], FILTER_VALIDATE_EMAIL)
-            && strcasecmp($data['observer_email'], $driveScope['queue_worker_email'] ?? '') !== 0
-            && strcasecmp($data['observer_email'], $driveScope['service_account_email'] ?? '') !== 0
             && is_int($data['max_requested'] ?? null) && $data['max_requested'] >= 1 && $data['max_requested'] <= 500
             && is_array($data['allocation'] ?? null) && array_is_list($data['allocation'])
             && count($data['allocation']) >= 1 && count($data['allocation']) <= 100, 'queue_configuration');
@@ -63,12 +74,42 @@ final readonly class QueueProfile
         $this->environment = $data['environment'];
         $this->generation = $data['generation'];
         $this->worker = $data['worker'];
-        $this->observer = $data['observer'];
+        $this->observer = $data['observer'] ?? null;
         $this->method = $data['method'];
         $this->officialIndex = $data['official_index_sha256'];
-        $this->observerEmail = $data['observer_email'];
+        $this->observerEmail = $data['observer_email'] ?? null;
+        $this->officialMode = $versioned ? $data['official_mode'] : self::RETAINED_ORIGINAL;
         $this->maxRequested = $data['max_requested'];
         $this->digest = ImportPackage::digest(['profile' => $data, 'drive' => $driveScope]);
+    }
+
+    /**
+     * Require a separate approved Drive principal for independently acquired observations.
+     *
+     * @param array<string,mixed> $data
+     * @param array<string,string> $driveScope
+     */
+    private static function independentObserver(array $data, array $driveScope): bool
+    {
+        $email = $data['observer_email'] ?? null;
+
+        return in_array($data['method'] ?? null, ['INDEPENDENT_WITNESS', 'PLATFORM'], true)
+            && QueueDocument::code($data['observer'] ?? null)
+            && ($data['worker'] ?? null) !== $data['observer']
+            && is_string($email) && filter_var($email, FILTER_VALIDATE_EMAIL)
+            && strcasecmp($email, $driveScope['queue_worker_email'] ?? '') !== 0
+            && strcasecmp($email, $driveScope['service_account_email'] ?? '') !== 0;
+    }
+
+    /** @return array<string,string> */
+    public function evidencePolicy(): array
+    {
+        return $this->data['format'] === 'aut-queue-profile-2' ? [
+            'rule' => self::EVIDENCE_RULE,
+            'method' => $this->method,
+            'official_mode' => $this->officialMode,
+            'official_index_sha256' => $this->officialIndex,
+        ] : [];
     }
 
     /** Load the staging owner policy from a fixed private file. */

@@ -7,7 +7,7 @@
 - REV02はCI #288の `Test / database` で不足していた `rg` を、DBアクセス拒否の判定箇所で `grep -Fq` に変更した。`rg` がないPATHでMySQL 8.0.46・8.4.13の隔離試験が成功。次回はPR最新HEADの全回帰を確認する。[CI #288のDBジョブ](https://github.com/hitosh308/workbooks/actions/runs/48753622822/job/149875714657)
 
 - AUT-009（`feature/aut-009`）はS050・S051、手動／自動品質ルール、問題版・採用レビュー・学習履歴との互換性を机上確認した。既存データの再登録・一律再評価・履歴削除は不要。変更は `docs/aut-009.md`、`docs/deployment.md`、`docs/aut-008.md`、本書。日次バックアップ外の保全と復元照合、キュー設定下の再送・停止手順を追記。コード変更なし、差分確認と `git diff --check` を実施。基準 main `9b94611` のCI #284は全13ジョブ成功（7分50秒）。[AUT-009](aut-009.md) · [CI #284](https://github.com/hitosh308/workbooks/actions/runs/48734258290)
-- AUT-010は検証の手動Workで実Drive権限・支援・制作・独立観測・下書き・S051を受入。AUT-011は定期Workとさくらcronで排他、結果照合、停止・再開と通常運用の `PLATFORM` 実取得を受入。どちらも未実施。オーナー作業は検証配備・Google設定・観測主体と経路の承認、公式索引／採用配分・固定SHAの確定、通常DB登録・検証公開・cron／Workスケジュールの個別承認、保全・再開と量産の判断。[試験とオーナー作業](aut-009.md#aut-010-手動workによる統合受入)
+- AUT-010-A-FIX01（`feature/aut-010-a-fix01`）は基準 main `cf82a59e` にAUT010-J08・J09を反映。通常は `WORK_PROCESS` と、利用条件・対象範囲に応じた公式例題方式を選ぶ。旧プロファイルは厳格方式を継続。関連PHPUnit 171件、PHPCS、PHPStanが成功。次回はPR・CIと承認済みの索引・プロファイル・固定スキルSHAを確認してから検証受入へ進む。実機操作、登録、制作、公開は未実施。[設定と切替](aut-008.md#証跡方式の切替) · [AUT-010・011受入](aut-009.md#aut-010-手動workによる統合受入)
 
 - AUT-008-REV01（PR #93）はWork・さくら間をDrive非同期へ変更。固定 `queue.json`、`support.zip`、`results.json` と実行要求・証跡の読戻しを使用する。独立観測の署名必須とWorkのSSH・生OAuthを廃止し、取得主体・原本・時系列の検証を維持。非空公式例題の比較形式を是正。基準HEAD `deff200` のCI #282は全13ジョブ成功（7分34秒）。実Workと定期実行はAUT-010・011へ。[REV01の受入と復旧](aut-008.md) · [基準CI #282](https://github.com/hitosh308/workbooks/actions/runs/48728905626)
 

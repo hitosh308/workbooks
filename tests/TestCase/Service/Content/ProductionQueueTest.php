@@ -194,6 +194,49 @@ final class ProductionQueueTest extends TestCase
         self::assertSame($next, $this->store()->active());
     }
 
+    public function testVersionedWorkPolicyAppliesToNewRunsWithoutAnObservationFile(): void
+    {
+        $rows = [ProductionQueue::INPUTS, $this->row('legacy-run', 0), $this->row('work-run', 1)];
+        $legacy = $this->store();
+        $oldEntry = $legacy->claim($rows, 'server', $this->now);
+        self::assertArrayNotHasKey('evidence_policy', $oldEntry['request']);
+        $oldEntry = $legacy->hold($oldEntry, 'fixture_cutover', $this->now);
+        $path = $this->private . '/aut-queue-profile.json';
+        $configuration = QueueDocument::read($path);
+        unset($configuration['observer'], $configuration['observer_email']);
+        $configuration['method'] = QueueProfile::WORK_PROCESS;
+        QueueDocument::save($path, $configuration);
+        $this->failure('queue_configuration', fn() => QueueProfile::load($this->private, $this->settings));
+        $configuration = [
+            'format' => 'aut-queue-profile-2',
+            'evidence_rule' => QueueProfile::EVIDENCE_RULE,
+            'official_mode' => QueueProfile::PUBLIC_REFERENCE,
+        ] + $configuration;
+        QueueDocument::save($path, $configuration);
+        $this->profile = QueueProfile::load($this->private, $this->settings);
+        self::assertNull($this->profile->observerEmail);
+        $this->now = $this->now->modify('+1 day');
+        $store = $this->store();
+        self::assertSame($oldEntry, $store->entry('legacy-run'));
+        $entry = $this->plan($store, $store->claim($rows, 'server', $this->now));
+        self::assertSame($this->profile->evidencePolicy(), $entry['request']['evidence_policy']);
+        $entry = $store->grant($entry, 'work-' . str_repeat('2', 32), ['file' => ['id' => 'claim']]);
+        $completion = ['id' => 'completion', 'size' => 15, 'sha256Checksum' => str_repeat('d', 64)];
+        $evidence = ['id' => 'evidence', 'size' => 20, 'sha256Checksum' => str_repeat('e', 64)];
+        $counts = ['requested' => 2, 'produced' => 2, 'passed' => 1, 'held' => 1, 'failed' => 0];
+        $this->failure('queue_counts', fn() => $store->submit(
+            $entry,
+            $evidence,
+            $completion,
+            $counts,
+            ['id' => 'external'],
+            $this->now,
+        ));
+        $ready = $store->submit($entry, $evidence, $completion, $counts, null, $this->now);
+        self::assertSame('REGISTRATION_WAIT', $ready['state']);
+        self::assertNull($ready['observation']);
+    }
+
     public function testZeroPassDistinguishesHoldAndRejection(): void
     {
         $store = $this->store();

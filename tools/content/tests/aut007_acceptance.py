@@ -18,6 +18,7 @@ sys.path.insert(0, str(SKILL))
 
 import contract as c
 import produce as p
+import work_queue as exchange
 
 
 def php(operation, data, *paths):
@@ -148,7 +149,7 @@ class Work(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.prepare(Path(self.temp.name))
 
-    def prepare(self, directory, db_support=None):
+    def prepare(self, directory, db_support=None, policy=None):
         self.directory = directory
         self.store = self.directory / "ledger"
         self.root = self.store / "run-one"
@@ -203,6 +204,11 @@ class Work(unittest.TestCase):
                                              "after_version": "17", "downloaded_at": c.now(),
                                              **c.file_record(raw),
                                              **c.fields(self.support_manifest, ("snapshot_id", "comparison_digest"))}}
+        if policy:
+            self.request.update(run_id="run-" + "a" * 32, evidence_policy=policy)
+            work = self.store / self.request["run_id"]
+            self.root.rename(work)
+            self.root = work
         p.begin(self.root, self.request, self.support)
 
     def support_archive(self):
@@ -235,8 +241,12 @@ class Work(unittest.TestCase):
         data = {"question_id": blind["question_id"], "ids": [blind["choices"][0 if correct else 1]["id"]],
                 "distributed_at": times, "received_at": times, "distributed_sha256": c.digest(blind),
                 "reviewer": {"id": "reviewer", "context_id": context or f"review-context-{revision}", "model_name": None}}
-        data["distribution"] = p.preserve(self.root, c.json_bytes(blind) + b"\n", "platform")
-        data["response"] = p.preserve(self.root, c.json_bytes(c.fields(data, ("question_id", "ids"))), "platform")
+        origin = "work" if self.request.get("evidence_policy", {}).get("method") == c.WORK_PROCESS else "platform"
+        if origin == "work":
+            data["work_launch"] = {"launched_at": times, "inherited_context": "NONE",
+                                   "reviewer_context_id": data["reviewer"]["context_id"]}
+        data["distribution"] = p.preserve(self.root, c.json_bytes(blind) + b"\n", origin)
+        data["response"] = p.preserve(self.root, c.json_bytes(c.fields(data, ("question_id", "ids"))), origin)
         return p.seal(self.root, ident, revision, data)
 
     def evaluation(self, released, populated=True, revision=3):
@@ -252,7 +262,8 @@ class Work(unittest.TestCase):
                       "independent_observation": {"inherited_context": "NONE", "reviewer_context_id": f"review-context-{revision}",
                                                   "answer_sha256": released["answer_sha256"],
                                                   "disclosure_sha256": c.digest(released), "disclosure_sent_at": sent}}
-        evaluation["disclosure_original"] = p.preserve(self.root, c.json_bytes(released), "platform")
+        origin = "work" if self.request.get("evidence_policy", {}).get("method") == c.WORK_PROCESS else "platform"
+        evaluation["disclosure_original"] = p.preserve(self.root, c.json_bytes(released), origin)
         evaluation["authority_artifacts"] = {
             "official_scope": p.preserve(self.root, b"Independent record of fictional official scope", "sources"),
             "sources": {ref["code"]: p.preserve(self.root, b"Fictional source excerpt and terms", "sources")
@@ -535,6 +546,148 @@ class Work(unittest.TestCase):
         self.assertIsNone(result["zip_sha256"])
         self.assertFalse((self.root / "complete" / "completion.zip").exists())
         self.assertEqual(p.load(self.root / "complete" / "dispositions.json")["items"][0]["decision"], "HELD")
+
+    def public_fixture(self, *, examples=True):
+        # Use only a synthetic inventory and reviewer output, with no example text.
+        inventory = c.fields(c.RULE, ("certification", "exam")) | {
+            "format": "aut-official-public-reference-1", "status": "VERIFIED", "basis": "synthetic scope",
+            "count": int(examples), "acquired_at": c.now(), "sources": [{
+                "id": "fixture-source", "url": "https://example.invalid/public", "scope": "all synthetic examples",
+                "edition": "fixture-edition", "terms": "reference only", "checked_at": moment(-1),
+                "checked_by": "fixture-checker", "result": "REFERENCE_PERMITTED", "count": int(examples),
+                "examples": [{"id": "example-one", "example_number": "1", "location": "fictional p.1"}]
+                if examples else [],
+            }],
+        }
+        policy = {"rule": c.EVIDENCE_RULE, "method": c.WORK_PROCESS, "official_mode": c.PUBLIC_REFERENCE,
+                  "official_index_sha256": c.digest(inventory)}
+        home = self.directory / "work-process"
+        home.mkdir(mode=0o700)
+        self.prepare(home, policy=policy)
+        (home / "aut-official").mkdir(mode=0o700)
+        inventory_path = home / "aut-official" / "index.json"
+        p.save(inventory_path, inventory)
+        slot = self.request["plan"]["production-one"]
+        p.save(home / "aut-queue-profile.json", {"format": "aut-queue-profile-2", "environment": "staging",
+               "generation": "fixture-generation", "worker": self.request["created_by"], "method": c.WORK_PROCESS,
+               "evidence_rule": c.EVIDENCE_RULE, "official_mode": c.PUBLIC_REFERENCE,
+               "skill_commit": self.request["skill_commit"], "official_index_sha256": c.digest(inventory),
+               "max_requested": 2, "allocation": [c.fields(slot, (
+                   "knowledge", "domains", "difficulty", "choice_count", "learning_goal", "syllabus_ids")) | {"weight": 1}]})
+        return inventory_path
+
+    def public_evaluation(self, inventory, revision=1, *, verdict="CLEAR", missing=False):
+        blind = self.freeze(revision=revision)
+        self.seal(blind, revision=revision)
+        released = p.disclose(self.root, "production-one", revision)
+        evaluation = self.evaluation(released, revision=revision)
+        target = p.fixed_target(self.root, "production-one", revision)["target"]
+        review_file = self.directory / f"public-review-{revision}.json"
+        approved = p.load(inventory)
+        p.save(review_file, {"format": "aut-official-public-review-1", "target_sha256": target["scope_hash"],
+              "source_sha256": c.sha(inventory.read_bytes()), "checked_at": c.now(), "basis": "synthetic review",
+              "reviewer_id": "reviewer", "reviewer_context_id": f"review-context-{revision}", "sources": [{
+                  "id": "fixture-source", "result": verdict, "basis": "synthetic coverage check",
+                  "examples": [{"id": "example-one", "result": verdict, "basis": "synthetic finding"}]
+                  if approved["count"] and not missing else [],
+              }]})
+        evaluation["populations"]["official_examples"] = {"file": str(inventory), "review_file": str(review_file)}
+        b_output = c.fields(evaluation, ("suitability_evidence", "ratings", "major_defects", "critical_findings", "checks"))
+        evaluation["review_output"] = p.preserve(self.root, c.json_bytes(b_output | {
+            "format": "aut-independent-review-output-1", "reviewer_id": "reviewer",
+            "reviewer_context_id": f"review-context-{revision}", "question_id": blind["question_id"],
+            "disclosure_sha256": c.digest(released),
+        }), "work")
+        evaluation["review_received_at"] = c.now()
+        return evaluation
+
+    def test_work_process_and_public_review_reach_receiver_without_observer(self):
+        original = self.public_fixture()
+        denied = self.public_evaluation(original, verdict="FOUND")
+        self.assertEqual(p.review(self.root, "production-one", 1, denied), "FAIL")
+        corrected = self.public_evaluation(original, revision=2)
+        self.assertEqual(p.review(self.root, "production-one", 2, corrected), "PASS")
+        result = p.finish(self.root)
+        counts = result["counts"]
+        self.assertEqual(counts["passed"], 1)
+        request = copy.deepcopy(self.request)
+        del request["support"]["downloaded_at"]
+        selected = exchange.entry(exchange_queue := {"environment": "staging", "generation": "fixture-generation",
+            "number": 4, "active": request["request_id"], "entries": {request["request_id"]: {
+                "state": "PRODUCING", "request": request, "session": "work-" + "b" * 32,
+                "grant": {"number": 3, "file": {"sha256Checksum": "c" * 64}},
+            }}})
+        complete = self.root / "complete" / "completion.zip"
+        raw = exchange.evidence(exchange_queue, selected, self.store, "fixture-completion", complete)
+        evidence = self.directory / "evidence.zip"
+        rule = {"version": c.RULE["rule_version"], "approval_ref": c.RULE["approval_ref"],
+                "environment": "staging", "certification": c.RULE["certification"], "exam": c.RULE["exam"],
+                "media": "NONE", "masters": "EXISTING_ONLY", "enabled": True,
+                "starts_at": moment(-2), "required_checks": list(c.CHECKS)}
+
+        def receive(bundle):
+            evidence.write_bytes(bundle)
+            return php("work-receive", {"rule": rule, "entry": selected | {
+                "counts": counts, "completion": {"id": "fixture-completion", "version": "2",
+                    "mimeType": "application/zip", "sha256Checksum": result["zip_sha256"], "size": complete.stat().st_size},
+                "evidence": {"id": "fixture-evidence", "sha256Checksum": c.sha(bundle), "size": len(bundle)},
+                "observation": None,
+            }}, self.directory, complete, self.support, evidence)
+
+        accepted = receive(raw)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        receipt = c.parse(accepted.stdout)
+        self.assertEqual(receipt["method"], c.WORK_PROCESS)
+        self.assertEqual(receipt["evidence_policy"], request["evidence_policy"])
+        self.assertNotIn("observer_principal", receipt)
+        self.assertEqual(c.parse(receive(raw).stdout), receipt)
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            files = {name: archive.read(name) for name in archive.namelist()}
+        index = c.parse(files["external-evidence.json"])
+        stage = index["items"]["production-one"]["2"]
+        process = c.parse(files["objects/" + stage["work_process"]["reference"]])
+        for original_ref in (stage["work_process"], process["review_output"], stage["originals"]["response"],
+                             stage["comparisons"]["official_examples"]):
+            broken = dict(files)
+            del broken["objects/" + original_ref["reference"]]
+            self.assertEqual(receive(exchange.archive_bytes(broken)).returncode, 1, original_ref)
+        for mutation in ({"disclosure_sent_at": moment(-1)}, {"inherited_context": "INHERITED"},
+                         {"format": "aut-execution-capture-1"}):
+            broken = dict(files)
+            altered = c.json_bytes(process | mutation)
+            ref = "sha-" + c.sha(altered)
+            updated = copy.deepcopy(index)
+            updated["items"]["production-one"]["2"]["work_process"] |= {"reference": ref, **c.file_record(altered)}
+            broken["objects/" + ref] = altered
+            broken["external-evidence.json"] = c.json_bytes(updated)
+            self.assertEqual(receive(exchange.archive_bytes(broken)).returncode, 1, mutation)
+
+    def test_public_review_without_example_coverage_cannot_pass(self):
+        inventory = self.public_fixture()
+        evaluation = self.public_evaluation(inventory, missing=True)
+        with self.assertRaisesRegex(ValueError, "public source coverage"):
+            p.review(self.root, "production-one", 1, evaluation)
+        self.assertEqual(p.finish(self.root)["counts"]["held"], 1)
+
+    def test_public_empty_set_requires_an_explicit_source_review(self):
+        inventory = self.public_fixture(examples=False)
+        evaluation = self.public_evaluation(inventory)
+        self.assertEqual(p.review(self.root, "production-one", 1, evaluation), "PASS")
+        check = p.load(self.root / "questions/production-one/1/review.json")["duplicate_checks"]["official_examples"]
+        self.assertEqual((c.PUBLIC_REFERENCE, 0, "CLEAR"), (check["method"], check["count"], check["result"]))
+
+    def test_work_review_requires_B_output_even_for_verified_zero_examples(self):
+        inventory = self.public_fixture(examples=False)
+        evaluation = self.public_evaluation(inventory)
+        del evaluation["review_output"]
+        self.assertEqual(p.review(self.root, "production-one", 1, evaluation), "HELD")
+        self.assertIsNone(p.finish(self.root)["zip_sha256"])
+
+    def test_public_source_not_checked_is_held(self):
+        inventory = self.public_fixture()
+        evaluation = self.public_evaluation(inventory, verdict="NOT_CHECKED")
+        self.assertEqual(p.review(self.root, "production-one", 1, evaluation), "HELD")
+        self.assertIsNone(p.finish(self.root)["zip_sha256"])
 
     def test_support_exact_bytes_and_duplicate_keys(self):
         with self.assertRaises(ValueError):
