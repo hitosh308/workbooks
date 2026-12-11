@@ -142,9 +142,11 @@ const WORKBOOKS_STAGING_DATABASE = 'heibon-salaryman_workbooks_stg';
     }
     foreach ($values as $key => $value) {
         if (
-            !is_string($key) || !preg_match('/\A(?:APP_|SECURITY_|OPERATION_|LEARNING_|MEMBER_|EMAIL_|'
+            !is_string($key)
+            || (!($staging && $key === 'AUT_QUALITY_APPROVED_RULE')
+                && !preg_match('/\A(?:APP_|SECURITY_|OPERATION_|LEARNING_|MEMBER_|EMAIL_|'
                 . 'OPERATIONS_|WITHDRAWAL_|QUESTION_|CACHE_|LOG_|POC[A-Z0-9]*_|GA4_|MATERIAL_|QUALITY_|'
-                . 'DEV004_|DEPLOY_|DEBUG\z|DATABASE_URL\z)[A-Z0-9_]*\z/', $key)
+                . 'DEV004_|DEPLOY_|DEBUG\z|DATABASE_URL\z)[A-Z0-9_]*\z/', $key))
             || !is_string($value) || str_contains($value, "\0")
         ) {
             throw $invalid();
