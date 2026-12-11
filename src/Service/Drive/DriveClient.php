@@ -82,9 +82,12 @@ final class DriveClient
     }
 
     /** @return DriveRecord */
-    public function download(string $id, string $name): array
+    public function download(string $id, string $name, bool $pendingOnly = false): array
     {
         $this->files->validateName($name);
+        if ($pendingOnly && $this->fixed($id) !== null) {
+            throw new DriveFailure('target');
+        }
         [$record, $file] = $this->verified($this->metadata($id));
         try {
             ($this->admit)();
@@ -96,9 +99,26 @@ final class DriveClient
         }
     }
 
-    /** @return array{file:DriveRecord,result:string} */
-    public function update(string $role, bool $verifyOnly = false, ?string $localName = null): array
+    /**
+     * Read back a configured fixed file without staging a local copy or requesting write access.
+     *
+     * @param \Closure(\Psr\Http\Message\StreamInterface):void $inspect Inspect the verified contents.
+     */
+    public function inspectFixed(string $role, Closure $inspect): void
     {
+        $this->inspectVerified($this->metadata($this->settings->writable($role)['id']), $inspect);
+    }
+
+    /**
+     * @param \Closure(\Psr\Http\Message\StreamInterface):void|null $checkCurrent Check the current verified bytes.
+     * @return array{file:DriveRecord,result:string}
+     */
+    public function update(
+        string $role,
+        bool $verifyOnly = false,
+        ?string $localName = null,
+        ?Closure $checkCurrent = null,
+    ): array {
         $target = $this->settings->writable($role);
         $localName ??= $target['name'];
         $this->files->validateName($localName);
@@ -112,12 +132,19 @@ final class DriveClient
                     'result' => $verifyOnly ? 'verified' : 'current',
                 ];
             }
+            if ($checkCurrent !== null) {
+                $this->inspectVerified($before, $checkCurrent);
+                if ($this->metadata($target['id']) !== $before) {
+                    throw new DriveFailure('changed', retryable: true);
+                }
+            }
             $request = new Request(
                 'PATCH',
                 DriveHttp::uploadUrl($target['id']),
                 ['Authorization' => $this->tokens->authorization(true), 'Content-Type' => $target['mime']],
                 $source,
             );
+            ($this->admit)();
             $this->http->requireVerificationTime();
             $ambiguous = false;
             try {
@@ -256,6 +283,21 @@ final class DriveClient
             }
 
             return [$record, $file];
+        } finally {
+            $body->close();
+        }
+    }
+
+    /**
+     * @param DriveRecord $record Metadata confirmed through the fixed file's folder chain.
+     * @param \Closure(\Psr\Http\Message\StreamInterface):void $inspect Inspect the verified contents.
+     */
+    private function inspectVerified(array $record, Closure $inspect): void
+    {
+        [, $file] = $this->verified($record);
+        $body = Utils::streamFor($file);
+        try {
+            $inspect($body);
         } finally {
             $body->close();
         }

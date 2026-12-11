@@ -29,13 +29,7 @@ final class SupportSnapshot
             throw new RuntimeException('A standalone MySQL transaction is required.');
         }
 
-        $placeholders = implode(',', array_fill(0, count(self::TABLES), '?'));
-        $engineCount = $driver->execute("SELECT COUNT(*) FROM information_schema.TABLES
-            WHERE TABLE_SCHEMA=DATABASE() AND ENGINE='InnoDB' AND TABLE_NAME IN ($placeholders)", self::TABLES)
-            ->fetchColumn(0);
-        if ((int)$engineCount !== count(self::TABLES)) {
-            throw new RuntimeException('The snapshot requires all content tables to use InnoDB.');
-        }
+        self::requireInnoDb($db);
 
         // Cake tracks the transaction and disables its reconnect/retry inside it.
         $connectionId = $driver->execute('SELECT CONNECTION_ID()')->fetch('num');
@@ -52,22 +46,60 @@ final class SupportSnapshot
                 throw new RuntimeException('Snapshot time unavailable.');
             }
 
-            $counts = ContentExport::write($db, $authoring, $limit);
-            $coverage = SupportCoverage::collect($db);
-            $totals = $coverage['totals'];
-            if ($counts['categories'] !== (int)$anchor['categories'] || $counts['questions'] !== $totals['versions']) {
+            $snapshot = self::read($db, $authoring, $limit);
+            if ($snapshot['counts']['categories'] !== (int)$anchor['categories']) {
                 throw new RuntimeException('Incomplete snapshot.');
             }
 
-            return [
-                'acquired_at' => $anchor['acquired_at'],
-                'coverage' => json_encode($coverage, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
-                'counts' => $counts + [
-                    'logical_questions' => $totals['logical_questions'],
-                    'inclusions' => $totals['inclusions'],
-                    'published_active_inclusions' => $totals['published_active_inclusions'],
-                ],
-            ];
+            return ['acquired_at' => $anchor['acquired_at']] + $snapshot;
         });
+    }
+
+    /**
+     * Start the writer transaction before taking the first consistent read.
+     * Full primary-index scans under REPEATABLE READ lock every record and insertion gap,
+     * including an empty table. This covers writers outside the admin UI as well.
+     */
+    public static function lockForRegistration(Connection $db): void
+    {
+        foreach (self::TABLES as $table) {
+            $db->execute("SELECT 1 FROM $table FORCE INDEX (PRIMARY) FOR UPDATE")->closeCursor();
+        }
+    }
+
+    /** Verify the engine assumption before acquiring the snapshot or starting a writer transaction. */
+    public static function requireInnoDb(Connection $db): void
+    {
+        $placeholders = implode(',', array_fill(0, count(self::TABLES), '?'));
+        $engineCount = $db->getWriteDriver()->execute("SELECT COUNT(*) FROM information_schema.TABLES
+            WHERE TABLE_SCHEMA=DATABASE() AND ENGINE='InnoDB' AND TABLE_NAME IN ($placeholders)", self::TABLES)
+            ->fetchColumn(0);
+        if ((int)$engineCount !== count(self::TABLES)) {
+            throw new RuntimeException('The snapshot requires all content tables to use InnoDB.');
+        }
+    }
+
+    /**
+     * Serialize the same DB read view for support.zip and preregistration comparisons.
+     *
+     * @return array{coverage:string,counts:array<string,int>}
+     */
+    public static function read(Connection $db, StreamInterface $authoring, int $limit): array
+    {
+        $counts = ContentExport::write($db, $authoring, $limit);
+        $coverage = SupportCoverage::collect($db);
+        $totals = $coverage['totals'];
+        if ($counts['questions'] !== $totals['versions']) {
+            throw new RuntimeException('Incomplete snapshot.');
+        }
+
+        return [
+            'coverage' => json_encode($coverage, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+            'counts' => $counts + [
+                'logical_questions' => $totals['logical_questions'],
+                'inclusions' => $totals['inclusions'],
+                'published_active_inclusions' => $totals['published_active_inclusions'],
+            ],
+        ];
     }
 }

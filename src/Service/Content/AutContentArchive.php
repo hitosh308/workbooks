@@ -152,12 +152,12 @@ final class AutContentArchive
      * Reject ambiguous duplicate keys and excessive JSON tokens before standard decoding.
      * Strings are skipped as units so braces, commas and colons within values are ignored.
      */
-    public static function decode(string $json): mixed
+    public static function decode(string $json, bool $associative = false): mixed
     {
         try {
             self::checkJsonTokens($json);
 
-            return json_decode($json, false, 64, JSON_THROW_ON_ERROR);
+            return json_decode($json, $associative, 64, JSON_THROW_ON_ERROR);
         } catch (JsonException) {
             throw new AdminDenied('完成ZIPのJSONを読み取れません。', 422);
         }

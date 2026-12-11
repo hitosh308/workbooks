@@ -1154,10 +1154,13 @@ final class Deploy
 
     private function guestMigrations(string $target, array $pending): void
     {
-        $baseline = trim($this->git('rev-parse', 'c5fb7a4f3b26d721ec3318dacb198aa2693b087f:config/Migrations'));
+        // Exact migration tree for the AUT-005 generation. Deployment still requires the signed release gates.
         $candidate = trim($this->git('rev-parse', "$target:config/Migrations"));
-        self::need($baseline === $candidate && (!$pending || array_values($pending) === ['20261208000001']),
-            'production guest migration tree is unapproved');
+        $allowed = [[], ['20261211000001'], ['20261208000001', '20261211000001']];
+        self::need(
+            $candidate === 'fbc5b846f8b1f7357adf265acbfa80ce9c255cbb' && in_array(array_values($pending), $allowed, true),
+            'production guest migration tree is unapproved',
+        );
     }
 
     public static function main(array $args): void

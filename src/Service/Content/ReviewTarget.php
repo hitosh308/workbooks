@@ -17,23 +17,7 @@ final class ReviewTarget
      */
     public static function inspect(Connection $db, array $review): array
     {
-        $rows = $db->execute(
-            'SELECT v.id,v.question_id,v.version_no,v.status,v.modified,v.predecessor_version_id,
-            LOWER(HEX(v.content_hash)) AS digest,v.content_hidden,v.score_invalidated_at,v.approved_quality_review_id,
-            q.status AS question_status,i.id AS inclusion,i.status AS inclusion_status,
-            i.modified AS inclusion_modified,i.sort_order,e.id AS exam,
-            e.name AS exam_name,e.valid_from,e.valid_to,e.certification_id,
-            e.status AS exam_status,c.status AS cert_status FROM questions q
-            JOIN question_versions v ON v.question_id=q.id JOIN certifications c ON c.id=q.certification_id
-            JOIN exam_versions e ON e.certification_id=c.id
-            JOIN exam_questions i ON i.question_id=q.id AND i.question_version_id=v.id AND i.exam_version_id=e.id
-            WHERE q.code=? AND v.version_no=? AND c.code=? AND e.code=? FOR UPDATE',
-            [$review['question_code'], $review['version_no'], $review['certification'], $review['exam']],
-        )->fetchAll('assoc');
-        if (count($rows) !== 1) {
-            throw new AdminDenied('問題コード・版・資格・収録先が一致しません。', 409);
-        }
-        $row = $rows[0];
+        $row = self::target($db, $review);
         $id = (int)$row['id'];
         $receipt = $db->execute(
             "SELECT validation_result,completed_at FROM import_batches
@@ -49,6 +33,66 @@ final class ReviewTarget
             throw new AdminDenied('登録時・レビュー対象・現在版の内容または表示・採点条件を確認してください。', 409);
         }
         $row['registered_at'] = $receipt['completed_at'];
+
+        return self::scope($db, $row);
+    }
+
+    /**
+     * Read a newly written draft before the AUT-005 receipt is committed.
+     *
+     * @param array<string,mixed> $identity Formal question and exam codes.
+     * @return array<string,mixed>
+     */
+    public static function inspectDraft(Connection $db, array $identity): array
+    {
+        $row = self::target($db, $identity);
+        if (
+            $row['status'] !== 'DRAFT' || $row['inclusion_status'] !== 'DRAFT'
+            || $row['approved_quality_review_id'] !== null || $row['content_hidden'] || $row['score_invalidated_at']
+            || !in_array($row['cert_status'], ['DRAFT', 'PUBLISHED'], true)
+            || !in_array($row['exam_status'], ['DRAFT', 'PUBLISHED'], true)
+        ) {
+            throw new AdminDenied('下書き・資格・試験版の状態を確認してください。', 409);
+        }
+
+        return self::scope($db, $row);
+    }
+
+    /**
+     * @param array<string,mixed> $review Formal question and exam codes.
+     * @return array<string,mixed>
+     */
+    private static function target(Connection $db, array $review): array
+    {
+        $rows = $db->execute(
+            'SELECT v.id,v.question_id,v.version_no,v.status,v.modified,v.predecessor_version_id,
+            v.change_type,v.change_reason,k.status AS knowledge_status,
+            LOWER(HEX(v.content_hash)) AS digest,v.content_hidden,v.score_invalidated_at,v.approved_quality_review_id,
+            q.status AS question_status,i.id AS inclusion,i.status AS inclusion_status,
+            i.modified AS inclusion_modified,i.sort_order,e.id AS exam,
+            e.name AS exam_name,e.valid_from,e.valid_to,e.certification_id,
+            e.status AS exam_status,c.status AS cert_status FROM questions q
+            JOIN question_versions v ON v.question_id=q.id JOIN certifications c ON c.id=q.certification_id
+            JOIN knowledge_items k ON k.id=v.knowledge_item_id
+            JOIN exam_versions e ON e.certification_id=c.id
+            JOIN exam_questions i ON i.question_id=q.id AND i.question_version_id=v.id AND i.exam_version_id=e.id
+            WHERE q.code=? AND v.version_no=? AND c.code=? AND e.code=? FOR UPDATE',
+            [$review['question_code'], $review['version_no'], $review['certification'], $review['exam']],
+        )->fetchAll('assoc');
+        if (count($rows) !== 1) {
+            throw new AdminDenied('問題コード・版・資格・収録先が一致しません。', 409);
+        }
+
+        return $rows[0];
+    }
+
+    /**
+     * @param array<string,mixed> $row Locked registration target.
+     * @return array<string,mixed>
+     */
+    private static function scope(Connection $db, array $row): array
+    {
+        $id = (int)$row['id'];
         $content = QuestionContent::read($db, $id, true);
         $digest = QuestionContent::registrationDigest($content);
         $others = $db->execute(
@@ -147,6 +191,9 @@ final class ReviewTarget
             $row['certification_id'], $row['exam'], $row['exam_name'], $row['valid_from'], $row['valid_to'],
             $row['inclusion'], $row['sort_order'], $domains, $sources, $references, $similar, $incident['id'] ?? null,
         ]);
+        $row['domains'] = $domains;
+        $row['sources'] = $sources;
+        $row['registration_digest'] = $digest;
         $row['correct'] = array_column(array_filter($content['choices'], static fn($c) => $c['is_correct']), 'code');
         sort($row['correct'], SORT_STRING);
 

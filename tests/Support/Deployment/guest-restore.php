@@ -71,7 +71,7 @@ try {
         );
         echo "MySQL $version. Shared restore GRANT and live/staging access refusal PASS.\n";
         $migrate = new Migrations();
-        foreach ([16 => 20261206000006, 17 => 20261208000001] as $count => $target) {
+        foreach ([16 => 20261206000006, 17 => 20261208000001, 18 => 20261211000001] as $count => $target) {
             $require($migrate->migrate(['target' => $target]), 'fixture migrations');
             $require(count(GuestSchema::verify($writer, $version, baseline: true)) === $count, 'approved schema generation');
         }
@@ -96,6 +96,30 @@ try {
             sort($timings);
             $seen[] = [$size, round($timings[10], 3), round($timings[19], 3)];
         }
+        $writer->execute("INSERT INTO certifications(id,code,name,status,created,modified)
+            VALUES (1,'aut-fixture','Fixture','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
+        $writer->execute("INSERT INTO exam_versions(id,certification_id,code,name,status,created,modified)
+            VALUES (1,1,'aut-exam','Fixture','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
+        $writer->execute("INSERT INTO knowledge_items(id,code,name,status,created,modified)
+            VALUES (1,'aut-knowledge','Fixture','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
+        $writer->execute("INSERT INTO questions(id,certification_id,code,status,created,modified)
+            VALUES (1,1,'aut-question','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
+        $writer->execute("INSERT INTO question_versions(id,question_id,version_no,knowledge_item_id,question_type,
+            body,explanation,difficulty,shuffle_enabled,status,content_hash,created,modified)
+            VALUES (1,1,1,1,'SINGLE','Fixture','Fixture','BASIC',0,'DRAFT',UNHEX(REPEAT('b1',32)),
+                UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
+        $writer->execute("INSERT INTO exam_questions(id,exam_version_id,question_id,question_version_id,status,
+            sort_order,created,modified) VALUES (1,1,1,1,'DRAFT',1,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
+        $writer->execute(
+            "INSERT INTO aut_registration_results (id,package_id,request_id,zip_sha256,status,actor,
+            processed_at,duration_ms,result,reviews,evidence)
+            VALUES (1,'92ebdc42-adc0-4b3c-b800-a2bbe93ebe37','RESTORE-FIXTURE',UNHEX(REPEAT('a1',32)),
+                'REGISTERED','content-drive',UTC_TIMESTAMP(6),12,JSON_OBJECT('environment','production'),?,?)",
+            ['{"format":"aut-reviews-1"}', '{"format":"aut-evidence-1"}'],
+        );
+        $writer->execute("INSERT INTO aut_preregistration_reviews (result_id,question_version_id,exam_question_id,
+            production_id,production_revision,registered_version_hash,registered_scope_hash)
+            VALUES (1,1,1,'PRODUCTION-1',1,UNHEX(REPEAT('b1',32)),UNHEX(REPEAT('c1',32)))");
         $writer->execute('DELETE FROM admin_audit_logs');
         $writer->execute("INSERT INTO admins(login_id,password_hash,role,status,created,modified)
             VALUES ('fixture_owner',?,'OWNER','ACTIVE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))", [
@@ -137,18 +161,23 @@ try {
         $dump = "$root/database.sql";
         $altered = "$work/altered.sql";
         file_put_contents($altered, file_get_contents($dump) . "USE dev004_sandbox;\n");
-        $deny(static fn() => GuestRestoreSql::import($restore, $altered, 17), 'cross-database SQL accepted');
+        $deny(static fn() => GuestRestoreSql::import($restore, $altered, 18), 'cross-database SQL accepted');
         file_put_contents($altered, file_get_contents($dump) . "INSERT INTO `members` VALUES (1);\n");
-        $deny(static fn() => GuestRestoreSql::import($restore, $altered, 17), 'member SQL accepted');
-        GuestRestoreSql::import($restore, $dump, 17);
-        $require(count(GuestSchema::verify($restore, $version)) === 17, 'restore schema');
+        $deny(static fn() => GuestRestoreSql::import($restore, $altered, 18), 'member SQL accepted');
+        GuestRestoreSql::import($restore, $dump, 18);
+        $require(count(GuestSchema::verify($restore, $version)) === 18, 'restore schema');
         $require((int)$restore->execute('SELECT COUNT(*) FROM admins')->fetchColumn(0) === 1, 'restore owners');
         $require((int)$restore->execute('SELECT COUNT(*) FROM admin_audit_logs')->fetchColumn(0) === 1, 'restore audit');
         $require((int)$restore->execute('SELECT COUNT(*) FROM admin_sessions')->fetchColumn(0) === 0, 'restore sessions');
+        $require($restore->execute('SELECT evidence FROM aut_registration_results')->fetchColumn(0)
+            === '{"format":"aut-evidence-1"}', 'restore original preregistration evidence');
+        $require($restore->execute('SELECT production_id FROM aut_preregistration_reviews')->fetchColumn(0)
+            === 'PRODUCTION-1', 'restore preregistration association');
+        $require(GuestBackupRecord::counts($restore)['aut_registration_results'] === '1', 'registration backup count');
         GuestDataInventory::check($restore);
         $require(GuestBackupRecord::media("$root/public", "$root/media", "$root/policies", $restore, true) ===
             json_decode(file_get_contents("$root/media.json"), true, flags: JSON_THROW_ON_ERROR), 'restore media');
-        $deny(static fn() => GuestRestoreSql::import($restore, $dump, 17), 'nonempty DB overwritten');
+        $deny(static fn() => GuestRestoreSql::import($restore, $dump, 18), 'nonempty DB overwritten');
         mkdir("$work/guest-release");
         mkdir("$work/tmp");
         mkdir("$work/tmp/sessions");

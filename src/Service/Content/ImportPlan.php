@@ -72,9 +72,17 @@ final class ImportPlan
     private array $versionsByBody = [];
     private string $path = '';
 
+    private const REGISTRATION_INSERTS = [
+        'questions', 'question_versions', 'question_choices', 'question_version_sources',
+        'exam_questions', 'exam_question_domains',
+    ];
+
     /** Build the same plan under locks for validation and commit. */
-    public function __construct(private Connection $db, private ImportPackage $package)
-    {
+    public function __construct(
+        private Connection $db,
+        private ImportPackage $package,
+        private bool $draftRegistration = false,
+    ) {
         $this->loadMatchingBodies(array_column($package->data['questions'] ?? [], 'body'));
         foreach (ImportPackage::SECTIONS as $table) {
             foreach ($package->data[$table] ?? [] as $i => $input) {
@@ -97,6 +105,12 @@ final class ImportPlan
                 }
             }
         }
+    }
+
+    /** Read the formal code assigned to a local ID by this plan. */
+    public function questionCode(string $id): string
+    {
+        return $this->locals[$id] ?? $id;
     }
 
     /** Fingerprint the resolved rows and intended changes. */
@@ -176,6 +190,9 @@ final class ImportPlan
         if ($row) {
             $changed = array_filter($values, static fn($v, $k) => ($v === null) !== ($row[$k] === null)
                 || (string)$v !== (string)$row[$k], ARRAY_FILTER_USE_BOTH);
+            if ($changed && $this->draftRegistration) {
+                $this->invalid('自動登録では既存行を変更できません。');
+            }
             if ($changed && !$update) {
                 $this->invalid('既存の内容と異なります。明示更新または新版を指定してください。');
             }
@@ -195,6 +212,9 @@ final class ImportPlan
             }
 
             return (int)($row['id'] ?? 0);
+        }
+        if ($this->draftRegistration && !in_array($table, self::REGISTRATION_INSERTS, true)) {
+            $this->invalid('参照するマスターまたは関連の事前整備が必要です。');
         }
         $id = $identity ? --$this->temporary : 0;
         $data = $keys + $values + $defaults;
@@ -530,6 +550,9 @@ final class ImportPlan
         }
         $digest = QuestionContent::registrationDigest($in);
         if ($existing) {
+            if ($this->draftRegistration) {
+                $this->invalid('登録済みの問題版は自動登録に使用できません。');
+            }
             foreach (['change_type', 'change_reason'] as $field) {
                 if (isset($in[$field]) && $in[$field] !== $existing[$field]) {
                     $this->invalid('同じ問題版の修正区分・理由を変更できません。');
@@ -554,6 +577,12 @@ final class ImportPlan
         }
         $prior = ['question_id' => $qid, 'version_no' => $number - 1];
         $predecessor = $number > 1 ? $this->id('question_versions', $prior) : null;
+        if (
+            $q && $this->draftRegistration
+            && (!in_array($q['status'], ['DRAFT', 'PUBLISHED'], true) || $predecessor === null || $predecessor < 1)
+        ) {
+            $this->invalid('有効な既存問題と登録済み直前版が必要です。');
+        }
         if ($q && (!($in['update'] ?? false) || !$predecessor || !isset($in['change_type'], $in['change_reason']))) {
             $this->invalid('新版は明示更新・直前版・修正区分・理由が必要です。');
         }

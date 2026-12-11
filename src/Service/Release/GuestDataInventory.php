@@ -8,7 +8,8 @@ use RuntimeException;
 
 final class GuestDataInventory
 {
-    private const SCHEMA = 'def32726ea8824590177b2531589176e5daaf59601ed0ee2994aa62de849bcc0';
+    private const SCHEMA = '54119c645c913b5c830c65f046f02a30f5e156941322af8acb82eb8d34c96b83';
+    public const REGISTRATION_TABLES = ['aut_registration_results', 'aut_preregistration_reviews'];
 
     private const EMPTY_TABLES = [
         'members', 'member_sessions', 'member_consents', 'learning_sessions', 'learning_session_items',
@@ -45,6 +46,7 @@ final class GuestDataInventory
         '20261206000005' => 'CreateOperations',
         '20261206000006' => 'CreateMaterials',
         '20261208000001' => 'AddMaterialAffiliateHtml',
+        '20261211000001' => 'CreateAutRegistration',
     ];
 
     /** Hash schema metadata only. View replacement, unknown tables and column drift fail closed. */
@@ -52,7 +54,7 @@ final class GuestDataInventory
     {
         $tables = $writer->execute('SELECT /*+ MAX_EXECUTION_TIME(2000) */ TABLE_NAME, TABLE_TYPE, ENGINE
             FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() ORDER BY BINARY TABLE_NAME')->fetchAll('num');
-        $expected = array_merge(self::EMPTY_TABLES, self::OTHER_TABLES);
+        $expected = self::tables(count(self::MIGRATIONS));
         sort($expected, SORT_STRING);
         if (
             array_column($tables, 0) !== $expected
@@ -66,7 +68,7 @@ final class GuestDataInventory
             IS_NULLABLE, COLUMN_KEY, EXTRA, COLLATION_NAME FROM information_schema.COLUMNS
             WHERE TABLE_SCHEMA=DATABASE() ORDER BY BINARY TABLE_NAME, ORDINAL_POSITION')->fetchAll('num');
         $digest = hash('sha256', serialize($columns));
-        if (count($columns) !== 412 + 7 || $digest !== self::SCHEMA) {
+        if (count($columns) !== 432 + 7 || $digest !== self::SCHEMA) {
             throw new RuntimeException('Guest database column inventory mismatch.');
         }
 
@@ -81,8 +83,10 @@ final class GuestDataInventory
     public static function history(Mysql $writer, bool $baseline = false): array
     {
         $rows = $writer->execute('SELECT /*+ MAX_EXECUTION_TIME(2000) */ version,migration_name,plugin,breakpoint
-            FROM cake_migrations ORDER BY version LIMIT 18')->fetchAll('num');
-        $expected = $baseline && count($rows) === 16 ? array_slice(self::MIGRATIONS, 0, 16, true) : self::MIGRATIONS;
+            FROM cake_migrations ORDER BY version LIMIT 19')->fetchAll('num');
+        $count = count($rows);
+        $expected = $baseline && in_array($count, [16, 17], true)
+            ? array_slice(self::MIGRATIONS, 0, $count, true) : self::MIGRATIONS;
         if (
             array_column($rows, 1, 0) !== $expected || count($rows) !== count($expected)
             || array_filter($rows, static fn(array $row): bool => $row[2] !== null
@@ -107,9 +111,11 @@ final class GuestDataInventory
      *
      * @return list<string>
      */
-    public static function tables(): array
+    public static function tables(int $generation = 18): array
     {
-        return [...self::EMPTY_TABLES, ...self::OTHER_TABLES];
+        $base = [...self::EMPTY_TABLES, ...self::OTHER_TABLES];
+
+        return $generation >= 18 ? [...$base, ...self::REGISTRATION_TABLES] : $base;
     }
 
     /** Inspect member and unclassified rows without returning identifiers. */

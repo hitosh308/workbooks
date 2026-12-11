@@ -29,6 +29,7 @@ final readonly class AutContentPackage
      * @param \App\Service\Content\ImportPackage $content Unmodified S050 package.
      * @param array<string,mixed> $reviews Preregistration reviews.
      * @param array<string,mixed> $evidence Supporting records.
+     * @param array{reviews:string,evidence:string} $evidenceBytes Original document bytes.
      * @param string $zipSha256 SHA-256 of the exact received ZIP bytes.
      */
     private function __construct(
@@ -36,6 +37,7 @@ final readonly class AutContentPackage
         public ImportPackage $content,
         public array $reviews,
         public array $evidence,
+        public array $evidenceBytes,
         public string $zipSha256,
     ) {
     }
@@ -90,7 +92,14 @@ final readonly class AutContentPackage
         self::validateSupport($manifest, $evidence['support'], $trustedSupport);
         self::validateItems($manifest, $content->data, $reviews['reviews'], $evidence, $created);
 
-        return new self($manifest, $content, $reviews, $evidence, $archive['sha256']);
+        return new self(
+            $manifest,
+            $content,
+            $reviews,
+            $evidence,
+            ['reviews' => $files['reviews.json'], 'evidence' => $files['evidence.json']],
+            $archive['sha256'],
+        );
     }
 
     /**

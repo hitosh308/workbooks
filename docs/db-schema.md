@@ -204,3 +204,14 @@ TB21 `publication_events` の11列を追加し、現行業務DBは40表349列。
 DEV-019でTB38・39・45・46を加えた世代は44表386列。DEV-020のTB40 `materials` は12列で教材コードを一意とし、許諾画像は `media_assets` の媒体行を参照する。TB41 `material_exam_versions` は4列で教材・試験版の複合主キーを持ち、学習目的と表示順を組合せ別に管理する。DEV-020時点のTB42 `material_links` は9列で販売先別URL・表示順・確認日時・公開状態を保持し、業務全体は47表411列。3表は共有データとして退会後も保持する。問い合わせの返信先・本文を保存する業務表は追加していない。[受入条件と実運用の判断事項](dev-020.md)
 
 DEV-021-AFF01の追加migration `20261208000001` はTB42に `affiliate_html TEXT NULL` を加える。業務全体は47表412列。既存行は `NULL` のURL形式で、HTML形式の行は元のソースと検証済みの `href` を保持する。退会・隔離復元のスキーマ照合ではmigration履歴、列数、追加列の型とNULL許容を照合し、47表411列およびそれ以前の媒体も識別する。[登録形式と公開条件](dev-020.md#dev-021-aff01-楽天公式テキストリンク)
+
+### AUT-005の登録結果と登録前レビュー
+
+`20261211000001` 適用後の業務物理スキーマは49表432列。18件目のmigrationでInnoDBの2表20列を追加する。
+
+| 表 | 列数 | 用途と制約 |
+| --- | --- | --- |
+| `aut_registration_results` | 13 | 自動主体 `content-drive`、package_id・request_id、ZIP SHA-256、結果・時刻・所要時間。成功行に登録前レビューと証跡の原本を格納。成功行のみ生成列でpackage_id・request_idを一意に制約する |
+| `aut_preregistration_reviews` | 7 | 結果＋制作IDを主キーとし、制作改訂・実登録版・収録・版ハッシュ・スコープハッシュを格納。問題版と収録をそれぞれ一意に制約し、結果・問題版・収録の各FKで保護する |
+
+人間の `import_batches.admin_id` と後段の `quality_reviews`・`quality_review_items` の契約はDEV-017・018の定義に従う。登録前レビュー原本の各時刻を保持し、登録完了は対応する結果の `processed_at` で取得する。記録がある世代からのDDL巻戻しは前進復旧を選ぶ。[AUT-005契約](aut-005.md)

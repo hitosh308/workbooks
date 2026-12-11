@@ -132,6 +132,13 @@ if [[ "${AUT003_SUPPORT:-0}" == 1 || "${DEV014_SETTINGS:-0}" == 1 ]]; then
     fi
 fi
 
+if [[ "${AUT005_REGISTRATION:-0}" == 1 || "${DEV014_SETTINGS:-0}" == 1 ]]; then
+    vendor/bin/phpunit tests/Support/Dev008/AutRegistrationMysqlTest.php --fail-on-skipped
+    if [[ "${AUT005_REGISTRATION:-0}" == 1 ]]; then
+        exit
+    fi
+fi
+
 server_options=()
 if [[ "${GAP007_OPERATIONS:-0}" == 1 ]]; then
     export OPERATION_TEST_SECOND_KEY OPERATION_TEST_RESTORE_EPOCH

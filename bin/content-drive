@@ -9,6 +9,7 @@ use App\Service\Drive\DriveHttp;
 use App\Service\Drive\DriveRun;
 use App\Service\Drive\DriveSettings;
 use App\Service\Drive\DriveTokens;
+use App\Service\Drive\RegistrationDrive;
 use App\Service\Drive\SupportRefresh;
 use App\Service\Release\GuestDatabase;
 use App\Service\Release\ProductionGuest;
@@ -27,11 +28,14 @@ umask(0077);
 $command = $argv[1] ?? '';
 $id = $argv[2] ?? '';
 if ($command === '--help' && $argc === 2) {
-    echo "Usage: php bin/content-drive {list|metadata ID|download ID LOCAL_NAME|update ROLE|verify ROLE|refresh-support}\n";
+    echo "Usage: php bin/content-drive {list|metadata ID|download ID LOCAL_NAME|update ROLE|verify ROLE|refresh-support|register-package ID|resend-results}\n";
     echo "Fixed file roles: support, results\n";
     exit(0);
 }
-$expected = ['list' => 2, 'metadata' => 3, 'download' => 4, 'update' => 3, 'verify' => 3, 'refresh-support' => 2];
+$expected = [
+    'list' => 2, 'metadata' => 3, 'download' => 4, 'update' => 3, 'verify' => 3, 'refresh-support' => 2,
+    'register-package' => 3, 'resend-results' => 2,
+];
 if (!isset($expected[$command]) || $argc !== $expected[$command]) {
     fwrite(STDERR, "Invalid arguments. Use --help.\n");
     exit(2);
@@ -41,10 +45,13 @@ $started = hrtime(true);
 $counts = null;
 $snapshotId = null;
 $acquiredAt = null;
+$registrationResult = null;
+$automation = in_array($command, ['refresh-support', 'register-package', 'resend-results'], true);
 $target = match ($command) {
     'list' => 'pending',
     'refresh-support' => 'support',
-    'metadata', 'download' => 'sha256:' . hash('sha256', $id),
+    'resend-results' => 'results',
+    'metadata', 'download', 'register-package' => 'sha256:' . hash('sha256', $id),
     default => in_array($id, ['support', 'results'], true) ? $id : 'invalid-role',
 };
 $audit = static function (
@@ -56,6 +63,8 @@ $audit = static function (
     &$counts,
     &$snapshotId,
     &$acquiredAt,
+    &$registrationResult,
+    $automation,
     $started,
     $command,
     $target,
@@ -64,9 +73,14 @@ $audit = static function (
         'time' => gmdate('Y-m-d\TH:i:s\Z'), 'environment' => $environment, 'operation' => $command,
         'target' => $target, 'result' => $result, 'error' => $error, 'update_unconfirmed' => $updateUnconfirmed,
     ];
+    if ($automation) {
+        $record['duration_ms'] = (int)((hrtime(true) - $started) / 1000000);
+    }
+    if ($command === 'register-package' && $registrationResult !== null) {
+        $record += $registrationResult;
+    }
     if ($command === 'refresh-support') {
         $record += [
-            'duration_ms' => (int)((hrtime(true) - $started) / 1000000),
             'snapshot_id' => $snapshotId, 'acquired_at' => $acquiredAt, 'counts' => $counts,
         ];
     }
@@ -74,7 +88,7 @@ $audit = static function (
 };
 
 $finished = false;
-if ($command === 'refresh-support') {
+if ($automation) {
     register_shutdown_function(static function () use (&$finished, $audit): void {
         if (!$finished) {
             $audit('failed', 'interrupted');
@@ -112,6 +126,7 @@ try {
         &$counts,
         &$snapshotId,
         &$acquiredAt,
+        &$registrationResult,
         $audit,
     ): array {
         $settings = DriveSettings::load($private, $environment, $other);
@@ -128,25 +143,41 @@ try {
                 $run->admit(...),
             );
         };
-        if ($command === 'refresh-support') {
-            $db = static function () use ($root, $environment): Connection {
-                require_once $root . '/config/bootstrap.php';
-                $connection = ConnectionManager::get('default');
-                if (!$connection instanceof Connection) {
+        $db = static function () use ($root, $environment): Connection {
+            require_once $root . '/config/bootstrap.php';
+            $connection = ConnectionManager::get('default');
+            if (!$connection instanceof Connection) {
+                throw new DriveFailure('environment');
+            }
+            $connection->getWriteDriver()->disableQueryLogging();
+            if ($environment === 'production') {
+                try {
+                    [, , $profile] = ProductionGuest::lifecycle();
+                    GuestDatabase::verify($connection, $profile);
+                } catch (Throwable) {
                     throw new DriveFailure('environment');
                 }
-                $connection->getWriteDriver()->disableQueryLogging();
-                if ($environment === 'production') {
-                    try {
-                        [, , $profile] = ProductionGuest::lifecycle();
-                        GuestDatabase::verify($connection, $profile);
-                    } catch (Throwable) {
-                        throw new DriveFailure('environment');
-                    }
-                }
+            }
 
-                return $connection;
+            return $connection;
+        };
+        if ($command === 'register-package') {
+            $recorded = static function (array $result) use (&$registrationResult, $audit): void {
+                $registrationResult = [
+                    'registration_status' => $result['status'], 'registration_error' => $result['error'],
+                    'counts' => $result['counts'],
+                ];
+                $audit('recorded');
             };
+
+            return RegistrationDrive::register($settings, $run, $work, $id, $db, $drive, null, $recorded);
+        }
+        if ($command === 'resend-results') {
+            $settings->requireRegistrationEnabled();
+
+            return RegistrationDrive::resend($settings, $db(), $drive(), $work);
+        }
+        if ($command === 'refresh-support') {
             $prepared = static function (array $manifest) use (&$counts, &$snapshotId, &$acquiredAt, $audit): void {
                 $counts = $manifest['counts'];
                 $snapshotId = $manifest['snapshot_id'];
@@ -161,6 +192,14 @@ try {
             throw new DriveFailure('support_pending', updateUnconfirmed: true);
         }
         $client = $drive();
+        if ($command === 'update' && $id === 'results') {
+            return $client->update('results', checkCurrent: static function (\Psr\Http\Message\StreamInterface $body): void {
+                $current = json_decode((string)$body, true);
+                if (is_array($current) && ($current['format'] ?? null) === 'aut-registration-results-1') {
+                    throw new DriveFailure('results_managed');
+                }
+            });
+        }
 
         return match ($command) {
             'list' => ['files' => $client->listPending()],
