@@ -369,27 +369,31 @@ final readonly class AutEvidenceVerification
             && is_string($observation['launched_at'] ?? null)
             && AutContentPackage::instant($observation['launched_at']) <= $distributedAt,
         );
-        if ($history['revision'] === $item['target']['production_revision']) {
-            $rights = array_intersect_key($item, array_flip(['sources', 'authorship_rights', 'rights_checked_at']));
-            self::require(self::same($rights, $record['rights'] ?? null)
-                && ImportPackage::digest($rights) === ($observation['rights_sha256'] ?? null)
-                && self::same($item['target'], $target)
-                && self::same($item['blind'], $record['blind'])
-                && self::same($item['neutral_mapping'], $record['neutral_mapping'])
-                && self::same($item['fixed_answer'], $answer));
-            $authority = $entry['authority_artifacts'] ?? [];
-            $sources = $authority['sources'] ?? [];
-            $expected = array_unique(array_column($item['sources'], 'code'));
-            self::require(
-                !self::documented($response['concerns'] ?? null)
+        $rights = $record['rights'] ?? [];
+        $authority = $entry['authority_artifacts'] ?? [];
+        $sources = $authority['sources'] ?? [];
+        $expected = array_unique(array_column($question['sources'], 'code'));
+        self::require(
+            ImportPackage::digest($rights) === ($observation['rights_sha256'] ?? null)
                 && self::same($authority, $record['authority_artifacts'] ?? null)
                 && self::same($authority, $observation['authority_artifacts'] ?? null)
                 && count($expected) === count($sources) && !array_diff($expected, array_keys($sources)),
+        );
+        self::original($authority['official_scope'] ?? null, $read);
+        foreach ($sources as $originalSource) {
+            self::original($originalSource, $read);
+        }
+        if ($history['revision'] === $item['target']['production_revision']) {
+            $rightsFields = ['sources', 'authorship_rights', 'rights_checked_at'];
+            $finalRights = array_intersect_key($item, array_flip($rightsFields));
+            self::require(
+                self::same($finalRights, $rights)
+                    && self::same($item['target'], $target)
+                    && self::same($item['blind'], $record['blind'])
+                    && self::same($item['neutral_mapping'], $record['neutral_mapping'])
+                    && self::same($item['fixed_answer'], $answer)
+                    && !self::documented($response['concerns'] ?? null),
             );
-            self::original($authority['official_scope'] ?? null, $read);
-            foreach ($sources as $originalSource) {
-                self::original($originalSource, $read);
-            }
             foreach ($item['execution'] as $kind => $capture) {
                 if ($capture['status'] === 'CAPTURED') {
                     self::require(self::referenceMatches($entry['execution'][$kind] ?? null, $capture['artifact']));

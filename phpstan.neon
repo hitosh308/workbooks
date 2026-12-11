@@ -2,6 +2,8 @@ parameters:
     # Retain the existing level for application and content toolkit code.
     level: 8
     treatPhpDocTypesAsCertain: false
+    scanFiles:
+        - config/staging.php
     bootstrapFiles:
         - config/paths.php
     paths:

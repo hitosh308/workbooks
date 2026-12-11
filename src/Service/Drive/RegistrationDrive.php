@@ -10,15 +10,18 @@ use Closure;
 
 // Classify filesystem errors without printing private paths.
 // phpcs:disable Generic.PHP.NoSilencedErrors
+/** @phpstan-import-type DriveRecord from \App\Service\Drive\DriveClient */
 final class RegistrationDrive
 {
     /**
-     * Run under DriveRun::exclusive. The queue provider stays absent in deployed AUT-005.
+     * Run under DriveRun::exclusive. A trusted provider is required on both routes.
      *
      * @param \Closure():\Cake\Database\Connection $database Validated environment database.
      * @param \Closure():\App\Service\Drive\DriveClient $drive Drive client factory.
-     * @param \Closure(array{id:string,mimeType:string,size:int,sha256Checksum:string,version:string}):?\App\Service\Content\AutRegistrationRequest|null $request
+     * @param (\Closure(DriveRecord):?\App\Service\Content\AutRegistrationRequest)|null $request
      * @param \Closure(array<string,mixed>):void $recorded Record the DB result before trying Drive delivery.
+     * @param DriveRecord|null $expected
+     * @param (\Closure(DriveRecord,string,\App\Service\Drive\DriveClient):\App\Service\Content\AutRegistrationRequest)|null $prepared
      * @return array<string,mixed>
      */
     public static function register(
@@ -30,19 +33,32 @@ final class RegistrationDrive
         Closure $drive,
         ?Closure $request,
         Closure $recorded,
+        ?QueueRegistrationAdmission $staging = null,
+        ?array $expected = null,
+        ?Closure $prepared = null,
     ): array {
         $settings->requireRegistrationEnabled();
-        if ($request === null) {
+        if (($staging === null && $request === null) || ($staging !== null && $prepared === null)) {
             throw new DriveFailure('registration_disabled');
         }
         $db = $database();
-        AutRegistration::requireIsolatedDatabase($db);
+        if ($staging === null) {
+            AutRegistration::requireIsolatedDatabase($db);
+        } else {
+            $staging->verify($db);
+        }
+        $admit = $staging === null ? $run->admit(...) : $run->admitQueue(...);
+        $admit();
         $client = $drive();
         $name = 'registration-' . bin2hex(random_bytes(16)) . '.zip';
         $path = $work . '/in-' . $name;
         try {
-            $file = $client->download($id, $name, pendingOnly: true);
+            $file = $client->download($id, $name, pendingOnly: true, expected: $expected);
             AutRegistrationResults::requireCompatible($db, $client, $settings->environment, $settings->maxBytes());
+            $provider = $staging === null ? $request : static fn() => $prepared($file, $path, $client);
+            if ($provider === null) {
+                throw new DriveFailure('registration_disabled');
+            }
             $result = AutRegistration::process(
                 $db,
                 $work,
@@ -50,8 +66,9 @@ final class RegistrationDrive
                 $settings->environment,
                 $file,
                 $settings->maxBytes(),
-                $request,
-                $run->admit(...),
+                $provider,
+                $admit,
+                $staging,
             );
         } finally {
             if (DriveSettings::exists($path) && !@unlink($path)) {
@@ -59,7 +76,7 @@ final class RegistrationDrive
             }
         }
         $recorded($result);
-        $run->admit();
+        $admit();
 
         return [
             'registration' => $result,

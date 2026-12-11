@@ -33,6 +33,14 @@ final class AutRegistrationResults
         return ['result_id' => (string)$row['id']] + json_decode($row['result'], true, flags: JSON_THROW_ON_ERROR);
     }
 
+    /** @return array<string,mixed>|null The exact prior receipt, even when the same ZIP was retried. */
+    public static function byId(Connection $db, string $id): ?array
+    {
+        $row = $db->execute('SELECT result FROM aut_registration_results WHERE id=?', [$id])->fetch('assoc');
+
+        return $row ? ['result_id' => $id] + json_decode($row['result'], true, flags: JSON_THROW_ON_ERROR) : null;
+    }
+
     /**
      * @param array<string,mixed> $result Log-safe public summary of this attempt.
      * @param list<array<string,mixed>> $reviews Registrations with locked post-insert hashes.

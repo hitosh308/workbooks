@@ -535,6 +535,17 @@ def ledger(root, request):
         if run["request"]["environment"] != request["environment"]:
             continue
         home = run_path.parent
+        registration = home / "registration.json"
+        registered_passes = False
+        if registration.exists():
+            committed = load(registration)
+            outcome = load(home / "complete" / "result.json")
+            c.require(committed["status"] == "REGISTERED" and not committed["retryable"]
+                      and committed["zip_sha256"] == outcome["zip_sha256"]
+                      and all(committed[key] == run["request"][key] for key in ("request_id", "run_id", "package_id"))
+                      and committed["counts"]["registered"] == outcome["counts"]["passed"],
+                      "production ledger registration mismatch")
+            registered_passes = True
         for item in sorted((home / "questions").iterdir()):
             revisions = sorted(item.glob("*/fixed.json"))
             if not revisions:
@@ -545,7 +556,11 @@ def ledger(root, request):
             evaluation = revisions[-1].parent / "review.json"
             if evaluation.exists():
                 decision = load(evaluation)["review"]["decision"]
+                if decision == "PASS" and registered_passes:
+                    continue
                 state = {"PASS": "PENDING", "HELD": "HELD", "FAIL": "FAIL"}[decision]
+                if state == "PENDING" and (home / "complete" / "queue-hold.json").exists():
+                    state = "HELD"
             same_batch = run["request"]["package_id"] == request["package_id"]
             if state != "FAIL" or same_batch:
                 row_id = item.name if same_batch else f'{run["request"]["package_id"]}-{item.name}'
@@ -571,6 +586,10 @@ def completion_zip(documents):
         result = destination.getvalue()
     c.require(len(result) <= 8 * c.MIB, "completion ZIP exceeds 8 MiB")
     return result
+
+
+class WipRecheckRequired(ValueError):
+    """A final batch cannot be released until WIP evidence is current and clear."""
 
 
 def finish(root):
@@ -612,7 +631,8 @@ def finish(root):
                       and record["target_sha256"] == current["target"]["scope_hash"]
                       and record["review_sha256"] == last["history"]["review_sha256"],
                       "WIP recheck does not belong to the fixed review")
-            c.require(record["check"]["result"] == "CLEAR", f"WIP recheck unresolved for {prod_id}")
+            if record["check"]["result"] != "CLEAR":
+                raise WipRecheckRequired(f"WIP recheck unresolved for {prod_id}")
             snapshot = record["population"]
         if not current_population(root, snapshot, request, targets):
             pending_rechecks.append(prod_id)
@@ -635,7 +655,8 @@ def finish(root):
         reviews.append(last["review"])
         questions.append(last["question"])
         inclusions.append(last["inclusion"])
-    c.require(not pending_rechecks, "WIP recheck required for " + ", ".join(pending_rechecks))
+    if pending_rechecks:
+        raise WipRecheckRequired("WIP recheck required for " + ", ".join(sorted(set(pending_rechecks))))
     created = c.now()
     keys = [(row["certification"], row.get("code", row.get("local_id"))) for row in questions]
     normalized = {(body, tuple(choices)) for body, choices in
@@ -697,12 +718,48 @@ def finish(root):
     return result
 
 
+
+def hold_wip(root):
+    """Finish only the unresolved WIP case as a hold and preserve the fixed originals."""
+    try:
+        return finish(root)
+    except WipRecheckRequired as failure:
+        reason = str(failure)
+    run = load(root / "run.json")
+    request = run["request"]
+    targets = batch_targets(root, request)
+    final = root / "complete"
+    stage = Path(tempfile.mkdtemp(dir=root, prefix=".final-"))
+    try:
+        originals = {ident: preserve(root, c.json_bytes(record), "work") for ident, record in targets.items()}
+        decisions = {}
+        for ident, target in targets.items():
+            revision = target["target"]["production_revision"]
+            review_path = revision_path(root, ident, revision) / "review.json"
+            decisions[ident] = "FAIL" if review_path.exists() and load(review_path)["review"]["decision"] == "FAIL" else "HELD"
+        failed = sum(value == "FAIL" for value in decisions.values())
+        counts = {"requested": request["requested"], "produced": len(targets), "passed": 0,
+                  "held": len(targets) - failed, "failed": failed}
+        result = {"counts": counts, "zip_sha256": None, "registration_eligible": False,
+                  "unstarted": sorted(set(request["plan"]) - targets.keys())}
+        save(stage / "result.json", result)
+        save(stage / "queue-hold.json", c.fields(request, c.IDENTITY) | {
+            "format": "aut-queue-hold-1", "reason": "WIP_RECHECK", "detail": reason,
+            "final_records": originals, "decisions": decisions, "at": c.now()})
+        stage.rename(final)
+        sync(root)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("store", type=Path, help="private environment ledger directory")
     parser.add_argument("run", type=c.code, help="trusted run ID")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("begin", "fix", "seal", "disclose", "review", "recheck-wip", "ledger", "finish", "preserve", "digest"):
+    for name in ("begin", "fix", "seal", "disclose", "review", "recheck-wip", "ledger", "finish", "hold-wip", "preserve", "digest"):
         command = commands.add_parser(name)
         if name in ("fix", "seal", "disclose", "review", "recheck-wip"):
             command.add_argument("production_id", type=c.code)
@@ -730,11 +787,13 @@ def main():
             (root / "questions").mkdir(exist_ok=True)
             return begin(root, request, args.support)
         request = load(root / "run.json")["request"]
-        c.require(args.command in ("finish", "ledger") or not (root / "complete").exists(), "completed run is immutable")
+        c.require(args.command in ("finish", "hold-wip", "ledger") or not (root / "complete").exists(), "completed run is immutable")
         if args.command == "ledger":
             return ledger(store, request)
         if args.command == "finish":
             return finish(root)
+        if args.command == "hold-wip":
+            return hold_wip(root)
         if args.command == "digest":
             return {"sha256": c.digest(load(args.file))}
         if args.command == "preserve":

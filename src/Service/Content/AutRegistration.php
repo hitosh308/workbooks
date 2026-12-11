@@ -7,6 +7,7 @@ use App\Service\Admin\AdminDenied;
 use App\Service\Deletion\MemberAdmission;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveFiles;
+use App\Service\Drive\QueueRegistrationAdmission;
 use App\Service\Drive\SupportArchive;
 use App\Service\Drive\SupportReceipts;
 use Cake\Database\Connection;
@@ -59,9 +60,11 @@ final class AutRegistration
         int $limit,
         Closure $request,
         Closure $admit,
+        ?QueueRegistrationAdmission $staging = null,
     ): array {
         $started = hrtime(true);
-        self::requireIsolatedDatabase($db);
+        $verifyDatabase = $staging === null ? self::requireIsolatedDatabase(...) : $staging->verify(...);
+        $verifyDatabase($db);
         $sha256 = $file['sha256Checksum'];
         if ($sha256 !== hash_file('sha256', $path)) {
             throw new DriveFailure('integrity', retryable: true);
@@ -76,12 +79,21 @@ final class AutRegistration
         $failure = null;
         try {
             $trusted = $request($file);
-        } catch (Throwable) {
+        } catch (Throwable $error) {
+            if ($staging !== null) {
+                throw $error;
+            }
             $trusted = null;
+        }
+        if ($staging !== null && ($trusted?->rule !== AutQualityRule::VERSION || $environment !== 'staging')) {
+            throw new DriveFailure('request_unavailable', retryable: true);
         }
         try {
             $pkg = self::verify($work, $path, $environment, $file, $limit, $trusted);
         } catch (DriveFailure $error) {
+            if ($staging !== null) {
+                throw $error;
+            }
             $failure = $error;
         }
 
@@ -126,7 +138,7 @@ final class AutRegistration
             }
             $db->getWriteDriver()->disconnect();
             try {
-                self::requireIsolatedDatabase($db);
+                $verifyDatabase($db);
                 $saved = AutRegistrationResults::previous($db, $sha256);
                 self::requireResultEnvironment($saved, $environment);
             } catch (Throwable) {

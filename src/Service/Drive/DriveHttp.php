@@ -60,7 +60,8 @@ final class DriveHttp
         $method = $request->getMethod();
         $allowed = match ($method) {
             'POST' => $uri === DriveSettings::TOKEN_URI,
-            'GET' => preg_match('~\A' . preg_quote(self::API, '~') . '(?:/[A-Za-z0-9_-]+)?(?:\?[^#]*)?\z~', $uri) === 1,
+            'GET' => preg_match('~\A' . preg_quote(self::API, '~') . '(?:/[A-Za-z0-9_-]+)?(?:\?[^#]*)?\z~', $uri) === 1
+                || ($this->settings->id('queue_sheet_id') !== '' && $uri === $this->settings->queueSheetUrl()),
             'PATCH' => in_array($uri, [
                 self::uploadUrl($this->settings->id('support_file_id')),
                 self::uploadUrl($this->settings->id('results_file_id')),

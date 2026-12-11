@@ -18,6 +18,9 @@ use App\Service\Content\ImportPlan;
 use App\Service\Content\PreregistrationReview;
 use App\Service\Content\Publication;
 use App\Service\Content\QuestionContent;
+use App\Service\Content\Queue\QueueDocument;
+use App\Service\Content\Queue\QueueEvidence;
+use App\Service\Content\Queue\QueueProfile;
 use App\Service\Drive\DriveRun;
 use App\Service\Drive\DriveSettings;
 use App\Service\Drive\RegistrationDrive;
@@ -155,14 +158,14 @@ final class AutRegistrationMysqlTest extends DriveClientTest
             'size' => $package->zipSize, 'sha256Checksum' => $package->zipSha256, 'mimeType' => 'application/zip',
         ];
         $db = $this->db;
-        $process = fn(?AutEvidenceVerification $evidence): array => AutRegistration::process(
+        $process = fn(AutRegistrationRequest|AutEvidenceVerification|null $evidence): array => AutRegistration::process(
             $db,
             $this->work,
             $path,
             'staging',
             $file,
             self::LIMIT,
-            static fn() => new AutRegistrationRequest(
+            static fn() => $evidence instanceof AutRegistrationRequest ? $evidence : new AutRegistrationRequest(
                 'staging',
                 $binding['request_id'],
                 $binding['run_id'],
@@ -191,9 +194,38 @@ final class AutRegistrationMysqlTest extends DriveClientTest
                 'exam' => AutQualityRule::EXAM, 'media' => 'NONE', 'masters' => 'EXISTING_ONLY',
                 'starts_at' => $support['acquired_at'], 'required_checks' => Cnt122QualityRule::CHECKS,
             ]));
-            $registered = $process($proof);
+            $trusted = $this->verifyQueueFixture($sandbox, $run, $fixture, $support, $package, $file);
+            $raw = file_get_contents($path);
+            self::assertIsString($raw);
+            $this->override = static function (RequestInterface $request) use ($file, $raw): ?array {
+                if ($request->getUri()->getPath() !== '/drive/v3/files/' . $file['id']) {
+                    return null;
+                }
+                if (str_starts_with($request->getUri()->getQuery(), 'alt=media')) {
+                    return [200, $raw];
+                }
+
+                return [200, ['parents' => ['pending'], 'name' => 'fictional.zip', 'trashed' => false,
+                    'size' => (string)$file['size']] + $file];
+            };
+            $driveRun = new DriveRun($this->private, 'staging');
+            $settings = DriveSettings::load($this->private, 'staging');
+            $response = $driveRun->exclusive(fn(): array => RegistrationDrive::register(
+                $settings,
+                $driveRun,
+                $this->work,
+                $file['id'],
+                static fn(): Connection => $db,
+                $this->client(...),
+                static fn() => $trusted,
+                static function (): void {
+                },
+            ));
+            $registered = $response['registration'];
             self::assertSame('REGISTERED', $registered['status'], self::encode($registered));
-            self::assertSame($registered, $process($proof));
+            self::assertSame($registered, $process($trusted));
+            $results = json_decode($this->results, true, flags: JSON_THROW_ON_ERROR)['results'];
+            self::assertSame($registered, end($results));
             $auth = new AdminAuth($db);
             $this->ownsApprovalAdmin = true;
             $temporary = $auth->provision('init', 'aut006-owner');
@@ -241,6 +273,118 @@ final class AutRegistrationMysqlTest extends DriveClientTest
             putenv('APP_ENV=dev004-isolated');
             putenv($rule === false ? 'AUT_QUALITY_APPROVED_RULE' : 'AUT_QUALITY_APPROVED_RULE=' . $rule);
         }
+    }
+
+    /**
+     * Exercise the receiver adapter on the real four-member archive and the existing DB fixture's original evidence.
+     *
+     * @param array<string,mixed> $fixture
+     * @param array<string,mixed> $support
+     * @param array<string,mixed> $file
+     */
+    private function verifyQueueFixture(
+        string $sandbox,
+        string $run,
+        array $fixture,
+        array $support,
+        AutContentPackage $package,
+        array $file,
+    ): AutRegistrationRequest {
+        $intake = $fixture['intake'];
+        $request = QueueDocument::read($run . '/run.json')['request'];
+        unset($request['support']['downloaded_at']);
+        $official = reset($intake['populations']['official_examples']);
+        $population = QueueDocument::read($run . '/objects/' . $official['reference']);
+        $original = 'Fictional source inventory with no official examples';
+        $digest = hash('sha256', $original);
+        $home = $sandbox . '/aut-official';
+        self::assertTrue(mkdir($home, 0700));
+        $this->write($home . '/sha-' . $digest, $original);
+        $index = [
+            'format' => 'aut-official-example-index-1', 'status' => 'VERIFIED',
+            'certification' => $population['certification'], 'exam' => $population['exam'],
+            'basis' => $population['basis'], 'acquired_at' => $population['acquired_at'], 'count' => 0,
+            'sources' => [[
+                'url' => 'https://fictional.invalid/examples', 'edition' => 'fictional-revision-1',
+                'terms' => 'fixture only', 'acquired_at' => $population['acquired_at'],
+                'original' => 'sha-' . $digest, 'sha256' => $digest, 'size' => strlen($original),
+                'count' => 0, 'examples' => [],
+            ]],
+        ];
+        QueueDocument::save($home . '/index.json', $index);
+        $key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 2048]);
+        self::assertNotFalse($key);
+        $publicKey = openssl_pkey_get_details($key)['key'];
+        $this->write($sandbox . '/aut-observer.pem', $publicKey);
+        $policy = [
+            'observer_key_sha256' => hash('sha256', $publicKey),
+            'format' => 'aut-queue-profile-1', 'environment' => 'staging', 'generation' => 'fake-generation',
+            'worker' => 'fixture-worker', 'observer' => $intake['observer'], 'method' => $intake['method'],
+            'skill_commit' => $request['skill_commit'], 'official_index_sha256' => ImportPackage::digest($index),
+            'max_requested' => 5,
+            'allocation' => [[
+                'knowledge' => 'fixture', 'domains' => ['fixture'], 'difficulty' => 'BASIC',
+                'choice_count' => 4, 'learning_goal' => 'fixture', 'syllabus_ids' => ['fixture'], 'weight' => 1,
+            ]],
+        ];
+        QueueDocument::save($sandbox . '/aut-queue-profile.json', $policy);
+        $profile = QueueProfile::load($sandbox);
+        $issuance = $intake['support']['issuance'];
+        SupportReceipts::confirmIssuance($this->work, $support, [
+            'id' => $issuance['drive_file_id'], 'version' => $issuance['drive_version'],
+            'size' => $issuance['zip_size'], 'sha256Checksum' => $issuance['zip_sha256'],
+            'mimeType' => $issuance['mime_type'],
+        ], $issuance['drive_parent_id']);
+        unset($intake['support']['issuance']);
+        $observation = self::encode([
+            'format' => 'aut-receiver-observation-1', 'generation' => $profile->generation,
+            'worker' => $profile->worker, 'request_sha256' => ImportPackage::digest($request), 'intake' => $intake,
+            'objects' => array_map(
+                static fn(string $origin) => ['origin' => $origin, 'version' => '1'],
+                $fixture['fixture_origins'],
+            ),
+        ]);
+        self::assertTrue(openssl_sign($observation, $signature, $key, OPENSSL_ALGO_SHA256));
+        $archivePath = $sandbox . '/evidence.zip';
+        $archive = new ZipArchive();
+        self::assertTrue($archive->open($archivePath, ZipArchive::CREATE | ZipArchive::EXCL));
+        self::assertTrue($archive->addFromString('external-evidence.json', self::encode($fixture['index'])));
+        // A one-byte mutation retains valid JSON while invalidating the observer's signature.
+        self::assertTrue($archive->addFromString('observation.json', $observation . ' '));
+        self::assertTrue($archive->addFromString('observation.sig', base64_encode($signature)));
+        foreach (glob($run . '/objects/sha-*') as $path) {
+            self::assertTrue($archive->addFile($path, 'objects/' . basename($path)));
+        }
+        self::assertTrue($archive->close());
+        $provider = new QueueEvidence(
+            $sandbox,
+            $this->work,
+            $profile,
+            self::LIMIT,
+            $intake['parent_id'],
+            $issuance['drive_parent_id'],
+            $issuance['drive_file_id'],
+        );
+        $entry = [
+            'request' => $request, 'completion' => $file, 'evidence' => ['id' => 'fictional-evidence-id'],
+            'counts' => $package->manifest['counts'], 'approval_sha256' => $profile->digest,
+        ];
+        $verify = fn(): AutRegistrationRequest => $provider->verify(
+            $entry,
+            $archivePath,
+            $run . '/complete/completion.zip',
+        );
+        $this->failure('evidence_signature', $verify);
+        self::assertTrue($archive->open($archivePath));
+        self::assertTrue($archive->addFromString('observation.json', $observation));
+        self::assertTrue($archive->close());
+        $verified = $verify();
+        self::assertNotNull($verified->evidenceVerification);
+        self::assertFileExists($this->work . '/verification-' . $request['run_id'] . '.json');
+        $this->write($home . '/sha-' . $digest, str_repeat('x', strlen($original)));
+        $this->failure('official_original', $verify);
+
+        return $verified;
     }
 
     public function testOwnerPublicationUsesOriginalsAndRollsBackTheWholeSet(): void

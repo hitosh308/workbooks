@@ -432,6 +432,14 @@ class Work(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "WIP recheck unresolved for production-one"):
             p.finish(self.root)
         self.assertFalse((self.root / "complete").exists())
+        held = p.hold_wip(self.root)
+        self.assertIsNone(held["zip_sha256"])
+        self.assertEqual(held["counts"]["held"], 1)
+        self.assertEqual(held["counts"]["failed"], 1)
+        self.assertFalse((self.root / "complete" / "completion.zip").exists())
+        dispositions = p.load(self.root / "complete" / "queue-hold.json")
+        self.assertEqual(set(dispositions["final_records"]), {"production-one", "production-two"})
+        self.assertEqual(held, p.hold_wip(self.root))
 
     def test_work_and_receive(self):
         blind = self.freeze()

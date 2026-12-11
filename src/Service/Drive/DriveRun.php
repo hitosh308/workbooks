@@ -65,6 +65,15 @@ final class DriveRun
         }
     }
 
+    /** Recheck the queue-specific owner stop as well as the existing restore and deployment gates. */
+    public function admitQueue(): void
+    {
+        $this->admit();
+        if (DriveSettings::exists($this->private . '/aut-queue.stop')) {
+            throw new DriveFailure('queue_stopped');
+        }
+    }
+
     /** Recheck closure and restore state between network transfers. */
     public function admit(): void
     {
