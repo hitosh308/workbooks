@@ -2,6 +2,9 @@
 
 ## 現在の作業状況
 
+- AUT-009（`feature/aut-009`）はS050・S051、手動／自動品質ルール、問題版・採用レビュー・学習履歴との互換性を机上確認した。既存データの再登録・一律再評価・履歴削除は不要。変更は `docs/aut-009.md`、`docs/deployment.md`、`docs/aut-008.md`、本書。日次バックアップ外の保全と復元照合、キュー設定下の再送・停止手順を追記。コード変更なし、差分確認と `git diff --check` を実施。基準 main `9b94611` のCI #284は全13ジョブ成功（7分50秒）。[AUT-009](aut-009.md) · [CI #284](https://github.com/hitosh308/workbooks/actions/runs/48734258290)
+- AUT-010は検証の手動Workで実Drive権限・支援・制作・独立観測・下書き・S051を受入。AUT-011は定期Workとさくらcronで排他、結果照合、停止・再開と通常運用の `PLATFORM` 実取得を受入。どちらも未実施。オーナー作業は検証配備・Google設定・観測主体と経路の承認、公式索引／採用配分・固定SHAの確定、通常DB登録・検証公開・cron／Workスケジュールの個別承認、保全・再開と量産の判断。[試験とオーナー作業](aut-009.md#aut-010-手動workによる統合受入)
+
 - AUT-008-REV01（PR #93）はWork・さくら間をDrive非同期へ変更。固定 `queue.json`、`support.zip`、`results.json` と実行要求・証跡の読戻しを使用する。独立観測の署名必須とWorkのSSH・生OAuthを廃止し、取得主体・原本・時系列の検証を維持。非空公式例題の比較形式を是正。基準HEAD `deff200` のCI #282は全13ジョブ成功（7分34秒）。実Workと定期実行はAUT-010・011へ。[REV01の受入と復旧](aut-008.md) · [基準CI #282](https://github.com/hitosh308/workbooks/actions/runs/48728905626)
 
 - AUT-007-REV01（PR #92）は、CI #279の私有ZIP権限・候補ルール拒否文言と、同一バッチの最終改訂と重複照合の不一致を是正。AUT-008は保留・不合格を含めた `final_records` と重複のみの追記 `wip_recheck` を独立に確認する受信契約を引き継ぐ。AUT-010・011のWork実測は未実施。[REV01の対応](aut-007.md#rev01-ciと同一バッチ内の最終改訂照合) · [PR #92](https://github.com/hitosh308/workbooks/pull/92)
