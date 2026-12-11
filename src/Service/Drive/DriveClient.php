@@ -104,16 +104,18 @@ final class DriveClient
         string $name,
         bool $pendingOnly = false,
         ?array $expected = null,
+        ?string $queueRun = null,
     ): array {
         $this->files->validateName($name);
         if ($pendingOnly && $this->fixed($id) !== null) {
             throw new DriveFailure('target');
         }
-        $metadata = $this->metadata($id);
+        $fetch = $queueRun === null ? null : $this->queueFetcher($id, $queueRun, 'completion');
+        $metadata = $fetch === null ? $this->metadata($id) : $fetch();
         if ($expected !== null && !self::matches($expected, $metadata)) {
             throw new DriveFailure('changed');
         }
-        [$record, $file] = $this->verified($metadata);
+        [$record, $file] = $this->verified($metadata, $fetch);
         try {
             ($this->admit)();
             $this->files->publish($name, $file);
@@ -185,25 +187,7 @@ final class DriveClient
         Closure $inspect,
         ?string $principal = null,
     ): void {
-        $target = $this->queueTarget($runId, $role, $principal);
-        $id = $expected['id'];
-        if (
-            !DriveSettings::validId($id) || $this->settings->isFolderId($id) || $this->fixed($id) !== null
-            || $id === $this->settings->id('queue_sheet_id')
-        ) {
-            throw new DriveFailure('target');
-        }
-        $this->folder($this->settings->id('exchange_folder_id'));
-        $this->folder($target['parent'], $this->settings->id('exchange_folder_id'));
-        $fetch = function () use ($id, $target): array {
-            $meta = $this->json($this->get(
-                DriveHttp::API . '/' . $id,
-                ['fields' => self::FIELDS . ',owners(emailAddress),lastModifyingUser(emailAddress)'],
-                self::JSON_LIMIT,
-            ));
-
-            return $this->queueRecord($meta, $id, $target);
-        };
+        $fetch = $this->queueFetcher($expected['id'], $runId, $role, $principal);
         $current = $fetch();
         if (!self::matches($expected, $current)) {
             throw new DriveFailure('changed');
@@ -215,6 +199,30 @@ final class DriveClient
         } finally {
             $body->close();
         }
+    }
+
+    /** @return \Closure():DriveRecord */
+    private function queueFetcher(string $id, string $runId, string $role, ?string $principal = null): Closure
+    {
+        $target = $this->queueTarget($runId, $role, $principal);
+        if (
+            !DriveSettings::validId($id) || $this->settings->isFolderId($id) || $this->fixed($id) !== null
+            || $id === $this->settings->id('queue_sheet_id')
+        ) {
+            throw new DriveFailure('target');
+        }
+        $this->folder($this->settings->id('exchange_folder_id'));
+        $this->folder($target['parent'], $this->settings->id('exchange_folder_id'));
+
+        return function () use ($id, $target): array {
+            $meta = $this->json($this->get(
+                DriveHttp::API . '/' . $id,
+                ['fields' => self::FIELDS . ',owners(emailAddress),lastModifyingUser(emailAddress)'],
+                self::JSON_LIMIT,
+            ));
+
+            return $this->queueRecord($meta, $id, $target);
+        };
     }
 
     /** @return array{parent:string,mime:string,name:string,pattern:string,principal:string} */

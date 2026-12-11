@@ -339,6 +339,7 @@ final readonly class QueueCommands
         $runId = $entry['request']['run_id'];
         $workProcess = $profile->method === QueueProfile::WORK_PROCESS;
         $roles = $workProcess ? ['completion', 'evidence'] : ['completion', 'evidence', 'observation'];
+        $completionFile = null;
         $observedFile = null;
         $evidenceFile = null;
         foreach ($roles as $role) {
@@ -351,6 +352,9 @@ final readonly class QueueCommands
                 $current !== null && DriveClient::matches($entry[$role], $current),
                 'queue_artifact_changed',
             );
+            if ($role === 'completion') {
+                $completionFile = $current;
+            }
             if ($role === 'evidence') {
                 $evidenceFile = $current;
             }
@@ -411,6 +415,8 @@ final readonly class QueueCommands
 
                     return $request;
                 },
+                current: $completionFile,
+                queueRun: $runId,
             );
         } catch (AdminDenied) {
             throw new DriveFailure('external_evidence');

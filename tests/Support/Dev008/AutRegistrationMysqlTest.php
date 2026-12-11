@@ -198,9 +198,18 @@ final class AutRegistrationMysqlTest extends DriveClientTest
                 'starts_at' => $support['acquired_at'], 'required_checks' => Cnt122QualityRule::CHECKS,
             ]));
             $trusted = $this->verifyQueueFixture($sandbox, $run, $fixture, $support, $package, $file);
+            $this->profile([
+                'registration_enabled' => '1', 'queue_enabled' => '1', 'queue_file_id' => 'fixed-queue',
+                'queue_sheet_id' => 'owner-sheet', 'queue_owner_email' => 'owner@example.invalid',
+                'queue_worker_email' => 'worker@example.invalid', 'request_folder_id' => 'requests',
+                'evidence_folder_id' => 'evidence', 'processed_folder_id' => 'processed',
+            ]);
+            $queueRun = 'run-' . str_repeat('a', 32);
+            $current = ['version' => '10'] + $file;
+            $remoteVersion = '11';
             $raw = file_get_contents($path);
             self::assertIsString($raw);
-            $this->override = static function (RequestInterface $request) use ($file, $raw): ?array {
+            $this->override = static function (RequestInterface $request) use ($file, $raw, $queueRun, &$remoteVersion): ?array {
                 if ($request->getUri()->getPath() !== '/drive/v3/files/' . $file['id']) {
                     return null;
                 }
@@ -208,27 +217,50 @@ final class AutRegistrationMysqlTest extends DriveClientTest
                     return [200, $raw];
                 }
 
-                return [200, ['parents' => ['pending'], 'name' => 'fictional.zip', 'trashed' => false,
-                    'size' => (string)$file['size'], 'version' => (string)((int)$file['version'] + 1)] + $file];
+                return [200, ['parents' => ['pending'], 'name' => $queueRun . '-completion.zip', 'trashed' => false,
+                    'owners' => [['emailAddress' => 'worker@example.invalid']],
+                    'lastModifyingUser' => ['emailAddress' => 'worker@example.invalid'],
+                    'size' => (string)$file['size'], 'version' => $remoteVersion] + $file];
             };
             $driveRun = new DriveRun($this->private, 'staging');
             $settings = DriveSettings::load($this->private, 'staging');
-            $response = $driveRun->exclusive(fn(): array => RegistrationDrive::register(
-                $settings,
-                $driveRun,
-                $this->work,
-                $file['id'],
-                static fn(): Connection => $db,
-                $this->client(...),
-                static fn() => $trusted,
-                static function (): void {
-                },
-                expected: $file,
-            ));
+            $adopted = $file;
+            $register = function () use ($driveRun, $settings, $file, $db, $trusted, $queueRun, &$current, &$adopted): array {
+                return $driveRun->exclusive(fn(): array => RegistrationDrive::register(
+                    $settings,
+                    $driveRun,
+                    $this->work,
+                    $file['id'],
+                    static fn(): Connection => $db,
+                    $this->client(...),
+                    static fn() => $trusted,
+                    static function (): void {
+                    },
+                    expected: $adopted,
+                    current: $current,
+                    queueRun: $queueRun,
+                ));
+            };
+            $adopted = ['version' => '8'] + $file;
+            $remoteVersion = '9';
+            $this->failure('changed', $register);
+            $adopted = $file;
+            $remoteVersion = '11';
+            $response = $register();
             $audit = QueueDocument::read($this->work . '/registration-observation-' . $file['id'] . '-'
-                . ((int)$file['version'] + 1) . '.json');
+                . '11.json');
             self::assertSame($file, $audit['expected']);
-            self::assertSame((string)((int)$file['version'] + 1), $audit['observed']['version']);
+            self::assertSame('11', $audit['observed']['version']);
+            $remoteVersion = '12';
+            $this->failure('changed', $register);
+            $current = ['version' => '11'] + $file;
+            $remoteVersion = '10';
+            $this->failure('changed', $register);
+            self::assertSame($audit, QueueDocument::read($this->work . '/registration-observation-'
+                . $file['id'] . '-11.json'));
+            $current = ['version' => '12'] + $file;
+            $remoteVersion = '12';
+            self::assertSame($response['registration'], $register()['registration']);
             $registered = $response['registration'];
             self::assertSame('REGISTERED', $registered['status'], self::encode($registered));
             self::assertSame($registered, $process($trusted));

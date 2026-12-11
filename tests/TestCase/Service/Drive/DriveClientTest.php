@@ -653,6 +653,82 @@ class DriveClientTest extends TestCase
         self::assertSame(0, $this->patches);
     }
 
+    /** @return iterable<string,array{string,string,array<string,mixed>,bool,?string}> */
+    public static function completionAcquisitionCases(): iterable
+    {
+        yield 'listing 10 then 11 then 12' => ['11', '12', [], false, null];
+        yield 'listing 10 then 9' => ['9', '9', [], false, 'changed'];
+        yield 'media 11 then 10' => ['11', '10', [], false, 'changed'];
+        foreach (
+            ['owner' => ['owners' => [['emailAddress' => 'other@example.invalid']]],
+            'writer' => ['lastModifyingUser' => ['emailAddress' => 'other@example.invalid']],
+            'name' => ['name' => 'other-completion.zip'], 'parent' => ['parents' => ['processed']],
+            'environment' => ['properties' => ['workbooks_environment' => 'production']]] as $label => $change
+        ) {
+            foreach ([false, true] as $after) {
+                $category = match ($label) {
+                    'owner', 'writer' => 'queue_artifact_principal',
+                    'environment' => 'environment',
+                    default => 'target',
+                };
+                yield $label . ($after ? ' after media' : ' before media') => ['11', '12', $change, $after, $category];
+            }
+        }
+    }
+
+    #[DataProvider('completionAcquisitionCases')]
+    public function testCompletionDownloadRechecksQueueIdentityAndLatestVersion(
+        string $before,
+        string $after,
+        array $change,
+        bool $mutateAfter,
+        ?string $category,
+    ): void {
+        $this->profile([
+            'queue_enabled' => '1', 'queue_file_id' => 'fixed-queue', 'queue_sheet_id' => 'owner-sheet',
+            'queue_owner_email' => 'owner@example.invalid', 'queue_worker_email' => 'worker@example.invalid',
+            'request_folder_id' => 'requests', 'evidence_folder_id' => 'evidence', 'processed_folder_id' => 'processed',
+        ]);
+        $run = 'run-' . str_repeat('a', 32);
+        $listed = ['id' => 'package1', 'version' => '10', 'mimeType' => DriveSettings::ZIP,
+            'sha256Checksum' => hash('sha256', self::PENDING), 'size' => strlen(self::PENDING)];
+        $transferred = false;
+        $this->override = static function (RequestInterface $request) use (
+            $run,
+            $listed,
+            $before,
+            $after,
+            $change,
+            $mutateAfter,
+            &$transferred,
+        ): ?array {
+            if (basename($request->getUri()->getPath()) !== 'package1') {
+                return null;
+            }
+            if (str_starts_with($request->getUri()->getQuery(), 'alt=media')) {
+                $transferred = true;
+
+                return [200, self::PENDING];
+            }
+            $mutation = $transferred === $mutateAfter ? $change : [];
+
+            return [200, $mutation + ['version' => $transferred ? $after : $before,
+                'size' => (string)$listed['size'], 'name' => $run . '-completion.zip', 'parents' => ['pending'],
+                'trashed' => false, 'owners' => [['emailAddress' => 'worker@example.invalid']],
+                'lastModifyingUser' => ['emailAddress' => 'worker@example.invalid']] + $listed];
+        };
+        $this->write($this->work . '/in-completion.zip', 'last good');
+        $download = fn() => $this->client()->download('package1', 'completion.zip', true, $listed, $run);
+        if ($category === null) {
+            self::assertSame('12', $download()['version']);
+            self::assertSame(self::PENDING, file_get_contents($this->work . '/in-completion.zip'));
+        } else {
+            $this->failure($category, $download);
+            self::assertSame('last good', file_get_contents($this->work . '/in-completion.zip'));
+        }
+        self::assertSame(0, $this->patches);
+    }
+
     public function testFixedQueueReadBackRejectsRollbackAndUnmanagedWrites(): void
     {
         $this->profile([
