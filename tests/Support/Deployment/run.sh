@@ -69,7 +69,7 @@ if [[ "$mode" == staging || "$mode" == staging-archive ]]; then
     fi
     for excluded in "${excluded_databases[@]}"; do
         if "$mysql" --defaults-file="$native_mysql_client" -NBe 'SELECT DATABASE()' "$excluded" \
-            >"$sandbox/grant-test.log" 2>&1 || ! rg -q 'ERROR 1044' "$sandbox/grant-test.log"; then
+            >"$sandbox/grant-test.log" 2>&1 || ! grep -Fq 'ERROR 1044' "$sandbox/grant-test.log"; then
             echo "The staging account must be denied access to $excluded."
             exit 1
         fi
