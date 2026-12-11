@@ -12,7 +12,7 @@ class PlanTest(unittest.TestCase):
             "catalog": common + ["foundation", "guest_practice"],
             "statistics": common + ["learning_statistics", "related_phpunit"],
             "full": common + [
-                "phpunit", "foundation", "guest_restore", "guest_practice",
+                "phpunit", "foundation", "guest_restore", "staging_archive", "guest_practice",
                 "bookmark_review", "mypage", "account_settings", "operations",
                 "mock_tests", "effective_review", "learning_statistics",
                 "admission:1", "admission:2", "admission:3", "admission:4",

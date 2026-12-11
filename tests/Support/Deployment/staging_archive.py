@@ -13,6 +13,9 @@ import subprocess
 import sys
 from urllib.parse import urlsplit
 
+if not __debug__:
+    raise SystemExit("The staging archive regression requires Python assertions.")
+
 source, sandbox = map(Path, sys.argv[1:])
 root = sandbox / "staging.workbooks"
 private = sandbox / ".staging.workbooks-private"
@@ -24,6 +27,7 @@ password = urlsplit(ds).password
 database = "heibon-salaryman_workbooks_stg"
 restore_db = "heibon-salaryman_workbooks_rst"
 origin = "https://staging-shikakumo.heibon-salaryman.com"
+deployed_sha = "d78de6a6e2685dd93ebc381cb9c4f698ce1edf24"
 os.environ["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
 
 
@@ -70,8 +74,15 @@ def fixture_commit():
     return sha
 
 
-run("git", "clone", "-q", "--no-local", source, root)
-git("switch", "--detach", "d78de6a6e2685dd93ebc381cb9c4f698ce1edf24")
+# Fetch only the deployed commit into the fixture, including from a depth-one CI checkout.
+git("init", "-q", root)
+local_commit = subprocess.run(
+    ["git", "-C", source, "cat-file", "-e", f"{deployed_sha}^{{commit}}"], capture_output=True,
+)
+fixture_source = source if local_commit.returncode == 0 else git("-C", source, "remote", "get-url", "origin")
+git("fetch", "-q", "--no-tags", "--depth=1", fixture_source, deployed_sha)
+assert git("rev-parse", "FETCH_HEAD") == deployed_sha
+git("switch", "-q", "--detach", deployed_sha)
 shutil.copytree(source / "vendor", root / "vendor", symlinks=True)
 for path in (private, private / "media", private / "media/images", private / "policies", private / "sessions",
              private / "backups", private / "archive-backups", private / "archive-restores",

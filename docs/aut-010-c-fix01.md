@@ -122,3 +122,5 @@ DEPLOY_TEST_MODE=staging-archive bin/codex-dev exec bash tests/Support/Deploymen
 ```
 
 現行配備版を基にした一時checkout、ローカルMySQL、検証・復元専用アカウント、GNU tarまたはPATHで選択したbsdtarを使用する。私有CLIでの取得、従来CLI呼び出し、排他、DB照合、Session除外、復元SQLの実インポート、暗号文とファイルの完全性、異なる鍵、切断・追加・並べ替え、ファイル改変の拒否、24 MiBのPHP上限で32 MiBの疑似媒体を確認する。
+
+REV01では、全回帰CIの `Test / database` に `staging_archive` を追加した。既存のゲスト復元と同じMySQL 8.0.46・8.4.13のイメージを再利用し、両方で配備試験ランナーを実行する。配備元の固定コミットがcheckoutにない場合は、一時checkoutへそのSHAだけを取得する。必須ステップの未実行・スキップは既存の全回帰ゲートで失敗になる。

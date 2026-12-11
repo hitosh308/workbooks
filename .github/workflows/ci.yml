@@ -165,6 +165,24 @@ jobs:
             echo '::endgroup::'
           done
 
+      - name: Staging archive backup and restore (MySQL 8.0.46 and 8.4.13)
+        id: staging_archive
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && contains(matrix.required, 'staging_archive') }}
+        run: |
+          for version in 8.0.46 8.4.13; do
+            echo "::group::Staging archive on MySQL $version"
+            mysql_root="$RUNNER_TEMP/staging-archive-mysql-$version"
+            mkdir -p "$mysql_root"
+            # Reuse the guest restore images. The deployment runner starts its own loopback MySQL.
+            docker run --rm --network none --entrypoint tar "mysql:$version" -C / -cf - \
+              usr/sbin/mysqld usr/bin/mysql usr/bin/mysqldump usr/lib64/mysql \
+              usr/lib64/libaio.so.1 usr/lib64/libaio.so.1.0.1 "usr/share/mysql-${version%.*}" \
+              | tar --no-same-owner -xf - -C "$mysql_root"
+            WORKBOOKS_MYSQL_ROOT="$mysql_root" DEPLOY_TEST_MYSQL_VERSION="$version" \
+              DEPLOY_TEST_MODE=staging-archive bash tests/Support/Deployment/run.sh
+            echo '::endgroup::'
+          done
+
       - name: Set up Chromium test dependencies
         id: browser_setup
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && contains(matrix.required, 'browser_setup') }}
