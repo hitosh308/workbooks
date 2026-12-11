@@ -3,7 +3,7 @@
 set -euo pipefail
 umask 077
 root=$(pwd -P)
-: "${WORKBOOKS_MYSQL_ROOT:?Use bin/codex-dev exec}" "${DEPLOY_TEST_HTTPD:?Path to apache2}" "${DEPLOY_TEST_MODULES:?Apache module directory}"
+: "${WORKBOOKS_MYSQL_ROOT:?Use bin/codex-dev exec}"
 sandbox=$(mktemp -d /tmp/deploy-test.XXXXXXXX)
 httpd_pid=
 nginx_pid=
@@ -23,19 +23,26 @@ cleanup() {
 trap cleanup EXIT
 mode=${DEPLOY_TEST_MODE:-}
 db_scope=${DEPLOY_TEST_DB_SCOPE:-strict}
+if [[ "$mode" == staging-archive ]]; then
+    db_scope=shared
+else
+    : "${DEPLOY_TEST_HTTPD:?Path to apache2}" "${DEPLOY_TEST_MODULES:?Apache module directory}"
+fi
 site=workbooks
 host=deploy.test
 database=dev004_sandbox
 db_user=dev004_sandbox
-if [[ "$mode" == staging ]]; then
-    : "${DEPLOY_TEST_NGINX:?Path to nginx for staging proxy tests}"
+if [[ "$mode" == staging || "$mode" == staging-archive ]]; then
     site=staging.workbooks
     host=staging-shikakumo.heibon-salaryman.com
     database=heibon-salaryman_workbooks_stg
     db_user=workbooks_stage_fixture
 fi
+if [[ "$mode" == staging ]]; then
+    : "${DEPLOY_TEST_NGINX:?Path to nginx for staging proxy tests}"
+fi
 if [[ "$db_scope" == shared ]]; then
-    [[ "$mode" == staging ]] || exit 1
+    [[ "$mode" == staging || "$mode" == staging-archive ]] || exit 1
     db_user=$database
 fi
 checkout="$sandbox/$site"
@@ -54,7 +61,7 @@ fi
 start_native_mysql "$sandbox" "${DEPLOY_TEST_MYSQL_VERSION:-8.4.13}" "${DEPLOY_TEST_MYSQL_ZONE:-+00:00}" \
     "$db_port" "$database" "$db_user" "$db_scope"
 export DEPLOY_TEST_DSN="mysql://$db_user:$DEV004_MYSQL_PASSWORD@localhost/$database?unix_socket=$DEV004_MYSQL_SOCKET&timezone=UTC"
-if [[ "$mode" == staging ]]; then
+if [[ "$mode" == staging || "$mode" == staging-archive ]]; then
     mysql="$WORKBOOKS_MYSQL_ROOT/usr/bin/mysql"
     excluded_databases=(heibon-salaryman_workbooks)
     if [[ "$db_scope" == shared ]]; then
@@ -77,6 +84,10 @@ DEPLOY_TEST_UUID=$("$WORKBOOKS_MYSQL_ROOT/usr/bin/mysql" --defaults-file="$nativ
 if [[ ${DEPLOY_TEST_MYSQL_ZONE:-} == SYSTEM ]]; then
     "$WORKBOOKS_MYSQL_ROOT/usr/bin/mysql" --defaults-file="$native_mysql_client" \
         -NBe 'SELECT TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW())' | grep -Fxq 32400
+fi
+if [[ "$mode" == staging-archive ]]; then
+    python3 "$root/tests/Support/Deployment/staging_archive.py" "$root" "$sandbox"
+    exit
 fi
 git clone -q --no-local --single-branch "$root" "$checkout"
 cd "$checkout"

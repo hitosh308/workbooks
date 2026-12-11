@@ -1,0 +1,268 @@
+"""Exercise both staging backup entry points with a disposable MySQL and checkout."""
+from datetime import datetime
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import struct
+import subprocess
+import sys
+from urllib.parse import urlsplit
+
+source, sandbox = map(Path, sys.argv[1:])
+root = sandbox / "staging.workbooks"
+private = sandbox / ".staging.workbooks-private"
+public = sandbox / "www/staging.workbooks"
+tools = sandbox / "tools"
+mysql_bin = Path(os.environ["WORKBOOKS_MYSQL_ROOT"]) / "usr/bin"
+ds = os.environ.pop("DEPLOY_TEST_DSN")
+password = urlsplit(ds).password
+database = "heibon-salaryman_workbooks_stg"
+restore_db = "heibon-salaryman_workbooks_rst"
+origin = "https://staging-shikakumo.heibon-salaryman.com"
+os.environ["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
+
+
+def run(*args, payload=None):
+    process = subprocess.run(args, input=payload, capture_output=True, cwd=root if root.exists() else sandbox)
+    assert process.returncode == 0, (args[0], process.returncode)
+    return process.stdout
+
+
+def git(*args):
+    return run("git", *args).decode().strip()
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value))
+
+
+def sql(statement, name=database, client="client"):
+    return run(mysql_bin / "mysql", f"--defaults-file={sandbox / (client + '.cnf')}", "-NB", name, payload=statement)
+
+
+def backup(mode, identifier=None, *, method=True, environment="staging", script=None, expected="complete"):
+    args = [environment, mode] + (["--method=archive"] if method else []) + ([identifier] if identifier else [])
+    process = subprocess.run(
+        ["php", "-d", "memory_limit=24M", script or cli, *args], cwd=root, capture_output=True,
+    )
+    if expected == "usage":
+        assert process.returncode == 2 and b"Usage:" in process.stderr
+        return None
+    assert not process.stderr and all(value not in process.stdout for value in (key, password.encode()))
+    record = json.loads(process.stdout)
+    assert record["phase"] == expected and process.returncode == int(expected != "complete"), record
+    if method:
+        assert "snapshot_id" not in record and record["method"] == "tar-gzip-openssl-v1"
+    assert not (private / "backup-archive-work").exists() or expected == "deploy-lock"
+    return record
+
+
+def fixture_commit():
+    git("add", "-u")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Fixture settings")
+    sha = git("rev-parse", "HEAD")
+    write_json(private / "success.json", {"commit": sha})
+    return sha
+
+
+run("git", "clone", "-q", "--no-local", source, root)
+git("switch", "--detach", "d78de6a6e2685dd93ebc381cb9c4f698ce1edf24")
+shutil.copytree(source / "vendor", root / "vendor", symlinks=True)
+for path in (private, private / "media", private / "media/images", private / "policies", private / "sessions",
+             private / "backups", private / "archive-backups", private / "archive-restores",
+             private / "restic-repository", public / "img", public / "img/category"):
+    path.mkdir(mode=0o700)
+(private / "backup-status.json").write_text('{"environment":"staging","last_success_at":null}')
+(private / "restic-repository/fixture").write_text("existing restic bytes")
+(private / "restic-password").write_text("fixture restic password")
+checks = {name: (private / name).read_bytes() for name in
+          ("backup-status.json", "restic-repository/fixture", "restic-password")}
+key_path = private / "backup-archive.key"
+key = secrets.token_hex(32).encode()
+key_path.write_bytes(key + b"\n")
+write_json(private / "environment.json", {
+    "APP_ENV": "staging", "DEBUG": "false", "APP_WWW_ROOT": str(public), "APP_FULL_BASE_URL": origin,
+    "DATABASE_URL": ds, "SECURITY_SALT": secrets.token_hex(32),
+})
+env_config = root / "config/environment.php"
+env_config.write_text(env_config.read_text().replace("/home/heibon-salaryman", str(sandbox)))
+staging_config = root / "config/staging.php"
+uuid = os.environ["DEPLOY_TEST_UUID"]
+staging_config.write_text(staging_config.read_text().replace("mysql3120.db.sakura.ne.jp", "127.0.0.1")
+                          .replace("a8cb78c3-e172-11f1-a547-5254008f6afc", uuid))
+identity = {"host": "127.0.0.1", "port": os.environ["DEPLOY_TEST_DB_PORT"], "uuid": uuid, "database": database}
+profile = identity | {"checkout": str(root), "origin": origin, "user": database}
+write_json(private / "verification.json", profile)
+write_json(private / "sakura-shared-mysql.json", identity | {
+    "account": f"{database}@%", "server_hostname": sql(b"SELECT @@hostname;").decode().strip(),
+    "allow_unescaped_grant": True,
+})
+old_sha = fixture_commit()
+
+bundle = private / ("backup-cli-" + "f" * 40)
+bundle.mkdir(mode=0o700)
+cli = bundle / "backup"
+cli.write_text((source / "bin/backup").read_text().replace("/home/heibon-salaryman", str(sandbox)))
+shutil.copyfile(source / "bin/backup-archive.php", bundle / "backup-archive.php")
+dump = tools / "mysqldump"
+dump.write_text(f'''#!/bin/sh
+set -eu
+secret=$(cat "{sandbox}/fixture-secret")
+for arg in "$@"; do
+case "$arg" in *"$secret"*) exit 42 ;; esac
+done
+if env | grep -Fq -- "$secret"; then exit 42; fi
+[ "$(stat -c %a "${{1#--defaults-file=}}")" = 600 ]
+exec "{mysql_bin}/mysqldump" "$@"
+''')
+dump.chmod(0o700)
+(sandbox / "fixture-secret").write_text(password)
+sql(b"CREATE TABLE admin_sessions (id INT PRIMARY KEY, token VARCHAR(32)) ENGINE=InnoDB;"
+    b"CREATE TABLE member_sessions LIKE admin_sessions;"
+    b"CREATE TABLE content LIKE admin_sessions;"
+    b"INSERT INTO admin_sessions VALUES (1, 'admin-secret-fixture');"
+    b"INSERT INTO member_sessions VALUES (1, 'member-secret-fixture');"
+    b"INSERT INTO content VALUES (42, 'kept-fixture');")
+
+large_file = public / "img/category/cover.jpg"
+with large_file.open("wb") as media:
+    for _ in range(32):
+        media.write(os.urandom(1024 * 1024))
+(public / "img/excluded.svg").write_text("excluded format")
+long_path = public / "img" / ("nested" * 11) / ("category" * 6) / "cover.png"
+long_path.parent.mkdir(parents=True)
+long_path.write_bytes(b"long ustar path")
+(private / "media/images/kept.png").write_bytes(b"private media")
+(private / "policies" / ("a" * 64 + ".txt")).write_text("policy fixture")
+(private / "sessions/excluded").write_text("file session fixture")
+
+backup("manual", environment="production", expected="usage")
+backup("predeploy", method=False, expected="usage")
+backup("predeploy", expected="write-window")
+(private / "write-window").touch()
+with (private / "deploy.lock").open("r+b") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    backup("predeploy", expected="deploy-lock")
+key_path.chmod(0o644)
+backup("predeploy", expected="archive-configuration")
+key_path.chmod(0o600)
+write_json(private / "verification.json", profile | {"uuid": "00000000-0000-0000-0000-000000000000"})
+backup("predeploy", expected="database-identity")
+write_json(private / "verification.json", profile)
+
+# Change a file after computing the inventory but before tar reads it.
+tar = shutil.which("tar")
+wrapper = tools / "tar"
+marker = private / "media/images/kept.png"
+wrapper.write_text(f'#!/bin/sh\nprintf mutated > "{marker}"\nexec "{tar}" "$@"\n')
+wrapper.chmod(0o700)
+backup("predeploy", expected="archive-verify")
+wrapper.unlink()
+marker.write_bytes(b"private media")
+assert not list((private / "archive-backups").iterdir())
+
+record = backup("predeploy")
+bid = record["backup_id"]
+assert re.fullmatch(r"wba1-\d{8}T\d{6}Z-[a-f0-9]{32}", bid)
+assert record["deployed_sha"] == old_sha and record["last_success_at"] is None
+assert git("rev-parse", "HEAD") == old_sha and not git("status", "--porcelain")
+assert all((private / name).read_bytes() == content for name, content in checks.items())
+archive = private / "archive-backups" / (bid + ".wba")
+assert archive.stat().st_mode & 0o777 == 0o600
+sealed = archive.read_bytes()
+assert hashlib.sha256(sealed).hexdigest() == record["archive_sha256"]
+assert all(value not in sealed for value in (b"kept-fixture", old_sha.encode(), record["sql_sha256"].encode()))
+status = (private / "backup-archive-status.json").read_bytes()
+assert json.loads(status) == record
+def rejected(data):
+    archive.write_bytes(data)
+    backup("prepare-deploy", bid, expected="archive-verify")
+    assert not list((private / "backups").iterdir())
+
+magic = len(b"WORKBOOKS-ARCHIVE-1\n")
+size = struct.unpack_from(">I", sealed, magic + 32)[0]
+frame = magic + 32 + 4 + size + 16
+frame_bytes = 4 + 1024 * 1024 + 16
+for offset in (magic + 1, frame - 10, frame + 8, frame + frame_bytes - 1, len(sealed) - 1):
+    rejected(sealed[:offset] + bytes([sealed[offset] ^ 1]) + sealed[offset + 1:])
+rejected(sealed[:frame] + sealed[frame + frame_bytes:frame + 2 * frame_bytes]
+         + sealed[frame:frame + frame_bytes] + sealed[frame + 2 * frame_bytes:])
+rejected(sealed[:frame] + sealed[frame + frame_bytes:])
+rejected(sealed[:-20])
+rejected(sealed + b"extra")
+archive.write_bytes(sealed)
+key_path.write_bytes(secrets.token_hex(32).encode() + b"\n")
+backup("verify", bid, expected="archive-verify")
+key_path.write_bytes(key + b"\n")
+backup("verify", "../outside", expected="archive-read")
+assert backup("verify", bid)["archive_sha256"] == record["archive_sha256"]
+backup("restore", bid)
+restored = private / "archive-restores" / bid
+assert (restored / large_file.relative_to(sandbox)).read_bytes() == large_file.read_bytes()
+assert (restored / long_path.relative_to(sandbox)).read_bytes() == b"long ustar path"
+assert (restored / marker.relative_to(sandbox)).read_bytes() == b"private media"
+assert (restored / private.name / "policies" / ("a" * 64 + ".txt")).read_text() == "policy fixture"
+assert not {p.name for p in restored.rglob("*")} & {
+    "excluded.svg", "excluded", "environment.json", "client.cnf", "restic-password",
+}
+backup("restore", bid, expected="archive-restore")
+backup("prepare-deploy", bid)
+deploy_sql = private / "backups" / (bid + ".sql")
+dump_bytes = deploy_sql.read_bytes()
+assert deploy_sql.stat().st_mode & 0o777 == 0o600
+assert dump_bytes == (restored / private.name / "backup-archive-work/database.sql").read_bytes()
+assert hashlib.sha256(dump_bytes).hexdigest() == record["sql_sha256"]
+assert "admin-secret-fixture" not in dump_bytes.decode() and "member-secret-fixture" not in dump_bytes.decode()
+assert deploy_sql.stat().st_mtime == datetime.fromisoformat(record["created_at"]).timestamp()
+assert (private / "backup-archive-status.json").read_bytes() == status
+backup("prepare-deploy", bid, expected="deploy-sql-conditions")
+assert deploy_sql.read_bytes() == dump_bytes
+
+# Import through a separate account restricted to the disposable restore schema.
+restore_pass = secrets.token_hex(24)
+sql((f"CREATE USER 'archive_restore'@'localhost' IDENTIFIED BY '{restore_pass}';"
+     f"GRANT ALL ON `heibon-salaryman\\_workbooks\\_rst`.* TO 'archive_restore'@'localhost';").encode(),
+    name=restore_db, client="admin")
+(sandbox / "restore.cnf").write_text(
+    f"[client]\nuser=archive_restore\npassword={restore_pass}\nsocket={os.environ['DEV004_MYSQL_SOCKET']}\n",
+)
+sql(dump_bytes, name=restore_db, client="restore")
+assert sql(b"SELECT COUNT(*) FROM admin_sessions; SELECT COUNT(*) FROM member_sessions; SELECT * FROM content;",
+           name=restore_db, client="restore") == b"0\n0\n42\tkept-fixture\n"
+
+shutil.copyfile(cli, root / "bin/backup")
+shutil.copyfile(bundle / "backup-archive.php", root / "bin/backup-archive.php")
+git("add", "bin/backup-archive.php")
+new_sha = fixture_commit()
+backup("prepare-deploy", bid, expected="deploy-sql-conditions")
+large_file.unlink()
+expired_cli = private / ("backup-cli-" + "e" * 40)
+expired_cli.mkdir(mode=0o700)
+(expired_cli / "backup").write_text(cli.read_text().replace("new DateTimeImmutable('now'", "new DateTimeImmutable('2 days ago'"))
+shutil.copyfile(bundle / "backup-archive.php", expired_cli / "backup-archive.php")
+expired = backup("predeploy", script=expired_cli / "backup")
+backup("prepare-deploy", expired["backup_id"], expected="deploy-sql-conditions")
+assert not (private / "backups" / (expired["backup_id"] + ".sql")).exists()
+daily = backup("daily", script=root / "bin/backup")
+manual = backup("manual", script=root / "bin/backup")
+assert daily["last_success_at"] == daily["finished_at"] == manual["last_success_at"]
+assert new_sha == daily["deployed_sha"] == manual["deployed_sha"]
+backup("prepare-deploy", manual["backup_id"], expected="deploy-sql-conditions")
+assert all((private / name).read_bytes() == content for name, content in checks.items())
+assert archive.read_bytes() == sealed
+assert len(list((private / "archive-backups").glob("*.wba"))) == 4
+
+# The three-argument compatibility entry point still dispatches to restic.
+restic = sandbox / ".shikakumo-tools/bin/restic"
+restic.parent.mkdir(parents=True)
+restic.write_text('#!/bin/sh\nprintf \'{"message_type":"summary","snapshot_id":"'
+                 + 'a' * 64 + '"}\\n\'\n')
+restic.chmod(0o700)
+legacy = backup("manual", method=False, script=root / "bin/backup")
+assert legacy["snapshot_id"] == "a" * 64 and "backup_id" not in legacy
+print("PASS staging archive: detached CLI, locking, MySQL readback, GCM, inventory, memory and restic dispatch")
