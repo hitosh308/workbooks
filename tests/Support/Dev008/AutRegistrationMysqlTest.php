@@ -7,7 +7,9 @@ use App\Service\Admin\AdminAuth;
 use App\Service\Admin\AdminDenied;
 use App\Service\Content\AutContentArchive;
 use App\Service\Content\AutContentPackage;
+use App\Service\Content\AutEvidenceVerification;
 use App\Service\Content\AutPublication;
+use App\Service\Content\AutQualityRule;
 use App\Service\Content\AutRegistration;
 use App\Service\Content\AutRegistrationRequest;
 use App\Service\Content\Cnt122QualityRule;
@@ -43,6 +45,7 @@ final class AutRegistrationMysqlTest extends DriveClientTest
     private array $upload = [];
     private array $audits = [];
     private bool $ownsMasters = false;
+    private string $fixtureCertification = 'FIXTURE-CERT';
     private bool $ownsApprovalAdmin = false;
 
     protected function tearDown(): void
@@ -53,14 +56,14 @@ final class AutRegistrationMysqlTest extends DriveClientTest
                 $this->removeApprovalFixture($db);
             }
             $this->removeFixtureRegistrations($db);
-            $cert = "(SELECT id FROM certifications WHERE code='FIXTURE-CERT')";
+            $cert = "(SELECT id FROM certifications WHERE code='{$this->fixtureCertification}')";
             if ($this->ownsMasters) {
                 $exam = "(SELECT id FROM exam_versions WHERE certification_id=$cert)";
                 $db->execute("DELETE FROM exam_domain_knowledge_items WHERE exam_domain_id IN
                     (SELECT id FROM exam_domains WHERE exam_version_id IN $exam)");
                 $db->execute("DELETE FROM exam_domains WHERE exam_version_id IN $exam");
                 $db->execute("DELETE FROM exam_versions WHERE certification_id=$cert");
-                $db->execute("DELETE FROM certifications WHERE code='FIXTURE-CERT'");
+                $db->execute('DELETE FROM certifications WHERE code=?', [$this->fixtureCertification]);
                 $db->execute("DELETE FROM knowledge_items WHERE code='FIXTURE-KNOWLEDGE'");
                 $db->execute("DELETE FROM sources WHERE code='FIXTURE-SOURCE'");
             }
@@ -73,7 +76,7 @@ final class AutRegistrationMysqlTest extends DriveClientTest
     {
         $db->execute('DELETE FROM aut_preregistration_reviews');
         $db->execute('DELETE FROM aut_registration_results');
-        $cert = "(SELECT id FROM certifications WHERE code='FIXTURE-CERT')";
+        $cert = "(SELECT id FROM certifications WHERE code='{$this->fixtureCertification}')";
         $questions = "(SELECT id FROM questions WHERE certification_id=$cert)";
         $versions = "(SELECT id FROM question_versions WHERE question_id IN $questions)";
         $db->execute("DELETE FROM exam_question_domains WHERE exam_question_id IN
@@ -98,6 +101,146 @@ final class AutRegistrationMysqlTest extends DriveClientTest
             OR (target_type='admin' AND target_id IN $admin)");
         $db->execute("DELETE FROM admin_sessions WHERE admin_id IN $admin");
         $db->execute("DELETE FROM admins WHERE login_id='aut006-owner'");
+    }
+
+    public function testFormalRegistrationNeedsVerifiedEvidenceAndOwnerPublication(): void
+    {
+        $this->fixture(seed: false);
+        $this->fixtureCertification = AutQualityRule::CERTIFICATION;
+        $replacements = ['FIXTURE-CERT' => AutQualityRule::CERTIFICATION, 'FIXTURE-EXAM' => AutQualityRule::EXAM];
+        $this->documents['content.json'] = json_decode(
+            strtr(self::encode($this->documents['content.json']), $replacements),
+            true,
+            flags: JSON_THROW_ON_ERROR,
+        );
+        $this->seedMasters();
+        $sandbox = $this->work . '/formal';
+        self::assertTrue(mkdir($sandbox, 0700));
+        $support = SupportArchive::create($this->db, $sandbox, 'staging', self::LIMIT);
+        SupportReceipts::confirm($this->work, $support);
+        $script = ROOT . '/tools/content/tests/aut007_acceptance.py';
+        $command = 'python3 -B ' . escapeshellarg($script) . ' --mysql-fixture '
+            . escapeshellarg($sandbox . '/support.zip') . ' ' . escapeshellarg($sandbox . '/fixture');
+        self::assertTrue(mkdir($sandbox . '/fixture', 0700));
+        exec($command . ' 2>&1', $output, $status);
+        self::assertSame(0, $status, implode("\n", $output));
+        $fixture = json_decode(file_get_contents($sandbox . '/fixture/receiver.json'), true, flags: JSON_THROW_ON_ERROR);
+        $run = $sandbox . '/fixture/ledger/run-one';
+        $path = $run . '/complete/completion.zip';
+        $package = AutContentPackage::verify(
+            $path,
+            'staging',
+            AutQualityRule::CERTIFICATION,
+            AutQualityRule::EXAM,
+            $support,
+            rule: AutQualityRule::VERSION,
+        );
+        $proof = AutEvidenceVerification::verify(
+            $package,
+            $fixture['intake'],
+            self::encode($fixture['index']),
+            static function (string $reference, string $version) use ($fixture, $run): array {
+                self::assertSame('1', $version);
+                $bytes = file_get_contents("$run/objects/$reference");
+                self::assertIsString($bytes);
+                $origin = $fixture['fixture_origins'][$reference];
+                self::assertIsString($origin);
+
+                return ['bytes' => $bytes, 'origin' => $origin];
+            },
+        );
+        $binding = $fixture['intake']['binding'];
+        $file = [
+            'id' => $binding['drive_file_id'], 'version' => $binding['drive_version'],
+            'size' => $package->zipSize, 'sha256Checksum' => $package->zipSha256, 'mimeType' => 'application/zip',
+        ];
+        $db = $this->db;
+        $process = fn(?AutEvidenceVerification $evidence): array => AutRegistration::process(
+            $db,
+            $this->work,
+            $path,
+            'staging',
+            $file,
+            self::LIMIT,
+            static fn() => new AutRegistrationRequest(
+                'staging',
+                $binding['request_id'],
+                $binding['run_id'],
+                AutQualityRule::CERTIFICATION,
+                AutQualityRule::EXAM,
+                $binding['requested'],
+                AutQualityRule::VERSION,
+                $file['id'],
+                $file['version'],
+                $file['sha256Checksum'],
+                $binding['snapshot_id'],
+                externalEvidenceVerified: true,
+                evidenceVerification: $evidence,
+            ),
+            static function (): void {
+            },
+        );
+        $rule = getenv('AUT_QUALITY_APPROVED_RULE');
+        try {
+            putenv('AUT_QUALITY_APPROVED_RULE');
+            self::assertSame('external_evidence', $process(null)['error']);
+            self::assertSame('rule_inactive', $process($proof)['error']);
+            putenv('AUT_QUALITY_APPROVED_RULE=' . self::encode([
+                'version' => AutQualityRule::VERSION, 'enabled' => true, 'approval_ref' => AutQualityRule::APPROVAL,
+                'environment' => 'staging', 'certification' => AutQualityRule::CERTIFICATION,
+                'exam' => AutQualityRule::EXAM, 'media' => 'NONE', 'masters' => 'EXISTING_ONLY',
+                'starts_at' => $support['acquired_at'], 'required_checks' => Cnt122QualityRule::CHECKS,
+            ]));
+            $registered = $process($proof);
+            self::assertSame('REGISTERED', $registered['status'], self::encode($registered));
+            self::assertSame($registered, $process($proof));
+            $auth = new AdminAuth($db);
+            $this->ownsApprovalAdmin = true;
+            $temporary = $auth->provision('init', 'aut006-owner');
+            $password = bin2hex(random_bytes(24));
+            $auth->change($auth->login('aut006-owner', $temporary), $temporary, $password);
+            $token = $auth->login('aut006-owner', $password);
+            putenv('APP_ENV=staging');
+            $page = (new AutPublication($db))->dashboard((int)$registered['result_id'], PHP_INT_MAX, 1, true);
+            self::assertSame(
+                ['published' => 0, 'pending' => 1, 'held' => 0],
+                $page['counts'],
+                self::encode(array_column($page['rows'], 'blocked')),
+            );
+            $row = $page['rows'][0];
+            $version = $row['question_version_id'];
+            $payload = [
+                'result' => $registered['result_id'],
+                'selected' => [$version . ':' . $row['basis']['revision']],
+                'parents' => [$version => '1'],
+            ];
+            $approve = static fn(string $current) => $auth->importOperation(
+                $token,
+                'quality-aut-publish',
+                static fn(int $admin) => (new Publication($db))->approveAut($payload, $admin),
+                password: $current,
+                targetType: 'publication_event',
+                ownerOnly: true,
+            );
+            try {
+                $approve('incorrect');
+                self::fail('Incorrect password');
+            } catch (AdminDenied) {
+                self::assertSame('DRAFT', $db->execute(
+                    'SELECT status FROM question_versions WHERE id=?',
+                    [$version],
+                )->fetchColumn(0));
+            }
+            self::assertNotEmpty($approve($password)['group']);
+            self::assertSame(AutQualityRule::VERSION, $db->execute(
+                "SELECT r.rule_version FROM question_versions v JOIN quality_reviews r ON r.id=v.approved_quality_review_id
+                WHERE v.id=? AND v.status='PUBLISHED'",
+                [$version],
+            )->fetchColumn(0));
+        } finally {
+            putenv('APP_ENV=dev004-isolated');
+            putenv($rule === false ? 'AUT_QUALITY_APPROVED_RULE' : 'AUT_QUALITY_APPROVED_RULE=' . $rule);
+        }
     }
 
     public function testOwnerPublicationUsesOriginalsAndRollsBackTheWholeSet(): void

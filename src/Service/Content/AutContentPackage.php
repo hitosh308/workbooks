@@ -11,14 +11,15 @@ use DateInterval;
 use DateTimeImmutable;
 use DateTimeZone;
 
-/** An internally consistent completion package under the AUT-004 candidate contract. */
+/** An internally consistent completion package under the preregistration contract. */
 final readonly class AutContentPackage
 {
     public const RULE_VERSION = 'CNT122-PRE-1-CANDIDATE';
 
     private const SUPPORT_FRESHNESS = 'PT36H';
-    private const IDENTITY = [
+    public const IDENTITY = [
         'package_id', 'request_id', 'run_id', 'environment', 'certification', 'exam', 'rule_version',
+        'approval_ref', 'skill_commit',
     ];
     private const MASTER_SECTIONS = [
         'categories', 'certifications', 'sources', 'knowledge_items', 'exam_versions', 'exam_domains',
@@ -39,11 +40,12 @@ final readonly class AutContentPackage
         public array $evidence,
         public array $evidenceBytes,
         public string $zipSha256,
+        public int $zipSize,
     ) {
     }
 
     /**
-     * Offline candidate validation. The expected scope comes from the caller's request.
+     * Offline validation of the explicitly requested rule. The expected scope comes from the caller's request.
      * A supplied support manifest must have been verified independently with SupportArchive::verify().
      * Production admission and rule approval are outside this API.
      *
@@ -56,15 +58,20 @@ final readonly class AutContentPackage
         string $exam,
         ?array $trustedSupport = null,
         ?DateTimeImmutable $now = null,
+        string $rule = self::RULE_VERSION,
     ): self {
         $archive = AutContentArchive::read($path);
         $files = $archive['files'];
         $manifest = AutContentArchive::document($files['manifest.json'], 'aut-content-1');
         self::require(
             $manifest['environment'] === $environment && $manifest['certification'] === $certification
-                && $manifest['exam'] === $exam && $manifest['rule_version'] === self::RULE_VERSION,
-            '依頼の環境・資格・試験版または候補ルールが一致しません。',
+                && $manifest['exam'] === $exam && $manifest['rule_version'] === $rule,
+            '依頼の環境・資格・試験版または品質ルールが一致しません。',
         );
+        if ($rule !== self::RULE_VERSION) {
+            AutQualityRule::requireScope($manifest);
+            self::require($trustedSupport !== null, '正式ルールの検証には元のsupport.zipが必要です。');
+        }
         foreach ($manifest['files'] as $name => $entry) {
             self::require(
                 strlen($files[$name]) === $entry['size'] && hash('sha256', $files[$name]) === $entry['sha256'],
@@ -77,8 +84,16 @@ final readonly class AutContentPackage
         $evidence = AutContentArchive::document($files['evidence.json'], 'aut-evidence-1');
         foreach (self::IDENTITY as $key) {
             self::require(
-                $reviews[$key] === $manifest[$key] && $evidence[$key] === $manifest[$key],
+                ($reviews[$key] ?? null) === ($manifest[$key] ?? null)
+                    && ($evidence[$key] ?? null) === ($manifest[$key] ?? null),
                 "$key が同梱ファイル間で一致しません。",
+            );
+        }
+        if ($rule === AutQualityRule::VERSION) {
+            self::require(
+                $reviews['created_at'] === $manifest['created_at']
+                    && $evidence['created_at'] === $manifest['created_at'],
+                '正式版の作成日時が同梱ファイル間で一致しません。',
             );
         }
         $now ??= new DateTimeImmutable();
@@ -99,6 +114,7 @@ final readonly class AutContentPackage
             $evidence,
             ['reviews' => $files['reviews.json'], 'evidence' => $files['evidence.json']],
             $archive['sha256'],
+            $archive['size'],
         );
     }
 
@@ -238,6 +254,11 @@ final readonly class AutContentPackage
         self::index($reviews, static fn($r) => $r['target']['import_id']);
         self::index($evidence['items'], static fn($i) => $i['blind']['question_id']);
         self::validateMasters($manifest, $content);
+        if ($manifest['rule_version'] === AutQualityRule::VERSION) {
+            foreach (self::MASTER_SECTIONS as $section) {
+                self::require(empty($content[$section]), '正式版では既存マスターのコードだけを参照してください。');
+            }
+        }
         $sources = self::index($content['sources'] ?? [], static fn($s) => $s['code']);
         $masterDigest = self::masterDigest($content);
         $bodies = [];
@@ -258,7 +279,15 @@ final readonly class AutContentPackage
             $body = $question['body'];
             self::require(!isset($bodies[$body]), '同じパッケージ内に本文が一致する問題があります。');
             $bodies[$body] = true;
-            PreregistrationReview::verify($review, $item, $question, $sources, $evidence['support'], $created);
+            PreregistrationReview::verify(
+                $review,
+                $item,
+                $question,
+                $sources,
+                $evidence['support'],
+                $created,
+                $manifest['rule_version'] === AutQualityRule::VERSION,
+            );
         }
     }
 
@@ -336,6 +365,9 @@ final readonly class AutContentPackage
                 && isset($question['change_type'], $question['change_reason']),
             '新規用local_idまたは既存問題の新版指定を確認してください。',
         );
+        if ($manifest['rule_version'] === AutQualityRule::VERSION) {
+            self::require(AutQualityRule::allowsQuestion($question), '初期の自動制作は媒体なしの単一選択が対象です。');
+        }
         $choices = $question['choices'];
         self::index($choices, static fn($c) => $c['code']);
         $selection = $question['required_selection_count'];

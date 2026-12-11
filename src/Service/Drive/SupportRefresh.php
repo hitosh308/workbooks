@@ -43,6 +43,8 @@ final class SupportRefresh
         try {
             $update = $drive()->update('support', verifyOnly: $recovering, localName: self::PENDING);
             SupportReceipts::confirm($work, $manifest);
+            $parent = $settings->writable('support')['parent'];
+            SupportReceipts::confirmIssuance($work, $manifest, $update['file'], $parent);
             if (!@rename($pending, $work . '/support.zip')) {
                 throw new DriveFailure('local_io', updateUnconfirmed: true);
             }

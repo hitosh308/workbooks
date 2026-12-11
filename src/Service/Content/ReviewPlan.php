@@ -36,8 +36,8 @@ final class ReviewPlan
         foreach ($package->data['reviews'] as $i => $r) {
             $path = "reviews/$i";
             try {
-                if (in_array($version, [Cnt122QualityRule::CANDIDATE, AutContentPackage::RULE_VERSION], true)) {
-                    throw new AdminDenied('候補ルールは登録できません。', 422);
+                if (in_array($version, AutQualityRule::NON_MANUAL_VERSIONS, true)) {
+                    throw new AdminDenied('このルールは手動レビュー経路では登録できません。', 422);
                 }
                 if (
                     $cnt122 && (!Cnt122QualityRule::matchesWebEnvironment($package->data['environment'] ?? null)

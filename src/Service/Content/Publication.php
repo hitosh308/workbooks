@@ -591,7 +591,7 @@ final class Publication
         $required = $rule['required_checks'] ?? null;
         if (
             ($rule['version'] ?? null) !== $review['rule_version']
-            || in_array($review['rule_version'], [Cnt122QualityRule::CANDIDATE, AutContentPackage::RULE_VERSION], true)
+            || in_array($review['rule_version'], AutQualityRule::NON_MANUAL_VERSIONS, true)
             || !is_array($required)
             || !array_is_list($required)
         ) {

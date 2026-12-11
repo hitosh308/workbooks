@@ -1,0 +1,27 @@
+{
+  "enabled": false,
+  "version": "CNT122-PRE-1.0",
+  "approval_ref": "AUT007-J01",
+  "environment": "staging",
+  "certification": "GENAI-PASSPORT",
+  "exam": "2027-02",
+  "media": "NONE",
+  "masters": "EXISTING_ONLY",
+  "starts_at": null,
+  "required_checks": [
+    "ANSWER_ACCURACY",
+    "ANSWER_UNIQUENESS",
+    "EXPLANATION_ACCURACY",
+    "SOURCE_VALIDITY",
+    "SYLLABUS_ALIGNMENT",
+    "QUESTION_CLARITY",
+    "CHOICE_QUALITY",
+    "LEARNING_EFFECT",
+    "DIFFICULTY",
+    "KNOWLEDGE_ALIGNMENT",
+    "DUPLICATION",
+    "COPYRIGHT",
+    "CONTENT_CURRENCY",
+    "MEDIA_VALIDITY"
+  ]
+}

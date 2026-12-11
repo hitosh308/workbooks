@@ -21,7 +21,7 @@ final class AutRegistration
 {
     /**
      * Check the isolated runner's actual write server before accepting the candidate contract.
-     * AUT-007 must supply the production rule and AUT-008 must supply the trusted queue.
+     * AUT-008 must provide the trusted queue and a separately admitted environment route.
      */
     public static function requireIsolatedDatabase(Connection $db): void
     {
@@ -170,25 +170,48 @@ final class AutRegistration
         ) {
             throw new DriveFailure('request_mismatch');
         }
-        if ($request->rule !== AutContentPackage::RULE_VERSION) {
+        $formal = $request->rule === AutQualityRule::VERSION;
+        if (!$formal && $request->rule !== AutContentPackage::RULE_VERSION) {
             throw new DriveFailure('rule_unapproved');
         }
-        if (!$request->externalEvidenceVerified) {
+        if ($formal ? $request->evidenceVerification === null : !$request->externalEvidenceVerified) {
             throw new DriveFailure('external_evidence', retryable: true);
         }
         $support = SupportReceipts::read($work, $request->snapshotId);
         try {
-            $pkg = AutContentPackage::verify($path, $environment, $request->certification, $request->exam, $support);
+            $pkg = AutContentPackage::verify(
+                $path,
+                $environment,
+                $request->certification,
+                $request->exam,
+                $support,
+                rule: $request->rule,
+            );
         } catch (AdminDenied) {
             throw new DriveFailure('package_invalid');
         }
         $manifest = $pkg->manifest;
         if (
-            $pkg->zipSha256 !== $file['sha256Checksum']
+            $pkg->zipSha256 !== $file['sha256Checksum'] || $pkg->zipSize !== $file['size']
             || $manifest['request_id'] !== $request->requestId || $manifest['run_id'] !== $request->runId
             || $manifest['counts']['requested'] !== $request->requested || $manifest['rule_version'] !== $request->rule
         ) {
             throw new DriveFailure('request_mismatch');
+        }
+
+        if ($formal) {
+            if (!$request->evidenceVerification?->matches($request, $pkg)) {
+                throw new DriveFailure('external_evidence', retryable: true);
+            }
+            try {
+                AutQualityRule::requireActive(
+                    $manifest,
+                    AutContentPackage::instant($manifest['created_at']),
+                    $environment,
+                );
+            } catch (AdminDenied) {
+                throw new DriveFailure('rule_inactive', retryable: true);
+            }
         }
 
         return $pkg;
@@ -214,6 +237,18 @@ final class AutRegistration
         $reviews = [];
         if ($pkg !== null) {
             try {
+                if ($pkg->manifest['rule_version'] === AutQualityRule::VERSION) {
+                    $manifest = $pkg->manifest;
+                    try {
+                        AutQualityRule::requireActive(
+                            $manifest,
+                            AutContentPackage::instant($manifest['created_at']),
+                            $environment,
+                        );
+                    } catch (AdminDenied) {
+                        throw new DriveFailure('rule_inactive', retryable: true);
+                    }
+                }
                 self::requireUnregistered($db, $pkg);
                 SupportSnapshot::lockForRegistration($db);
                 self::requireCurrent($db, $output, $limit, $pkg);

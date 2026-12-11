@@ -1,0 +1,438 @@
+"""Synthetic AUT-007 production, PHP parity and intake regression tests."""
+
+import copy
+import io
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+import zipfile
+from datetime import timedelta
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SKILL = HERE.parent / "skills" / "shikakumo-preregistration"
+sys.path.insert(0, str(SKILL))
+
+import contract as c
+import produce as p
+
+
+def php(operation, data, *paths):
+    return subprocess.run([os.environ.get("PHP_CLI", "php"), str(HERE / "aut007_php.php"), operation, *map(str, paths)],
+                          input=c.json_bytes(data), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+
+
+
+def toolkit(*args):
+    return subprocess.run([os.environ.get("PHP_CLI", "php"), str(HERE.parents[2] / "bin" / "content-toolkit"),
+                           *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+
+def ratings(**changes):
+    return {name: {"coefficient": changes.get(name, 1), "reason": "synthetic review"} for name in c.WEIGHTS}
+
+
+def review_checks():
+    return [{"check_code": code, "result": "N/A" if code == "MEDIA_VALIDITY" else "PASS",
+             "findings": "synthetic finding", "evidence": ["synthetic evidence"]}
+            | ({"reason": "no media"} if code == "MEDIA_VALIDITY" else {}) for code in c.CHECKS]
+
+
+def moment(hours=-1):
+    return (c.instant(c.now()) + timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
+
+
+class Parity(unittest.TestCase):
+    def test_common_vectors(self):
+        clocks = [["2024-02-29T01:00:00.000000Z", "2024-02-29T01:00:01Z",
+                   "2024-02-29T01:00:02Z", value] for value in (
+                      "2024-03-01T13:00:00.000000Z", "2024-03-01T13:00:00.000001Z", "2024-02-30T01:00:00Z",
+                      "2024-02-29T01:00:01Z", "2024-02-29T01:00:02.000000Z")]
+        samples = {"/": ["漢字／仮", "/a/b", "a\u2028b\u2029", True, None, 0, -0.0,
+                           0.8, 0.5, 5.0, 1e16, 1e17, 1e-5, 1e-4, 9223372036854775808],
+                   "nested": {"empty": {}, "list": [], "ordered": {"0": "a", "1": "b"},
+                              "reversed": {"1": "b", "0": "a"}, "unicode": {"é": 1, "🧪": 2}}}
+        values = [ratings(accuracy=0.8, sources=0.9 - 0.1), ratings(clarity=0, difficulty=0.8),
+                  ratings(sources=0.5), ratings(scope=0.5, difficulty=0.4 + 0.1)]
+        values.extend([ratings(accuracy=0.8, difficulty=0.5, clarity=0.8),
+                       ratings(difficulty=0.5, scope=0.8, choices=0.8, learning=0.8)])
+        normalized = {"body": "  Ａ　Straße\u001d語", "choices": [{"body": "Ω"}, {"body": "１"}]}
+        success = php("parity", {"canonical": samples, "support_clocks": clocks, "scores": values, "normalized": normalized})
+        self.assertEqual(success.returncode, 0, success.stderr)
+        expected = []
+        for clock in clocks:
+            try:
+                expected.append(c.freshness(*clock))
+            except ValueError:
+                expected.append(False)
+        self.assertEqual(c.parse(success.stdout), {"associative": c.digest(samples),
+                         "objects": c.digest(samples, associative=False), "scores": list(map(c.score, values)),
+                         "checks": list(c.CHECKS),
+                         "section_hash": c.digest(dict.fromkeys(c.MASTER_SECTIONS, [])), "freshness": expected,
+                         "normalized": list(c.normalized(normalized["body"], normalized["choices"]))})
+        self.assertEqual(expected, [True, False, False, False, True])
+
+    def test_candidate_and_formal_cli_do_not_accept_a_relabelled_candidate(self):
+        original = HERE.parent / "examples" / "aut-004"
+        valid = toolkit("verify-completion", original / "completion.zip", "staging", "FIXTURE-CERT",
+                        "FIXTURE-EXAM", original / "support.zip")
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+        self.assertEqual(c.parse(valid.stdout)["status"], "CANDIDATE_VALIDATED")
+        self.assertFalse(c.parse(valid.stdout)["registration_eligible"])
+        with tempfile.TemporaryDirectory() as directory:
+            modified = Path(directory) / "relabelled.zip"
+            with zipfile.ZipFile(original / "completion.zip") as archive:
+                docs = {name: c.parse(archive.read(name)) for name in archive.namelist()}
+            for name in ("manifest.json", "reviews.json", "evidence.json"):
+                docs[name]["rule_version"] = c.RULE["rule_version"]
+            for name in ("reviews.json", "evidence.json"):
+                docs["manifest.json"]["files"][name] = c.file_record(c.json_bytes(docs[name]))
+            modified.write_bytes(p.completion_zip(docs))
+            invalid = toolkit("verify-formal-completion", modified, "staging", c.RULE["certification"],
+                              c.RULE["exam"], original / "support.zip")
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("Schema", invalid.stderr.decode())
+
+    def test_formal_approval_from_trusted_configuration(self):
+        configured = {"version": c.RULE["rule_version"], "approval_ref": c.RULE["approval_ref"],
+                      "environment": "staging", "certification": c.RULE["certification"], "exam": c.RULE["exam"],
+                      "media": "NONE", "masters": "EXISTING_ONLY", "enabled": True,
+                      "starts_at": moment(-2), "stops_at": moment(2), "required_checks": list(c.CHECKS)}
+        command = {"identity": c.RULE, "created_at": moment(), "app_env": "staging", "config": configured}
+        self.assertEqual(php("active", command).returncode, 0)
+        for changes in ({"approval_ref": None}, {"enabled": False}, {"required_checks": list(c.CHECKS[:-1])},
+                        {"starts_at": moment(1)}, {"stops_at": moment(-2)}, {"environment": "production"},
+                        {"exam": "OLDER"}, {"version": "CNT122-PRE-1-CANDIDATE"}):
+            self.assertEqual(php("active", command | {"config": configured | changes}).returncode, 1, changes)
+        self.assertEqual(php("active", command | {"app_env": "production"}).returncode, 1)
+        self.assertEqual(php("active", command | {"config": None}).returncode, 1)
+
+    def test_quality_boundary(self):
+        base = {"ratings": ratings(sources=0.5), "score": 90, "unrounded": "90.0", "decision": "PASS",
+                "major_defects": [], "critical_findings": {
+                    key: {"result": "CLEAR", "reason": "synthetic"} for key in c.NG}, "checks": review_checks()}
+        self.assertEqual(php("quality", base).returncode, 0)
+        low = ratings(accuracy=0.8, difficulty=0.5, clarity=0.8)
+        self.assertEqual(c.score(low), {"unrounded": "89.5", "score": 89})
+        self.assertEqual(php("quality", base | {"ratings": low} | c.score(low)).returncode, 1)
+        high = ratings(difficulty=0.5, scope=0.8, choices=0.8, learning=0.8)
+        self.assertEqual(c.score(high), {"unrounded": "90.5", "score": 90})
+        self.assertEqual(php("quality", base | {"ratings": high} | c.score(high)).returncode, 0)
+        for result in ("FAIL", "NOT_CHECKED", "WARN", "N/A"):
+            case = copy.deepcopy(base)
+            case["checks"][0]["result"] = result
+            self.assertEqual(php("quality", case).returncode, 1, result)
+        for mutation in ({"checks": base["checks"][:-1]}, {"checks": base["checks"] + base["checks"][:1]},
+                         {"score": 91}, {"unrounded": "89.0"}):
+            self.assertEqual(php("quality", base | mutation).returncode, 1)
+        case = copy.deepcopy(base)
+        del case["checks"][-1]["reason"]
+        self.assertEqual(php("quality", case).returncode, 1)
+        for result in ("FOUND", "NOT_CHECKED"):
+            case = copy.deepcopy(base)
+            case["critical_findings"]["NG-01"]["result"] = result
+            self.assertEqual(php("quality", case).returncode, 1)
+
+
+class Work(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.prepare(Path(self.temp.name))
+
+    def prepare(self, directory, db_support=None):
+        self.directory = directory
+        self.store = self.directory / "ledger"
+        self.root = self.store / "run-one"
+        (self.root / "objects").mkdir(parents=True)
+        (self.root / "questions").mkdir()
+        self.support = self.directory / "support.zip"
+        cert, exam = c.RULE["certification"], c.RULE["exam"]
+        scope = {"certification": cert, "exam": exam}
+        self.question = {"local_id": "S050-one", "version_no": 1, "knowledge": "FIXTURE-K",
+                         "question_type": "SINGLE", "difficulty": "BASIC", "required_selection_count": None,
+                         "shuffle_enabled": False, "body": "架空の比較で α と一致する記号はどれか。",
+                         "explanation": "この架空の資料では同じ記号だけが一致する。",
+                         "choices": [{"code": code, "body": symbol, "explanation": explanation, "is_correct": truth}
+                                     for code, symbol, explanation, truth in (
+                                         ("ORIGIN-A", "α", "架空の正解", True),
+                                         ("ORIGIN-B", "β", "架空の誤答", False))],
+                         "sources": [{"code": "FIXTURE-REF", "reference_location": "架空 §1 / p.1", "purpose": "ANSWER"}],
+                         "media": []}
+        master = {"domain": "FIXTURE-D", "knowledge": "FIXTURE-K"}
+        self.url = "https://example.org/fixture"
+        self.authoring = {"format": "authoring-1", "sources": [{"code": "FIXTURE-REF", "url": self.url}],
+                          "domain_knowledge": [scope | master], "questions": []}
+        self.coverage = {"format": "coverage-1", "totals": {"versions": 0, "logical_questions": 0,
+                         "inclusions": 0, "published_active_inclusions": 0}, "question_states": [],
+                         "certifications": [{"certification": cert, "status": "PUBLISHED"}],
+                         "exam_versions": [scope | {"status": "PUBLISHED"}],
+                         "exam_domains": [scope | {"domain": "FIXTURE-D", "status": "PUBLISHED"}],
+                         "knowledge_items": [{"knowledge": "FIXTURE-K", "status": "PUBLISHED"}]}
+        if db_support is None:
+            raw = self.support_archive()
+        else:
+            raw = db_support.read_bytes()
+            self.support_manifest, self.authoring, self.coverage = c.read_support(raw, "staging")
+            matching = next(row for row in self.authoring["domain_knowledge"]
+                            if row["certification"] == cert and row["exam"] == exam)
+            master = c.fields(matching, ("domain", "knowledge"))
+            self.question["knowledge"] = master["knowledge"]
+            source = next(row for row in self.authoring["sources"] if row["code"] == "FIXTURE-SOURCE")
+            self.question["sources"][0]["code"] = source["code"]
+            self.url = source["url"]
+        self.support.write_bytes(raw)
+        self.support.chmod(0o600)
+        self.request = c.RULE | {"package_id": str(uuid.uuid4()), "run_id": "run-one", "request_id": "request-one",
+                                 "skill_commit": "a" * 40, "requested": 2, "created_by": "work",
+                                 "plan": {name: {"practice_only": False, "knowledge": master["knowledge"],
+                                                 "domains": [master["domain"]], "sort_order": order,
+                                                 "difficulty": "BASIC", "choice_count": 2,
+                                                 "learning_goal": "synthetic goal", "syllabus_ids": ["fixture-syllabus"]}
+                                          for order, name in enumerate(("production-one", "production-two"), 1)},
+                                 "support": {"file_id": "support-id", "parent_id": "support-folder",
+                                             "mime_type": "application/zip", "version": "17", "before_version": "17",
+                                             "after_version": "17", "downloaded_at": c.now(),
+                                             **c.file_record(raw),
+                                             **c.fields(self.support_manifest, ("snapshot_id", "comparison_digest"))}}
+        p.begin(self.root, self.request, self.support)
+
+    def support_archive(self):
+        parts = {c.AUTHORING: c.json_bytes(self.authoring), c.COVERAGE: c.json_bytes(self.coverage)}
+        self.support_manifest = {"format": "support-1", "snapshot_id": "3" * 32, "environment": "staging",
+                                 "acquired_at": moment(-3), "generated_at": moment(-2), "counts": {
+                                     key: len(rows) for key, rows in self.authoring.items() if key != "format"} | {
+                                         "logical_questions": 0, "inclusions": 0, "published_active_inclusions": 0},
+                                 "files": {name: c.file_record(body) for name, body in parts.items()},
+                                 "comparison_digest": c.comparison_digest(*(c.sha(part) for part in parts.values()))}
+        with io.BytesIO() as target:
+            with zipfile.ZipFile(target, "w") as archive:
+                for name, body in parts.items():
+                    archive.writestr(name, body)
+                archive.writestr("manifest.json", c.json_bytes(self.support_manifest))
+            return target.getvalue()
+
+    def freeze(self, ident="production-one", revision=1):
+        draft = copy.deepcopy(self.question)
+        draft["explanation"] += f" 架空の改訂 {revision}。"
+        if ident == "production-two":
+            draft.update(local_id="S050-two", body="架空問題の別の練習。")
+        return p.freeze(self.root, ident, revision, {"question": draft, "reason": "synthetic correction",
+                        "author": {"id": "writer", "context_id": "writer-context", "model_name": None}})
+
+    def seal(self, blind, revision=1, context=None, correct=True):
+        times = c.now()
+        data = {"question_id": blind["question_id"], "ids": [blind["choices"][0 if correct else 1]["id"]],
+                "distributed_at": times, "received_at": times, "distributed_sha256": c.digest(blind),
+                "reviewer": {"id": "reviewer", "context_id": context or f"review-context-{revision}", "model_name": None}}
+        data["distribution"] = p.preserve(self.root, c.json_bytes(blind) + b"\n", "platform")
+        data["response"] = p.preserve(self.root, c.json_bytes(c.fields(data, ("question_id", "ids"))), "platform")
+        return p.seal(self.root, "production-one", revision, data)
+
+    def evaluation(self, released, populated=True, revision=3):
+        sent = c.now()
+        rights = {"status": "PERMITTED", "terms": "synthetic terms", "basis": "synthetic basis"}
+        evaluation = {"suitability_evidence": "synthetic reason", "ratings": ratings(sources=0.5), "major_defects": [],
+                      "critical_findings": {key: {"result": "CLEAR", "reason": "synthetic"} for key in c.NG},
+                      "checks": review_checks(), "rights_checked_at": c.now(), "authorship_rights": rights,
+                      "sources": [ref | {"url": self.url, "checked_at": c.now(), "basis": "synthetic check", "rights": rights}
+                                  for ref in self.question["sources"]], "execution": {
+                          name: {"status": "NOT_CHECKED", "reason": "unit test uses independent observation fixture"}
+                          for name in ("agent_launch", "conversation_separation", "run")},
+                      "independent_observation": {"inherited_context": "NONE", "reviewer_context_id": f"review-context-{revision}",
+                                                  "answer_sha256": released["answer_sha256"],
+                                                  "disclosure_sha256": c.digest(released), "disclosure_sent_at": sent}}
+        evaluation["disclosure_original"] = p.preserve(self.root, c.json_bytes(released), "platform")
+        evaluation["authority_artifacts"] = {
+            "official_scope": p.preserve(self.root, b"Independent record of fictional official scope", "sources"),
+            "sources": {ref["code"]: p.preserve(self.root, b"Fictional source excerpt and terms", "sources")
+                        for ref in self.question["sources"]},
+        }
+        if populated:
+            original = self.support_manifest["files"][c.AUTHORING]["sha256"]
+            populations = {"registered": {"source_sha256": original, "semantic_result": "CLEAR",
+                                           "semantic_basis": "all fixture questions checked"}}
+            for name in ("work_in_progress", "official_examples"):
+                document = p.ledger(self.store, self.request)
+                if name == "official_examples":
+                    document.update(population=name, basis="fictional official index verified empty", rows=[])
+                path = self.directory / (name + ".json")
+                path.write_bytes(c.json_bytes(document))
+                populations[name] = {"file": str(path), "source_sha256": c.sha(path.read_bytes()),
+                                     "semantic_result": "CLEAR", "semantic_basis": "synthetic semantic comparison"}
+            evaluation["populations"] = populations
+        return evaluation
+
+    def intake(self, index):
+        run = p.load(self.root / "run.json")
+        intake = {"binding": index["binding"] | {"drive_file_id": "drive-completion", "drive_version": "9"},
+                  "mime_type": "application/zip", "parent_id": "pending-folder", "method": "INDEPENDENT_WITNESS",
+                  "observer": "independent-observer", "zip_fixed_at": c.now(), "items": {},
+                  "support": {"original": index["support"], "file_id": "support-id", "parent_id": "support-folder",
+                              "before_version": "17", "after_version": "17", "mime_type": "application/zip",
+                              "downloaded_at": run["downloaded_at"],
+                              **c.fields(run["support"], ("verified_at", "use_started_at")),
+                              "issuance": {"drive_file_id": "support-id", "drive_parent_id": "support-folder",
+                                           "drive_version": "17", "mime_type": "application/zip",
+                                           "zip_sha256": index["support"]["sha256"], "zip_size": index["support"]["size"],
+                                           "manifest": self.support_manifest}}, "populations": index["populations"], "plan": self.request["plan"], "produced_ids": index["produced_ids"]}
+        for ident, revisions in index["items"].items():
+            intake["items"][ident] = {}
+            for revision, entry in revisions.items():
+                record = p.load(self.root / "questions" / ident / revision / "review.json")
+                history = record["history"]
+                sent = record["input"]["independent_observation"]["disclosure_sent_at"]
+                observation = c.fields(history, ("author_id", "author_context_id", "reviewer_id", "reviewer_context_id"))
+                observation.update(inherited_context="NONE", launched_at=history["fixed_at"], disclosure_sent_at=sent,
+                                   rights_sha256=c.digest(record["rights"]), comparisons=entry["comparisons"],
+                                   originals=entry["originals"], authority_artifacts=entry["authority_artifacts"],
+                                   events=[
+                    {"event": name, "at": sent if name == "disclosed" else history[at],
+                     "sha256": history[hash_key] if hash_key else c.digest(record["fixed_answer"]["ids"])}
+                    for name, at, hash_key in (
+                        ("target_fixed", "fixed_at", "scope_hash"), ("distributed", "distributed_at", "blind_sha256"),
+                        ("answer_received", "received_at", None), ("answer_fixed", "answered_at", "answer_sha256"),
+                        ("disclosed", "disclosed_at", "disclosure_sha256"), ("reviewed", "reviewed_at", "review_sha256"))])
+                intake["items"][ident][revision] = observation
+        return intake
+
+    @staticmethod
+    def packet(index, intake):
+        origins = {index["support"]["reference"]: "support"} | {
+            record["reference"]: record["origin"]
+            for records in index["populations"].values() for record in records.values()}
+        for per_rev in index["items"].values():
+            for entry in per_rev.values():
+                authority = entry["authority_artifacts"]
+                records = [entry["record"], *entry["comparisons"].values(), *entry["originals"].values(),
+                           authority["official_scope"], *authority["sources"].values()]
+                for record in records:
+                    origins[record["reference"]] = record["origin"]
+        return {"index": index, "intake": intake, "fixture_origins": origins}
+
+    def receive(self, data):
+        return php("receive", data, self.root / "complete" / "completion.zip", self.support, self.root / "objects")
+
+    def test_work_and_receive(self):
+        blind = self.freeze()
+        self.assertEqual(set(blind), {"question_id", "body", "question_type", "required_selection_count", "choices"})
+        self.assertTrue(all(set(choice) == {"id", "body"} for choice in blind["choices"]))
+        self.assertNotIn(b"ORIGIN-A", c.json_bytes(blind))
+        with self.assertRaises(FileNotFoundError):
+            p.disclose(self.root, "production-one", 1)
+        self.seal(blind, correct=False)
+        with self.assertRaises(ValueError):
+            self.seal(blind)
+        for number in (1, 2):
+            if number == 2:
+                blind = self.freeze(revision=2)
+                with self.assertRaises(ValueError):
+                    self.seal(blind, revision=2, context="REVIEW-CONTEXT-1")
+                self.seal(blind, revision=2, correct=False)
+            released = p.disclose(self.root, "production-one", number)
+            self.assertEqual(p.review(self.root, "production-one", number, self.evaluation(released, False)), "FAIL")
+        blind = self.freeze(revision=3)
+        self.seal(blind, revision=3)
+        released = p.disclose(self.root, "production-one", 3)
+        self.freeze("production-two")
+        self.assertEqual(p.review(self.root, "production-one", 3, self.evaluation(released)), "PASS")
+        self.assertEqual(p.disclose(self.root, "production-one", 3), released)
+        with self.assertRaises(ValueError):
+            self.freeze(revision=4)
+        result = p.finish(self.root)
+        self.assertEqual(result["counts"], {"requested": 2, "produced": 2, "passed": 1, "failed": 0, "held": 1})
+        self.assertFalse(result["registration_eligible"])
+        self.assertEqual(result, p.finish(self.root))
+        final = self.root / "complete"
+        index = p.load(final / "external-evidence.json")
+        self.assertEqual(index["binding"]["zip_sha256"], result["zip_sha256"])
+        intake = self.intake(index)
+        packet = self.packet(index, intake)
+        supported = self.receive(packet)
+        self.assertEqual(supported.returncode, 0, supported.stderr)
+        decoded = c.parse(supported.stdout)
+        self.assertTrue(decoded["bound"])
+        self.assertEqual(decoded["score"], 90)
+        formal = toolkit("verify-formal-completion", final / "completion.zip", "staging",
+                         c.RULE["certification"], c.RULE["exam"], self.support)
+        self.assertEqual(formal.returncode, 0, formal.stderr)
+        self.assertEqual(c.parse(formal.stdout)["status"], "FORMAL_OFFLINE_VALIDATED")
+        self.assertFalse(c.parse(formal.stdout)["registration_eligible"])
+        with zipfile.ZipFile(final / "completion.zip") as archive:
+            s050 = c.parse(archive.read("content.json"))
+        self.assertEqual(decoded["content_sha256"], c.digest([s050, []], associative=False))
+        self.assertEqual(decoded["projection_sha256"], c.content_digest(s050["questions"][0]))
+        self.assertFalse(c.parse(self.receive(packet | {"request_version": "10"}).stdout)["bound"])
+        for field, replacement in (("request_id", "other"), ("run_id", "run-two"), ("environment", "production"),
+                                   ("zip_sha256", "a" * 64), ("snapshot_id", "5" * 32), ("zip_size", 2)):
+            variant = copy.deepcopy(packet)
+            variant["intake"]["binding"][field] = replacement
+            self.assertEqual(self.receive(variant).returncode, 1, field)
+        for mutate in ("missing", "changed", "premature", "self-report", "wrong-provenance", "wrong-support-version"):
+            variant = copy.deepcopy(packet)
+            observation = variant["intake"]["items"]["production-one"]["3"]
+            record = index["items"]["production-one"]["3"]["record"]
+            original = self.root / "objects" / record["reference"]
+            original_contents = original.read_bytes()
+            if mutate == "missing":
+                del variant["fixture_origins"][record["reference"]]
+            elif mutate == "changed":
+                original.write_bytes(original_contents + b" ")
+            elif mutate == "premature":
+                observation["disclosure_sent_at"] = observation["events"][2]["at"]
+            elif mutate == "self-report":
+                del variant["intake"]["items"]["production-one"]
+            elif mutate == "wrong-provenance":
+                variant["fixture_origins"][record["reference"]] = "another"
+            elif mutate == "wrong-support-version":
+                variant["intake"]["support"]["after_version"] = "9"
+            try:
+                self.assertEqual(self.receive(variant).returncode, 1, mutate)
+            finally:
+                if mutate == "changed":
+                    original.write_bytes(original_contents)
+
+    def test_missing_or_invalid_material_stays_out(self):
+        with self.assertRaises(ValueError):
+            p.project(self.request, "production-one", self.question | {"media": ["image"]}, self.authoring, self.coverage)
+        with self.assertRaises(ValueError):
+            p.project(self.request, "production-one", self.question | {"version_no": 2}, self.authoring, self.coverage)
+        with self.assertRaises(ValueError):
+            p.project(self.request, "production-one", self.question | {"knowledge": "invented"}, self.authoring, self.coverage)
+        self.freeze()
+        result = p.finish(self.root)
+        self.assertIsNone(result["zip_sha256"])
+        self.assertFalse((self.root / "complete" / "completion.zip").exists())
+        self.assertEqual(p.load(self.root / "complete" / "dispositions.json")["items"][0]["decision"], "HELD")
+
+    def test_support_exact_bytes_and_duplicate_keys(self):
+        with self.assertRaises(ValueError):
+            p.begin(self.root, self.request | {"run_id": "other"}, self.support)
+        with self.assertRaises(ValueError):
+            c.parse(b'{"abc":1,"a\\u0062c":2}')
+        raw = io.BytesIO()
+        with zipfile.ZipFile(raw, "w") as archive:
+            archive.writestr("../manifest.json", b"{}")
+        with self.assertRaises(ValueError):
+            c.read_support(raw.getvalue(), "staging")
+        with self.assertRaises(ValueError):
+            c.read_support(self.support.read_bytes(), "production")
+        with self.assertRaises(ValueError):
+            c.read_support(self.support.read_bytes(), "staging", 100)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--mysql-fixture":
+        work = Work()
+        work.prepare(Path(sys.argv[3]), Path(sys.argv[2]))
+        blind = work.freeze()
+        work.seal(blind)
+        released = p.disclose(work.root, "production-one", 1)
+        assert p.review(work.root, "production-one", 1, work.evaluation(released, revision=1)) == "PASS"
+        p.finish(work.root)
+        index = p.load(work.root / "complete" / "external-evidence.json")
+        p.save(work.directory / "receiver.json", work.packet(index, work.intake(index)))
+    else:
+        unittest.main(verbosity=2)

@@ -17,7 +17,9 @@
         "environment": {"enum": ["staging", "production"]},
         "certification": {"$ref": "#/$defs/code"},
         "exam": {"$ref": "#/$defs/code"},
-        "rule_version": {"const": "CNT122-PRE-1-CANDIDATE"},
+        "rule_version": {"enum": ["CNT122-PRE-1-CANDIDATE", "CNT122-PRE-1.0"]},
+        "approval_ref": {"const": "AUT007-J01"},
+        "skill_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
         "created_at": {"$ref": "#/$defs/instant"},
         "support": {"$ref": "#/$defs/support"},
         "counts": {
@@ -57,6 +59,9 @@
         "counts",
         "files"
       ],
+      "if": {"properties": {"rule_version": {"const": "CNT122-PRE-1.0"}}},
+      "then": {"required": ["approval_ref", "skill_commit"]},
+      "else": {"not": {"anyOf": [{"required": ["approval_ref"]}, {"required": ["skill_commit"]}]}},
       "additionalProperties": false
     },
     "reviews": {
@@ -69,7 +74,10 @@
         "environment": {"enum": ["staging", "production"]},
         "certification": {"$ref": "#/$defs/code"},
         "exam": {"$ref": "#/$defs/code"},
-        "rule_version": {"const": "CNT122-PRE-1-CANDIDATE"},
+        "rule_version": {"enum": ["CNT122-PRE-1-CANDIDATE", "CNT122-PRE-1.0"]},
+        "approval_ref": {"const": "AUT007-J01"},
+        "created_at": {"$ref": "#/$defs/instant"},
+        "skill_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
         "reviews": {"type": "array", "items": {"$ref": "#/$defs/review"}, "minItems": 1, "maxItems": 500}
       },
       "required": [
@@ -83,6 +91,9 @@
         "rule_version",
         "reviews"
       ],
+      "if": {"properties": {"rule_version": {"const": "CNT122-PRE-1.0"}}},
+      "then": {"required": ["approval_ref", "skill_commit", "created_at"]},
+      "else": {"not": {"anyOf": [{"required": ["approval_ref"]}, {"required": ["skill_commit"]}, {"required": ["created_at"]}]}},
       "additionalProperties": false
     },
     "evidence": {
@@ -95,7 +106,10 @@
         "environment": {"enum": ["staging", "production"]},
         "certification": {"$ref": "#/$defs/code"},
         "exam": {"$ref": "#/$defs/code"},
-        "rule_version": {"const": "CNT122-PRE-1-CANDIDATE"},
+        "rule_version": {"enum": ["CNT122-PRE-1-CANDIDATE", "CNT122-PRE-1.0"]},
+        "approval_ref": {"const": "AUT007-J01"},
+        "created_at": {"$ref": "#/$defs/instant"},
+        "skill_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
         "support": {"$ref": "#/$defs/support_proof"},
         "items": {"type": "array", "items": {"$ref": "#/$defs/evidence_item"}, "minItems": 1, "maxItems": 500}
       },
@@ -111,6 +125,9 @@
         "support",
         "items"
       ],
+      "if": {"properties": {"rule_version": {"const": "CNT122-PRE-1.0"}}},
+      "then": {"required": ["approval_ref", "skill_commit", "created_at"]},
+      "else": {"not": {"anyOf": [{"required": ["approval_ref"]}, {"required": ["skill_commit"]}, {"required": ["created_at"]}]}},
       "additionalProperties": false
     },
     "dispositions": {
@@ -123,7 +140,9 @@
         "environment": {"enum": ["staging", "production"]},
         "certification": {"$ref": "#/$defs/code"},
         "exam": {"$ref": "#/$defs/code"},
-        "rule_version": {"const": "CNT122-PRE-1-CANDIDATE"},
+        "rule_version": {"enum": ["CNT122-PRE-1-CANDIDATE", "CNT122-PRE-1.0"]},
+        "approval_ref": {"const": "AUT007-J01"},
+        "skill_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
         "created_at": {"$ref": "#/$defs/instant"},
         "items": {
           "type": "array",
@@ -155,6 +174,9 @@
         "created_at",
         "items"
       ],
+      "if": {"properties": {"rule_version": {"const": "CNT122-PRE-1.0"}}},
+      "then": {"required": ["approval_ref", "skill_commit"]},
+      "else": {"not": {"anyOf": [{"required": ["approval_ref"]}, {"required": ["skill_commit"]}]}},
       "additionalProperties": false
     },
     "uuid": {
@@ -298,6 +320,7 @@
         "author": {"$ref": "#/$defs/agent"},
         "reviewer": {"$ref": "#/$defs/agent"},
         "suitability_evidence": {"$ref": "#/$defs/text"},
+        "unrounded": {"type": "string", "pattern": "^[0-9]{1,3}\\.[0-9]$"},
         "ratings": {
           "type": "object",
           "properties": {

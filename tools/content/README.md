@@ -167,3 +167,14 @@ vendor/bin/phpunit tests/TestCase/Content/ContentToolkitTest.php
 AC01〜24は一時ディレクトリの架空2資格でCLIの実入口を検査する。通常テストは同梱標本を変更しない。PHPUnitから同じ検査を実行する。採点境界、環境間拒否、ID・ハッシュ不一致、固定解答、公開観測、再配布を含む。隔離テスト内のAPPROVED、S050、採点・公開観測は試験値である。
 
 FX-AC01〜15は独立解答の匿名化・改変や混入の検知、時系列、集計、パス・容量・静的検査と再実行を確認する。FX2-AC01〜11は証跡台帳の欠損・混入、旧レビューの登録可否、配布日時、新旧混在、不正な祖先、確定途中の再開を確認する。FX3-AC01〜07は工程ディレクトリ全体の欠損、実際の配置前後の時刻、台帳更新前後の異常終了、準備ファイルの欠損・破損時の配置拒否を確認する。4スイートはフルCIのPHPUnitから実行する。
+
+## 自動制作の登録前レビュー
+
+固定コミットの [制作スキル](skills/shikakumo-preregistration/SKILL.md) を依頼から読み込む。Work側の制作工程はPython標準ライブラリを使う。PHPの検証は受信・開発環境で実施する。
+
+```bash
+bin/content-toolkit verify-completion ZIP ENVIRONMENT CERTIFICATION EXAM [SUPPORT_ZIP]
+bin/content-toolkit verify-formal-completion ZIP staging GENAI-PASSPORT 2027-02 SUPPORT_ZIP
+```
+
+候補の `CANDIDATE_VALIDATED` と正式版の `FORMAL_OFFLINE_VALIDATED` はいずれも `registration_eligible: false`。正式版の適用・証跡受信とS051の公開承認は [AUT-007](../../docs/aut-007.md) を参照。

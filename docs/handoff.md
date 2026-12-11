@@ -2,6 +2,8 @@
 
 ## 現在の作業状況
 
+- AUT-007-C02（`feature/aut-007`）は、固定SHAの制作スキル、Pythonの完成ZIP生成、`CNT122-PRE-1.0` と登録・公開の正式判定、受信証跡の照合、制作中・保留台帳を追加。自動登録は隔離経路のみ。本番適用は別承認。AUT-008は信頼済み依頼・Drive受信・証跡保管と公式例題索引の接続、AUT-010・011は手動Work・定期実行での実測を引き継ぐ。[実装・受入・次工程](aut-007.md) · [PR一覧](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Faut-007)
+- AUT-006 REV02統合後の基準 main `9819c51f` はCI #278で全13ジョブ成功（6分34秒）。
 - AUT-006 REV02（PR #91）は、再公開時に判定から除外する別試験版の追加収録レビューをPASSに限定した。共通問題版の未解消WARNは再公開を拒否する。REV01の収録・学習履歴の回帰を検証。DBスキーマ変更は0件。次回はREV02のCIとオーナーレビュー、AUT-007の正式ルール・外部証跡を確認する。[再現と受入](aut-006.md#rev02-共通問題版に関するwarn) · [PR #91](https://github.com/hitosh308/workbooks/pull/91) · [基準HEADのCI #276](https://github.com/hitosh308/workbooks/actions/runs/48706896378)
 - AUT-005 REV01（PR #90）は登録前と結果送信前にDrive台帳がDBの完全な部分集合であることを照合する。復元後は台帳と未送信コミットの証跡を確認し、独立した再開承認まで自動登録を停止する。main統合後のCI #274は全13ジョブ成功（7分27秒）。[受入条件・運用](aut-005.md) · [PR #90](https://github.com/hitosh308/workbooks/pull/90)
 - AUT-004 REV01は基準main `bb791c88` に反映済み。改訂ごとのレビュー会話・担当の照合、支援データの取得から初回利用開始までの36時間判定を継承する。[契約と検証](aut-004.md) · [PR #89](https://github.com/hitosh308/workbooks/pull/89)

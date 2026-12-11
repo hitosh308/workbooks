@@ -298,9 +298,11 @@ final class AutPublication
         $r = AutContentArchive::document($row['reviews'], 'aut-reviews-1');
         $e = AutContentArchive::document($row['evidence'], 'aut-evidence-1');
         $result = json_decode($row['result'], true, flags: JSON_THROW_ON_ERROR);
-        $identityKeys = ['package_id', 'request_id', 'run_id', 'environment', 'certification', 'exam', 'rule_version'];
-        foreach ($identityKeys as $key) {
-            AutContentPackage::require($r[$key] === $e[$key], '登録前レビューと証跡の識別情報が一致しません。');
+        foreach (AutContentPackage::IDENTITY as $key) {
+            AutContentPackage::require(
+                ($r[$key] ?? null) === ($e[$key] ?? null),
+                '登録前レビューと証跡の識別情報が一致しません。',
+            );
         }
         AutContentPackage::require(
             $r['package_id'] === $row['package_id'] && $r['request_id'] === $row['request_id']
@@ -314,6 +316,14 @@ final class AutPublication
                 && $row['actor'] === AutRegistrationResults::ACTOR,
             '登録結果と登録前レビューの識別情報が一致しません。',
         );
+        if ($r['rule_version'] === AutQualityRule::VERSION) {
+            AutContentPackage::require(
+                $r['created_at'] === $e['created_at']
+                    && AutContentPackage::instant($r['created_at'])
+                        <= AutContentPackage::instant($result['processed_at']),
+                '正式版の作成日時が一致しません。',
+            );
+        }
         $reviews = [];
         foreach ($r['reviews'] as $review) {
             $reviews[$review['target']['production_id']] = $review;
@@ -432,6 +442,7 @@ final class AutPublication
             array_column($target['sources'], null, 'code'),
             $receipt['support'],
             $registered,
+            $receipt['rule_version'] === AutQualityRule::VERSION,
         );
         $this->requireCurrentReview($target, $adopted, $resuming, $lock);
         $this->requireRule($receipt);
@@ -504,9 +515,15 @@ final class AutPublication
     /** @param array<string,mixed> $receipt Validated identity from the original documents. */
     private function requireRule(array $receipt): void
     {
+        if ($receipt['rule_version'] === AutQualityRule::VERSION) {
+            AutQualityRule::requireActive($receipt, AutContentPackage::instant($receipt['created_at']));
+
+            return;
+        }
         if (
             $this->isolatedRule !== null && MemberAdmission::isolatedDatabase($this->db)
-            && $receipt['environment'] === 'staging' && ($this->isolatedRule)($receipt)
+            && $receipt['environment'] === 'staging' && $receipt['rule_version'] === AutContentPackage::RULE_VERSION
+            && ($this->isolatedRule)($receipt)
         ) {
             return;
         }
@@ -516,7 +533,6 @@ final class AutPublication
                 409,
             );
         }
-        // No preregistration contract is approved for deployment. AUT-007 supplies the formal contract.
         throw new AdminDenied('登録前レビューの正式ルールが未承認です。候補ルールでは公開できません。', 409);
     }
 
