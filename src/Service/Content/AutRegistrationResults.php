@@ -9,6 +9,7 @@ use App\Service\Drive\DriveClient;
 use App\Service\Drive\DriveFailure;
 use Cake\Database\Connection;
 use Psr\Http\Message\StreamInterface;
+use stdClass;
 use Throwable;
 
 final class AutRegistrationResults
@@ -74,9 +75,18 @@ final class AutRegistrationResults
             ?? throw new DriveFailure('database_retry', retryable: true);
     }
 
+    /** Require the verified Drive ledger to be a subset of the current DB before registration. */
+    public static function requireCompatible(Connection $db, DriveClient $drive, string $environment, int $limit): void
+    {
+        [, $records] = self::ledger($db, $environment, $limit);
+        $drive->inspectFixed(
+            'results',
+            static fn(StreamInterface $current) => self::requireSubset($current, $environment, $records),
+        );
+    }
+
     /**
-     * Rebuild the complete ledger in insertion order. A restore or a conflicting writer
-     * must never replace remote results that the current database cannot account for.
+     * Rebuild the complete ledger in insertion order and check Drive again before updating it.
      *
      * @return array<string,mixed>
      */
@@ -87,6 +97,30 @@ final class AutRegistrationResults
         string $environment,
         int $limit,
     ): array {
+        [$document, $records] = self::ledger($db, $environment, $limit);
+        if (!$records) {
+            throw new DriveFailure('results_empty');
+        }
+        try {
+            AtomicFile::replace($work . '/registration-results.json', $document);
+        } catch (Throwable) {
+            throw new DriveFailure('local_io', retryable: true);
+        }
+
+        return $drive->update(
+            'results',
+            localName: 'registration-results.json',
+            checkCurrent: static fn(StreamInterface $current) => self::requireSubset($current, $environment, $records),
+        );
+    }
+
+    /**
+     * Snapshot the DB receipts and close the cursor before either Drive readback.
+     *
+     * @return array{string,array<int|string,string>}
+     */
+    private static function ledger(Connection $db, string $environment, int $limit): array
+    {
         if ($db->inTransaction() || $db->getWriteDriver()->inTransaction()) {
             throw new DriveFailure('database_unconfirmed', retryable: true);
         }
@@ -96,12 +130,12 @@ final class AutRegistrationResults
         $statement = $db->execute('SELECT id,result FROM aut_registration_results ORDER BY id');
         try {
             while ($row = $statement->fetch('assoc')) {
-                $record = json_decode($row['result'], true, flags: JSON_THROW_ON_ERROR);
-                if (($record['environment'] ?? null) !== $environment) {
+                $record = json_decode($row['result'], false, flags: JSON_THROW_ON_ERROR);
+                if (!$record instanceof stdClass || ($record->environment ?? null) !== $environment) {
                     throw new DriveFailure('environment');
                 }
                 $id = (string)$row['id'];
-                $record = ['result_id' => $id] + $record;
+                $record = (object)(['result_id' => $id] + get_object_vars($record));
                 $document .= ($records ? ',' : '') . self::encode($record);
                 $records[$id] = ImportPackage::digest($record);
                 if (strlen($document) + 3 > $limit) {
@@ -111,54 +145,40 @@ final class AutRegistrationResults
         } finally {
             $statement->closeCursor();
         }
-        if (!$records) {
-            throw new DriveFailure('results_empty');
-        }
-        $path = $work . '/registration-results.json';
-        try {
-            AtomicFile::replace($path, $document . "]}\n");
-        } catch (Throwable) {
-            throw new DriveFailure('local_io', retryable: true);
-        }
 
-        return $drive->update('results', localName: 'registration-results.json', checkCurrent: static function (
-            StreamInterface $current,
-        ) use (
-            $environment,
-            $records,
-): void {
-            $body = (string)$current;
-            if (trim($body) === '{}') {
-                return;
-            }
-            try {
-                $previous = AutContentArchive::decode($body, associative: true);
-            } catch (AdminDenied) {
-                throw new DriveFailure('results_conflict');
-            }
-            if (
-                !is_array($previous) || ($previous['format'] ?? null) !== self::FORMAT
-                || count($previous) !== 3 || ($previous['environment'] ?? null) !== $environment
-                || !is_array($previous['results'] ?? null) || !array_is_list($previous['results'])
-            ) {
-                throw new DriveFailure('results_conflict');
-            }
-            $seen = [];
-            foreach ($previous['results'] as $record) {
-                $id = $record['result_id'] ?? null;
-                if (
-                    !is_string($id) || isset($seen[$id])
-                    || ($records[$id] ?? null) !== ImportPackage::digest($record)
-                ) {
-                    throw new DriveFailure('results_conflict');
-                }
-                $seen[$id] = true;
-            }
-        });
+        return [$document . "]}\n", $records];
     }
 
-    /** @param array<string,mixed> $document Single result or envelope. */
-    private static function encode(array $document): string
+    /** @param array<int|string,string> $records DB result digests indexed by result ID. */
+    private static function requireSubset(StreamInterface $current, string $environment, array $records): void
+    {
+        $body = (string)$current;
+        if (trim($body) === '{}') {
+            return;
+        }
+        try {
+            $previous = AutContentArchive::decode($body);
+        } catch (AdminDenied) {
+            throw new DriveFailure('results_conflict');
+        }
+        if (
+            !$previous instanceof stdClass || ($previous->format ?? null) !== self::FORMAT
+            || count(get_object_vars($previous)) !== 3 || ($previous->environment ?? null) !== $environment
+            || !is_array($previous->results ?? null)
+        ) {
+            throw new DriveFailure('results_conflict');
+        }
+        foreach ($previous->results as $record) {
+            $id = $record->result_id ?? null;
+            if (!is_string($id) || ($records[$id] ?? null) !== ImportPackage::digest($record)) {
+                throw new DriveFailure('results_conflict');
+            }
+            unset($records[$id]);
+        }
+    }
+
+    /** @param \stdClass|array<string, mixed> $document Single result or envelope. */
+    private static function encode(array|stdClass $document): string
     {
         return json_encode($document, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
     }

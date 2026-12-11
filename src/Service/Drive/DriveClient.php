@@ -100,6 +100,16 @@ final class DriveClient
     }
 
     /**
+     * Read back a configured fixed file without staging a local copy or requesting write access.
+     *
+     * @param \Closure(\Psr\Http\Message\StreamInterface):void $inspect Inspect the verified contents.
+     */
+    public function inspectFixed(string $role, Closure $inspect): void
+    {
+        $this->inspectVerified($this->metadata($this->settings->writable($role)['id']), $inspect);
+    }
+
+    /**
      * @param \Closure(\Psr\Http\Message\StreamInterface):void|null $checkCurrent Check the current verified bytes.
      * @return array{file:DriveRecord,result:string}
      */
@@ -123,13 +133,7 @@ final class DriveClient
                 ];
             }
             if ($checkCurrent !== null) {
-                [, $current] = $this->verified($before);
-                $currentBody = Utils::streamFor($current);
-                try {
-                    $checkCurrent($currentBody);
-                } finally {
-                    $currentBody->close();
-                }
+                $this->inspectVerified($before, $checkCurrent);
                 if ($this->metadata($target['id']) !== $before) {
                     throw new DriveFailure('changed', retryable: true);
                 }
@@ -279,6 +283,21 @@ final class DriveClient
             }
 
             return [$record, $file];
+        } finally {
+            $body->close();
+        }
+    }
+
+    /**
+     * @param DriveRecord $record Metadata confirmed through the fixed file's folder chain.
+     * @param \Closure(\Psr\Http\Message\StreamInterface):void $inspect Inspect the verified contents.
+     */
+    private function inspectVerified(array $record, Closure $inspect): void
+    {
+        [, $file] = $this->verified($record);
+        $body = Utils::streamFor($file);
+        try {
+            $inspect($body);
         } finally {
             $body->close();
         }

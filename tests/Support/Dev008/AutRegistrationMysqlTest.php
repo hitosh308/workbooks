@@ -42,18 +42,8 @@ final class AutRegistrationMysqlTest extends DriveClientTest
     {
         if ($this->db !== null) {
             $db = $this->db;
-            $db->execute('DELETE FROM aut_preregistration_reviews');
-            $db->execute('DELETE FROM aut_registration_results');
+            $this->removeFixtureRegistrations($db);
             $cert = "(SELECT id FROM certifications WHERE code='FIXTURE-CERT')";
-            $questions = "(SELECT id FROM questions WHERE certification_id=$cert)";
-            $versions = "(SELECT id FROM question_versions WHERE question_id IN $questions)";
-            $db->execute("DELETE FROM exam_question_domains WHERE exam_question_id IN
-                (SELECT id FROM exam_questions WHERE question_id IN $questions)");
-            $db->execute("DELETE FROM exam_questions WHERE question_id IN $questions");
-            $db->execute("DELETE FROM question_choices WHERE question_version_id IN $versions");
-            $db->execute("DELETE FROM question_version_sources WHERE question_version_id IN $versions");
-            $db->execute("DELETE FROM question_versions WHERE question_id IN $questions ORDER BY version_no DESC");
-            $db->execute("DELETE FROM questions WHERE certification_id=$cert");
             if ($this->ownsMasters) {
                 $exam = "(SELECT id FROM exam_versions WHERE certification_id=$cert)";
                 $db->execute("DELETE FROM exam_domain_knowledge_items WHERE exam_domain_id IN
@@ -67,6 +57,22 @@ final class AutRegistrationMysqlTest extends DriveClientTest
         }
 
         parent::tearDown();
+    }
+
+    private function removeFixtureRegistrations(Connection $db): void
+    {
+        $db->execute('DELETE FROM aut_preregistration_reviews');
+        $db->execute('DELETE FROM aut_registration_results');
+        $cert = "(SELECT id FROM certifications WHERE code='FIXTURE-CERT')";
+        $questions = "(SELECT id FROM questions WHERE certification_id=$cert)";
+        $versions = "(SELECT id FROM question_versions WHERE question_id IN $questions)";
+        $db->execute("DELETE FROM exam_question_domains WHERE exam_question_id IN
+            (SELECT id FROM exam_questions WHERE question_id IN $questions)");
+        $db->execute("DELETE FROM exam_questions WHERE question_id IN $questions");
+        $db->execute("DELETE FROM question_choices WHERE question_version_id IN $versions");
+        $db->execute("DELETE FROM question_version_sources WHERE question_version_id IN $versions");
+        $db->execute("DELETE FROM question_versions WHERE question_id IN $questions ORDER BY version_no DESC");
+        $db->execute("DELETE FROM questions WHERE certification_id=$cert");
     }
 
     public function testDraftsEvidenceIdempotencyAndDriveDeliveryFailure(): void
@@ -108,7 +114,10 @@ final class AutRegistrationMysqlTest extends DriveClientTest
 
         $this->commit = true;
         $this->disconnect = false;
-        self::assertSame('updated', $this->resend()['result']);
+        $recovered = $this->registerPackage();
+        self::assertSame($result, $recovered['registration']);
+        self::assertSame('updated', $recovered['delivery']);
+        self::assertSame('current', $this->resend()['result']);
         $remote = json_decode($this->results, true, flags: JSON_THROW_ON_ERROR);
         self::assertSame('aut-registration-results-1', $remote['format']);
         self::assertSame([$result], $remote['results']);
@@ -116,6 +125,13 @@ final class AutRegistrationMysqlTest extends DriveClientTest
         self::assertSame(2, $this->patches);
 
         $this->pack(comment: 'Different compressed bytes');
+        $this->commit = false;
+        $this->disconnect = true;
+        self::assertTrue($this->failure('integrity', fn() => $this->registerPackage())->updateUnconfirmed);
+        self::assertSame([$result], json_decode($this->results, true, flags: JSON_THROW_ON_ERROR)['results']);
+        $this->commit = true;
+        $this->disconnect = false;
+        self::assertSame('updated', $this->resend()['result']);
         self::assertSame('package_collision', $this->registerPackage()['registration']['error']);
         $this->documents['manifest.json']['package_id'] = 'dc02920b-715f-4000-b50a-9e105ec88825';
         $this->pack();
@@ -129,6 +145,79 @@ final class AutRegistrationMysqlTest extends DriveClientTest
         $remote[2]['request_id'] = 'NEWER-EXTERNAL-RESULT';
         $this->results = self::encode(['format' => 'aut-registration-results-1', 'environment' => 'staging', 'results' => $remote]);
         $this->failure('results_conflict', fn() => $this->resend());
+    }
+
+    public function testRestoredDatabaseRejectsBothOriginalAndNewPackageBeforeWrites(): void
+    {
+        $this->fixture();
+        $db = $this->db;
+        $this->pack();
+        $before = $this->registrationCounts($db);
+        self::assertSame('REGISTERED', $this->registerPackage()['registration']['status']);
+        $remote = $this->results;
+        $patches = $this->patches;
+
+        // Restore the fixture's registered rows to their pre-registration state and keep Drive at its later state.
+        $db->transactional($this->removeFixtureRegistrations(...));
+        self::assertSame($before, $this->registrationCounts($db));
+        $this->failure('results_conflict', fn() => $this->registerPackage());
+        self::assertSame($before, $this->registrationCounts($db));
+
+        $this->documents['manifest.json']['package_id'] = 'f2bce5e4-ed38-4660-b8e7-3434c75c0934';
+        $this->documents['manifest.json']['request_id'] = 'NEW-REQUEST-AFTER-RESTORE';
+        $this->pack();
+        $this->failure('results_conflict', fn() => $this->registerPackage());
+        self::assertSame($before, $this->registrationCounts($db));
+        self::assertSame($remote, $this->results);
+        self::assertSame($patches, $this->patches);
+        self::assertCount(1, $this->audits);
+    }
+
+    public function testPreflightRejectsConflictingResultsAndInvalidEnvelopes(): void
+    {
+        $this->fixture();
+        $this->pack();
+        $original = $this->registerPackage()['registration'];
+        $ledger = json_decode($this->results, true, flags: JSON_THROW_ON_ERROR);
+        $before = $this->registrationCounts($this->db);
+        $this->documents['manifest.json']['package_id'] = '2142240b-9cb3-4d3c-8d94-51d655d246c6';
+        $this->documents['manifest.json']['request_id'] = 'NEW-REQUEST-WITH-CONFLICT';
+        $this->pack();
+
+        $changed = ['request_id' => 'ANOTHER-REQUEST'] + $original;
+        $wrongListType = ['registered' => (object)$original['registered']] + $original;
+        foreach (
+            [
+            self::encode(['results' => [$changed]] + $ledger),
+            self::encode(['results' => [$wrongListType]] + $ledger),
+            self::encode(['results' => [$original, $original]] + $ledger),
+            self::encode(['results' => (object)[]] + $ledger),
+            self::encode(['environment' => 'production'] + $ledger),
+            self::encode(['format' => 'unknown-format'] + $ledger),
+            '{"format":',
+            ] as $remote
+        ) {
+            $this->results = $remote;
+            $this->failure('results_conflict', fn() => $this->registerPackage());
+            self::assertSame($before, $this->registrationCounts($this->db));
+            self::assertSame($remote, $this->results);
+        }
+        self::assertSame(1, $this->patches);
+        self::assertCount(1, $this->audits);
+    }
+
+    public function testDeliveryRechecksDriveAfterCommit(): void
+    {
+        $this->fixture();
+        $this->pack();
+        $changed = '{"format":"another-ledger"}';
+        $this->failure('results_conflict', fn() => $this->registerPackage(afterRecord: function () use ($changed): void {
+            $this->results = $changed;
+        }));
+        self::assertSame(2, $this->reviewCount());
+        self::assertSame('REGISTERED', $this->audits[0]['status']);
+        self::assertSame($changed, $this->results);
+        self::assertSame(0, $this->patches);
     }
 
     public function testUntrustedScopeAndUnapprovedRuleAreRejectedBeforeContentWrites(): void
@@ -536,6 +625,8 @@ final class AutRegistrationMysqlTest extends DriveClientTest
             'size' => (string)strlen($bytes), 'sha256Checksum' => hash('sha256', $bytes), 'version' => '9',
         ];
         $this->override = function (RequestInterface $request) use ($bytes): ?array {
+            self::assertFalse($this->db->inTransaction());
+            self::assertFalse($this->db->getWriteDriver()->inTransaction());
             if ($request->getMethod() !== 'GET' || basename($request->getUri()->getPath()) !== 'package1') {
                 return null;
             }
@@ -547,7 +638,7 @@ final class AutRegistrationMysqlTest extends DriveClientTest
         return $files;
     }
 
-    private function registerPackage(?Closure $request = null): array
+    private function registerPackage(?Closure $request = null, ?Closure $afterRecord = null): array
     {
         $settings = DriveSettings::load($this->private, 'staging');
         $run = new DriveRun($this->private, 'staging');
@@ -560,9 +651,10 @@ final class AutRegistrationMysqlTest extends DriveClientTest
             fn() => $this->db,
             $this->client(...),
             $request ?? $this->request(...),
-            function (array $result): void {
+            function (array $result) use ($afterRecord): void {
                 self::assertFalse($this->db->inTransaction());
                 $this->audits[] = $result;
+                $afterRecord?->__invoke();
             },
         ));
     }
@@ -595,6 +687,22 @@ final class AutRegistrationMysqlTest extends DriveClientTest
             'snapshotId' => $this->support['snapshot_id'],
             'externalEvidenceVerified' => true,
         ]);
+    }
+
+    /** @return array<string,int> */
+    private function registrationCounts(Connection $db): array
+    {
+        $counts = [];
+        foreach (
+            [
+            'questions', 'question_versions', 'question_choices', 'question_version_sources', 'exam_questions',
+            'exam_question_domains', 'aut_preregistration_reviews', 'aut_registration_results',
+            ] as $table
+        ) {
+            $counts[$table] = (int)$db->execute("SELECT COUNT(*) FROM $table")->fetchColumn(0);
+        }
+
+        return $counts;
     }
 
     private function reviewCount(): int

@@ -42,6 +42,7 @@ final class RegistrationDrive
         $path = $work . '/in-' . $name;
         try {
             $file = $client->download($id, $name, pendingOnly: true);
+            AutRegistrationResults::requireCompatible($db, $client, $settings->environment, $settings->maxBytes());
             $result = AutRegistration::process(
                 $db,
                 $work,
