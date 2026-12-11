@@ -113,6 +113,12 @@ final class ImportPlan
         return $this->locals[$id] ?? $id;
     }
 
+    /** Derive the persisted code of a newly registered local question. */
+    public static function codeForLocalQuestion(string $packageId, string $localId): string
+    {
+        return 'Q-' . substr(hash('sha256', $packageId . '/' . $localId), 0, 32);
+    }
+
     /** Fingerprint the resolved rows and intended changes. */
     public function revision(): string
     {
@@ -470,8 +476,10 @@ final class ImportPlan
     private function question(array $in, int $cert): array
     {
         $local = $in['local_id'] ?? null;
-        $seed = $this->package->data['manifest']['package_id'] . '/' . $local;
-        $code = $in['code'] ?? 'Q-' . substr(hash('sha256', $seed), 0, 32);
+        $code = $in['code'] ?? self::codeForLocalQuestion(
+            $this->package->data['manifest']['package_id'],
+            (string)$local,
+        );
         $q = $this->lookup('questions', ['code' => $code]);
         if ($local !== null) {
             if ($q || isset($this->locals[$local]) || $this->lookup('questions', ['code' => $local])) {

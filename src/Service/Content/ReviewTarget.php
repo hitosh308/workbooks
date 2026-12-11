@@ -24,8 +24,19 @@ final class ReviewTarget
             WHERE package_uuid=? AND schema_version='1.0' AND status='COMMITTED' FOR SHARE",
             [$review['registration_package_id']],
         )->fetch('assoc');
+        // An independent post-registration review can cite a genuine AUT-005 receipt.
+        if (!$receipt) {
+            $receipt = $db->execute(
+                "SELECT r.processed_at AS completed_at,LOWER(HEX(a.registered_version_hash)) AS version_hash
+                FROM aut_registration_results r JOIN aut_preregistration_reviews a ON a.result_id=r.id
+                WHERE r.registered_package_id=? AND a.question_version_id=? AND a.exam_question_id=?
+                AND r.result->>'$.environment'=? FOR SHARE",
+                [$review['registration_package_id'], $id, $row['inclusion'], (string)getenv('APP_ENV')],
+            )->fetch('assoc');
+        }
         $key = $review['question_code'] . '/' . $review['version_no'];
-        $registered = json_decode($receipt['validation_result'] ?? '', true)['version_hashes'][$key] ?? null;
+        $registered = $receipt['version_hash']
+            ?? json_decode($receipt['validation_result'] ?? '', true)['version_hashes'][$key] ?? null;
         if (
             $registered !== $row['digest'] || $registered !== $review['content_hash']
             || QuestionContent::hash($db, $id) !== $registered || $row['content_hidden'] || $row['score_invalidated_at']
@@ -59,14 +70,30 @@ final class ReviewTarget
     }
 
     /**
+     * Read the current target using the immutable AUT-005 mapping instead of a human import batch.
+     *
+     * @param array<string,mixed> $identity Formal question and exam codes.
+     * @return array<string,mixed>
+     */
+    public static function inspectAut(Connection $db, array $identity, bool $lock): array
+    {
+        $row = self::target($db, $identity, $lock);
+        if ($row['content_hidden'] || $row['score_invalidated_at']) {
+            throw new AdminDenied('非表示または採点無効の問題は再レビューが必要です。', 409);
+        }
+
+        return self::scope($db, $row, $lock, aut: true);
+    }
+
+    /**
      * @param array<string,mixed> $review Formal question and exam codes.
      * @return array<string,mixed>
      */
-    private static function target(Connection $db, array $review): array
+    private static function target(Connection $db, array $review, bool $lock = true): array
     {
         $rows = $db->execute(
             'SELECT v.id,v.question_id,v.version_no,v.status,v.modified,v.predecessor_version_id,
-            v.change_type,v.change_reason,k.status AS knowledge_status,
+            v.change_type,v.change_reason,k.status AS knowledge_status,k.modified AS knowledge_modified,
             LOWER(HEX(v.content_hash)) AS digest,v.content_hidden,v.score_invalidated_at,v.approved_quality_review_id,
             q.status AS question_status,i.id AS inclusion,i.status AS inclusion_status,
             i.modified AS inclusion_modified,i.sort_order,e.id AS exam,
@@ -76,7 +103,7 @@ final class ReviewTarget
             JOIN knowledge_items k ON k.id=v.knowledge_item_id
             JOIN exam_versions e ON e.certification_id=c.id
             JOIN exam_questions i ON i.question_id=q.id AND i.question_version_id=v.id AND i.exam_version_id=e.id
-            WHERE q.code=? AND v.version_no=? AND c.code=? AND e.code=? FOR UPDATE',
+            WHERE q.code=? AND v.version_no=? AND c.code=? AND e.code=?' . ($lock ? ' FOR UPDATE' : ''),
             [$review['question_code'], $review['version_no'], $review['certification'], $review['exam']],
         )->fetchAll('assoc');
         if (count($rows) !== 1) {
@@ -90,19 +117,20 @@ final class ReviewTarget
      * @param array<string,mixed> $row Locked registration target.
      * @return array<string,mixed>
      */
-    private static function scope(Connection $db, array $row): array
+    private static function scope(Connection $db, array $row, bool $lock = true, bool $aut = false): array
     {
+        $share = $lock ? ' FOR SHARE' : '';
         $id = (int)$row['id'];
-        $content = QuestionContent::read($db, $id, true);
+        $content = QuestionContent::read($db, $id, $lock);
         $digest = QuestionContent::registrationDigest($content);
         $others = $db->execute(
             'SELECT v.id,q.code,v.version_no FROM question_versions v JOIN questions q ON q.id=v.question_id
-            WHERE v.question_id<>? AND BINARY v.body=BINARY ? ORDER BY v.id FOR SHARE',
+            WHERE v.question_id<>? AND BINARY v.body=BINARY ? ORDER BY v.id' . $share,
             [$row['question_id'], $content['body']],
         )->fetchAll('assoc');
         $similar = [];
         foreach ($others as $other) {
-            if ($digest === QuestionContent::registrationDigest(QuestionContent::read($db, (int)$other['id'], true))) {
+            if ($digest === QuestionContent::registrationDigest(QuestionContent::read($db, (int)$other['id'], $lock))) {
                 throw new AdminDenied('完全重複 ' . $other['code'] . '/' . $other['version_no'], 409);
             }
             $similar[] = $other['code'] . '/' . $other['version_no'];
@@ -110,9 +138,9 @@ final class ReviewTarget
         $sources = $db->execute('SELECT s.code,s.title,s.url,s.edition,s.publisher,s.source_type,s.status,
             s.published_at,r.reference_location,r.purpose
             FROM question_version_sources r JOIN sources s ON s.id=r.source_id
-            WHERE r.question_version_id=? ORDER BY r.id FOR SHARE', [$id])->fetchAll('assoc');
+            WHERE r.question_version_id=? ORDER BY r.id' . $share, [$id])->fetchAll('assoc');
         $assets = $db->execute('SELECT m.* FROM question_version_media r JOIN media_assets m ON m.id=r.media_asset_id
-            WHERE r.question_version_id=? ORDER BY m.id FOR SHARE', [$id])->fetchAll('assoc');
+            WHERE r.question_version_id=? ORDER BY m.id' . $share, [$id])->fetchAll('assoc');
         $row['has_media'] = (bool)$assets;
         foreach ($assets as $asset) {
             if (!in_array($asset['status'], ['DRAFT', 'PUBLISHED'], true) || !trim($asset['rights_notes'])) {
@@ -139,7 +167,7 @@ final class ReviewTarget
             JOIN exam_domains d ON d.id=l.exam_domain_id
             LEFT JOIN exam_domain_knowledge_items m ON m.exam_domain_id=d.id
             LEFT JOIN knowledge_items k ON k.id=m.knowledge_item_id
-            WHERE l.exam_question_id=? ORDER BY d.id,k.id FOR SHARE',
+            WHERE l.exam_question_id=? ORDER BY d.id,k.id' . $share,
             [$row['inclusion']],
         )->fetchAll('assoc');
         foreach ($domains as $domain) {
@@ -151,10 +179,10 @@ final class ReviewTarget
             "SELECT i.id,i.question_version_id,i.modified,v.status AS version_status,v.modified AS version_modified,
             LOWER(HEX(v.content_hash)) AS hash FROM exam_questions i
             JOIN question_versions v ON v.id=i.question_version_id
-            WHERE i.question_id=? AND i.exam_version_id=? AND i.status='ACTIVE' FOR UPDATE",
+            WHERE i.question_id=? AND i.exam_version_id=? AND i.status='ACTIVE'" . ($lock ? ' FOR UPDATE' : ''),
             [$row['question_id'], $row['exam']],
         )->fetch('assoc');
-        if ($active && QuestionContent::hash($db, (int)$active['question_version_id']) !== $active['hash']) {
+        if ($active && QuestionContent::hash($db, (int)$active['question_version_id'], $lock) !== $active['hash']) {
             throw new AdminDenied('実際の置換前版と保存ハッシュが一致しません。', 409);
         }
         $row['active'] = $active ?: null;
@@ -165,7 +193,7 @@ final class ReviewTarget
             WHERE r.exam_version_id=? AND (r.exam_domain_id IS NULL OR EXISTS
                 (SELECT 1 FROM exam_question_domains d WHERE d.exam_question_id=?
                     AND d.exam_domain_id=r.exam_domain_id))
-            ORDER BY r.id FOR SHARE', [$row['exam'], $row['inclusion']])->fetchAll('assoc');
+            ORDER BY r.id' . $share, [$row['exam'], $row['inclusion']])->fetchAll('assoc');
         foreach (array_merge($sources, $references) as $source) {
             if (
                 !QuestionMarkdown::isAllowedLink($source['url']) || !trim($source['title'])
@@ -183,7 +211,7 @@ final class ReviewTarget
                 ON b.source_id=a.source_id WHERE a.question_version_id=stop.target_id AND b.question_version_id=?)
             OR EXISTS (SELECT 1 FROM publication_events a JOIN publication_events b
                 ON b.approval_group_uuid=a.approval_group_uuid WHERE a.action='approve' AND b.action='approve'
-                AND a.target_id=stop.target_id AND b.target_id=?)) ORDER BY stop.id DESC LIMIT 1 FOR SHARE",
+                AND a.target_id=stop.target_id AND b.target_id=?)) ORDER BY stop.id DESC LIMIT 1" . $share,
             [$id, $id, $id],
         )->fetch('assoc');
         $row['recheck_after'] = $incident['created'] ?? null;
@@ -192,11 +220,43 @@ final class ReviewTarget
             $row['inclusion'], $row['sort_order'], $domains, $sources, $references, $similar, $incident['id'] ?? null,
         ]);
         $row['domains'] = $domains;
+        if ($aut) {
+            $row['content'] = $content;
+            $row['scope_changed_at'] = self::scopeChangedAt($db, $row, $share);
+        } else {
+            unset($row['knowledge_modified']);
+        }
         $row['sources'] = $sources;
         $row['registration_digest'] = $digest;
         $row['correct'] = array_column(array_filter($content['choices'], static fn($c) => $c['is_correct']), 'code');
         sort($row['correct'], SORT_STRING);
 
         return $row;
+    }
+
+    /**
+     * Detect post-registration edits even when a field has been restored to its earlier value.
+     *
+     * @param array<string,mixed> $target The resolved AUT-005 target.
+     */
+    private static function scopeChangedAt(Connection $db, array $target, string $share): string
+    {
+        $changes = [$target['knowledge_modified']];
+        foreach (
+            [
+            ['SELECT GREATEST(s.modified,r.modified) FROM question_version_sources r JOIN sources s ON s.id=r.source_id
+                WHERE r.question_version_id=?', [$target['id']]],
+            ['SELECT GREATEST(s.modified,r.modified) FROM exam_version_sources r JOIN sources s ON s.id=r.source_id
+                WHERE r.exam_version_id=? AND (r.exam_domain_id IS NULL OR EXISTS (SELECT 1 FROM exam_question_domains d
+                    WHERE d.exam_question_id=? AND d.exam_domain_id=r.exam_domain_id))',
+                [$target['exam'], $target['inclusion']]],
+            ['SELECT d.modified FROM exam_question_domains l JOIN exam_domains d ON d.id=l.exam_domain_id
+                WHERE l.exam_question_id=?', [$target['inclusion']]],
+            ] as [$sql, $params]
+        ) {
+            array_push($changes, ...array_column($db->execute($sql . $share, $params)->fetchAll('num'), 0));
+        }
+
+        return max($changes);
     }
 }

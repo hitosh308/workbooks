@@ -140,6 +140,12 @@ if [[ "${AUT005_REGISTRATION:-0}" == 1 || "${DEV014_SETTINGS:-0}" == 1 ]]; then
 fi
 
 server_options=()
+if [[ "${AUT006_PUBLICATION:-0}" == 1 ]]; then
+    export QUALITY_APPROVED_RULES='{"FIXTURE-CERT":{"FIXTURE-EXAM-B":{"version":"ISOLATED-TEST","required_checks":["SCOPE"]}}}'
+    AUT006_BROWSER_FIXTURE=1 vendor/bin/phpunit tests/Support/Dev008/AutRegistrationMysqlTest.php \
+        --filter testOwnerPublicationUsesOriginalsAndRollsBackTheWholeSet --fail-on-skipped
+    server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/admin-https.php")
+fi
 if [[ "${GAP007_OPERATIONS:-0}" == 1 ]]; then
     export OPERATION_TEST_SECOND_KEY OPERATION_TEST_RESTORE_EPOCH
     OPERATION_TEST_SECOND_KEY=$(php -r 'echo bin2hex(random_bytes(32));')
@@ -250,6 +256,11 @@ for ((attempt = 0; attempt < 60; attempt++)); do
     sleep 1
 done
 [[ "$attempt" -lt 60 ]]
+if [[ "${AUT006_PUBLICATION:-0}" == 1 ]]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/admin.py "$port" "$container" \
+        "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox"
+    exit
+fi
 if [[ "${GAP011_DELETE:-0}" == 1 ]]; then
     PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/withdrawal_deletion.py "$origin" "$container" \
         "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox/members.json"

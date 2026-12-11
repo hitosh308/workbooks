@@ -22,7 +22,7 @@ from browser import sql, uuid4
 from materials import RAKUTEN_HTML, verify as verify_materials
 from content import verify as verify_content
 from content_import import verify as verify_import
-from publication import verify as verify_publication
+from publication import verify as verify_publication, verify_aut
 from operations import verify as verify_operations
 
 proxy_spec = importlib.util.spec_from_file_location("poc02", Path(__file__).parents[1] / "Poc02/browser.py")
@@ -371,10 +371,14 @@ def verify_guest(origin, container, executable, directory, pin):
 if __name__ == "__main__":
     backend, container, executable, root = sys.argv[1:]
     directory = Path(root)
-    web, pin = proxy.tls_proxy(directory, int(backend))
+    fixture_headers = ("x-aut006-fixture",) if os.environ.get("AUT006_PUBLICATION") == "1" else ()
+    web, pin = proxy.tls_proxy(directory, int(backend), fixture_headers)
     threading.Thread(target=web.serve_forever, daemon=True).start()
     try:
-        run = verify_guest if os.environ.get("DEV021_GUEST_RELEASE") == "1" else verify
+        if os.environ.get("AUT006_PUBLICATION") == "1":
+            run = verify_aut
+        else:
+            run = verify_guest if os.environ.get("DEV021_GUEST_RELEASE") == "1" else verify
         run(f"https://127.0.0.1:{web.server_port}", container, executable, directory, pin)
     finally:
         web.shutdown()

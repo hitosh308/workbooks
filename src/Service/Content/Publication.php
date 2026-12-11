@@ -13,7 +13,7 @@ use DomainException;
 final class Publication
 {
     /** Use the admission-gated connection held by AdminAuth. */
-    public function __construct(private Connection $db)
+    public function __construct(private Connection $db, private ?AutPublication $aut = null)
     {
     }
 
@@ -42,11 +42,15 @@ final class Publication
             JOIN question_versions v ON v.id=r.question_version_id JOIN questions q ON q.id=v.question_id
             JOIN exam_questions i ON i.id=JSON_EXTRACT(IF(JSON_VALID(a.reason),a.reason,NULL),'$.inclusion')
             JOIN exam_versions e ON e.id=i.exam_version_id JOIN certifications c ON c.id=e.certification_id
-            WHERE a.approval_group_uuid=? AND a.action IN ('approve','approve-scope') ORDER BY a.id", [$group])
+            WHERE a.approval_group_uuid=? AND a.action IN ('approve','approve-scope')
+            AND r.import_batch_id IS NOT NULL ORDER BY a.id", [$group])
             ->fetchAll('assoc');
 
         $events = $this->db->execute(
-            'SELECT * FROM publication_events WHERE id<? ORDER BY id DESC LIMIT 100',
+            "SELECT e.*, EXISTS (SELECT 1 FROM publication_events a
+                WHERE a.approval_group_uuid=e.approval_group_uuid
+                AND a.action='adopt-preregistration') AS aut_group
+             FROM publication_events e WHERE e.id<? ORDER BY e.id DESC LIMIT 100",
             [$beforeEvent],
         )->fetchAll('assoc');
         $initialBlocked = false;
@@ -66,16 +70,27 @@ final class Publication
     }
 
     /** @return array<string,mixed> Stored review, its frozen target and current workflow revision. */
-    private function record(int $id, bool $lock): array
+    private function record(int $id, bool $lock, bool $aut = false): array
     {
         $suffix = $lock ? ' FOR UPDATE' : '';
-        $row = $this->db->execute("SELECT r.id,r.question_version_id,r.rule_version,r.result,r.reviewed_at,
+        $fields = 'SELECT r.id,r.question_version_id,r.rule_version,r.result,r.reviewed_at,
             r.model_name,v.status,v.modified,v.change_type,v.change_reason,v.inherits_history,v.predecessor_version_id,
-            v.approved_quality_review_id,LOWER(HEX(v.content_hash)) AS hash,
-            JSON_EXTRACT(b.validation_result,?) AS assessment FROM quality_reviews r
-            JOIN question_versions v ON v.id=r.question_version_id
-            JOIN import_batches b ON b.id=r.import_batch_id WHERE r.id=? AND b.status='COMMITTED'
-            AND b.schema_version='review-1.0'" . $suffix, ['$.reviews."' . $id . '"', $id])->fetch('assoc');
+            v.approved_quality_review_id,LOWER(HEX(v.content_hash)) AS hash';
+        $row = $aut
+            ? $this->db->execute(
+                $fields . ",
+                JSON_EXTRACT(IF(JSON_VALID(a.reason),a.reason,NULL),'$.record') AS assessment
+                FROM quality_reviews r JOIN question_versions v ON v.id=r.question_version_id
+                JOIN publication_events a ON a.target_type='question_versions' AND a.target_id=v.id
+                    AND a.action='adopt-preregistration'
+                    AND JSON_EXTRACT(IF(JSON_VALID(a.reason),a.reason,NULL),'$.review')=r.id
+                WHERE r.id=? AND r.review_type=? AND r.import_batch_id IS NULL" . $suffix,
+                [$id, AutPublication::TYPE],
+            )->fetch('assoc')
+            : $this->db->execute($fields . ",JSON_EXTRACT(b.validation_result,?) AS assessment FROM quality_reviews r
+                JOIN question_versions v ON v.id=r.question_version_id
+                JOIN import_batches b ON b.id=r.import_batch_id WHERE r.id=? AND b.status='COMMITTED'
+                AND b.schema_version='review-1.0'" . $suffix, ['$.reviews."' . $id . '"', $id])->fetch('assoc');
         if (!$row) {
             throw new AdminDenied('レビューが見つかりません。', 404);
         }
@@ -147,8 +162,12 @@ final class Publication
      * @param array<string,mixed> $input Confirmed selections and human decisions.
      * @return array{id:int} Final publication event for the management audit.
      */
-    public function change(string $action, array $input, int $admin): array
+    public function change(string $action, array $input, int $admin, bool $aut = false): array
     {
+        if ($aut) {
+            $this->aut ??= new AutPublication($this->db);
+            $this->aut->reset();
+        }
         $reason = $input['reason'] ?? null;
         if (!is_string($reason) || trim($reason) === '' || mb_strlen($reason) > 500) {
             throw new AdminDenied('操作理由を500文字以内で入力してください。', 422);
@@ -167,7 +186,7 @@ final class Publication
             if (!is_scalar($id) || !ctype_digit((string)$id)) {
                 throw new AdminDenied('レビューIDを確認してください。', 422);
             }
-            $r = $this->record((int)$id, true);
+            $r = $this->record((int)$id, true, $aut);
             if (!$this->currentReview($r) || $r['revision'] !== ($input['revision'][$id] ?? null)) {
                 throw new AdminDenied('レビューまたは状態が変更されました。再確認してください。', 409);
             }
@@ -248,8 +267,121 @@ final class Publication
         return ['id' => (int)$this->db->execute('SELECT LAST_INSERT_ID()')->fetchColumn(0)];
     }
 
+    /**
+     * Adopt, verify, approve and publish precisely the selected AUT-005 versions.
+     *
+     * @param array<string,mixed> $input Selections with the displayed revision and owner's decisions.
+     * @return array{id:int,group:string}
+     */
+    public function approveAut(array $input, int $admin): array
+    {
+        $aut = $this->aut ??= new AutPublication($this->db);
+        $aut->reset();
+        $targets = $aut->select($input);
+        $group = Text::uuid();
+        foreach ($targets as $version => [$target, $basis, $review]) {
+            $prior = $target['active']['question_version_id'] ?? null;
+            $change = $prior === null ? 'INITIAL' : $target['change_type'];
+            $inherit = $prior === null ? '0' : $input['inherit'][$version] ?? null;
+            $parents = $input['parents'][$version] ?? null;
+            if (
+                ($prior !== null && ($input['replace'][$version] ?? null) !== '1')
+                || !in_array($inherit, $change === 'MINOR' ? ['0', '1'] : ['0'], true)
+            ) {
+                throw new AdminDenied('画面に表示された置換前版・修正区分・履歴継承を確認してください。', 409);
+            }
+            unset($basis['revision']);
+            $model = $review['reviewer']['model_name'];
+            $this->db->execute(
+                "INSERT INTO quality_reviews (question_version_id,review_type,model_name,rule_version,
+                 content_hash,reviewed_at,result,created) VALUES (?,?,?,?,UNHEX(?),?,'PASS',UTC_TIMESTAMP(6))",
+                [$version, AutPublication::TYPE, $model === null ? null : mb_substr($model, 0, 255),
+                    $basis['rule_version'], $basis['content_hash'],
+                    AutContentPackage::instant($review['reviewed_at'])->format('Y-m-d H:i:s.u')],
+            );
+            $id = (int)$this->db->execute('SELECT LAST_INSERT_ID()')->fetchColumn(0);
+            foreach ($review['checks'] as $check) {
+                $this->db->execute(
+                    'INSERT INTO quality_review_items
+                    (quality_review_id,check_code,result,findings,evidence,resolution,created,modified)
+                    VALUES (?,?,?,?,?,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))',
+                    [$id, $check['check_code'], $check['result'], $check['findings'],
+                        json_encode($check['evidence'], JSON_THROW_ON_ERROR),
+                        $check['result'] === 'N/A' ? $check['reason'] : null],
+                );
+            }
+            $meta = ['reason' => AutPublication::REASON, 'review' => $id, 'inclusion' => $basis['inclusion_id']];
+            $this->transition(
+                ['question_version_id' => $version, 'record' => $basis,
+                    'status' => 'DRAFT', 'hash' => $target['digest']],
+                'adopt-preregistration',
+                'REVIEWING',
+                $admin,
+                $group,
+                $meta + ['record' => $basis],
+            );
+            $row = $this->record($id, true, true);
+            $this->eligible($row);
+            $this->transition($row, 'verify', 'VERIFIED', $admin, $group, $meta);
+            $this->approve($this->record($id, true, true), [
+                'prior' => [$id => (string)($prior ?? 0)], 'change' => [$id => $change],
+                'inherit' => [$id => $inherit], 'parents' => [$id => $parents],
+            ], $admin, $group, $meta);
+        }
+        $this->publishGroup($group, $admin, AutPublication::REASON, true);
+
+        return ['id' => (int)$this->db->execute('SELECT LAST_INSERT_ID()')->fetchColumn(0), 'group' => $group];
+    }
+
+    /**
+     * A normal stop can use the same republish operation and its reason requirement.
+     *
+     * @return array{id:int,revision:string}|null
+     */
+    public function autMaintenance(int $id): ?array
+    {
+        try {
+            $review = $this->record($id, false, true);
+        } catch (AdminDenied) {
+            return null;
+        }
+
+        return ['id' => $id, 'revision' => $review['revision']];
+    }
+
+    /** @return array<string,mixed>|null Fixed result of a successful automatic-content approval set. */
+    public function autResult(mixed $group): ?array
+    {
+        if (!is_string($group) || !preg_match('/\A[a-f0-9-]{36}\z/', $group)) {
+            return null;
+        }
+        $rows = $this->db->execute(
+            "SELECT p.admin_id,p.created,a.reason FROM publication_events a
+             JOIN publication_events p ON p.approval_group_uuid=a.approval_group_uuid
+                 AND p.target_id=a.target_id AND p.target_type='question_versions' AND p.action='publish'
+             WHERE a.approval_group_uuid=? AND a.action='adopt-preregistration' ORDER BY a.id",
+            [$group],
+        )->fetchAll('assoc');
+        if (!$rows) {
+            return null;
+        }
+        $members = [];
+        foreach ($rows as $row) {
+            $adoption = json_decode($row['reason'], true, flags: JSON_THROW_ON_ERROR);
+            $members[] = ['review' => $adoption['review'], 'code' => $adoption['record']['question_code'],
+                'version' => $adoption['record']['version_no'], 'inclusion' => $adoption['record']['inclusion_id']];
+        }
+
+        $first = json_decode($rows[0]['reason'], true, flags: JSON_THROW_ON_ERROR);
+
+        return [
+            'group' => $group, 'admin' => $rows[0]['admin_id'], 'result' => $first['record']['registration_result_id'],
+            'created' => $rows[0]['created'], 'members' => $members,
+        ];
+    }
+
     /** An initial publication requires the latest revision of a question with no publication history. */
-    private function canPublishInitially(int $version, bool $lock): bool
+    public function canPublishInitially(int $version, bool $lock): bool
     {
         // Writers already hold the parent question lock used by both registration and publication.
         $readLock = $lock ? ' FOR SHARE' : '';
@@ -323,7 +455,7 @@ final class Publication
                 status='APPROVED',modified=UTC_TIMESTAMP(6) WHERE id=?",
                 [$id, $changeType, $inherit, $t['id']],
             );
-            $approved = $this->record($id, true);
+            $approved = $this->record($id, true, isset($r['record']['contract']));
         }
         $meta += ['approval_digest' => $approved['approval_digest'], 'active' => $t['active'],
             'inclusion' => $t['inclusion'],
@@ -333,7 +465,7 @@ final class Publication
     }
 
     /** Publish only the members recorded in this approval group. */
-    private function publishGroup(mixed $group, int $admin, string $reason): void
+    private function publishGroup(mixed $group, int $admin, string $reason, bool $aut = false): void
     {
         $events = is_string($group) ? $this->db->execute("SELECT * FROM publication_events
             WHERE approval_group_uuid=? AND action IN ('approve','approve-scope') ORDER BY id FOR UPDATE", [$group])
@@ -344,7 +476,7 @@ final class Publication
         $targets = [];
         foreach ($events as $event) {
             $fixed = json_decode($event['reason'], true, flags: JSON_THROW_ON_ERROR);
-            $r = $this->record($fixed['review'], true);
+            $r = $this->record($fixed['review'], true, $aut);
             if (
                 $r['status'] !== 'APPROVED' || $r['revision'] !== $fixed['revision'] || !$this->currentReview($r)
                 || $event['content_hash'] !== hex2bin($r['hash'])
@@ -459,7 +591,8 @@ final class Publication
         $required = $rule['required_checks'] ?? null;
         if (
             ($rule['version'] ?? null) !== $review['rule_version']
-            || $review['rule_version'] === Cnt122QualityRule::CANDIDATE || !is_array($required)
+            || in_array($review['rule_version'], [Cnt122QualityRule::CANDIDATE, AutContentPackage::RULE_VERSION], true)
+            || !is_array($required)
             || !array_is_list($required)
         ) {
             return [];
@@ -487,8 +620,11 @@ final class Publication
     private function eligible(array $r, bool $resuming = false): array
     {
         $record = $r['record'];
-        $t = ReviewTarget::inspect($this->db, $record);
-        $required = self::requiredChecks($r);
+        $aut = ($record['contract'] ?? null) === AutPublication::CONTRACT;
+        $t = $aut
+            ? ($this->aut ?? new AutPublication($this->db))->recheck($r, $resuming)
+            : ReviewTarget::inspect($this->db, $record);
+        $required = $aut ? Cnt122QualityRule::CHECKS : self::requiredChecks($r);
         if (!$required) {
             throw new AdminDenied('承認済みの評価基準・必須項目が未設定です。', 409);
         }
@@ -536,12 +672,20 @@ final class Publication
         }
         try {
             $gate = new ExplanationService($this->db);
-            $gate->checkReview((int)$t['id'], (int)$r['id'], $r['rule_version'], $required);
+            $gate->checkReview(
+                (int)$t['id'],
+                (int)$r['id'],
+                $r['rule_version'],
+                $required,
+                $aut ? AutPublication::TYPE : 'INDEPENDENT_AI',
+            );
         } catch (DomainException $error) {
             throw new AdminDenied($error->getMessage(), 409);
         }
 
-        $t['rules_hash'] = ImportPackage::digest($required);
+        $t['rules_hash'] = ImportPackage::digest($aut
+            ? [AutPublication::CONTRACT, $record['environment'], $r['rule_version'], $required]
+            : $required);
 
         return $t;
     }

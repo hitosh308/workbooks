@@ -100,10 +100,13 @@
 <ul><?php foreach ($events as $event) :
     $details = json_decode((string)$event['reason'], true);
     $reason = is_array($details) ? ($details['reason'] ?? '') : $event['reason'];
+    $groupUrl = $event['aut_group']
+        ? '/admin/quality?aut_group=' . $event['approval_group_uuid'] . '#aut-publication'
+        : '/admin/quality?group=' . $event['approval_group_uuid'];
     ?>
 <li><?= h(gmdate('Y-m-d H:i:s', strtotime($event['created'] . ' UTC') + 32400)) ?> JST ·
 <?= h($event['action'] . ' · ' . $event['target_type'] . ' #' . $event['target_id'] . ' · ' . $event['previous_status'] . ' → ' . $event['new_status']) ?> ·
-管理者 #<?= (int)$event['admin_id'] ?> <?php if ($event['approval_group_uuid']) : ?><?= $this->Html->link('承認セット ' . $event['approval_group_uuid'], '/admin/quality?group=' . $event['approval_group_uuid']) ?><?php endif; ?> <?= h($reason) ?></li>
+管理者 #<?= (int)$event['admin_id'] ?> <?php if ($event['approval_group_uuid']) : ?><?= $this->Html->link('承認セット ' . $event['approval_group_uuid'], $groupUrl) ?><?php endif; ?> <?= h($reason) ?></li>
 <?php endforeach; ?></ul>
 <?php if (count($events) === 100) : ?>
 <?= $this->Html->link('以前の監査履歴', '/admin/quality?before_event=' . (int)end($events)['id']) ?>

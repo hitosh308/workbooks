@@ -57,13 +57,13 @@ final class QuestionContent
     }
 
     /** Calculate version 1 of the digest under the caller's transaction without changing its approval target. */
-    public static function hash(Connection $db, int $id): string
+    public static function hash(Connection $db, int $id, bool $lock = true): string
     {
-        $content = self::read($db, $id, true);
+        $content = self::read($db, $id, $lock);
         $content['media_metadata'] = $db->execute('SELECT m.code,HEX(m.content_hash) AS digest,m.alt_text,
             m.media_type,m.external_provider,m.external_media_id,m.rights_notes FROM question_version_media r
             JOIN media_assets m ON m.id=r.media_asset_id WHERE r.question_version_id=?
-            ORDER BY BINARY m.code FOR SHARE', [$id])
+            ORDER BY BINARY m.code' . ($lock ? ' FOR SHARE' : ''), [$id])
             ->fetchAll('assoc');
 
         return ImportPackage::digest(['version' => 1, 'content' => $content]);

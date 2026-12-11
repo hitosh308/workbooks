@@ -3,19 +3,25 @@ declare(strict_types=1);
 
 namespace App\Test\Support\Dev008;
 
+use App\Service\Admin\AdminAuth;
+use App\Service\Admin\AdminDenied;
 use App\Service\Content\AutContentArchive;
 use App\Service\Content\AutContentPackage;
+use App\Service\Content\AutPublication;
 use App\Service\Content\AutRegistration;
 use App\Service\Content\AutRegistrationRequest;
+use App\Service\Content\Cnt122QualityRule;
 use App\Service\Content\ImportPackage;
 use App\Service\Content\ImportPlan;
 use App\Service\Content\PreregistrationReview;
+use App\Service\Content\Publication;
 use App\Service\Content\QuestionContent;
 use App\Service\Drive\DriveRun;
 use App\Service\Drive\DriveSettings;
 use App\Service\Drive\RegistrationDrive;
 use App\Service\Drive\SupportArchive;
 use App\Service\Drive\SupportReceipts;
+use App\Service\Question\ExplanationService;
 use App\Test\TestCase\Service\Drive\DriveClientTest;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
@@ -37,11 +43,15 @@ final class AutRegistrationMysqlTest extends DriveClientTest
     private array $upload = [];
     private array $audits = [];
     private bool $ownsMasters = false;
+    private bool $ownsApprovalAdmin = false;
 
     protected function tearDown(): void
     {
         if ($this->db !== null) {
             $db = $this->db;
+            if ($this->ownsApprovalAdmin) {
+                $this->removeApprovalFixture($db);
+            }
             $this->removeFixtureRegistrations($db);
             $cert = "(SELECT id FROM certifications WHERE code='FIXTURE-CERT')";
             if ($this->ownsMasters) {
@@ -73,6 +83,296 @@ final class AutRegistrationMysqlTest extends DriveClientTest
         $db->execute("DELETE FROM question_version_sources WHERE question_version_id IN $versions");
         $db->execute("DELETE FROM question_versions WHERE question_id IN $questions ORDER BY version_no DESC");
         $db->execute("DELETE FROM questions WHERE certification_id=$cert");
+    }
+
+    private function removeApprovalFixture(Connection $db): void
+    {
+        $admin = "(SELECT id FROM admins WHERE login_id='aut006-owner')";
+        $reviews = "(SELECT id FROM quality_reviews WHERE review_type='AUT_PREREGISTRATION')";
+        $db->execute("UPDATE question_versions SET approved_quality_review_id=NULL
+            WHERE approved_quality_review_id IN $reviews");
+        $db->execute("DELETE FROM quality_review_items WHERE quality_review_id IN $reviews");
+        $db->execute("DELETE FROM quality_reviews WHERE review_type='AUT_PREREGISTRATION'");
+        $db->execute("DELETE FROM publication_events WHERE admin_id IN $admin");
+        $db->execute("DELETE FROM admin_audit_logs WHERE admin_id IN $admin
+            OR (target_type='admin' AND target_id IN $admin)");
+        $db->execute("DELETE FROM admin_sessions WHERE admin_id IN $admin");
+        $db->execute("DELETE FROM admins WHERE login_id='aut006-owner'");
+    }
+
+    public function testOwnerPublicationUsesOriginalsAndRollsBackTheWholeSet(): void
+    {
+        if (getenv('AUT006_BROWSER_FIXTURE') === 'successor') {
+            $this->fixture(seed: false);
+            $source = $this->db->execute("SELECT q.code FROM questions q JOIN question_versions v ON v.question_id=q.id
+                JOIN aut_preregistration_reviews a ON a.question_version_id=v.id WHERE v.status='PUBLISHED'
+                AND a.production_id='PRODUCTION-1'")->fetchColumn(0);
+            self::assertIsString($source);
+            $this->prepareSuccessor($source, 'SCORING');
+            $this->pack();
+            self::assertSame('REGISTERED', $this->registerPackage()['registration']['status']);
+            $this->db = null;
+
+            return;
+        }
+        $this->fixture();
+        $original = $this->pack();
+        $result = $this->registerPackage()['registration'];
+        self::assertSame('REGISTERED', $result['status']);
+        if (getenv('AUT006_BROWSER_FIXTURE') === '1') {
+            // The runner uses this one fixture to feed the same isolated database to the HTTP process.
+            $this->db = null;
+
+            return;
+        }
+        $db = $this->db;
+        $auth = new AdminAuth($db);
+        $this->ownsApprovalAdmin = true;
+        $temporary = $auth->provision('init', 'aut006-owner');
+        $password = bin2hex(random_bytes(24));
+        $auth->change($auth->login('aut006-owner', $temporary), $temporary, $password);
+        $token = $auth->login('aut006-owner', $password);
+        $aut = static fn() => new AutPublication($db, static fn(array $r): bool => self::SCOPE === [$r['environment'], $r['certification'], $r['exam']]
+            && $r['rule_version'] === AutContentPackage::RULE_VERSION);
+        $page = static fn() => $aut()->dashboard((int)$result['result_id'], PHP_INT_MAX, 1, true);
+        $dashboard = $page();
+        self::assertSame(['published' => 0, 'pending' => 2, 'held' => 0], $dashboard['counts'], json_encode(
+            array_column($dashboard['rows'], 'blocked'),
+            JSON_UNESCAPED_UNICODE,
+        ));
+        $rows = $dashboard['rows'];
+        $ids = array_map('intval', array_column($rows, 'question_version_id'));
+        $choices = array_map(static fn($row) => $row['question_version_id'] . ':' . $row['basis']['revision'], $rows);
+        $input = ['result' => $result['result_id'], 'selected' => $choices, 'parents' => [$ids[0] => '1']];
+        $approval = static fn(array $payload, bool $fixture = true) => $auth->importOperation(
+            $token,
+            'quality-aut-publish',
+            static fn(int $admin) => (new Publication($db, $fixture ? $aut() : null))->approveAut($payload, $admin),
+            password: $password,
+            targetType: 'publication_event',
+            ownerOnly: true,
+        );
+        $denial = static function (string $message, Closure $work): void {
+            try {
+                $work();
+                self::fail('Publication unexpectedly succeeded.');
+            } catch (AdminDenied $error) {
+                self::assertSame(409, $error->getCode(), $error->getMessage());
+                self::assertStringContainsString($message, $error->getMessage());
+            }
+        };
+        $denial('資格・試験版', static fn() => $approval($input));
+        self::assertSame(0, (int)$db->execute('SELECT COUNT(*) FROM publication_events')->fetchColumn(0));
+        self::assertSame(0, (int)$db->execute("SELECT COUNT(*) FROM quality_reviews WHERE review_type='AUT_PREREGISTRATION'")
+            ->fetchColumn(0));
+        self::assertSame(1, (int)$db->execute("SELECT COUNT(*) FROM admin_audit_logs WHERE action='quality-aut-publish'
+            AND result='DENIED'")->fetchColumn(0));
+        $denial('環境', static fn() => $approval($input, false));
+
+        // Settings alone cannot approve the candidate, even when the environment label agrees.
+        $appEnv = getenv('APP_ENV');
+        $oldRules = getenv('QUALITY_APPROVED_RULES');
+        putenv('APP_ENV=staging');
+        putenv('QUALITY_APPROVED_RULES=' . json_encode(['FIXTURE-CERT' => ['FIXTURE-EXAM' => [
+            'version' => AutContentPackage::RULE_VERSION, 'required_checks' => Cnt122QualityRule::CHECKS,
+        ]]], JSON_THROW_ON_ERROR));
+        try {
+            $denial('正式ルールが未承認', static fn() => $approval($input, false));
+        } finally {
+            putenv('APP_ENV=' . $appEnv);
+            putenv($oldRules === false ? 'QUALITY_APPROVED_RULES' : 'QUALITY_APPROVED_RULES=' . $oldRules);
+        }
+        $first = ['result' => $input['result'], 'selected' => [$choices[0]], 'parents' => [$ids[0] => '1']];
+        $changed = static function (
+            string $field,
+            Closure $mutate,
+            string $message,
+        ) use (
+            $db,
+            $result,
+            $original,
+            $denial,
+            $approval,
+            $first,
+        ): void {
+            $bytes = $original[$field . '.json'];
+            $altered = json_decode($bytes, true, flags: JSON_THROW_ON_ERROR);
+            $mutate($altered);
+            $update = static fn(string $value) => $db->execute(
+                "UPDATE aut_registration_results SET $field=? WHERE id=?",
+                [$value, $result['result_id']],
+            );
+            $update(self::encode($altered));
+            try {
+                $denial($message, static fn() => $approval($first));
+            } finally {
+                $update($bytes);
+            }
+        };
+        $changed('reviews', static function (&$doc): void {
+            $doc['reviews'][0]['score'] = 89;
+        }, '品質スコア');
+        $changed('reviews', static function (&$doc): void {
+            $doc['reviews'][0]['checks'][0]['result'] = 'WARN';
+        }, '未解消WARN');
+        $changed('reviews', static function (&$doc): void {
+            $doc['reviews'][0]['critical_findings']['NG-01']['result'] = 'FOUND';
+        }, 'NG-01〜10');
+
+        $proof = json_decode($original['evidence.json'], true, flags: JSON_THROW_ON_ERROR);
+        $assessment = json_decode($original['reviews.json'], true, flags: JSON_THROW_ON_ERROR);
+        $item = &$proof['items'][0];
+        $review = &$assessment['reviews'][0];
+        $current = &$item['history'][0];
+        $wrong = array_values(array_diff(array_column($item['blind']['choices'], 'id'), $item['fixed_answer']['ids']))[0];
+        $item['fixed_answer']['ids'] = $review['independent_answer_ids'] = [$wrong];
+        $current['answer_sha256'] = $review['answer_sha256'] = PreregistrationReview::answerDigest($review, $item, $current);
+        $current['review_sha256'] = ImportPackage::digest($review);
+        $db->execute(
+            'UPDATE aut_registration_results SET reviews=?,evidence=? WHERE id=?',
+            [self::encode($assessment), self::encode($proof), $result['result_id']],
+        );
+        try {
+            $denial('正解集合', static fn() => $approval($first));
+        } finally {
+            $db->execute(
+                'UPDATE aut_registration_results SET reviews=?,evidence=? WHERE id=?',
+                [$original['reviews.json'], $original['evidence.json'], $result['result_id']],
+            );
+        }
+
+        $db->execute("UPDATE question_versions SET explanation=CONCAT(explanation,'!') WHERE id=?", [$ids[0]]);
+        try {
+            $denial('問題内容', static fn() => $approval($first));
+        } finally {
+            $db->execute('UPDATE question_versions SET explanation=LEFT(explanation,CHAR_LENGTH(explanation)-1)
+                WHERE id=?', [$ids[0]]);
+        }
+        $inclusion = $rows[0]['exam_question_id'];
+        $db->execute('UPDATE exam_questions SET sort_order=sort_order+1 WHERE id=?', [$inclusion]);
+        try {
+            $denial('分野', static fn() => $approval($first));
+        } finally {
+            $db->execute('UPDATE exam_questions SET sort_order=sort_order-1 WHERE id=?', [$inclusion]);
+        }
+        $source = $db->execute("SELECT id,url FROM sources WHERE code='FIXTURE-SOURCE'")->fetch('assoc');
+        $db->execute('UPDATE sources SET url=? WHERE id=?', ['https://changed.invalid/reference', $source['id']]);
+        try {
+            $denial('根拠資料', static fn() => $approval($first));
+        } finally {
+            $db->execute('UPDATE sources SET url=? WHERE id=?', [$source['url'], $source['id']]);
+        }
+        $other = $db->execute('SELECT body FROM question_versions WHERE id=?', [$ids[1]])->fetchColumn(0);
+        $db->execute(
+            'UPDATE question_versions a JOIN question_versions b ON b.id=? SET a.body=b.body WHERE a.id=?',
+            [$ids[0], $ids[1]],
+        );
+        try {
+            $denial('本文一致候補', static fn() => $approval($first));
+        } finally {
+            $db->execute('UPDATE question_versions SET body=? WHERE id=?', [$other, $ids[1]]);
+        }
+        $db->execute("INSERT INTO quality_reviews
+            (question_version_id,review_type,rule_version,content_hash,reviewed_at,result,created)
+            SELECT id,'INDEPENDENT_AI','FIXTURE',content_hash,UTC_TIMESTAMP(6),'FAIL',UTC_TIMESTAMP(6)
+            FROM question_versions WHERE id=?", [$ids[0]]);
+        try {
+            $denial('後続のレビュー', static fn() => $approval($first));
+        } finally {
+            $db->execute("DELETE FROM quality_reviews WHERE question_version_id=? AND rule_version='FIXTURE'", [$ids[0]]);
+        }
+        $published = $approval($first);
+        $group = $published['group'];
+        self::assertSame(['published' => 1, 'pending' => 1, 'held' => 0], $page()['counts']);
+        self::assertSame(['adopt-preregistration', 'verify', 'approve', 'publish'], array_column(
+            $db->execute("SELECT action FROM publication_events WHERE target_type='question_versions'
+                AND target_id=? AND approval_group_uuid=? ORDER BY id", [$ids[0], $group])->fetchAll('assoc'),
+            'action',
+        ));
+        self::assertSame([$ids[0]], array_keys((new ExplanationService($db))->ready($ids)));
+        $record = $db->execute(
+            'SELECT q.* FROM question_versions v JOIN quality_reviews q ON q.id=v.approved_quality_review_id WHERE v.id=?',
+            [$ids[0]],
+        )->fetch('assoc');
+        self::assertSame('AUT_PREREGISTRATION', $record['review_type']);
+        self::assertNull($record['import_batch_id']);
+        self::assertSame(
+            AutContentPackage::instant($rows[0]['review']['reviewed_at'])->format('Y-m-d H:i:s.u'),
+            $record['reviewed_at'],
+        );
+        self::assertSame($original['reviews.json'], $db->execute(
+            'SELECT reviews FROM aut_registration_results WHERE id=?',
+            [$result['result_id']],
+        )->fetchColumn(0));
+        $denial('PUBLISHED', static fn() => $approval($first));
+        $denial('画面表示後', static fn() => $approval(array_replace($input, ['selected' => [$choices[1]]])));
+        self::assertCount(1, (new Publication($db))->autResult($group)['members']);
+        self::assertSame([], (new Publication($db))->dashboard(PHP_INT_MAX, PHP_INT_MAX, $group)['members']);
+        self::assertSame([], (new Publication($db))->dashboard(PHP_INT_MAX, PHP_INT_MAX, null)['reviews']);
+    }
+
+    public function testPublishingAFullPageLeavesTheNextPageInDraft(): void
+    {
+        $this->fixture();
+        $manifest = &$this->documents['manifest.json'];
+        $content = &$this->documents['content.json'];
+        $reviews = &$this->documents['reviews.json']['reviews'];
+        $items = &$this->documents['evidence.json']['items'];
+        $manifest['counts'] = ['requested' => 101, 'produced' => 101, 'passed' => 101, 'held' => 0, 'failed' => 0];
+        $content['manifest']['expected_counts']['questions'] = $content['manifest']['expected_counts']['exam_questions'] = 101;
+        for ($i = 3; $i <= 101; $i++) {
+            $local = "sample-page-$i";
+            $production = "PRODUCTION-$i";
+            $body = $content['questions'][0]['body'] . "\n\n隔離試験番号 $i";
+            $content['questions'][] = ['local_id' => $local, 'body' => $body] + $content['questions'][0];
+            $content['exam_questions'][] = ['question' => $local, 'sort_order' => $i] + $content['exam_questions'][0];
+            $review = $reviews[0];
+            $review['target']['production_id'] = $production;
+            $reviews[] = $review;
+            $item = $items[0];
+            $item['blind']['body'] = $body;
+            $item['blind']['question_id'] = $item['neutral_mapping']['question_id'] = "neutral-page-$i";
+            $item['neutral_mapping']['production_id'] = $production;
+            $item['history'][0]['blind_sha256'] = ImportPackage::digest($item['blind']);
+            $items[] = $item;
+        }
+        $this->pack();
+        $result = $this->registerPackage()['registration'];
+        self::assertSame('REGISTERED', $result['status'], $result['error'] ?? '');
+        $db = $this->db;
+        $auth = new AdminAuth($db);
+        $this->ownsApprovalAdmin = true;
+        $temporary = $auth->provision('init', 'aut006-owner');
+        $password = bin2hex(random_bytes(24));
+        $auth->change($auth->login('aut006-owner', $temporary), $temporary, $password);
+        $token = $auth->login('aut006-owner', $password);
+        $aut = new AutPublication($db, static fn(array $r): bool => self::SCOPE === [$r['environment'], $r['certification'], $r['exam']]);
+        $id = (int)$result['result_id'];
+        $page1 = $aut->dashboard($id, PHP_INT_MAX, 1, true);
+        $page2 = $aut->dashboard($id, PHP_INT_MAX, 2, true);
+        self::assertSame(['published' => 0, 'pending' => 101, 'held' => 0], $page1['counts']);
+        self::assertCount(100, $page1['rows']);
+        self::assertCount(1, $page2['rows']);
+        $ids = array_column($page1['rows'], 'question_version_id');
+        $payload = ['result' => $id, 'parents' => array_fill_keys($ids, '1'), 'selected' => array_map(
+            static fn($row) => $row['question_version_id'] . ':' . $row['basis']['revision'],
+            $page1['rows'],
+        )];
+        $publication = new Publication($db, $aut);
+        $group = $auth->importOperation(
+            $token,
+            'quality-aut-publish',
+            static fn(int $admin) => $publication->approveAut($payload, $admin),
+            password: $password,
+            targetType: 'publication_event',
+            ownerOnly: true,
+        )['group'];
+        self::assertCount(100, $publication->autResult($group)['members']);
+        $unselected = $page2['rows'][0]['question_version_id'];
+        self::assertSame('DRAFT', $db->execute('SELECT status FROM question_versions WHERE id=?', [$unselected])
+            ->fetchColumn(0));
+        self::assertSame('DRAFT', $db->execute('SELECT status FROM exam_questions WHERE question_version_id=?', [$unselected])
+            ->fetchColumn(0));
     }
 
     public function testDraftsEvidenceIdempotencyAndDriveDeliveryFailure(): void
@@ -304,24 +604,10 @@ final class AutRegistrationMysqlTest extends DriveClientTest
             WHERE q.code=?', [$code])->fetch('assoc');
         $this->captureSupport();
 
+        $this->prepareSuccessor($code, 'MINOR', 3);
         $manifest = &$this->documents['manifest.json'];
-        $manifest['package_id'] = 'ab22f55a-60ae-4bf3-8d3d-52fb9d311773';
-        $manifest['request_id'] = 'SUCCESSOR-REQUEST';
-        $manifest['counts'] = ['requested' => 1, 'produced' => 1, 'passed' => 1, 'held' => 0, 'failed' => 0];
         $content = &$this->documents['content.json'];
-        $content['questions'] = [$content['questions'][0]];
-        $content['exam_questions'] = [$content['exam_questions'][0]];
-        $content['manifest']['expected_counts']['questions'] = $content['manifest']['expected_counts']['exam_questions'] = 1;
-        $this->documents['reviews.json']['reviews'] = [$this->documents['reviews.json']['reviews'][0]];
-        $this->documents['evidence.json']['items'] = [$this->documents['evidence.json']['items'][0]];
         $question = &$content['questions'][0];
-        unset($question['local_id']);
-        $question['code'] = $content['exam_questions'][0]['question'] = $code;
-        $question['update'] = true;
-        $question['change_type'] = 'MINOR';
-        $question['change_reason'] = '架空の解説を追記。';
-        $question['explanation'] .= "\n\n架空の追記。";
-        $question['version_no'] = $content['exam_questions'][0]['version_no'] = 3;
         $this->pack();
         self::assertSame('draft_conflict', $this->registerPackage()['registration']['error']);
 
@@ -561,6 +847,28 @@ final class AutRegistrationMysqlTest extends DriveClientTest
             $plan->apply();
         });
         $this->ownsMasters = true;
+    }
+
+    private function prepareSuccessor(string $code, string $change, int $version = 2): void
+    {
+        $manifest = &$this->documents['manifest.json'];
+        $manifest['package_id'] = 'ab22f55a-60ae-4bf3-8d3d-52fb9d311773';
+        $manifest['request_id'] = 'SUCCESSOR-REQUEST';
+        $manifest['counts'] = ['requested' => 1, 'produced' => 1, 'passed' => 1, 'held' => 0, 'failed' => 0];
+        $content = &$this->documents['content.json'];
+        $content['questions'] = [$content['questions'][0]];
+        $content['exam_questions'] = [$content['exam_questions'][0]];
+        $content['manifest']['expected_counts']['questions'] = $content['manifest']['expected_counts']['exam_questions'] = 1;
+        $this->documents['reviews.json']['reviews'] = [$this->documents['reviews.json']['reviews'][0]];
+        $this->documents['evidence.json']['items'] = [$this->documents['evidence.json']['items'][0]];
+        $question = &$content['questions'][0];
+        unset($question['local_id']);
+        $question['code'] = $content['exam_questions'][0]['question'] = $code;
+        $question['update'] = true;
+        $question['change_type'] = $change;
+        $question['change_reason'] = '架空の解説を追記。';
+        $question['explanation'] .= "\n\n架空の追記。";
+        $question['version_no'] = $content['exam_questions'][0]['version_no'] = $version;
     }
 
     /** @return array<string,string> Exact archived documents. */
