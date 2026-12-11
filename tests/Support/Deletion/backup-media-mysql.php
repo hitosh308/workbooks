@@ -1555,7 +1555,7 @@ $restoredShape = $target->query(
     "SELECT COUNT(DISTINCT TABLE_NAME), COUNT(*) FROM information_schema.COLUMNS
      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT IN ('cake_migrations','cake_seeds')",
 )->fetch(PDO::FETCH_NUM);
-check(array_map('intval', $restoredShape) === [47, 412], 'Imported current application schema');
+check(array_map('intval', $restoredShape) === [49, 432], 'Imported current application schema');
 check(
     $target->query("SELECT affiliate_url,affiliate_html FROM material_links WHERE provider='rakuten'")
         ->fetch(PDO::FETCH_NUM) === [$bookUrl, $bookHtml],

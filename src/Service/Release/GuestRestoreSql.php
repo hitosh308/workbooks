@@ -10,7 +10,16 @@ use RuntimeException;
 final class GuestRestoreSql
 {
     private const DDL = [16 => 'c5a49d67a3694ae8e2c289e24f55cc96a1f2c26bae9fcea4fc5f974700dedf1d',
-        17 => 'e04ca3b09eb608c106da75028b33c24a27e5510c5f7de9f8cfc22349be0fe261'];
+        17 => 'e04ca3b09eb608c106da75028b33c24a27e5510c5f7de9f8cfc22349be0fe261',
+        18 => 'e5d6bc7b1881ff80b5ba7bd7a9ec18acbb5e24f947602077c84f8941ba4f124a'];
+
+    // mysqldump emits an explicit list of writable columns for tables with generated columns.
+    private const INSERT_COLUMNS = [
+        'aut_registration_results' => ' (`id`, `package_id`, `request_id`, `zip_sha256`, `status`, `actor`, '
+            . '`processed_at`, `duration_ms`, `result`, `reviews`, `evidence`)',
+        'exam_questions' => ' (`id`, `exam_version_id`, `question_id`, `question_version_id`, `status`, `sort_order`, '
+            . '`suitability_verified_at`, `created`, `modified`)',
+    ];
 
     /** Validate the complete mysqldump before issuing any statement to the empty restore database. */
     public static function inspect(string $file, int $generation): void
@@ -137,9 +146,9 @@ final class GuestRestoreSql
                     continue;
                 }
                 if (
-                    !preg_match('/\AINSERT INTO `([a-z_]+)` VALUES \(/', $line, $match)
+                    !preg_match('/\AINSERT INTO `([a-z_]+)`/', $line, $match)
                     || !in_array($match[1], $allowed, true) || in_array($match[1], $disallowRows, true)
-                    || !self::literalValues($line, strlen($match[0]))
+                    || !self::insertValues($line, $match[0], $match[1])
                 ) {
                     throw new RuntimeException('Production restore SQL contains an unapproved statement.');
                 }
@@ -151,6 +160,17 @@ final class GuestRestoreSql
         } finally {
             fclose($handle);
         }
+    }
+
+    /** Accept the exact writable-column lists emitted by the approved client. */
+    private static function insertValues(string $line, string $target, string $table): bool
+    {
+        $prefix = $target . ' VALUES (';
+        if (!str_starts_with($line, $prefix) && isset(self::INSERT_COLUMNS[$table])) {
+            $prefix = $target . self::INSERT_COLUMNS[$table] . ' VALUES (';
+        }
+
+        return str_starts_with($line, $prefix) && self::literalValues($line, strlen($prefix));
     }
 
     /** Recognize a single tuple of scalar MySQL literals without accepting expressions or comments. */

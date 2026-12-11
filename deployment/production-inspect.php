@@ -43,8 +43,8 @@ try {
     }
     $baseline = in_array($mode, ['migrate', 'inspect'], true);
     [, , $history] = ProductionGuest::validate($db, baseline: $baseline);
-    if ($mode === 'migrate' && count($history) === 16) {
-        if (!(new Migrations())->migrate(['target' => 20261208000001])) {
+    if ($mode === 'migrate' && count($history) < 18) {
+        if (!(new Migrations())->migrate(['target' => 20261211000001])) {
             throw new RuntimeException();
         }
         [, , $history] = ProductionGuest::validate($db);

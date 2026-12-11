@@ -25,13 +25,17 @@ final class GuestBackupRecord
      */
     public static function counts(Mysql $db): array
     {
-        $selects = array_map(static fn(string $table): string => "(SELECT COUNT(*) FROM `$table`)", self::ROW_COUNTS);
+        $tables = self::ROW_COUNTS;
+        if ($db->execute('SELECT 1 FROM cake_migrations WHERE version=20261211000001')->fetchColumn(0) !== false) {
+            $tables = [...$tables, ...GuestDataInventory::REGISTRATION_TABLES];
+        }
+        $selects = array_map(static fn(string $table): string => "(SELECT COUNT(*) FROM `$table`)", $tables);
         $row = $db->execute('SELECT /*+ MAX_EXECUTION_TIME(10000) */ ' . implode(',', $selects))->fetch('num');
         if (!$row) {
             throw new RuntimeException('Production backup counts are unavailable.');
         }
 
-        return array_combine(self::ROW_COUNTS, array_map('strval', $row));
+        return array_combine($tables, array_map('strval', $row));
     }
 
     /** Validate a complete snapshot ID against its bound operational catalogue.

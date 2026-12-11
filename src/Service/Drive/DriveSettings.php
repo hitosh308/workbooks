@@ -161,6 +161,15 @@ final class DriveSettings
         }
     }
 
+    /** Enable AUT-005 separately from AUT-002 and AUT-003. */
+    public function requireRegistrationEnabled(): void
+    {
+        $enabled = $this->values['registration_enabled'] ?? '0';
+        if ($enabled !== '1') {
+            throw new DriveFailure($enabled === '0' ? 'registration_disabled' : 'configuration');
+        }
+    }
+
     /** Return the media limit in bytes. */
     public function maxBytes(): int
     {

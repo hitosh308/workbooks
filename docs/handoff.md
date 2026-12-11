@@ -2,7 +2,8 @@
 
 ## 現在の作業状況
 
-- AUT-004（PR #89）REV01は、改訂ごとのレビュー会話・担当の照合と再利用拒否、支援データの利用開始時点での36時間判定と初回固定への紐付けを追加。次回は最新HEADのCIとオーナーレビューを確認する。AUT-005は登録直前の最新支援値照合と実登録・冪等性、AUT-007は修正後の新規レビュー会話、支援ZIPの実取得・検証・利用開始時の鮮度確認、候補ルールの承認を扱う。[仕様・再現・受入判定](aut-004.md) · [PR #89](https://github.com/hitosh308/workbooks/pull/89)
+- AUT-005は `feature/aut-005`。完成ZIPから下書き・登録前証跡・DB結果を確定し、固定results.jsonへ再送可能にした。正式ルールと信頼済み受信経路が整うまで運用登録は停止。AUT-006は公開承認、AUT-007は正式ルール・外部証跡、AUT-008は依頼受信・結果保全を引き継ぐ。次回はPRの全回帰とオーナーレビューを確認する。[受入条件・運用](aut-005.md)
+- AUT-004 REV01は基準main `bb791c88` に反映済み。改訂ごとのレビュー会話・担当の照合、支援データの取得から初回利用開始までの36時間判定を継承する。[契約と検証](aut-004.md) · [PR #89](https://github.com/hitosh308/workbooks/pull/89)
 - AUT-003（PR #88）は `bab44a3` でmainに統合済み。全資格・全問題版の整合スナップショット、収録集計と固定 `support.zip` の生成・読戻しを実装。[main CI #268](https://github.com/hitosh308/workbooks/actions/runs/48509975447) は全13ジョブ成功（7分17秒）。実Drive、配備、日次cronは承認後の工程。[出力仕様・試験・障害対応](aut-003.md)
 - AUT-002（PR #87）は `c2e6d2e` でmainに統合済み。独自プロパティを任意化し、承認済みDriveフォルダ構成に対応。[main CI #266](https://github.com/hitosh308/workbooks/actions/runs/48503949520) は全13ジョブ成功（7分24秒）。検証環境の実Drive受入、AUT-004・005の投入ZIP環境照合、AUT-005の冪等性とAUT-QA-001の正式ルール改訂は後続。[承認・運用・受入結果](aut-002.md) · [PR #87](https://github.com/hitosh308/workbooks/pull/87)
 

@@ -11,9 +11,11 @@ final class GuestSchema
     // Captured from fresh, migrated MySQL 8.0.46 and 8.4.13 databases.
     private const INVENTORIES = [
         '8.0.46' => [16 => 'd2be97ea74f0c9efbccda7cb4e84cbc86d78e079ab5b3de6bec94193de0c0afd',
-            17 => 'ed12a9d34cd85f69cc38053de132d1b9ff4e65b5d311a7717068c3915a271808'],
+            17 => 'ed12a9d34cd85f69cc38053de132d1b9ff4e65b5d311a7717068c3915a271808',
+            18 => '3d3818f78dd1b2dec3046ffae22c124c1bd3389625a75a8f2d18939b5f3de807'],
         '8.4.13' => [16 => 'd2be97ea74f0c9efbccda7cb4e84cbc86d78e079ab5b3de6bec94193de0c0afd',
-            17 => 'ed12a9d34cd85f69cc38053de132d1b9ff4e65b5d311a7717068c3915a271808'],
+            17 => 'ed12a9d34cd85f69cc38053de132d1b9ff4e65b5d311a7717068c3915a271808',
+            18 => '3d3818f78dd1b2dec3046ffae22c124c1bd3389625a75a8f2d18939b5f3de807'],
     ];
 
     /** Compare metadata including column defaults, indexes, checks and FK actions.
@@ -37,7 +39,7 @@ final class GuestSchema
         $tables = $driver->execute('SELECT /*+ MAX_EXECUTION_TIME(2000) */
             TABLE_NAME, TABLE_TYPE, ENGINE, TABLE_COLLATION
             FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() ORDER BY BINARY TABLE_NAME')->fetchAll('num');
-        $expected = GuestDataInventory::tables();
+        $expected = GuestDataInventory::tables($generation);
         sort($expected, SORT_STRING);
         if (
             array_column($tables, 0) !== $expected || array_unique(array_column($tables, 1)) !== ['BASE TABLE']
@@ -49,7 +51,8 @@ final class GuestSchema
             COLUMN_DEFAULT, IS_NULLABLE, COLUMN_KEY, EXTRA, COLLATION_NAME, GENERATION_EXPRESSION
             FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
             ORDER BY BINARY TABLE_NAME, ORDINAL_POSITION')->fetchAll('num');
-        if (count($columns) !== 411 + 7 + $generation - 16) {
+        $expectedColumns = [16 => 411, 17 => 412, 18 => 432];
+        if (!isset($expectedColumns[$generation]) || count($columns) !== $expectedColumns[$generation] + 7) {
             throw new RuntimeException('Guest column inventory mismatch.');
         }
         $indexes = $driver->execute('SELECT /*+ MAX_EXECUTION_TIME(2000) */

@@ -223,7 +223,7 @@ final class PracticePhysicalDesignTest extends TestCase
                 SELECT id,'fixture','https://shop.invalid/book','PUBLISHED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)
                 FROM materials WHERE code='migration-book'");
             self::assertTrue($migrations->migrate($connection));
-            $this->assertTotals($db, [47, 412]);
+            $this->assertTotals($db, [49, 432]);
             self::assertSame(
                 ['https://shop.invalid/book', null],
                 $db->execute("SELECT affiliate_url,affiliate_html FROM material_links WHERE provider='fixture'")->fetch('num'),

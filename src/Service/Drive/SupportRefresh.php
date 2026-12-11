@@ -42,6 +42,7 @@ final class SupportRefresh
         // An interrupted run can have sent its PATCH. Recover by read-back before any new attempt.
         try {
             $update = $drive()->update('support', verifyOnly: $recovering, localName: self::PENDING);
+            SupportReceipts::confirm($work, $manifest);
             if (!@rename($pending, $work . '/support.zip')) {
                 throw new DriveFailure('local_io', updateUnconfirmed: true);
             }

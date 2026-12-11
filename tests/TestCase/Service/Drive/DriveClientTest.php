@@ -11,6 +11,7 @@ use App\Service\Drive\DriveRun;
 use App\Service\Drive\DriveSettings;
 use App\Service\Drive\DriveTokens;
 use App\Service\Drive\SupportArchive;
+use App\Service\Drive\SupportReceipts;
 use App\Service\Drive\SupportRefresh;
 use Cake\Database\Connection;
 use Closure;
@@ -31,16 +32,16 @@ class DriveClientTest extends TestCase
     private const PENDING = "fixture\x00zip";
     private const UPDATE = '{"updated":true}';
 
-    private string $private;
-    private string $work;
+    protected string $private;
+    protected string $work;
     private string $publicKey;
-    private string $results = '{}';
+    protected string $results = '{}';
     private int $version = 1;
-    private bool $disconnect = false;
-    private bool $commit = true;
-    private int $patches = 0;
-    private ?Closure $override = null;
-    private array $history = [];
+    protected bool $disconnect = false;
+    protected bool $commit = true;
+    protected int $patches = 0;
+    protected ?Closure $override = null;
+    protected array $history = [];
     private ?array $properties = ['workbooks_environment' => 'staging'];
 
     protected function setUp(): void
@@ -481,6 +482,7 @@ class DriveClientTest extends TestCase
         self::assertSame([$id, $id], $evidence);
         self::assertFileDoesNotExist($pending);
         self::assertSame($candidate, file_get_contents($this->work . '/support.zip'));
+        self::assertSame($id, SupportReceipts::read($this->work, $id)['snapshot_id']);
         self::assertSame(0, $this->patches);
     }
 
@@ -542,7 +544,7 @@ class DriveClientTest extends TestCase
         self::assertTrue(chmod($pending, 0600));
     }
 
-    private function client(): DriveClient
+    protected function client(): DriveClient
     {
         $settings = DriveSettings::load($this->private, 'staging');
         $files = new DriveFiles($this->work);
@@ -643,7 +645,7 @@ class DriveClientTest extends TestCase
     }
 
     /** @return array<string,mixed> */
-    private function record(string $id): array
+    protected function record(string $id): array
     {
         $meta = ['id' => $id, 'trashed' => false];
         if ($this->properties !== null) {
@@ -676,7 +678,7 @@ class DriveClientTest extends TestCase
     }
 
     /** @param array<string,string> $override Override synthetic profile values. */
-    private function profile(array $override = []): void
+    protected function profile(array $override = []): void
     {
         $this->write($this->private . '/drive.json', json_encode($override + [
             'environment' => 'staging', 'enabled' => '1', 'service_account_email' => self::EMAIL,
@@ -686,7 +688,7 @@ class DriveClientTest extends TestCase
         ], JSON_THROW_ON_ERROR));
     }
 
-    private function write(string $path, string $bytes): void
+    protected function write(string $path, string $bytes): void
     {
         $mask = umask(0077);
         try {
@@ -697,7 +699,7 @@ class DriveClientTest extends TestCase
         }
     }
 
-    private function failure(string $category, Closure $operation): DriveFailure
+    protected function failure(string $category, Closure $operation): DriveFailure
     {
         try {
             $operation();

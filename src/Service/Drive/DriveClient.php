@@ -82,9 +82,12 @@ final class DriveClient
     }
 
     /** @return DriveRecord */
-    public function download(string $id, string $name): array
+    public function download(string $id, string $name, bool $pendingOnly = false): array
     {
         $this->files->validateName($name);
+        if ($pendingOnly && $this->fixed($id) !== null) {
+            throw new DriveFailure('target');
+        }
         [$record, $file] = $this->verified($this->metadata($id));
         try {
             ($this->admit)();
@@ -96,9 +99,16 @@ final class DriveClient
         }
     }
 
-    /** @return array{file:DriveRecord,result:string} */
-    public function update(string $role, bool $verifyOnly = false, ?string $localName = null): array
-    {
+    /**
+     * @param \Closure(\Psr\Http\Message\StreamInterface):void|null $checkCurrent Check the current verified bytes.
+     * @return array{file:DriveRecord,result:string}
+     */
+    public function update(
+        string $role,
+        bool $verifyOnly = false,
+        ?string $localName = null,
+        ?Closure $checkCurrent = null,
+    ): array {
         $target = $this->settings->writable($role);
         $localName ??= $target['name'];
         $this->files->validateName($localName);
@@ -112,12 +122,25 @@ final class DriveClient
                     'result' => $verifyOnly ? 'verified' : 'current',
                 ];
             }
+            if ($checkCurrent !== null) {
+                [, $current] = $this->verified($before);
+                $currentBody = Utils::streamFor($current);
+                try {
+                    $checkCurrent($currentBody);
+                } finally {
+                    $currentBody->close();
+                }
+                if ($this->metadata($target['id']) !== $before) {
+                    throw new DriveFailure('changed', retryable: true);
+                }
+            }
             $request = new Request(
                 'PATCH',
                 DriveHttp::uploadUrl($target['id']),
                 ['Authorization' => $this->tokens->authorization(true), 'Content-Type' => $target['mime']],
                 $source,
             );
+            ($this->admit)();
             $this->http->requireVerificationTime();
             $ambiguous = false;
             try {

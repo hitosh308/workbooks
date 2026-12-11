@@ -121,6 +121,16 @@ final class IsolatedBackupMedia
                 !== false;
             $expected = [47, $htmlMigrated ? 412 : 411];
         }
+        $registrationMigrated = $db->execute(
+            'SELECT 1 FROM cake_migrations WHERE version=20261211000001',
+        )->fetchColumn(0) !== false;
+        $registrationTables = array_intersect(['aut_registration_results', 'aut_preregistration_reviews'], $tables);
+        if ($registrationMigrated || $registrationTables) {
+            if ($expected !== [47, 412] || !$registrationMigrated || count($registrationTables) !== 2) {
+                throw self::unavailable();
+            }
+            $expected = [49, 432];
+        }
         if (
             $this->tables($db) !== $tables
             || $totals === false || array_map('intval', $totals) !== $expected
