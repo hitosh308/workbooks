@@ -27,7 +27,7 @@ final class AutContentArchive
     /**
      * Open and identify the same private snapshot of the input bytes throughout validation.
      *
-     * @return array{sha256: string, files: array<string,string>}
+     * @return array{sha256: string, size: int, files: array<string,string>}
      */
     public static function read(string $path): array
     {
@@ -65,6 +65,7 @@ final class AutContentArchive
             if (@fwrite($snapshot, $bytes) !== strlen($bytes) || !@fflush($snapshot)) {
                 throw new AdminDenied('検証用作業ファイルに書き込めません。', 500);
             }
+            $size = strlen($bytes);
             $digest = hash('sha256', $bytes);
             unset($bytes);
             $zip = new ZipArchive();
@@ -76,7 +77,7 @@ final class AutContentArchive
                 throw new AdminDenied('完成ZIPの形式を確認してください。', 422);
             }
             try {
-                return ['sha256' => $digest, 'files' => self::members($zip)];
+                return ['sha256' => $digest, 'size' => $size, 'files' => self::members($zip)];
             } finally {
                 $zip->close();
             }

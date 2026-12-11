@@ -24,8 +24,9 @@ final class PreregistrationReview
         array $catalog,
         array $support,
         DateTimeImmutable $created,
+        bool $formal = false,
     ): void {
-        self::verifyQuality($review);
+        self::verifyQuality($review, $formal);
         AutContentPackage::require(
             strcasecmp($review['author']['id'], $review['reviewer']['id']) !== 0
                 && strcasecmp($review['author']['context_id'], $review['reviewer']['context_id']) !== 0
@@ -87,15 +88,17 @@ final class PreregistrationReview
     }
 
     /** @param array<string,mixed> $review Candidate review. */
-    private static function verifyQuality(array $review): void
+    public static function verifyQuality(array $review, bool $formal = false): void
     {
         try {
-            $score = QualityScore::calculate($review['ratings'])['score'];
+            $score = QualityScore::calculate($review['ratings']);
         } catch (DomainException) {
-            $score = -1;
+            $score = null;
         }
         AutContentPackage::require(
-            $review['score'] === $score && $score >= 90 && $review['decision'] === 'PASS'
+            $score !== null && $review['score'] === $score['score'] && $score['score'] >= 90
+                && (!$formal || ($review['unrounded'] ?? null) === $score['unrounded'])
+                && $review['decision'] === 'PASS'
                 && $review['major_defects'] === [],
             '品質スコア・最終判定または重大不備が完成ZIPの条件を満たしません。',
         );
@@ -104,7 +107,8 @@ final class PreregistrationReview
         }
         $checks = array_column($review['checks'], null, 'check_code');
         AutContentPackage::require(
-            count($checks) === count(Cnt122QualityRule::CHECKS)
+            count($review['checks']) === count(Cnt122QualityRule::CHECKS)
+                && count($checks) === count(Cnt122QualityRule::CHECKS)
                 && !array_diff(Cnt122QualityRule::CHECKS, array_keys($checks)),
             '正式14チェックの欠落・重複・予約コードを確認してください。',
         );

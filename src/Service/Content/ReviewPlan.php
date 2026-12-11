@@ -36,7 +36,10 @@ final class ReviewPlan
         foreach ($package->data['reviews'] as $i => $r) {
             $path = "reviews/$i";
             try {
-                if (in_array($version, [Cnt122QualityRule::CANDIDATE, AutContentPackage::RULE_VERSION], true)) {
+                if ($version === AutQualityRule::VERSION) {
+                    throw new AdminDenied('正式登録前ルールは手動レビュー経路では登録できません。', 422);
+                }
+                if (in_array($version, AutQualityRule::NON_MANUAL_VERSIONS, true)) {
                     throw new AdminDenied('候補ルールは登録できません。', 422);
                 }
                 if (

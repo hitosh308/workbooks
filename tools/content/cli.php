@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace ContentToolkit;
 
 use App\Service\Content\AutContentPackage;
+use App\Service\Content\AutQualityRule;
 use App\Service\Content\ImportPackage;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\SupportArchive;
@@ -23,10 +24,13 @@ function run(array $args): array
     if ($operation === 'verify-completion') {
         return verifyCompletion($args);
     }
+    if ($operation === 'verify-formal-completion') {
+        return verifyCompletion($args, formal: true);
+    }
     $arity = ['validate' => 2, 'build' => 4, 'reconcile' => 4, 'blind-export' => 3, 'blind-record' => 4,
         'review-build' => 5, 'report' => 3, 'release-manifest' => 2, 'publication-record' => 4];
     if (!isset($arity[$operation]) || count($args) !== $arity[$operation]) {
-        $operations = implode(', ', ['verify-completion', ...array_keys($arity)]);
+        $operations = implode(', ', ['verify-completion', 'verify-formal-completion', ...array_keys($arity)]);
         throw new InvalidArgumentException("See tools/content/README.md ($operations)");
     }
     if ($operation === 'validate') {
@@ -135,8 +139,13 @@ function run(array $args): array
  * @param list<string> $args ZIP, environment, certification, exam and optional original support ZIP.
  * @return array<string,mixed>
  */
-function verifyCompletion(array $args): array
+function verifyCompletion(array $args, bool $formal = false): array
 {
+    if ($formal && count($args) !== 5) {
+        throw new InvalidArgumentException(
+            'Usage: verify-formal-completion ZIP ENVIRONMENT CERTIFICATION EXAM SUPPORT_ZIP',
+        );
+    }
     if (count($args) < 4 || count($args) > 5) {
         throw new InvalidArgumentException('Usage: verify-completion ZIP ENVIRONMENT CERTIFICATION EXAM [SUPPORT_ZIP]');
     }
@@ -149,12 +158,20 @@ function verifyCompletion(array $args): array
             throw new DomainException('support.zip の検証に失敗しました (' . $failure->getMessage() . ')。');
         }
     }
-    $package = AutContentPackage::verify(safePath($path), $environment, $certification, $exam, $support);
+    $package = AutContentPackage::verify(
+        safePath($path),
+        $environment,
+        $certification,
+        $exam,
+        $support,
+        rule: $formal ? AutQualityRule::VERSION : AutContentPackage::RULE_VERSION,
+    );
 
     return [
-        'status' => 'CANDIDATE_VALIDATED', 'registration_eligible' => false,
+        'status' => $formal ? 'FORMAL_OFFLINE_VALIDATED' : 'CANDIDATE_VALIDATED', 'registration_eligible' => false,
         'package_id' => $package->manifest['package_id'], 'rule_version' => $package->manifest['rule_version'],
         'zip_sha256' => $package->zipSha256, 'content_package_hash' => $package->content->hash,
-        'candidate_passed' => $package->manifest['counts']['passed'], 'original_support_verified' => $support !== null,
+        ($formal ? 'passed' : 'candidate_passed') => $package->manifest['counts']['passed'],
+        'original_support_verified' => $support !== null,
     ];
 }

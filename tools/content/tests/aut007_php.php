@@ -1,0 +1,130 @@
+<?php
+declare(strict_types=1);
+
+use App\Service\Admin\AdminDenied;
+use App\Service\Content\AutContentArchive;
+use App\Service\Content\AutContentPackage;
+use App\Service\Content\AutEvidenceVerification;
+use App\Service\Content\AutQualityRule;
+use App\Service\Content\AutRegistrationRequest;
+use App\Service\Content\Cnt122QualityRule;
+use App\Service\Content\ImportPackage;
+use App\Service\Content\PreregistrationReview;
+use App\Service\Content\QualityScore;
+use App\Service\Content\QuestionContent;
+use App\Service\Drive\SupportArchive;
+
+require dirname(__DIR__) . '/bootstrap.php';
+require ROOT . '/vendor/autoload.php';
+require ROOT . '/config/private-json.php';
+
+/**
+ * Exercise the production PHP contracts from Python with the exact same fixture bytes.
+ *
+ * @param list<string> $args
+ */
+function aut007Fixture(array $args): mixed
+{
+    $data = stream_get_contents(STDIN);
+    $input = AutContentArchive::decode($data, true);
+    switch ($args[0]) {
+        case 'parity':
+            $logical = AutContentArchive::decode($data);
+            $freshness = [];
+            foreach ($input['support_clocks'] as $times) {
+                $support = array_combine(['acquired_at', 'generated_at', 'verified_at', 'use_started_at'], $times);
+                $a = str_repeat('a', 64);
+                $b = str_repeat('b', 64);
+                $support['comparison_digest'] = SupportArchive::comparisonDigest($a, $b);
+                try {
+                    AutContentPackage::validateSupport(['environment' => 'staging', 'support' => $support], [
+                        'environment' => 'staging', 'identity' => $support,
+                        'authoring_sha256' => $a, 'coverage_sha256' => $b,
+                    ], null);
+                    $freshness[] = true;
+                } catch (AdminDenied) {
+                    $freshness[] = false;
+                }
+            }
+
+            return [
+                'associative' => ImportPackage::digest($input['canonical']),
+                'objects' => ImportPackage::digest($logical->canonical),
+                'scores' => array_map(QualityScore::calculate(...), $input['scores']),
+                'checks' => Cnt122QualityRule::CHECKS,
+                'section_hash' => AutContentPackage::masterDigest([]),
+                'freshness' => $freshness,
+                'normalized' => AutEvidenceVerification::duplicateKey($input['normalized']),
+            ];
+        case 'quality':
+            PreregistrationReview::verifyQuality($input, formal: true);
+
+            return 'PASS';
+        case 'active':
+            putenv('APP_ENV=' . $input['app_env']);
+            putenv('AUT_QUALITY_APPROVED_RULE=' . json_encode($input['config'], JSON_THROW_ON_ERROR));
+            AutQualityRule::requireActive($input['identity'], AutContentPackage::instant($input['created_at']));
+
+            return 'ACTIVE';
+        case 'receive':
+            [, $zip, $supportPath, $objects] = $args;
+            $support = SupportArchive::verify($supportPath, 'staging', 32 * 1024 * 1024);
+            $pkg = AutContentPackage::verify(
+                $zip,
+                'staging',
+                'GENAI-PASSPORT',
+                '2027-02',
+                $support,
+                rule: AutQualityRule::VERSION,
+            );
+            $index = $input['index'];
+            $proof = AutEvidenceVerification::verify(
+                $pkg,
+                $input['intake'],
+                json_encode($index, JSON_THROW_ON_ERROR),
+                static function (string $ref, string $version) use ($objects, $input): array {
+                    if ($version !== '1' || !isset($input['fixture_origins'][$ref]) || !is_file("$objects/$ref")) {
+                        throw new AdminDenied('fixture original unavailable', 422);
+                    }
+
+                    $bytes = file_get_contents("$objects/$ref");
+                    if ($bytes === false || !is_string($input['fixture_origins'][$ref])) {
+                        throw new AdminDenied('fixture original unreadable', 422);
+                    }
+
+                    return ['bytes' => $bytes, 'origin' => $input['fixture_origins'][$ref]];
+                },
+            );
+            $binding = $input['intake']['binding'];
+            $request = new AutRegistrationRequest(
+                $binding['environment'],
+                $binding['request_id'],
+                $binding['run_id'],
+                $binding['certification'],
+                $binding['exam'],
+                $binding['requested'],
+                $binding['rule_version'],
+                $binding['drive_file_id'],
+                $input['request_version'] ?? $binding['drive_version'],
+                $binding['zip_sha256'],
+                $binding['snapshot_id'],
+                evidenceVerification: $proof,
+            );
+
+            return [
+                'bound' => $proof->matches($request, $pkg),
+                'score' => $pkg->reviews['reviews'][0]['score'],
+                'content_sha256' => $pkg->content->hash,
+                'projection_sha256' => QuestionContent::registrationDigest($pkg->content->data['questions'][0]),
+            ];
+        default:
+            throw new InvalidArgumentException('Test operation unavailable.');
+    }
+}
+
+try {
+    echo json_encode(aut007Fixture(array_slice($argv, 1)), JSON_THROW_ON_ERROR);
+} catch (Throwable $error) {
+    fwrite(STDERR, $error->getMessage() . "\n");
+    exit(1);
+}

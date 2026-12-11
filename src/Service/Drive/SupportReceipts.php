@@ -18,16 +18,47 @@ final class SupportReceipts
      */
     public static function confirm(string $work, array $manifest): void
     {
-        $path = self::path($work, $manifest['snapshot_id']);
+        self::save(self::path($work, $manifest['snapshot_id']), $manifest);
+    }
+
+    /**
+     * Retain the authenticated Drive read-back alongside the AUT-005 manifest.
+     *
+     * @param array<string,mixed> $manifest
+     * @param array{id:string,mimeType:string,size:int,sha256Checksum:string,version:string} $file
+     */
+    public static function confirmIssuance(string $work, array $manifest, array $file, string $parent): void
+    {
+        self::save(self::path($work, $manifest['snapshot_id'], issuance: true), [
+            'manifest' => $manifest, 'drive_file_id' => $file['id'], 'drive_version' => $file['version'],
+            'drive_parent_id' => $parent, 'mime_type' => $file['mimeType'],
+            'zip_size' => $file['size'], 'zip_sha256' => $file['sha256Checksum'],
+        ]);
+    }
+
+    /** @return array<string,mixed> Drive read-back tied to the original verified manifest. */
+    public static function readIssuance(string $work, string $snapshotId): array
+    {
+        $receipt = self::record(self::path($work, $snapshotId, issuance: true));
+        if (($receipt['manifest'] ?? null) !== self::read($work, $snapshotId)) {
+            throw new DriveFailure('support_integrity');
+        }
+
+        return $receipt;
+    }
+
+    /** @param array<string,mixed> $record */
+    private static function save(string $path, array $record): void
+    {
         try {
             if (DriveSettings::exists($path)) {
-                if (self::read($work, $manifest['snapshot_id']) !== $manifest) {
+                if (self::record($path) !== $record) {
                     throw new DriveFailure('support_integrity', updateUnconfirmed: true);
                 }
 
                 return;
             }
-            AtomicFile::replace($path, json_encode($manifest, JSON_THROW_ON_ERROR) . "\n");
+            AtomicFile::replace($path, json_encode($record, JSON_THROW_ON_ERROR) . "\n");
         } catch (DriveFailure $failure) {
             throw $failure;
         } catch (Throwable) {
@@ -38,16 +69,26 @@ final class SupportReceipts
     /** @return array<string,mixed> Manifest from the environment's original read-back. */
     public static function read(string $work, string $snapshotId): array
     {
-        $path = self::path($work, $snapshotId);
+        $manifest = self::record(self::path($work, $snapshotId));
+        if (($manifest['snapshot_id'] ?? null) !== $snapshotId) {
+            throw new DriveFailure('support_receipt', retryable: true);
+        }
+
+        return $manifest;
+    }
+
+    /** @return array<string,mixed> Private receipt with a bounded read. */
+    private static function record(string $path): array
+    {
         try {
             $file = WorkbooksPrivateJson::open($path);
             try {
-                $body = stream_get_contents($file, 8193);
+                $body = stream_get_contents($file, 16385);
             } finally {
                 fclose($file);
             }
-            $manifest = is_string($body) && strlen($body) <= 8192 ? json_decode($body, true) : null;
-            if (!is_array($manifest) || ($manifest['snapshot_id'] ?? null) !== $snapshotId) {
+            $manifest = is_string($body) && strlen($body) <= 16384 ? json_decode($body, true) : null;
+            if (!is_array($manifest)) {
                 throw new DriveFailure('support_receipt', retryable: true);
             }
 
@@ -58,12 +99,12 @@ final class SupportReceipts
     }
 
     /** Use only the generated AUT-003 identifier in the private filename. */
-    private static function path(string $work, string $snapshotId): string
+    private static function path(string $work, string $snapshotId, bool $issuance = false): string
     {
         if (!preg_match('/\A[0-9a-f]{32}\z/', $snapshotId)) {
             throw new DriveFailure('support_receipt', retryable: true);
         }
 
-        return $work . '/support-receipt-' . $snapshotId . '.json';
+        return $work . ($issuance ? '/support-issuance-' : '/support-receipt-') . $snapshotId . '.json';
     }
 }

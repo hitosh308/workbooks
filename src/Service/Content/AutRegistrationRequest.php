@@ -8,7 +8,7 @@ final readonly class AutRegistrationRequest
 {
     public const FORMAT = 'aut-registration-request-1';
 
-    /** The attestation covers the external evidence, including actual review and support-use events. */
+    /** The legacy boolean is only used by the isolated candidate runner. */
     public function __construct(
         public string $environment,
         public string $requestId,
@@ -21,7 +21,8 @@ final readonly class AutRegistrationRequest
         public string $driveVersion,
         public string $zipSha256,
         public string $snapshotId,
-        public bool $externalEvidenceVerified,
+        public bool $externalEvidenceVerified = false,
+        public ?AutEvidenceVerification $evidenceVerification = null,
     ) {
     }
 }
