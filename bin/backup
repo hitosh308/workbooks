@@ -20,6 +20,8 @@ final class DailyBackup
     private const HOME = '/home/heibon-salaryman';
     private const SESSION_TABLES = ['admin_sessions', 'member_sessions'];
     private const WORK_FILES = ['client.cnf', 'database.sql', 'manifest.json', 'media.json', 'paths', 'result'];
+    private const ARCHIVE_FILES = ['tar-paths', 'files.sha256', 'verified-files', 'bundle.tar.gz', 'sealed.wba', 'deploy.sql'];
+    private const ARCHIVE_READ = ['verify', 'restore', 'prepare-deploy'];
     private const SHA = '/\A[0-9a-f]{40}\z/';
     private const SNAPSHOT = '/\A[0-9a-f]{64}\z/';
 
@@ -41,15 +43,21 @@ final class DailyBackup
     private $mediaGate = null;
     private array $manifest = [];
     private array $mediaFiles = [];
+    private array $archiveRecord = [];
+    private ?BackupArchive $archiveTool = null;
 
-    public function __construct(private readonly string $environment, private readonly string $mode)
-    {
+    public function __construct(
+        private readonly string $environment,
+        private readonly string $mode,
+        private readonly bool $archive,
+        private readonly string $id,
+    ) {
         $this->staging = $environment === 'staging';
         $site = $this->staging ? 'staging.workbooks' : 'workbooks';
         $this->root = self::HOME . '/' . $site;
         $this->private = self::HOME . '/.' . $site . '-private';
         $this->public = self::HOME . '/www/' . $site;
-        $this->work = $this->private . '/backup-work';
+        $this->work = $this->private . ($this->archive ? '/backup-archive-work' : '/backup-work');
     }
 
     private static function need(bool $condition): void
@@ -112,12 +120,24 @@ final class DailyBackup
     private function clearWork(): void
     {
         $removed = true;
-        foreach (self::WORK_FILES as $file) {
+        foreach ([...self::WORK_FILES, ...($this->archive ? self::ARCHIVE_FILES : [])] as $file) {
             $path = $this->work . '/' . $file;
             // Unlink only known names and never follow a stale symlink.
             if (self::exists($path) && !unlink($path)) {
                 $removed = false;
             }
+        }
+        if ($this->archive && self::exists($this->work . '/restore')) {
+            $restore = $this->work . '/restore';
+            $this->privatePath($restore, directory: true);
+            $files = new RecursiveIteratorIterator(
+                new RecursiveDirectoryIterator($restore, FilesystemIterator::SKIP_DOTS),
+                RecursiveIteratorIterator::CHILD_FIRST,
+            );
+            foreach ($files as $file) {
+                self::need($file->isDir() && !$file->isLink() ? rmdir($file->getPathname()) : unlink($file->getPathname()));
+            }
+            self::need(rmdir($restore));
         }
         self::need(rmdir($this->work) && $removed);
         $this->workReady = false;
@@ -154,10 +174,10 @@ final class DailyBackup
         try {
             $git = ['git', '--no-optional-locks', '-c', 'core.hooksPath=/dev/null'];
             $this->command([...$git, 'rev-parse', 'HEAD'], $out);
-            self::need(rewind($out) && stream_get_contents($out) === "$sha\n");
+            self::need(rewind($out) && stream_get_contents($out, 42) === "$sha\n");
             self::need(ftruncate($out, 0) && rewind($out));
             $this->command([...$git, 'status', '--porcelain'], $out);
-            self::need(rewind($out) && stream_get_contents($out) === '');
+            self::need(rewind($out) && fread($out, 1) === '');
         } finally {
             fclose($out);
             unlink($this->work . '/result');
@@ -173,7 +193,7 @@ final class DailyBackup
         if (self::exists($local)) {
             $this->privatePath($local);
         }
-        $code = dirname(__DIR__);
+        $code = $this->archive ? $this->root : dirname(__DIR__);
         if (!$this->staging && $code !== $this->root) {
             self::need($code === $this->private . '/guest-candidate' && realpath($code) === $code
                 && $this->mode === 'predeploy');
@@ -421,6 +441,123 @@ final class DailyBackup
         }
     }
 
+    private function archiveLayout(): void
+    {
+        $directory = __DIR__;
+        if ($directory !== $this->root . '/bin') {
+            self::need(dirname($directory) === $this->private
+                && preg_match('/\Abackup-cli-[a-f0-9]{40}\z/', basename($directory)) === 1);
+            $this->privatePath($directory, directory: true);
+            $this->privatePath(__FILE__);
+            $this->privatePath($directory . '/backup-archive.php');
+        }
+        require_once $directory . '/backup-archive.php';
+        $this->privatePath($this->private . '/archive-backups', directory: true);
+        $keyPath = $this->private . '/backup-archive.key';
+        $this->privatePath($keyPath);
+        $key = file_get_contents($keyPath, false, null, 0, 66);
+        self::need(is_string($key) && preg_match('/\A[a-f0-9]{64}\n\z/', $key) === 1);
+        $this->archiveTool = new BackupArchive(self::HOME, $this->work, hex2bin(trim($key)), function (): void {
+            self::need($this->signal === 0);
+        });
+    }
+
+    private function writeWindow(): void
+    {
+        $this->privatePath($this->private . '/write-window');
+    }
+
+    private function publishArchiveFile(string $source, string $destination): void
+    {
+        $parent = dirname($destination);
+        self::need($this->signal === 0 && !self::exists($destination)
+            && stat(dirname($source))['dev'] === stat($parent)['dev'] && rename($source, $destination));
+        $directory = fopen($parent, 'r');
+        self::need(is_resource($directory));
+        try {
+            self::need(fsync($directory));
+        } finally {
+            fclose($directory);
+        }
+    }
+
+    private function archiveBackup(string $sha): void
+    {
+        $this->phase = 'sources';
+        $this->sources($sha);
+        $this->phase = 'archive-tar';
+        $this->archiveTool->inventory();
+        $tar = $this->work . '/bundle.tar.gz';
+        $this->command([
+            'tar', '--format=ustar', '--no-recursion', '-czf', $tar, '--null', '-T', $this->work . '/tar-paths',
+        ], directory: self::HOME);
+        $this->phase = 'archive-encrypt';
+        $started = (new DateTimeImmutable($this->started))->setTimezone(new DateTimeZone('UTC'));
+        $id = 'wba1-' . $started->format('Ymd\THis\Z') . '-' . bin2hex(random_bytes(16));
+        $metadata = [
+            'backup_id' => $id, 'environment' => 'staging', 'method' => 'tar-gzip-openssl-v1',
+            'mode' => $this->mode, 'created_at' => $started->format('Y-m-d\TH:i:s\Z'), 'deployed_sha' => $sha,
+            'gzip_sha256' => BackupArchive::digest($tar),
+            'sql_sha256' => BackupArchive::digest($this->work . '/database.sql'),
+        ];
+        $this->archiveTool->seal($metadata);
+        self::need(unlink($tar));
+        $this->phase = 'archive-verify';
+        $sealed = $this->work . '/sealed.wba';
+        $record = $this->verifyArchive($sealed, $id, 'verify');
+        self::need(array_diff_assoc($metadata, $record) === []);
+        if ($this->mode === 'predeploy') {
+            $this->writeWindow();
+        }
+        $this->phase = 'archive-publish';
+        $this->publishArchiveFile($sealed, $this->private . "/archive-backups/$id.wba");
+        $this->archiveRecord = $record;
+    }
+
+    private function verifyArchive(string $path, string $id, string $action): array
+    {
+        $record = $this->archiveTool->openBundle($path, $id);
+        $this->command(['gzip', '-t', $this->work . '/bundle.tar.gz']);
+        $this->archiveTool->verifyFiles($record, $action);
+
+        return $record;
+    }
+
+    private function readArchive(): void
+    {
+        $this->phase = 'archive-read';
+        self::need(preg_match(BackupArchive::ID, $this->id) === 1);
+        $this->archiveRecord = ['backup_id' => $this->id];
+        $path = $this->private . "/archive-backups/$this->id.wba";
+        $this->privatePath($path);
+        $sha = null;
+        if ($this->mode === 'prepare-deploy') {
+            $this->phase = 'deploy-sql-conditions';
+            $this->writeWindow();
+            $sha = $this->deployedSha();
+        }
+        $this->phase = 'archive-verify';
+        $record = $this->verifyArchive($path, $this->id, $this->mode);
+        $this->archiveRecord = $record;
+        if ($this->mode === 'restore') {
+            $this->phase = 'archive-restore';
+            $parent = $this->private . '/archive-restores';
+            $this->privatePath($parent, directory: true);
+            $this->publishArchiveFile($this->work . '/restore', "$parent/$this->id");
+        } elseif ($this->mode === 'prepare-deploy') {
+            $this->phase = 'deploy-sql-conditions';
+            $this->writeWindow();
+            $acquired = strtotime($record['created_at']);
+            $age = time() - $acquired;
+            self::need($record['mode'] === 'predeploy' && $record['deployed_sha'] === $sha && $age >= 0 && $age <= 86400);
+            $parent = $this->private . '/backups';
+            $this->privatePath($parent, directory: true);
+            $source = $this->work . '/deploy.sql';
+            self::need(touch($source, $acquired));
+            $this->publishArchiveFile($source, "$parent/$this->id.sql");
+        }
+    }
+
     private function productionBackup(Connection $db, string $sha, array $fence = [], string $candidate = ''): void
     {
         $profile = $this->verifyDatabase($db);
@@ -529,7 +666,8 @@ final class DailyBackup
             pcntl_signal(SIGTERM, $handler);
         }
         $code = 1;
-        $status = $this->private . '/backup-status.json';
+        $status = $this->private . ($this->archive ? '/backup-archive-status.json' : '/backup-status.json');
+        $readArchive = $this->archive && in_array($this->mode, self::ARCHIVE_READ, true);
         // Buffer any bootstrap output. Only the fixed status record is printed.
         ob_start(static fn () => '');
         try {
@@ -540,10 +678,14 @@ final class DailyBackup
             $this->uid = fstat($identity)['uid'];
             fclose($identity);
             $this->privatePath($this->private, directory: true);
-            $this->lastSuccess = $this->lastSuccess($status);
+            if (!$readArchive) {
+                $this->lastSuccess = $this->lastSuccess($status);
+            }
             $this->phase = 'deploy-lock';
             $this->acquireLock();
-            $this->lastSuccess = $this->lastSuccess($status);
+            if (!$readArchive) {
+                $this->lastSuccess = $this->lastSuccess($status);
+            }
             $this->phase = 'work-directory';
             if (self::exists($this->work)) {
                 $this->privatePath($this->work, directory: true);
@@ -551,21 +693,14 @@ final class DailyBackup
             }
             self::need(mkdir($this->work, 0700));
             $this->workReady = true;
-            $this->phase = 'deployed-sha';
-            $sha = $this->deployedSha();
-            $this->phase = 'database-configuration';
-            $db = $this->database();
-            $this->phase = 'restore-gate';
-            if ($this->staging) {
-                MemberAdmission::drainBoundary($db, function () use ($db, $sha): void {
-                    $this->phase = 'database-identity';
-                    $profile = $this->verifyDatabase($db);
-                    $this->phase = 'mysqldump';
-                    $this->dump($db, $profile);
-                    $this->snapshot($sha);
-                });
+            if ($this->archive) {
+                $this->phase = 'archive-configuration';
+                $this->archiveLayout();
+            }
+            if ($readArchive) {
+                $this->readArchive();
             } else {
-                $this->production($db, $sha);
+                $this->createBackup();
             }
             $code = 0;
         } catch (Throwable) {
@@ -591,11 +726,19 @@ final class DailyBackup
             'result' => $code === 0 ? 'success' : 'failure', 'phase' => $code === 0 ? 'complete' : $this->phase,
             'snapshot_id' => $this->snapshot, 'last_success_at' => $this->lastSuccess, 'exit_code' => $code,
         ];
+        if ($this->archive) {
+            unset($result['snapshot_id']);
+            $result += ['method' => 'tar-gzip-openssl-v1', 'backup_id' => $this->archiveRecord['backup_id'] ?? null,
+                'backup_mode' => $this->archiveRecord['mode'] ?? null];
+            foreach (['created_at', 'deployed_sha', 'archive_sha256', 'gzip_sha256', 'sql_sha256'] as $field) {
+                $result[$field] = $this->archiveRecord[$field] ?? null;
+            }
+        }
         if ($code === 0 && $this->mode === 'daily') {
             $result['last_success_at'] = $finished;
         }
-        if ($this->locked) {
-            $temporary = $this->private . '/.backup-status.tmp';
+        if ($this->locked && !$readArchive) {
+            $temporary = $this->private . ($this->archive ? '/.backup-archive-status.tmp' : '/.backup-status.tmp');
             try {
                 if (self::exists($temporary)) {
                     self::need(unlink($temporary));
@@ -613,20 +756,61 @@ final class DailyBackup
             } finally {
                 fclose($this->lock);
             }
+        } elseif ($this->locked) {
+            fclose($this->lock);
         }
         echo self::json($result);
 
         return $code;
     }
+
+    private function createBackup(): void
+    {
+        if ($this->archive && $this->mode === 'predeploy') {
+            $this->phase = 'write-window';
+            $this->writeWindow();
+        }
+        $this->phase = 'deployed-sha';
+        $sha = $this->deployedSha();
+        $this->phase = 'database-configuration';
+        $db = $this->database();
+        $this->phase = 'restore-gate';
+        if (!$this->staging) {
+            $this->production($db, $sha);
+
+            return;
+        }
+        MemberAdmission::drainBoundary($db, function () use ($db, $sha): void {
+            $this->phase = 'database-identity';
+            $profile = $this->verifyDatabase($db);
+            $this->phase = 'mysqldump';
+            $this->dump($db, $profile);
+            if ($this->archive) {
+                $this->archiveBackup($sha);
+            } else {
+                $this->snapshot($sha);
+            }
+        });
+    }
 }
 
+if (PHP_SAPI !== 'cli') {
+    exit(2);
+}
 umask(0077);
 ini_set('display_errors', '0');
 ini_set('log_errors', '0');
 error_reporting(0);
-if (PHP_SAPI !== 'cli' || $argc !== 3 || !in_array($argv[1], ['staging', 'production'], true)
-    || (!in_array($argv[2], ['daily', 'manual'], true) && !($argv[1] === 'production' && $argv[2] === 'predeploy'))) {
-    fwrite(STDERR, "Usage: php bin/backup {staging|production} {daily|manual|predeploy}\n");
+[$environment, $mode, $method, $id] = array_pad(array_slice($argv, 1), 4, '');
+$archive = $environment === 'staging' && $method === '--method=archive';
+$take = in_array($mode, ['daily', 'manual'], true) || ($mode === 'predeploy' && ($environment === 'production' || $archive));
+$valid = $archive
+    ? ($take ? $argc === 4 : $argc === 5 && in_array($mode, ['verify', 'restore', 'prepare-deploy'], true))
+    : $argc === 3 && in_array($environment, ['staging', 'production'], true) && $take;
+if (!$valid) {
+    fwrite(STDERR, "Usage: php bin/backup {staging|production} {daily|manual|predeploy}\n"
+        . "       php bin/backup staging {daily|manual|predeploy} --method=archive\n"
+        . "       php bin/backup staging {verify|restore|prepare-deploy} --method=archive BACKUP_ID\n");
     exit(2);
 }
-exit((new DailyBackup($argv[1], $argv[2]))->run());
+exit((new DailyBackup($environment, $mode, $archive, $id))->run());

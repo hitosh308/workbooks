@@ -660,6 +660,8 @@ ORDER BY policy_type, effective_from DESC, id DESC;
 
 DEV-021-BKP01は、検証・本番のDB、公開画像、質問の非公開画像、規約文書を、D21-02Aで承認した環境別のサーバー内resticリポジトリへ暗号化保存する。検証から受け入れる。本番での実行・cron有効化は各公開段階の本番復元ゲート、全入口の排出と運用条件の確認、オーナー承認まで保留する。現行の本番構成ではCLIも復元ゲートで停止する。[ゲスト段階の取得条件](dev-021-guest-release.md#6-バックアップと復元) · [D21-02Aと残存リスク](dev-021.md#d21-02a-日次バックアップのサーバー内保管)
 
+検証環境では `bin/backup staging <mode> --method=archive` でtar・gzip・OpenSSL方式を選択できる。代替方式の配備前取得、`--backup` に渡すSQL、復元、監視は専用手順を参照する。[AUT-010-C-FIX01](aut-010-c-fix01.md)
+
 ### 初回設定
 
 | 環境 | checkout | 非公開領域 | DB照合 |

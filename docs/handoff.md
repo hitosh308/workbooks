@@ -2,6 +2,10 @@
 
 ## 現在の作業状況
 
+- AUT-010-C-FIX01（`feature/aut-010-c-fix01`）は検証向けのtar・gzip・OpenSSLバックアップを追加。現行配備 `d78de6a6` から承認済み私有CLIを使って取得し、配備用SQLはアーカイブ全体の照合後に準備する。基準mainは `4106b139`。MySQL 8.4.13でGNU tar・bsdtarの隔離試験と既存のゲストrestic復元試験が成功。次回はPRとCIの結果、オーナーによる実機受入、配備前取得と復元結果を確認する。restic終了コード137の原因は未確定。[取得・運用・隔離試験](aut-010-c-fix01.md)
+- REV01（PR #95）は全回帰のDBジョブに `staging_archive` を必須化した。深さ1のcheckoutとMySQL 8.0.46・8.4.13で検証。旧HEADのCI #287の `admission-3` はMicrosoftのAPT配信元HTTP 403で失敗。PR最新HEADの全回帰を確認する。[PR #95](https://github.com/hitosh308/workbooks/pull/95) · [CI #287](https://github.com/hitosh308/workbooks/actions/runs/48752586550)
+- REV02はCI #288の `Test / database` で不足していた `rg` を、DBアクセス拒否の判定箇所で `grep -Fq` に変更した。`rg` がないPATHでMySQL 8.0.46・8.4.13の隔離試験が成功。次回はPR最新HEADの全回帰を確認する。[CI #288のDBジョブ](https://github.com/hitosh308/workbooks/actions/runs/48753622822/job/149875714657)
+
 - AUT-009（`feature/aut-009`）はS050・S051、手動／自動品質ルール、問題版・採用レビュー・学習履歴との互換性を机上確認した。既存データの再登録・一律再評価・履歴削除は不要。変更は `docs/aut-009.md`、`docs/deployment.md`、`docs/aut-008.md`、本書。日次バックアップ外の保全と復元照合、キュー設定下の再送・停止手順を追記。コード変更なし、差分確認と `git diff --check` を実施。基準 main `9b94611` のCI #284は全13ジョブ成功（7分50秒）。[AUT-009](aut-009.md) · [CI #284](https://github.com/hitosh308/workbooks/actions/runs/48734258290)
 - AUT-010は検証の手動Workで実Drive権限・支援・制作・独立観測・下書き・S051を受入。AUT-011は定期Workとさくらcronで排他、結果照合、停止・再開と通常運用の `PLATFORM` 実取得を受入。どちらも未実施。オーナー作業は検証配備・Google設定・観測主体と経路の承認、公式索引／採用配分・固定SHAの確定、通常DB登録・検証公開・cron／Workスケジュールの個別承認、保全・再開と量産の判断。[試験とオーナー作業](aut-009.md#aut-010-手動workによる統合受入)
 
