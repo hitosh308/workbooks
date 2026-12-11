@@ -102,13 +102,20 @@ final readonly class AutEvidenceVerification
             && count(array_unique($produced)) === $manifest['counts']['produced']
             && $produced === $observedProduced && !array_diff($produced, array_keys($plan)),
         );
+        $finals = self::finalRecords($package, $index, $intake, $produced, $created, $read);
         foreach ($package->evidence['items'] as $item) {
             $target = $item['target'];
             $question = $questions[$target['import_id']];
             $inclusion = $inclusions[$target['import_id']];
             self::masters($item, $question, $inclusion, $plan[$target['production_id']] ?? [], $support);
 
-            $id = $item['target']['production_id'];
+            $id = $target['production_id'];
+            $latest = $item['history'][count($item['history']) - 1];
+            self::require(
+                isset($finals[$id]) && self::same($target, $finals[$id]['target'])
+                && self::same($question, $finals[$id]['question']) && self::same($inclusion, $finals[$id]['inclusion'])
+                && $latest['fixed_at'] === $finals[$id]['fixed_at'],
+            );
             foreach ($item['history'] as $history) {
                 $revision = $history['revision'];
                 $entry = $index['items'][$id][$revision] ?? [];
@@ -120,7 +127,9 @@ final readonly class AutEvidenceVerification
                 $question,
                 $index,
                 $populations,
-                $intake['items'][$id][$item['target']['production_revision']]['comparisons'] ?? [],
+                $intake['items'][$id][$target['production_revision']] ?? [],
+                $finals,
+                $created,
                 $read,
             );
         }
@@ -391,11 +400,62 @@ final readonly class AutEvidenceVerification
     }
 
     /**
+     * Read the independently recorded final batch, including questions outside the ZIP.
+     *
+     * @param array<string,mixed> $index
+     * @param array<string,mixed> $intake
+     * @param list<string> $produced
+     * @param \Closure(string,string):array{bytes:string,origin:string} $read
+     * @return array<string,array<string,mixed>>
+     */
+    private static function finalRecords(
+        AutContentPackage $package,
+        array $index,
+        array $intake,
+        array $produced,
+        DateTimeImmutable $created,
+        Closure $read,
+    ): array {
+        $records = $index['final_records'] ?? [];
+        self::require(
+            is_array($records) && count($records) === count($produced)
+            && !array_diff($produced, array_keys($records)) && self::same($records, $intake['final_records'] ?? null),
+        );
+        $master = AutContentPackage::masterDigest($package->content->data);
+        $started = AutContentPackage::instant($package->manifest['support']['use_started_at']);
+        $finals = [];
+        foreach ($records as $id => $reference) {
+            $record = self::document(self::original($reference, $read));
+            $target = $record['target'] ?? [];
+            $revision = $target['production_revision'] ?? null;
+            $question = $record['question'] ?? null;
+            $inclusion = $record['inclusion'] ?? null;
+            self::require(
+                ($target['production_id'] ?? null) === (string)$id
+                && is_int($revision) && $revision >= 1 && $revision <= 3
+                && is_array($question) && is_array($inclusion)
+                && is_string($record['fixed_at'] ?? null),
+            );
+            $fixed = AutContentPackage::instant($record['fixed_at']);
+            self::require(
+                $started <= $fixed && $fixed <= $created
+                && ($target['content_hash'] ?? null) === QuestionContent::registrationDigest($question)
+                && ($target['scope_hash'] ?? null) ===
+                    AutContentPackage::scopeDigest($master, $question, $inclusion, $package->manifest),
+            );
+            $finals[$id] = $record;
+        }
+
+        return $finals;
+    }
+
+    /**
      * @param array<string,mixed> $item
      * @param array<string,mixed> $question
      * @param array<string,mixed> $index
      * @param array<string,mixed> $populations
-     * @param array<string,mixed> $observed
+     * @param array<string,mixed> $observation
+     * @param array<string,array<string,mixed>> $finals
      * @param \Closure(string,string):array{bytes:string,origin:string} $read
      */
     private static function comparisons(
@@ -403,66 +463,158 @@ final readonly class AutEvidenceVerification
         array $question,
         array $index,
         array $populations,
-        array $observed,
+        array $observation,
+        array $finals,
+        DateTimeImmutable $created,
         Closure $read,
     ): void {
-        $id = $item['target']['production_id'];
-        $revision = $item['target']['production_revision'];
+        $target = $item['target'];
+        $entry = $index['items'][$target['production_id']][$target['production_revision']];
+        $packageId = $index['binding']['package_id'];
+        $wip = [];
         foreach ($item['duplicate_checks'] as $name => $check) {
-            $sourceReference = $check['source_reference'];
             if ($name === 'registered') {
-                self::require($sourceReference === $index['support']['reference']);
+                self::require($check['source_reference'] === $index['support']['reference']);
                 $rows = $populations['registered'];
             } else {
-                $population = $populations[$name][$sourceReference] ?? [];
-                self::require(
-                    $check['sha256'] === ($population['sha256'] ?? null)
-                    && $check['acquired_at'] === ($population['acquired_at'] ?? null),
-                );
-                $rows = $population['rows'];
+                $rows = self::populationRows($populations[$name], $check);
             }
+            $ref = $entry['comparisons'][$name] ?? null;
+            self::require(self::same($ref, $observation['comparisons'][$name] ?? null));
+            self::comparison($target, $question, $packageId, $name, $check, $rows, $ref, $read);
             if ($name === 'work_in_progress') {
-                $members = [];
-                foreach ($rows as $row) {
-                    if (($row['package_id'] ?? null) === $index['binding']['package_id']) {
-                        self::require(!isset($members[$row['id']]));
-                        $members[$row['id']] = $row;
-                    }
-                }
-                self::require(!array_diff($index['produced_ids'], array_keys($members)));
-                foreach (array_diff_key($index['items'], [$id => true]) as $other => $entries) {
-                    $seen = $members[$other];
-                    $original = $entries[$seen['revision']]['record'] ?? null;
-                    $compared = self::document(self::original($original, $read));
-                    self::require(
-                        $seen['sha256'] === $compared['target']['content_hash']
-                            && $seen['body'] === $compared['question']['body']
-                            && self::same($seen['choices'], $compared['question']['choices']),
-                    );
-                }
+                $wip = ['rows' => $rows, 'acquired_at' => $check['acquired_at']];
             }
-            $key = self::duplicateKey($question);
-            foreach ($rows as $row) {
-                $same = match ($name) {
-                    'registered' => isset($question['code']) && $row['code'] === $question['code']
-                        && $row['certification'] === $question['certification'],
-                    'work_in_progress' => ($row['package_id'] ?? null) === $index['binding']['package_id']
-                        && $row['id'] === $id,
-                    default => false,
-                };
-                self::require($same || ($question['body'] !== $row['body'] && $key !== self::duplicateKey($row)));
-            }
-            $ref = $index['items'][$id][$revision]['comparisons'][$name] ?? null;
-            self::require(count($rows) === $check['count'] && self::referenceMatches($ref, $check['comparison_log'])
-                && self::same($ref, $observed[$name] ?? null));
-            $log = self::document(self::original($ref, $read));
+        }
+        $recheckRef = $entry['wip_recheck'] ?? null;
+        self::require(self::same($recheckRef, $observation['wip_recheck'] ?? null));
+        if ($recheckRef !== null) {
+            $recheck = self::document(self::original($recheckRef, $read));
+            $history = $item['history'][$target['production_revision'] - 1];
+            $check = $recheck['check'] ?? [];
+            $source = $check['source_reference'] ?? '';
             self::require(
-                ($log['format'] ?? null) === 'aut-duplicate-comparison-1'
-                && ($log['population'] ?? null) === $name && ($log['source_sha256'] ?? null) === $check['sha256']
-                && ($log['target_sha256'] ?? null) === $item['target']['scope_hash']
-                && ($log['count'] ?? null) === count($rows) && ($log['result'] ?? null) === 'CLEAR'
-                && self::documented($log['semantic_basis'] ?? null)
-                && ($log['matches'] ?? null) === [],
+                ($recheck['format'] ?? null) === 'aut-wip-recheck-1'
+                && ($recheck['target_sha256'] ?? null) === $target['scope_hash']
+                && ($recheck['review_sha256'] ?? null) === $history['review_sha256']
+                && ($check['scope'] ?? null) === 'WORK_IN_PROGRESS'
+                && is_string($recheck['checked_at'] ?? null)
+                && self::same(
+                    $recheck['population'] ?? null,
+                    $index['populations']['work_in_progress'][$source] ?? null,
+                ),
+            );
+            $rows = self::populationRows($populations['work_in_progress'], $check);
+            $checked = AutContentPackage::instant($recheck['checked_at']);
+            self::require(
+                AutContentPackage::instant($history['reviewed_at']) < $checked
+                && AutContentPackage::instant($check['acquired_at']) <= $checked && $checked <= $created,
+            );
+            self::comparison(
+                $target,
+                $question,
+                $packageId,
+                'work_in_progress',
+                $check,
+                $rows,
+                $recheck['comparison'] ?? null,
+                $read,
+            );
+            $wip = ['rows' => $rows, 'acquired_at' => $check['acquired_at']];
+        }
+        self::currentPopulation($packageId, $finals, $wip);
+    }
+
+    /**
+     * @param array<string,mixed> $populations
+     * @param array<string,mixed> $check
+     * @return list<array<string,mixed>>
+     */
+    private static function populationRows(array $populations, array $check): array
+    {
+        $population = $populations[$check['source_reference'] ?? ''] ?? [];
+        self::require(
+            isset($population['rows'], $check['sha256'], $check['acquired_at'])
+            && $check['sha256'] === ($population['sha256'] ?? null)
+            && $check['acquired_at'] === ($population['acquired_at'] ?? null),
+        );
+
+        return $population['rows'];
+    }
+
+    /**
+     * @param array<string,mixed> $target
+     * @param array<string,mixed> $question
+     * @param array<string,mixed> $check
+     * @param list<array<string,mixed>> $rows
+     * @param \Closure(string,string):array{bytes:string,origin:string} $read
+     */
+    private static function comparison(
+        array $target,
+        array $question,
+        string $packageId,
+        string $name,
+        array $check,
+        array $rows,
+        mixed $ref,
+        Closure $read,
+    ): void {
+        self::require(
+            ($check['result'] ?? null) === 'CLEAR' && ($check['count'] ?? null) === count($rows)
+            && isset($check['comparison_log']) && self::referenceMatches($ref, $check['comparison_log']),
+        );
+        $key = self::duplicateKey($question);
+        foreach ($rows as $row) {
+            $same = match ($name) {
+                'registered' => isset($question['code']) && $row['code'] === $question['code']
+                    && $row['certification'] === $question['certification'],
+                'work_in_progress' => ($row['package_id'] ?? null) === $packageId
+                    && $row['id'] === $target['production_id'],
+                default => false,
+            };
+            AutContentPackage::require(
+                $same || ($question['body'] !== $row['body'] && $key !== self::duplicateKey($row)),
+                '重複照合で一致する問題が見つかりました。',
+            );
+        }
+        $log = self::document(self::original($ref, $read));
+        self::require(
+            ($log['format'] ?? null) === 'aut-duplicate-comparison-1'
+            && ($log['population'] ?? null) === $name && ($log['source_sha256'] ?? null) === $check['sha256']
+            && ($log['target_sha256'] ?? null) === $target['scope_hash']
+            && ($log['count'] ?? null) === count($rows) && ($log['result'] ?? null) === 'CLEAR'
+            && self::documented($log['semantic_basis'] ?? null)
+            && ($log['matches'] ?? null) === [],
+        );
+    }
+
+    /**
+     * @param array<string,array<string,mixed>> $finals
+     * @param array<string,mixed> $wip
+     */
+    private static function currentPopulation(string $packageId, array $finals, array $wip): void
+    {
+        $members = [];
+        foreach ($wip['rows'] as $row) {
+            if (($row['package_id'] ?? null) === $packageId) {
+                self::require(!isset($members[$row['id']]));
+                $members[$row['id']] = $row;
+            }
+        }
+        $acquired = AutContentPackage::instant($wip['acquired_at']);
+        AutContentPackage::require(
+            count($members) === count($finals),
+            '制作中の重複照合に同一バッチの最終改訂が不足しています。',
+        );
+        foreach ($finals as $id => $final) {
+            $row = $members[$id] ?? [];
+            AutContentPackage::require(
+                ($row['revision'] ?? null) === $final['target']['production_revision']
+                && ($row['sha256'] ?? null) === $final['target']['content_hash']
+                && ($row['body'] ?? null) === $final['question']['body']
+                && self::same($row['choices'] ?? null, $final['question']['choices'])
+                && AutContentPackage::instant($final['fixed_at']) <= $acquired,
+                '制作中の重複照合を同一バッチの最終改訂で再確認してください。',
             );
         }
     }

@@ -2,6 +2,7 @@
 
 ## 現在の作業状況
 
+- AUT-007-REV01（PR #92）は、CI #279の私有ZIP権限・候補ルール拒否文言と、同一バッチの最終改訂と重複照合の不一致を是正。AUT-008は保留・不合格を含めた `final_records` と重複のみの追記 `wip_recheck` を独立に確認する受信契約を引き継ぐ。AUT-010・011のWork実測は未実施。[REV01の対応](aut-007.md#rev01-ciと同一バッチ内の最終改訂照合) · [PR #92](https://github.com/hitosh308/workbooks/pull/92)
 - AUT-007-C02（`feature/aut-007`）は、固定SHAの制作スキル、Pythonの完成ZIP生成、`CNT122-PRE-1.0` と登録・公開の正式判定、受信証跡の照合、制作中・保留台帳を追加。自動登録は隔離経路のみ。本番適用は別承認。AUT-008は信頼済み依頼・Drive受信・証跡保管と公式例題索引の接続、AUT-010・011は手動Work・定期実行での実測を引き継ぐ。[実装・受入・次工程](aut-007.md) · [PR一覧](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Faut-007)
 - AUT-006 REV02統合後の基準 main `9819c51f` はCI #278で全13ジョブ成功（6分34秒）。
 - AUT-006 REV02（PR #91）は、再公開時に判定から除外する別試験版の追加収録レビューをPASSに限定した。共通問題版の未解消WARNは再公開を拒否する。REV01の収録・学習履歴の回帰を検証。DBスキーマ変更は0件。次回はREV02のCIとオーナーレビュー、AUT-007の正式ルール・外部証跡を確認する。[再現と受入](aut-006.md#rev02-共通問題版に関するwarn) · [PR #91](https://github.com/hitosh308/workbooks/pull/91) · [基準HEADのCI #276](https://github.com/hitosh308/workbooks/actions/runs/48706896378)

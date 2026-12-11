@@ -76,12 +76,18 @@ class Parity(unittest.TestCase):
 
     def test_candidate_and_formal_cli_do_not_accept_a_relabelled_candidate(self):
         original = HERE.parent / "examples" / "aut-004"
-        valid = toolkit("verify-completion", original / "completion.zip", "staging", "FIXTURE-CERT",
-                        "FIXTURE-EXAM", original / "support.zip")
-        self.assertEqual(valid.returncode, 0, valid.stderr)
-        self.assertEqual(c.parse(valid.stdout)["status"], "CANDIDATE_VALIDATED")
-        self.assertFalse(c.parse(valid.stdout)["registration_eligible"])
         with tempfile.TemporaryDirectory() as directory:
+            private = Path(directory).resolve()
+            support = private / "support.zip"
+            fd = os.open(support, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write((original / "support.zip").read_bytes())
+            support.chmod(0o600)
+            valid = toolkit("verify-completion", original / "completion.zip", "staging", "FIXTURE-CERT",
+                            "FIXTURE-EXAM", support)
+            self.assertEqual(valid.returncode, 0, valid.stderr)
+            self.assertEqual(c.parse(valid.stdout)["status"], "CANDIDATE_VALIDATED")
+            self.assertFalse(c.parse(valid.stdout)["registration_eligible"])
             modified = Path(directory) / "relabelled.zip"
             with zipfile.ZipFile(original / "completion.zip") as archive:
                 docs = {name: c.parse(archive.read(name)) for name in archive.namelist()}
@@ -91,7 +97,7 @@ class Parity(unittest.TestCase):
                 docs["manifest.json"]["files"][name] = c.file_record(c.json_bytes(docs[name]))
             modified.write_bytes(p.completion_zip(docs))
             invalid = toolkit("verify-formal-completion", modified, "staging", c.RULE["certification"],
-                              c.RULE["exam"], original / "support.zip")
+                              c.RULE["exam"], support)
             self.assertNotEqual(invalid.returncode, 0)
             self.assertIn("Schema", invalid.stderr.decode())
 
@@ -214,22 +220,24 @@ class Work(unittest.TestCase):
                 archive.writestr("manifest.json", c.json_bytes(self.support_manifest))
             return target.getvalue()
 
-    def freeze(self, ident="production-one", revision=1):
+    def freeze(self, ident="production-one", revision=1, body=None):
         draft = copy.deepcopy(self.question)
         draft["explanation"] += f" 架空の改訂 {revision}。"
         if ident == "production-two":
             draft.update(local_id="S050-two", body="架空問題の別の練習。")
+        if body is not None:
+            draft["body"] = body
         return p.freeze(self.root, ident, revision, {"question": draft, "reason": "synthetic correction",
                         "author": {"id": "writer", "context_id": "writer-context", "model_name": None}})
 
-    def seal(self, blind, revision=1, context=None, correct=True):
+    def seal(self, blind, revision=1, context=None, correct=True, ident="production-one"):
         times = c.now()
         data = {"question_id": blind["question_id"], "ids": [blind["choices"][0 if correct else 1]["id"]],
                 "distributed_at": times, "received_at": times, "distributed_sha256": c.digest(blind),
                 "reviewer": {"id": "reviewer", "context_id": context or f"review-context-{revision}", "model_name": None}}
         data["distribution"] = p.preserve(self.root, c.json_bytes(blind) + b"\n", "platform")
         data["response"] = p.preserve(self.root, c.json_bytes(c.fields(data, ("question_id", "ids"))), "platform")
-        return p.seal(self.root, "production-one", revision, data)
+        return p.seal(self.root, ident, revision, data)
 
     def evaluation(self, released, populated=True, revision=3):
         sent = c.now()
@@ -277,7 +285,8 @@ class Work(unittest.TestCase):
                               "issuance": {"drive_file_id": "support-id", "drive_parent_id": "support-folder",
                                            "drive_version": "17", "mime_type": "application/zip",
                                            "zip_sha256": index["support"]["sha256"], "zip_size": index["support"]["size"],
-                                           "manifest": self.support_manifest}}, "populations": index["populations"], "plan": self.request["plan"], "produced_ids": index["produced_ids"]}
+                                           "manifest": self.support_manifest}}, "populations": index["populations"], "plan": self.request["plan"],
+                  "produced_ids": index["produced_ids"], "final_records": index["final_records"]}
         for ident, revisions in index["items"].items():
             intake["items"][ident] = {}
             for revision, entry in revisions.items():
@@ -295,25 +304,134 @@ class Work(unittest.TestCase):
                         ("target_fixed", "fixed_at", "scope_hash"), ("distributed", "distributed_at", "blind_sha256"),
                         ("answer_received", "received_at", None), ("answer_fixed", "answered_at", "answer_sha256"),
                         ("disclosed", "disclosed_at", "disclosure_sha256"), ("reviewed", "reviewed_at", "review_sha256"))])
+                if "wip_recheck" in entry:
+                    observation["wip_recheck"] = entry["wip_recheck"]
                 intake["items"][ident][revision] = observation
         return intake
 
-    @staticmethod
-    def packet(index, intake):
+    def packet(self, index, intake):
         origins = {index["support"]["reference"]: "support"} | {
             record["reference"]: record["origin"]
             for records in index["populations"].values() for record in records.values()}
+        for record in index["final_records"].values():
+            origins[record["reference"]] = record["origin"]
         for per_rev in index["items"].values():
             for entry in per_rev.values():
                 authority = entry["authority_artifacts"]
                 records = [entry["record"], *entry["comparisons"].values(), *entry["originals"].values(),
                            authority["official_scope"], *authority["sources"].values()]
+                if "wip_recheck" in entry:
+                    ref = entry["wip_recheck"]
+                    recheck = c.parse(p.preserved(self.root, ref))
+                    records.extend([ref, recheck["comparison"]])
                 for record in records:
                     origins[record["reference"]] = record["origin"]
         return {"index": index, "intake": intake, "fixture_origins": origins}
 
     def receive(self, data):
         return php("receive", data, self.root / "complete" / "completion.zip", self.support, self.root / "objects")
+
+    def review_target(self, ident, blind, revision=1, correct=True, populated=True):
+        self.seal(blind, revision=revision, correct=correct, ident=ident)
+        released = p.disclose(self.root, ident, revision)
+        return p.review(self.root, ident, revision, self.evaluation(released, populated=populated, revision=revision))
+
+    def assessment(self, *, assessment_rows=None):
+        snapshot = p.ledger(self.store, self.request)
+        if assessment_rows is not None:
+            snapshot["rows"] = assessment_rows(snapshot["rows"])
+        path = self.directory / "recheck-wip.json"
+        path.write_bytes(c.json_bytes(snapshot))
+        return {"file": str(path), "source_sha256": c.sha(path.read_bytes()),
+                "semantic_result": "CLEAR", "semantic_basis": "synthetic review of the latest WIP revisions"}
+
+    def test_batch_recheck_keeps_fixed_review_and_requires_current_revisions(self):
+        first = self.freeze()
+        second = self.freeze("production-two")
+        self.assertEqual(self.review_target("production-one", first), "PASS")
+        initial_assessment = self.directory / "initial-wip.json"
+        initial_assessment.write_bytes((self.directory / "work_in_progress.json").read_bytes())
+        self.assertEqual(self.review_target("production-two", second, correct=False, populated=False), "FAIL")
+        fixed = self.root / "questions" / "production-one" / "1"
+        frozen = {name: (fixed / name).read_bytes()
+                  for name in ("fixed.json", "answer.json", "disclosure.json", "review.json")}
+
+        revised = self.freeze("production-two", revision=2, body="架空の別条件で比較する練習。")
+        self.assertEqual(self.review_target("production-two", revised, revision=2), "PASS")
+        with self.assertRaisesRegex(ValueError, "WIP recheck required for production-one"):
+            p.finish(self.root)
+        self.assertFalse((self.root / "complete").exists())
+        with self.assertRaisesRegex(ValueError, "snapshot of every final batch revision"):
+            p.recheck_wip(self.root, "production-one", 1, {
+                "file": str(initial_assessment), "source_sha256": c.sha(initial_assessment.read_bytes()),
+                "semantic_result": "CLEAR", "semantic_basis": "synthetic comparison of an old revision"})
+        assessment = self.assessment()
+        self.assertEqual(p.recheck_wip(self.root, "production-one", 1, assessment)["result"], "CLEAR")
+        unresolved = assessment | {"semantic_result": "WARN"}
+        warning = p.recheck_wip(self.root, "production-one", 1, unresolved)
+        with self.assertRaisesRegex(ValueError, "WIP recheck unresolved"):
+            p.finish(self.root)
+        self.assertEqual(p.recheck_wip(self.root, "production-one", 1, assessment)["result"], "CLEAR")
+        self.assertEqual(c.parse(p.preserved(self.root, warning["artifact"]))["check"]["result"], "WARN")
+        self.assertEqual(len(p.wip_rechecks(fixed)), 3)
+        self.assertEqual(p.finish(self.root)["counts"]["passed"], 2)
+        for name, raw in frozen.items():
+            self.assertEqual((fixed / name).read_bytes(), raw)
+        index = p.load(self.root / "complete" / "external-evidence.json")
+        packet = self.packet(index, self.intake(index))
+        received = self.receive(packet)
+        self.assertEqual(received.returncode, 0, received.stderr)
+        self.assertTrue(c.parse(received.stdout)["bound"])
+
+        stale = copy.deepcopy(packet)
+        del stale["index"]["items"]["production-one"]["1"]["wip_recheck"]
+        del stale["intake"]["items"]["production-one"]["1"]["wip_recheck"]
+        denied = self.receive(stale)
+        self.assertEqual(denied.returncode, 1)
+        self.assertIn("最終改訂", denied.stderr.decode())
+        omitted = copy.deepcopy(packet)
+        del omitted["index"]["items"]["production-one"]["1"]["wip_recheck"]
+        self.assertEqual(self.receive(omitted).returncode, 1)
+        unobserved = copy.deepcopy(packet)
+        del unobserved["intake"]["items"]["production-one"]["1"]["wip_recheck"]
+        self.assertEqual(self.receive(unobserved).returncode, 1)
+
+        # Even with an independently supplied CLEAR record, the receiver recalculates exact matches.
+        duplicate_index = copy.deepcopy(index)
+        entry = duplicate_index["items"]["production-one"]["1"]
+        record = c.parse(p.preserved(self.root, entry["wip_recheck"]))
+        snapshot = c.parse(p.preserved(self.root, record["population"]))
+        snapshot["rows"][1]["body"] = snapshot["rows"][0]["body"]
+        source = p.preserve(self.root, c.json_bytes(snapshot), "work_in_progress")
+        duplicate_index["populations"]["work_in_progress"][source["reference"]] = source
+        log = c.parse(p.preserved(self.root, record["comparison"]))
+        log["source_sha256"] = source["sha256"]
+        comparison = p.preserve(self.root, c.json_bytes(log), "work")
+        record.update(population=source, comparison=comparison)
+        record["check"].update(sha256=source["sha256"], source_reference=source["reference"],
+                               comparison_log=p.reference(comparison))
+        entry["wip_recheck"] = p.preserve(self.root, c.json_bytes(record), "work")
+        denied = self.receive(self.packet(duplicate_index, self.intake(duplicate_index)))
+        self.assertEqual(denied.returncode, 1)
+        self.assertIn("一致する問題", denied.stderr.decode())
+
+    def test_batch_recheck_rejects_normalized_duplicate_and_keeps_failed_target(self):
+        first = self.freeze(body="Ａ　架空問題の比較。")
+        second = self.freeze("production-two")
+        self.assertEqual(self.review_target("production-one", first), "PASS")
+        self.assertEqual(self.review_target("production-two", second, correct=False, populated=False), "FAIL")
+        duplicate = self.freeze("production-two", revision=2, body="a 架空問題の比較。")
+        self.assertEqual(self.review_target("production-two", duplicate, revision=2), "FAIL")
+
+        missing = self.assessment(assessment_rows=lambda rows: [row for row in rows if row["id"] == "production-one"])
+        with self.assertRaisesRegex(ValueError, "snapshot of every final batch revision"):
+            p.recheck_wip(self.root, "production-one", 1, missing)
+        assessment = self.assessment()
+        recheck = p.recheck_wip(self.root, "production-one", 1, assessment)
+        self.assertEqual(recheck["result"], "FOUND")
+        with self.assertRaisesRegex(ValueError, "WIP recheck unresolved for production-one"):
+            p.finish(self.root)
+        self.assertFalse((self.root / "complete").exists())
 
     def test_work_and_receive(self):
         blind = self.freeze()
@@ -352,6 +470,9 @@ class Work(unittest.TestCase):
         packet = self.packet(index, intake)
         supported = self.receive(packet)
         self.assertEqual(supported.returncode, 0, supported.stderr)
+        missing_final = copy.deepcopy(packet)
+        del missing_final["index"]["final_records"]["production-two"]
+        self.assertEqual(self.receive(missing_final).returncode, 1)
         decoded = c.parse(supported.stdout)
         self.assertTrue(decoded["bound"])
         self.assertEqual(decoded["score"], 90)

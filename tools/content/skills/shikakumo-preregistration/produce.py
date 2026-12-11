@@ -322,14 +322,13 @@ def population(path, name, request):
 
 
 def comparisons(root, run, record, assessments):
-    manifest, authoring, _ = support_data(root, run)
     checks, logs, populations = {}, {}, {}
     question = record["question"]
     target = record["target"]
     expected = c.normalized(question["body"], question["choices"])
-    for name, scope in c.POPULATIONS.items():
-        assessment = assessments[name]
+    for name, assessment in assessments.items():
         if name == "registered":
+            manifest, authoring, _ = support_data(root, run)
             rows = authoring["questions"]
             snapshot = run["original"]["reference"]
             acquired_at = manifest["acquired_at"]
@@ -362,7 +361,7 @@ def comparisons(root, run, record, assessments):
                "source_sha256": checksum, "target_sha256": target["scope_hash"], "result": result,
                "semantic_basis": assessment["semantic_basis"], "matches": matches, "excluded_as_same": excluded}
         logs[name] = preserve(root, c.json_bytes(log), "work")
-        checks[name] = {"scope": scope, "source_reference": snapshot, "acquired_at": acquired_at,
+        checks[name] = {"scope": c.POPULATIONS[name], "source_reference": snapshot, "acquired_at": acquired_at,
                         "count": len(rows), "sha256": checksum, "method": "body and NFKC casefold whitespace + semantic",
                         "basis": assessment["semantic_basis"], "result": result, "comparison_log": reference(logs[name])}
     return checks, logs, populations
@@ -418,6 +417,7 @@ def review(root, ident, revision, evaluation):
         and all(c.text(row["rights"].get(key)) for key in ("terms", "basis")) for row in checked)
     duplicates, logs, populations = {}, {}, {}
     if evaluation.get("populations"):
+        c.require(evaluation["populations"].keys() == c.POPULATIONS.keys(), "three comparison populations required")
         duplicates, logs, populations = comparisons(root, run, record, evaluation["populations"])
     failed = (set(result["independent_answer_ids"]) != correct or bool(result["major_defects"]) or result["score"] < 90
               or any(value["result"] == "FOUND" for value in findings.values())
@@ -457,6 +457,74 @@ def review(root, ident, revision, evaluation):
                                         "execution_originals": captured, "populations": populations,
                                         "duplicate_checks": duplicates})
     return result["decision"]
+
+
+def batch_targets(root, request):
+    targets = {}
+    for ident in request["plan"]:
+        locations = sorted((root / "questions" / ident).glob("*/fixed.json"))
+        if locations:
+            current = load(locations[-1])
+            target = current["target"]
+            c.require(target["production_id"] == ident
+                      and target["production_revision"] == int(locations[-1].parent.name)
+                      and target["content_hash"] == c.content_digest(current["question"]),
+                      "final batch target differs from its fixed content")
+            targets[ident] = c.fields(current, ("target", "question", "inclusion")) | {
+                "fixed_at": current["history"]["fixed_at"]}
+    return targets
+
+
+def current_population(root, original, request, targets):
+    """Match the frozen WIP snapshot against every final target, including held/failed work."""
+    snapshot = c.parse(preserved(root, original))
+    rows = [row for row in snapshot["rows"] if row.get("package_id") == request["package_id"]]
+    members = {row["id"]: row for row in rows}
+    if len(rows) != len(members) or members.keys() != targets.keys():
+        return False
+    return all(
+        members[ident]["revision"] == record["target"]["production_revision"]
+        and members[ident]["sha256"] == record["target"]["content_hash"]
+        and c.fields(members[ident], ("body", "choices")) == c.fields(record["question"], ("body", "choices"))
+        and c.instant(record["fixed_at"]) <= c.instant(snapshot["acquired_at"])
+        for ident, record in targets.items()
+    )
+
+
+def wip_rechecks(home):
+    return sorted((home / "wip-rechecks").glob("*.json"))
+
+
+def recheck_wip(root, ident, revision, assessment):
+    """Append a WIP-only check for a previously passed, unchanged target."""
+    run = load(root / "run.json")
+    request = run["request"]
+    targets = batch_targets(root, request)
+    home = revision_path(root, ident, revision)
+    original = load(home / "review.json")
+    c.require(original["review"]["decision"] == "PASS" and original["target"] == targets[ident]["target"],
+              "WIP recheck requires an unchanged PASS review at the latest revision")
+    checks, logs, populations = comparisons(root, run, targets[ident], {"work_in_progress": assessment})
+    name = "work_in_progress"
+    c.require(current_population(root, populations[name], request, targets),
+              "WIP recheck requires a snapshot of every final batch revision")
+    paths = wip_rechecks(home)
+    entry = {
+        "format": "aut-wip-recheck-1",
+        "checked_at": c.now(),
+        "target_sha256": original["target"]["scope_hash"],
+        "review_sha256": original["history"]["review_sha256"],
+        "population": populations[name],
+        "comparison": logs[name],
+        "check": checks[name],
+    }
+    c.require(c.instant(original["review"]["reviewed_at"]) < c.instant(entry["checked_at"]),
+              "WIP recheck must follow the fixed review")
+    artifact = preserve(root, c.json_bytes(entry), "work")
+    path = home / "wip-rechecks"
+    path.mkdir(exist_ok=True)
+    save(path / f"{len(paths) + 1:08d}.json", {"artifact": artifact, "record": entry})
+    return {"result": entry["check"]["result"], "artifact": artifact}
 
 
 def ledger(root, request):
@@ -514,15 +582,15 @@ def finish(root):
     identity = c.fields(request, c.IDENTITY)
     items, reviews, questions, inclusions, dispositions = [], [], [], [], []
     index_items, populations = {}, {"work_in_progress": {}, "official_examples": {}}
-    created = c.now()
-    for prod_id in request["plan"]:
-        locations = sorted((root / "questions" / prod_id).glob("*/fixed.json"))
-        if not locations:
-            continue
-        current = load(locations[-1])
-        stages = [path.parent / "review.json" for path in locations]
+    targets = batch_targets(root, request)
+    final_records = {}
+    pending_rechecks = []
+    for prod_id, current in targets.items():
+        latest = current["target"]["production_revision"]
+        final_records[prod_id] = preserve(root, c.json_bytes(current), "work")
+        stages = [revision_path(root, prod_id, revision) / "review.json" for revision in range(1, latest + 1)]
         if not stages[-1].exists() or load(stages[-1])["review"]["decision"] != "PASS":
-            evidence = preserve(root, c.json_bytes(current), "work")
+            evidence = final_records[prod_id]
             report = load(stages[-1]) if stages[-1].exists() else None
             decision = report["review"]["decision"] if report else "HELD"
             dispositions.append({"target": current["target"], "decision": decision,
@@ -532,6 +600,22 @@ def finish(root):
             continue
         archived = [load(stage) for stage in stages]
         last = archived[-1]
+        c.require(last["target"] == current["target"] and
+                  c.fields(last, ("question", "inclusion")) == c.fields(current, ("question", "inclusion")),
+                  "final question differs from the fixed review")
+        rechecks = wip_rechecks(stages[-1].parent)
+        recheck = load(rechecks[-1]) if rechecks else None
+        snapshot = last["populations"]["work_in_progress"]
+        if recheck:
+            record = recheck["record"]
+            c.require(c.parse(preserved(root, recheck["artifact"])) == record
+                      and record["target_sha256"] == current["target"]["scope_hash"]
+                      and record["review_sha256"] == last["history"]["review_sha256"],
+                      "WIP recheck does not belong to the fixed review")
+            c.require(record["check"]["result"] == "CLEAR", f"WIP recheck unresolved for {prod_id}")
+            snapshot = record["population"]
+        if not current_population(root, snapshot, request, targets):
+            pending_rechecks.append(prod_id)
         for name, original in last["populations"].items():
             populations[name][original["reference"]] = original
         history = [entry["history"] | ({"archive": reference(entry["original"])} if entry is not last else {})
@@ -540,6 +624,9 @@ def finish(root):
             "record": entry["original"], "execution": entry["execution_originals"], "comparisons": entry["logs"],
             "originals": entry["originals"], "authority_artifacts": entry["authority_artifacts"]}
             for entry in archived}
+        if recheck:
+            index_items[prod_id][str(latest)]["wip_recheck"] = recheck["artifact"]
+            populations["work_in_progress"][snapshot["reference"]] = snapshot
         evidence = c.fields(last, ("target", "blind", "neutral_mapping", "fixed_answer", "duplicate_checks")) | last["rights"]
         evidence.update(history=history, execution=last["input"]["execution"], attestation={
             "reporter_id": request["created_by"], "separate_conversations": True, "answer_hidden_until_fixed": True,
@@ -548,8 +635,13 @@ def finish(root):
         reviews.append(last["review"])
         questions.append(last["question"])
         inclusions.append(last["inclusion"])
+    c.require(not pending_rechecks, "WIP recheck required for " + ", ".join(pending_rechecks))
+    created = c.now()
     keys = [(row["certification"], row.get("code", row.get("local_id"))) for row in questions]
-    c.require(len(set(keys)) == len(keys) == len({row["body"] for row in questions}), "duplicate output questions")
+    normalized = {(body, tuple(choices)) for body, choices in
+                   (c.normalized(row["body"], row["choices"]) for row in questions)}
+    c.require(len(set(keys)) == len(keys) == len({row["body"] for row in questions}) == len(normalized),
+              "duplicate output questions")
     counts = {"requested": request["requested"], "produced": len(questions) + len(dispositions),
               "passed": len(questions), "held": sum(row["decision"] == "HELD" for row in dispositions),
               "failed": sum(row["decision"] == "FAIL" for row in dispositions)}
@@ -592,7 +684,7 @@ def finish(root):
                     "requested": request["requested"], "snapshot_id": support["snapshot_id"],
                     "zip_sha256": result["zip_sha256"], "zip_size": len(archive)},
                 "support": run["original"], "items": index_items, "populations": populations,
-                "produced_ids": sorted(set(index_items) | {row["target"]["production_id"] for row in dispositions})})
+                "produced_ids": sorted(final_records), "final_records": final_records})
         if dispositions:
             save(stage / "dispositions.json", identity | {"format": "aut-dispositions-1", "items": dispositions,
                                                          "created_at": created})
@@ -610,12 +702,12 @@ def main():
     parser.add_argument("store", type=Path, help="private environment ledger directory")
     parser.add_argument("run", type=c.code, help="trusted run ID")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("begin", "fix", "seal", "disclose", "review", "ledger", "finish", "preserve", "digest"):
+    for name in ("begin", "fix", "seal", "disclose", "review", "recheck-wip", "ledger", "finish", "preserve", "digest"):
         command = commands.add_parser(name)
-        if name in ("fix", "seal", "disclose", "review"):
+        if name in ("fix", "seal", "disclose", "review", "recheck-wip"):
             command.add_argument("production_id", type=c.code)
             command.add_argument("revision", type=int)
-        if name in ("begin", "fix", "seal", "review"):
+        if name in ("begin", "fix", "seal", "review", "recheck-wip"):
             command.add_argument("input", type=Path)
         if name == "begin":
             command.add_argument("support", type=Path)
@@ -648,7 +740,8 @@ def main():
         if args.command == "preserve":
             c.require(0 < args.file.stat().st_size <= 100 * c.MIB, "artifact size")
             return preserve(root, args.file.read_bytes(), args.origin)
-        handler = {"fix": freeze, "seal": seal, "disclose": disclose, "review": review}[args.command]
+        handler = {"fix": freeze, "seal": seal, "disclose": disclose, "review": review,
+                   "recheck-wip": recheck_wip}[args.command]
         extra = [load(args.input)] if hasattr(args, "input") else []
         return handler(root, args.production_id, args.revision, *extra)
 

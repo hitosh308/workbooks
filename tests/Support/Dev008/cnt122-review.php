@@ -2,6 +2,8 @@
 declare(strict_types=1);
 
 use App\Service\Admin\AdminDenied;
+use App\Service\Content\AutContentPackage;
+use App\Service\Content\AutQualityRule;
 use App\Service\Content\ImportPackage;
 use App\Service\Content\Publication;
 use App\Service\Content\ReviewPlan;
@@ -61,6 +63,16 @@ try {
     $need($wrongEnv->counts['errors'] === 1 && str_contains($wrongEnv->issues[0]['message'], '登録先環境'), 'wrong environment');
     [$pending] = $plan(array_replace($document, ['rule_version' => 'CNT122-PENDING']));
     $need($pending->counts['errors'] === 1 && str_contains($pending->issues[0]['message'], '候補ルール'), 'candidate');
+    [$preregCandidate] = $plan(array_replace($document, ['rule_version' => AutContentPackage::RULE_VERSION]));
+    $need(
+        $preregCandidate->counts['errors'] === 1 && str_contains($preregCandidate->issues[0]['message'], '候補ルール'),
+        'preregistration candidate',
+    );
+    [$formal] = $plan(array_replace($document, ['rule_version' => AutQualityRule::VERSION]));
+    $need(
+        $formal->counts['errors'] === 1 && str_contains($formal->issues[0]['message'], '正式登録前ルール'),
+        'formal preregistration in manual review',
+    );
     try {
         $plan(array_diff_key($document, ['environment' => true]));
         throw new RuntimeException('missing environment was accepted');
