@@ -7,6 +7,7 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
+from zipfile import ZipFile
 
 from browser import api_request, sql
 
@@ -511,6 +512,73 @@ def verify_revised_first_publication(origin, query, preview, commit, action, sel
     return code, edited["body"]
 
 
+def add_aut_scope(origin, owner, csrf, post, code, digest, answer):
+    """Use the existing manual import and review contracts to add an AUT version to a second exam."""
+    exam = "FIXTURE-EXAM-B"
+    cert = "FIXTURE-CERT"
+    api = "/admin/api/v1/"
+
+    def ingest(kind, document):
+        headers = {"X-CSRF-Token": csrf(owner)}
+        response = owner.request.post(origin + api + kind + "/validate", headers=headers, multipart={
+            "file": {"name": "payload.json", "mimeType": "application/json", "buffer": json.dumps(document).encode()},
+        })
+        assert response.ok, response.text()
+        preview = response.json()["data"]
+        assert preview["status"] == "VALIDATED", preview
+        response = owner.request.post(origin + api + kind + "/" + preview["batch_id"] + "/commit", headers=headers,
+                                      data={"operation_id": str(uuid4()), "package_hash": preview["package_hash"]})
+        assert response.ok, response.text()
+        result = response.json()["data"]
+        assert result["status"] == "COMMITTED", result
+        return result
+
+    def action(operation, fields):
+        response = post(owner, "/admin/quality/actions/" + operation, {"reason": "追加収録の隔離試験"} | fields)
+        assert response.status == 303, (operation, response.status, response.text()[-1200:])
+
+    with ZipFile("tools/content/examples/aut-004/completion.zip") as package:
+        example = json.loads(package.read("content.json"))
+    question = example["questions"][0] | {"code": code}
+    del question["local_id"]
+    registration = str(uuid4())
+    ingest("imports", {
+        "manifest": example["manifest"] | {"package_id": registration, "expected_counts": {
+            "exam_versions": 1, "questions": 1, "exam_questions": 1,
+        }},
+        "exam_versions": [example["exam_versions"][0] | {"code": exam, "name": "架空の試験版B"}],
+        "questions": [question],
+        "exam_questions": [example["exam_questions"][0] | {"exam": exam, "question": code, "domains": []}],
+    })
+
+    template = json.loads(Path("resources/content/review-example.json").read_text())
+    at = datetime.now(timezone.utc).isoformat()
+    batch = str(uuid4())
+    assessment = template["reviews"][0] | {
+        "question_code": code, "version_no": 1, "content_hash": digest,
+        "certification": cert, "exam": exam, "registration_package_id": registration,
+        "reviewed_at": at, "blind_answered_at": at, "blind_answer_ids": [answer], "score": 95,
+        "suitability_evidence": "試験版Bへの適合性を独立に確認",
+        "checks": [{"check_code": "SCOPE", "result": "PASS", "findings": "収録適合", "evidence": ["架空の出題範囲"]}],
+    }
+    ingest("reviews", template | {"package_id": batch, "rule_version": "ISOLATED-TEST", "reviews": [assessment]})
+
+    def selection():
+        assert owner.goto(origin + "/admin/quality").ok
+        form = owner.locator('form[action="/admin/quality/actions/approve"]')
+        revision = form.locator('input[name^="revision["]').first
+        review_id = revision.get_attribute("name").removeprefix("revision[").removesuffix("]")
+        return review_id, {"selected": [review_id], "revision": {review_id: revision.input_value()}}
+
+    _, selected = selection()
+    action("verify", selected)
+    review_id, selected = selection()
+    action("approve", selected | {
+        "prior": {review_id: "0"}, "change": {review_id: "ADD"}, "inherit": {review_id: "0"}, "parents": {review_id: "1"},
+    })
+    return review_id
+
+
 def verify_aut(origin, container, executable, directory, pin):
     """S051 with real AUT-005 registration, isolated rule injection and two concurrent owners."""
     from concurrent.futures import ThreadPoolExecutor
@@ -579,7 +647,7 @@ def verify_aut(origin, container, executable, directory, pin):
                                    f"ON v.question_id=q.id WHERE v.id={version}").split("\t")
             assert p.goto(origin + f"/admin/questions?cert={cert}&id={question}").ok
             target = version if action == "stop-version" else query(
-                f"SELECT id FROM exam_questions WHERE question_version_id={version}")
+                f"SELECT exam_question_id FROM aut_preregistration_reviews WHERE question_version_id={version}")
             form = p.locator(f'form[action$="/actions/{action}"]').filter(
                 has=p.locator(f'input[name="target"][value="{target}"]'))
             fields = form.evaluate("el => Object.fromEntries(new FormData(el))")
@@ -691,9 +759,9 @@ def verify_aut(origin, container, executable, directory, pin):
         assert learner.reload().ok
         expect(learner.locator('a[target="_blank"]').filter(has_text="根拠").first).to_be_visible()
 
-        def start_version():
+        def start_version(exam="FIXTURE-EXAM"):
             opened = api_request(learner.context, public, "/learning-sessions", "POST", {
-                "certification_code": "FIXTURE-CERT", "exam_version_code": "FIXTURE-EXAM", "mode": "SINGLE_QUESTION",
+                "certification_code": "FIXTURE-CERT", "exam_version_code": exam, "mode": "SINGLE_QUESTION",
                 "question_code": code, "question_count": 1, "operation_id": str(uuid4()),
             }, actor)
             assert opened.ok, opened.text()
@@ -705,6 +773,97 @@ def verify_aut(origin, container, executable, directory, pin):
         pinned = start_version()
         before = read_item(pinned)
         assert before["item"]["question_version"] == 1
+
+        def maintenance_fields(result_id):
+            assert owner.goto(origin + quality + "?aut_result=" + result_id).ok
+            form = owner.locator('form[action="/admin/quality/aut/republish"]')
+            fields = form.evaluate("el => Object.fromEntries(new FormData(el))")
+            review = fields["selected[]"]
+            return {"selected": [review], "current": password, "revision": {review: fields[f"revision[{review}]"]}}
+
+        version_state_sql = ("SELECT approved_quality_review_id,COALESCE(predecessor_version_id,0),inherits_history,"
+                             f"HEX(content_hash) FROM question_versions WHERE id={ids[0]}")
+        version_before = query(version_state_sql)
+        approved_a = version_before.split("\t")[0]
+        # Seed an intervening version-wide review to ensure the newest scope review cannot mask it.
+        query("INSERT INTO quality_reviews "
+              "(question_version_id,review_type,model_name,rule_version,content_hash,reviewed_at,result,created) "
+              "SELECT question_version_id,'INDEPENDENT_AI','AUT006-R01 version review','ISOLATED-TEST',"
+              f"content_hash,UTC_TIMESTAMP(6),'PASS',UTC_TIMESTAMP(6) FROM quality_reviews WHERE id={approved_a}")
+        blocking = query("SELECT id FROM quality_reviews WHERE model_name='AUT006-R01 version review'")
+        answer_code = query(f"SELECT code FROM question_choices WHERE question_version_id={ids[0]} AND is_correct=1")
+        digest = query(f"SELECT LOWER(HEX(content_hash)) FROM question_versions WHERE id={ids[0]}")
+        scope_review = add_aut_scope(
+            origin, owner, csrf,
+            lambda actor, route, data: post(actor, route, {"current": password} | data), code, digest, answer_code,
+        )
+        scope_group = query("SELECT approval_group_uuid FROM publication_events WHERE action='approve-scope' "
+                            f"AND JSON_EXTRACT(reason,'$.review')={scope_review}")
+        response = post(owner, quality + "/actions/publish", {
+            "group": scope_group, "current": password, "reason": "架空問題を試験版Bへ追加",
+        })
+        assert response.status == 303, response.text()
+        inclusion_b = query("SELECT i.id FROM exam_questions i JOIN exam_versions e ON e.id=i.exam_version_id "
+                            f"WHERE i.question_version_id={ids[0]} AND e.code='FIXTURE-EXAM-B'")
+        scope_sql = f"SELECT status,modified,suitability_verified_at FROM exam_questions WHERE id={inclusion_b}"
+        scope_before = query(scope_sql)
+        assert scope_before.startswith("ACTIVE\t")
+        scope_events_sql = ("SELECT action,target_id,reason FROM publication_events "
+                            f"WHERE approval_group_uuid='{scope_group}' ORDER BY id")
+        scope_events_before = query(scope_events_sql)
+        path_b = start_version("FIXTURE-EXAM-B")
+        item_b = read_item(path_b)["item"]
+        choice_b = next(c["id"] for c in item_b["choices"] if c["body"] == correct)
+        graded_b = api_request(learner.context, public, path_b + "/answers", "POST", {
+            "answer_id": str(uuid4()), "position": 1, "revision": item_b["revision"],
+            "selected_choice_ids": [choice_b], "confidence": "HIGH",
+        }, actor)
+        assert graded_b.ok, graded_b.text()
+        before_b = read_item(path_b)
+        assert before_b["explanation"]["is_correct"]
+
+        stop(owner, ids[0], "maintenance", "stop-inclusion")
+        restore_a = maintenance_fields(result) | {"reason": "試験版Aの通常停止解除"}
+
+        def expect_republish_denial(message):
+            denied = post(owner, quality + "/aut/republish", restore_a)
+            assert denied.status in (409, 422) and message in denied.text(), (denied.status, denied.text()[-1200:])
+
+        expect_republish_denial("後続のレビュー")
+        query(f"DELETE FROM quality_reviews WHERE id={blocking}")
+
+        # Exercise conservative handling of a same-inclusion pointer and an adverse assessment.
+        inclusion_a = query(f"SELECT exam_question_id FROM aut_preregistration_reviews WHERE question_version_id={ids[0]}")
+        batch_id = query(f"SELECT import_batch_id FROM quality_reviews WHERE id={scope_review}")
+        path_inclusion = f'$.reviews."{scope_review}".inclusion_id'
+        set_inclusion = f"UPDATE import_batches SET validation_result=JSON_SET(validation_result,'{path_inclusion}',"
+        query(f"{set_inclusion}{inclusion_a}) WHERE id={batch_id}")
+        try:
+            expect_republish_denial("後続のレビュー")
+        finally:
+            query(f"{set_inclusion}{inclusion_b}) WHERE id={batch_id}")
+        query(f"UPDATE quality_reviews SET result='FAIL' WHERE id={scope_review}")
+        try:
+            expect_republish_denial("後続のレビュー")
+        finally:
+            query(f"UPDATE quality_reviews SET result='PASS' WHERE id={scope_review}")
+
+        query("UPDATE sources SET title=CONCAT(title,'!') WHERE code='FIXTURE-SOURCE'")
+        try:
+            expect_republish_denial("根拠資料")
+        finally:
+            query("UPDATE sources SET title=LEFT(title,CHAR_LENGTH(title)-1) WHERE code='FIXTURE-SOURCE'")
+
+        restored = post(owner, quality + "/aut/republish", restore_a)
+        assert restored.status == 303, (restored.status, restored.text()[-1200:])
+        assert query(f"SELECT status FROM exam_questions WHERE id={inclusion_a}") == "ACTIVE"
+        assert query(version_state_sql) == version_before
+        assert query(scope_sql) == scope_before
+        assert query(scope_events_sql) == scope_events_before
+        assert read_item(path_b) == before_b
+        assert read_item(pinned) == before
+        assert read_item(path)["explanation"] == explanation
+        print("AUT006-R01 PASS: S050/S051 additional scope, original review, republish and both learning histories")
 
         seeded = subprocess.run(
             ["vendor/bin/phpunit", "tests/Support/Dev008/AutRegistrationMysqlTest.php",
@@ -732,14 +891,12 @@ def verify_aut(origin, container, executable, directory, pin):
         assert read_item(pinned) == before
         assert read_item(path)["explanation"] == explanation
         assert query(f"SELECT inherits_history,predecessor_version_id FROM question_versions WHERE id={version}") == "0\t" + ids[0]
-        assert query(f"SELECT status FROM exam_questions WHERE question_version_id={ids[0]}") == "SUPERSEDED"
+        assert query(f"SELECT status FROM exam_questions WHERE id={inclusion_a}") == "SUPERSEDED"
+        assert query(scope_sql) == scope_before
+        assert read_item(path_b) == before_b
 
         stop(owner, version, "maintenance", "stop-inclusion")
-        assert owner.goto(origin + quality).ok
-        maintenance = owner.locator('form[action="/admin/quality/aut/republish"]')
-        fields = maintenance.evaluate("el => Object.fromEntries(new FormData(el))")
-        fields = {"selected": [fields["selected[]"]], "current": password,
-                  "revision": {fields["selected[]"]: fields[f'revision[{fields["selected[]"]}]']}}
+        fields = maintenance_fields(successor)
         assert post(owner, quality + "/aut/republish", fields).status == 422
         assert post(owner, quality + "/aut/republish", fields | {"reason": "確認完了"}).status == 303
 
@@ -753,6 +910,8 @@ def verify_aut(origin, container, executable, directory, pin):
         expect(owner.locator("#aut-publication").get_by_text("重大な公開停止の後は再レビューが必要です。")).to_be_visible()
         assert query(f"SELECT status FROM question_versions WHERE id={ids[1]}") == "DRAFT"
         assert query(f"SELECT status FROM question_versions WHERE id={version}") == "SUSPENDED"
+        serious = post(owner, quality + "/aut/republish", maintenance_fields(successor) | {"reason": "重大停止後の隔離試験"})
+        assert serious.status == 409 and "採点無効" in serious.text(), (serious.status, serious.text()[-1200:])
 
         browser.close()
         print("AUT-006 PASS: S051, selection, CSRF, OWNER, rollback, concurrent approval, replacement, pinned learning data and stop")

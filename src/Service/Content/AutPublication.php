@@ -433,16 +433,7 @@ final class AutPublication
             $receipt['support'],
             $registered,
         );
-        $share = $lock ? ' FOR SHARE' : '';
-        $latest = $this->db->execute(
-            'SELECT id FROM quality_reviews WHERE question_version_id=? ORDER BY id DESC LIMIT 1' . $share,
-            [$version],
-        )->fetchColumn(0);
-        $latestReview = $latest === false ? null : (int)$latest;
-        $current = $target['approved_quality_review_id'];
-        if ($latestReview !== $adopted || ($current !== null && (int)$current !== $adopted)) {
-            throw new AdminDenied('採用済みまたは後続のレビューがあります。現在のレビューを確認してください。', 409);
-        }
+        $this->requireCurrentReview($target, $adopted, $resuming, $lock);
         $this->requireRule($receipt);
 
         $basis = $identity + [
@@ -458,6 +449,56 @@ final class AutPublication
         $basis['revision'] = ImportPackage::digest([$basis, $target]);
 
         return [$target, $basis];
+    }
+
+    /** @param array<string,mixed> $target Resolved version, adopted review and inclusion. */
+    private function requireCurrentReview(array $target, ?int $adopted, bool $resuming, bool $lock): void
+    {
+        $current = $target['approved_quality_review_id'];
+        $message = '採用済みまたは後続のレビューがあります。現在のレビューを確認してください。';
+        if ($resuming) {
+            if ($adopted === null || (int)$current !== $adopted || $this->hasBlockingLaterReview($target, $adopted)) {
+                throw new AdminDenied($message, 409);
+            }
+
+            return;
+        }
+
+        $latest = $this->db->execute(
+            'SELECT id FROM quality_reviews WHERE question_version_id=? ORDER BY id DESC LIMIT 1'
+                . ($lock ? ' FOR SHARE' : ''),
+            [$target['id']],
+        )->fetchColumn(0);
+        $latestReview = $latest === false ? null : (int)$latest;
+        if ($latestReview !== $adopted || ($current !== null && (int)$current !== $adopted)) {
+            throw new AdminDenied($message, 409);
+        }
+    }
+
+    /**
+     * Skip only committed scope reviews of the same content in a different exam. A failed or
+     * ambiguous review can still report version-wide defects and requires a fresh decision.
+     *
+     * @param array<string,mixed> $target Resolved original version and inclusion.
+     */
+    private function hasBlockingLaterReview(array $target, int $adopted): bool
+    {
+        return $this->db->execute(
+            <<<'SQL'
+            SELECT r.id FROM quality_reviews r
+            LEFT JOIN import_batches b ON b.id=r.import_batch_id
+            LEFT JOIN exam_questions i ON i.id=JSON_EXTRACT(b.validation_result,
+                CONCAT('$.reviews."',r.id,'".inclusion_id'))
+            WHERE r.question_version_id=? AND r.id>? AND NOT COALESCE(
+                b.schema_version='review-1.0' AND b.status='COMMITTED' AND r.review_type='INDEPENDENT_AI'
+                AND JSON_EXTRACT(b.validation_result,CONCAT('$.reviews."',r.id,'".scope_only'))=CAST('true' AS JSON)
+                AND r.result IN ('PASS','WARN') AND r.content_hash=UNHEX(?)
+                AND i.question_version_id=r.question_version_id AND i.question_id=? AND i.exam_version_id<>?,
+                0
+            ) LIMIT 1 FOR SHARE
+            SQL,
+            [$target['id'], $adopted, $target['digest'], $target['question_id'], $target['exam']],
+        )->fetchColumn(0) !== false;
     }
 
     /** @param array<string,mixed> $receipt Validated identity from the original documents. */

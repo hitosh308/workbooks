@@ -2,7 +2,7 @@
 
 ## 現在の作業状況
 
-- AUT-006は `feature/aut-006` で、AUT-005の原本照合からOWNERによる選択・再認証・承認公開までをS051に接続した。DBスキーマ変更なし。候補契約の配備先公開は閉鎖。次回はPRの全回帰とオーナーレビュー、AUT-007の正式ルール・外部証跡、AUT-008以降の運用接続を確認する。[操作・受入・画面キャプチャ](aut-006.md) · [基準main CI #274](https://github.com/hitosh308/workbooks/actions/runs/48698326909)
+- AUT-006 REV01（PR #91）は別試験版の追加収録後に元の試験版を再公開できるよう、採用レビューと収録先固有のレビューを区別した。初回公開の後続レビュー検査と重大停止・根拠変更の拒否を維持。DBスキーマ変更は0件。次回はREV01のCIとオーナーレビュー、AUT-007の正式ルール・外部証跡を確認する。[再現と受入](aut-006.md#rev01-追加収録レビューと再公開) · [PR #91](https://github.com/hitosh308/workbooks/pull/91) · [修正前CI #275](https://github.com/hitosh308/workbooks/actions/runs/48702718875)
 - AUT-005 REV01（PR #90）は登録前と結果送信前にDrive台帳がDBの完全な部分集合であることを照合する。復元後は台帳と未送信コミットの証跡を確認し、独立した再開承認まで自動登録を停止する。main統合後のCI #274は全13ジョブ成功（7分27秒）。[受入条件・運用](aut-005.md) · [PR #90](https://github.com/hitosh308/workbooks/pull/90)
 - AUT-004 REV01は基準main `bb791c88` に反映済み。改訂ごとのレビュー会話・担当の照合、支援データの取得から初回利用開始までの36時間判定を継承する。[契約と検証](aut-004.md) · [PR #89](https://github.com/hitosh308/workbooks/pull/89)
 - AUT-003（PR #88）は `bab44a3` でmainに統合済み。全資格・全問題版の整合スナップショット、収録集計と固定 `support.zip` の生成・読戻しを実装。[main CI #268](https://github.com/hitosh308/workbooks/actions/runs/48509975447) は全13ジョブ成功（7分17秒）。実Drive、配備、日次cronは承認後の工程。[出力仕様・試験・障害対応](aut-003.md)

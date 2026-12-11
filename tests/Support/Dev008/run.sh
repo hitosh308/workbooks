@@ -141,6 +141,7 @@ fi
 
 server_options=()
 if [[ "${AUT006_PUBLICATION:-0}" == 1 ]]; then
+    export QUALITY_APPROVED_RULES='{"FIXTURE-CERT":{"FIXTURE-EXAM-B":{"version":"ISOLATED-TEST","required_checks":["SCOPE"]}}}'
     AUT006_BROWSER_FIXTURE=1 vendor/bin/phpunit tests/Support/Dev008/AutRegistrationMysqlTest.php \
         --filter testOwnerPublicationUsesOriginalsAndRollsBackTheWholeSet --fail-on-skipped
     server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/admin-https.php")
