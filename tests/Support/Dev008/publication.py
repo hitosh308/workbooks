@@ -848,6 +848,19 @@ def verify_aut(origin, container, executable, directory, pin):
         finally:
             query(f"UPDATE quality_reviews SET result='PASS' WHERE id={scope_review}")
 
+        # Model an unresolved warning about the shared question in the added exam's review.
+        query("INSERT INTO quality_review_items (quality_review_id,check_code,result,findings,evidence,created,modified) "
+              f"VALUES ({scope_review},'ANSWER_ACCURACY','WARN','共通問題版の正解を再確認',"
+              "JSON_ARRAY('隔離試験の未解消警告'),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))")
+        query(f"UPDATE quality_reviews SET result='WARN' WHERE id={scope_review}")
+        try:
+            warned = post(owner, quality + "/aut/republish", restore_a)
+            assert warned.status == 409 and "後続のレビュー" in warned.text(), (warned.status, warned.text()[-1200:])
+            assert query(f"SELECT status FROM exam_questions WHERE id={inclusion_a}") == "SUSPENDED"
+        finally:
+            query(f"DELETE FROM quality_review_items WHERE quality_review_id={scope_review} AND check_code='ANSWER_ACCURACY'")
+            query(f"UPDATE quality_reviews SET result='PASS' WHERE id={scope_review}")
+
         query("UPDATE sources SET title=CONCAT(title,'!') WHERE code='FIXTURE-SOURCE'")
         try:
             expect_republish_denial("根拠資料")

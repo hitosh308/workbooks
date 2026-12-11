@@ -476,8 +476,8 @@ final class AutPublication
     }
 
     /**
-     * Skip only committed scope reviews of the same content in a different exam. A failed or
-     * ambiguous review can still report version-wide defects and requires a fresh decision.
+     * Skip only committed passing scope reviews of the same content in a different exam.
+     * A warning or failed assessment can concern the shared question version.
      *
      * @param array<string,mixed> $target Resolved original version and inclusion.
      */
@@ -492,7 +492,7 @@ final class AutPublication
             WHERE r.question_version_id=? AND r.id>? AND NOT COALESCE(
                 b.schema_version='review-1.0' AND b.status='COMMITTED' AND r.review_type='INDEPENDENT_AI'
                 AND JSON_EXTRACT(b.validation_result,CONCAT('$.reviews."',r.id,'".scope_only'))=CAST('true' AS JSON)
-                AND r.result IN ('PASS','WARN') AND r.content_hash=UNHEX(?)
+                AND r.result='PASS' AND r.content_hash=UNHEX(?)
                 AND i.question_version_id=r.question_version_id AND i.question_id=? AND i.exam_version_id<>?,
                 0
             ) LIMIT 1 FOR SHARE
