@@ -2,6 +2,7 @@
 
 ## 現在の作業状況
 
+- AUT-010-A-FIX02（`fix/aut-010-a-fix02`）は基準main `0e48faa3` から、固定検証ルートに限り `AUT_QUALITY_APPROVED_RULE` の私有設定を完全一致で許可。値検証・外部値競合・本番無効・手動ルールを維持。実ローダー27件、関連159件、隔離MySQL59件、PHPCS・PHPStan・環境チェック成功、自己レビュー完了。固定スキルSHAと新配備SHAは共存可能（実承認SHAは未取得）。次回はPRのCI結果・実測時間とオーナーレビューを確認。実機操作・制作・登録・公開は未実施。[修正・試験・SHA条件](aut-010-a-fix02.md)
 - AUT-010-C-FIX01（`feature/aut-010-c-fix01`）は検証向けのtar・gzip・OpenSSLバックアップを追加。現行配備 `d78de6a6` から承認済み私有CLIを使って取得し、配備用SQLはアーカイブ全体の照合後に準備する。基準mainは `4106b139`。MySQL 8.4.13でGNU tar・bsdtarの隔離試験と既存のゲストrestic復元試験が成功。次回はPRとCIの結果、オーナーによる実機受入、配備前取得と復元結果を確認する。restic終了コード137の原因は未確定。[取得・運用・隔離試験](aut-010-c-fix01.md)
 - REV01（PR #95）は全回帰のDBジョブに `staging_archive` を必須化した。深さ1のcheckoutとMySQL 8.0.46・8.4.13で検証。旧HEADのCI #287の `admission-3` はMicrosoftのAPT配信元HTTP 403で失敗。PR最新HEADの全回帰を確認する。[PR #95](https://github.com/hitosh308/workbooks/pull/95) · [CI #287](https://github.com/hitosh308/workbooks/actions/runs/48752586550)
 - REV02はCI #288の `Test / database` で不足していた `rg` を、DBアクセス拒否の判定箇所で `grep -Fq` に変更した。`rg` がないPATHでMySQL 8.0.46・8.4.13の隔離試験が成功。次回はPR最新HEADの全回帰を確認する。[CI #288のDBジョブ](https://github.com/hitosh308/workbooks/actions/runs/48753622822/job/149875714657)
@@ -81,7 +82,6 @@
 D21-01でさくらのレンタルサーバ スタンダードをMVPの正式な本番として承認。D21-02P（2026年12月8日）でゲスト先行・会員第2段階とする。PR #74でGUEST01の設計レビュー合格。GUEST02で公開モード・会員経路遮断と隔離入場を実装。GUEST03で本番ゲスト運用のコードと隔離試験を追加。GUEST04は二重閉鎖と初回記録の照合、専用DB・上位制御の実機受入から再開する。本番の閉鎖を維持し、公開判断はDEV-024で行う。[実機受入手順](dev-021-guest04-runbook.md) · [設計・受入・依存関係](dev-021-guest-release.md)
 
 GUEST03-REV01は専用復元DBの厳密な共有MySQL例外、復元CI、bootstrapの既存制約と再実行拒否、手動障害復旧を整備。GUEST04でGRANTの採否、FreeBSDの排出、実機mysqldump 8.0.35とサーバー8.0.46の互換性、静的込みの性能、接続権限、RPO/RTOを確認する。[レビュー対応](dev-021-guest-release.md#dev-021-guest03-rev01のレビュー対応) · [手動復旧](dev-021-guest04-runbook.md#障害時の手動復旧)
-
 
 DEV-021-BKP01で、D21-02Aに基づく同一サーバー内の日次バックアップCLIを実装。検証実機のスモーク `2c816de3` は取得・ファイル読戻し成功。検証の日次cron登録と専用DBへのSQL復元はオーナー報告で成功。cron初回実行と詳細証跡の照合が残る。本番は運用条件達成まで保留。[日次バックアップ運用](deployment.md#日次バックアップ)
 
