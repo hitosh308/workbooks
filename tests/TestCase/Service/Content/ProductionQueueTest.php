@@ -129,13 +129,15 @@ final class ProductionQueueTest extends TestCase
         $this->failure('queue_artifact_changed', fn() => $this->store()->receive(
             $entry,
             'completion',
-            [['version' => '10'] + $first],
+            [['version' => '8'] + $first],
         ));
         $this->failure('queue_artifact_conflict', fn() => $this->store()->receive(
             $entry,
             'completion',
             [['id' => 'corrupt-copy', 'sha256Checksum' => str_repeat('b', 64)] + $first],
         ));
+        $entry = $store->receive($entry, 'completion', [['version' => '10'] + $first]);
+        self::assertSame('10', $entry['received']['completion']['completion']['version']);
         self::assertSame($first, QueueSubmissions::select([$copy, $first]));
         self::assertSame($copy, QueueSubmissions::select([$first, $copy], 'copy'));
         self::assertNull(QueueSubmissions::select([$copy], 'completion'));

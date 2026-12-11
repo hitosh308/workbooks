@@ -209,7 +209,7 @@ final class AutRegistrationMysqlTest extends DriveClientTest
                 }
 
                 return [200, ['parents' => ['pending'], 'name' => 'fictional.zip', 'trashed' => false,
-                    'size' => (string)$file['size']] + $file];
+                    'size' => (string)$file['size'], 'version' => (string)((int)$file['version'] + 1)] + $file];
             };
             $driveRun = new DriveRun($this->private, 'staging');
             $settings = DriveSettings::load($this->private, 'staging');
@@ -223,7 +223,12 @@ final class AutRegistrationMysqlTest extends DriveClientTest
                 static fn() => $trusted,
                 static function (): void {
                 },
+                expected: $file,
             ));
+            $audit = QueueDocument::read($this->work . '/registration-observation-' . $file['id'] . '-'
+                . ((int)$file['version'] + 1) . '.json');
+            self::assertSame($file, $audit['expected']);
+            self::assertSame((string)((int)$file['version'] + 1), $audit['observed']['version']);
             $registered = $response['registration'];
             self::assertSame('REGISTERED', $registered['status'], self::encode($registered));
             self::assertSame($registered, $process($trusted));

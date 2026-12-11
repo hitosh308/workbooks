@@ -10,12 +10,14 @@ use App\Service\Drive\DriveHttp;
 use App\Service\Drive\DriveRun;
 use App\Service\Drive\DriveSettings;
 use App\Service\Drive\DriveTokens;
+use App\Service\Drive\QueueCommands;
 use App\Service\Drive\QueuePublication;
 use App\Service\Drive\SupportArchive;
 use App\Service\Drive\SupportReceipts;
 use App\Service\Drive\SupportRefresh;
 use Cake\Database\Connection;
 use Closure;
+use DateTimeImmutable;
 use Firebase\JWT\JWT;
 use Firebase\JWT\Key;
 use GuzzleHttp\Psr7\Request;
@@ -24,6 +26,7 @@ use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\RequestInterface;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
+use ReflectionMethod;
 use RuntimeException;
 use ZipArchive;
 
@@ -163,7 +166,7 @@ class DriveClientTest extends TestCase
         self::assertSame([], glob($this->work . '/.drive-part-*'));
     }
 
-    public function testMetadataChangeDuringDownloadStopsPublication(): void
+    public function testVersionIncreaseDuringDownloadPreservesVerifiedPublication(): void
     {
         $this->override = function (RequestInterface $request): ?array {
             if ($request->getUri()->getQuery() === 'alt=media&supportsAllDrives=true') {
@@ -172,8 +175,78 @@ class DriveClientTest extends TestCase
 
             return null;
         };
+        self::assertSame('2', $this->client()->download('package1', 'bundle.zip')['version']);
+        self::assertSame(self::PENDING, file_get_contents($this->work . '/in-bundle.zip'));
+    }
+
+    public function testSupportIssuanceEightAcceptsByteVerifiedVersionNineWithoutRewritingHistory(): void
+    {
+        $this->profile(['support_enabled' => '1']);
+        unlink($this->work . '/support.zip');
+        $this->supportCandidate($this->work . '/support.zip', '9345737898fcccc4f883ebc5ce13a1a5');
+        $this->results = file_get_contents($this->work . '/support.zip');
+        $manifest = SupportArchive::verify($this->work . '/support.zip', 'staging', 33554432);
+        $this->version = 8;
+        $file = $this->client()->metadata('support');
+        SupportReceipts::confirm($this->work, $manifest);
+        SupportReceipts::confirmIssuance($this->work, $manifest, $file, 'support-folder');
+        $receipt = SupportReceipts::readIssuance($this->work, $manifest['snapshot_id']);
+        $this->version = 9;
+        $settings = DriveSettings::load($this->private, 'staging');
+        $commands = new QueueCommands(
+            $this->private,
+            $this->work,
+            $settings,
+            new DriveRun($this->private, 'staging'),
+            $this->client(...),
+            static fn() => throw new RuntimeException('DB must not be used'),
+        );
+        $method = new ReflectionMethod($commands, 'support');
+        [$observedReceipt] = $method->invoke($commands, $this->client(), new DateTimeImmutable('2026-12-10T01:00:00Z'));
+        self::assertSame($receipt, $observedReceipt);
+        self::assertSame($receipt, SupportReceipts::readIssuance($this->work, $manifest['snapshot_id']));
+        $audit = json_decode(file_get_contents($this->work . '/support-observation-'
+            . $manifest['snapshot_id'] . '-9.json'), true);
+        self::assertSame('8', $audit['issuance']['drive_version']);
+        self::assertSame('9', $audit['after']['version']);
+        self::assertSame(0, $this->patches);
+        $this->version = 8;
+        $this->failure('queue_artifact_changed', fn() => $method->invoke(
+            $commands,
+            $this->client(),
+            new DateTimeImmutable('2026-12-10T01:00:00Z'),
+        ));
+    }
+
+    public function testVersionDecreaseDuringDownloadIsRejected(): void
+    {
+        $this->version = 9;
+        $this->override = function (RequestInterface $request): ?array {
+            if (str_starts_with($request->getUri()->getQuery(), 'alt=media')) {
+                $this->version = 8;
+            }
+
+            return null;
+        };
         $this->failure('changed', fn() => $this->client()->download('package1', 'bundle.zip'));
         self::assertFileDoesNotExist($this->work . '/in-bundle.zip');
+    }
+
+    public function testCurrentMetadataMustMatchEveryPinnedContentField(): void
+    {
+        $record = ['id' => 'support', 'mimeType' => DriveSettings::ZIP, 'size' => 57817,
+            'sha256Checksum' => str_repeat('a', 64), 'version' => '8'];
+        self::assertTrue(DriveClient::matches($record, ['version' => '9'] + $record));
+        foreach (
+            ['id' => 'other', 'mimeType' => DriveSettings::JSON, 'size' => 57818,
+            'sha256Checksum' => str_repeat('b', 64), 'version' => '7'] as $key => $value
+        ) {
+            self::assertFalse(DriveClient::matches($record, [$key => $value] + $record));
+        }
+        self::assertTrue(DriveClient::matches(
+            ['version' => '9999999999999999999'] + $record,
+            ['version' => '10000000000000000000'] + $record,
+        ));
     }
 
     public function testMaintenanceBegunDuringTransferStopsPublication(): void
@@ -555,7 +628,7 @@ class DriveClientTest extends TestCase
         };
         $client->inspectQueueArtifact($record, $run, 'evidence', $inspect);
         $this->failure('changed', fn() => $client->inspectQueueArtifact(
-            ['version' => '6'] + $record,
+            ['version' => '8'] + $record,
             $run,
             'evidence',
             $inspect,
@@ -626,6 +699,8 @@ class DriveClientTest extends TestCase
                     return [200, 'partial'];
                 }
 
+                $version++;
+
                 return [200, $media];
             }
 
@@ -645,12 +720,21 @@ class DriveClientTest extends TestCase
         self::assertSame($first, $queue->sync($projection));
         self::assertSame(1, $updates);
         $original = $media;
+        $journal = file_get_contents($this->work . '/queue-publication.json');
+        $version++;
+        self::assertSame($first, $queue->sync($projection));
+        self::assertSame(
+            json_decode($journal, true)['confirmed'],
+            json_decode(file_get_contents($this->work . '/queue-publication.json'), true)['confirmed'],
+        );
+        self::assertSame(1, $updates);
         $lost = false;
         $changedMedia = false;
         $readBackFails = true;
         $next = ['active' => 'request'] + $projection;
         self::assertTrue($this->failure('integrity', fn() => $queue->sync($next))->updateUnconfirmed);
         $readBackFails = false;
+        $version++;
         $resumed = new QueuePublication($this->work, $this->client());
         self::assertSame(2, $resumed->sync($next)['number']);
         self::assertSame(2, $updates);

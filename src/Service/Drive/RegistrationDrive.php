@@ -5,6 +5,7 @@ namespace App\Service\Drive;
 
 use App\Service\Content\AutRegistration;
 use App\Service\Content\AutRegistrationResults;
+use App\Service\Content\Queue\QueueDocument;
 use Cake\Database\Connection;
 use Closure;
 
@@ -54,6 +55,14 @@ final class RegistrationDrive
         $path = $work . '/in-' . $name;
         try {
             $file = $client->download($id, $name, pendingOnly: true, expected: $expected);
+            if ($expected !== null) {
+                // The request and quality evidence bind the original observation, not a later Drive version.
+                $audit = $work . '/registration-observation-' . $id . '-' . $file['version'] . '.json';
+                if (!DriveSettings::exists($audit)) {
+                    QueueDocument::save($audit, ['expected' => $expected, 'observed' => $file]);
+                }
+                $file = $expected;
+            }
             AutRegistrationResults::requireCompatible($db, $client, $settings->environment, $settings->maxBytes());
             $provider = $staging === null ? $request : static fn() => $prepared($file, $path, $client);
             if ($provider === null) {
