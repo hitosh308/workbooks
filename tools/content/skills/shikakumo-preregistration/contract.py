@@ -226,6 +226,9 @@ def file_record(raw):
 
 
 def normalized(body, choices):
+    require(text(body) and isinstance(choices, list) and choices
+            and all(isinstance(choice, dict) and text(choice.get("body")) for choice in choices),
+            "comparison choices must contain body text")
     def normalize(value):
         return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
     return normalize(body), sorted(normalize(choice["body"]) for choice in choices)

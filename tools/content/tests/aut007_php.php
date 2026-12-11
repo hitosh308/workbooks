@@ -12,6 +12,8 @@ use App\Service\Content\ImportPackage;
 use App\Service\Content\PreregistrationReview;
 use App\Service\Content\QualityScore;
 use App\Service\Content\QuestionContent;
+use App\Service\Content\Queue\OfficialExampleIndex;
+use App\Service\Content\Queue\QueueProfile;
 use App\Service\Drive\SupportArchive;
 
 require dirname(__DIR__) . '/bootstrap.php';
@@ -55,6 +57,24 @@ function aut007Fixture(array $args): mixed
                 'section_hash' => AutContentPackage::masterDigest([]),
                 'freshness' => $freshness,
                 'normalized' => AutEvidenceVerification::duplicateKey($input['normalized']),
+            ];
+        case 'official':
+            $profile = QueueProfile::load($args[1]);
+            $population = (new OfficialExampleIndex($args[1], $profile))->population();
+
+            return [
+                'population' => $population,
+                'keys' => array_map(AutEvidenceVerification::duplicateKey(...), $population['rows']),
+                'matches' => array_map(static function (array $target) use ($population): bool {
+                    $key = AutEvidenceVerification::duplicateKey($target);
+                    foreach ($population['rows'] as $row) {
+                        if ($target['body'] === $row['body'] || $key === AutEvidenceVerification::duplicateKey($row)) {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                }, $input['targets']),
             ];
         case 'quality':
             PreregistrationReview::verifyQuality($input, formal: true);

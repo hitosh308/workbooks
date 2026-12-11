@@ -10,6 +10,7 @@ use App\Service\Drive\DriveHttp;
 use App\Service\Drive\DriveRun;
 use App\Service\Drive\DriveSettings;
 use App\Service\Drive\DriveTokens;
+use App\Service\Drive\QueuePublication;
 use App\Service\Drive\SupportArchive;
 use App\Service\Drive\SupportReceipts;
 use App\Service\Drive\SupportRefresh;
@@ -484,6 +485,180 @@ class DriveClientTest extends TestCase
         self::assertSame($candidate, file_get_contents($this->work . '/support.zip'));
         self::assertSame($id, SupportReceipts::read($this->work, $id)['snapshot_id']);
         self::assertSame(0, $this->patches);
+    }
+
+    public function testQueueReadsOnlyTheApprovedSheetAndVersionedPrivateEvidence(): void
+    {
+        $this->profile([
+            'queue_enabled' => '1', 'queue_file_id' => 'fixed-queue', 'queue_sheet_id' => 'owner-sheet',
+            'queue_worker_email' => 'worker@example.invalid', 'queue_owner_email' => 'owner@example.invalid',
+            'request_folder_id' => 'requests', 'evidence_folder_id' => 'evidence', 'processed_folder_id' => 'processed',
+        ]);
+        $media = 'archived fixture bytes';
+        $run = 'run-' . str_repeat('f', 32);
+        $record = ['id' => 'evidence-one', 'mimeType' => DriveSettings::ZIP, 'size' => strlen($media),
+            'sha256Checksum' => hash('sha256', $media), 'version' => '7'];
+        $wrongParent = false;
+        $writer = 'worker@example.invalid';
+        $canEdit = false;
+        $version = '4';
+        $mutateSheet = false;
+        $this->override = static function (RequestInterface $request) use (
+            &$wrongParent,
+            &$writer,
+            &$canEdit,
+            &$version,
+            &$mutateSheet,
+            $media,
+            $record,
+            $run,
+        ): ?array {
+            $path = $request->getUri()->getPath();
+            $id = basename($path);
+            $visible = ['id' => $id, 'trashed' => false, 'parents' => ['exchange']];
+            if ($request->getUri()->getHost() === 'sheets.googleapis.com') {
+                self::assertSame('Bearer fixture-read', $request->getHeaderLine('Authorization'));
+                self::assertSame('/v4/spreadsheets/owner-sheet/values/Queue%21A%3AG', $path);
+                self::assertSame('valueRenderOption=FORMULA', $request->getUri()->getQuery());
+                if ($mutateSheet) {
+                    $version = '5';
+                }
+
+                return [200, ['values' => [['request_id']]]];
+            }
+
+            return match ($id) {
+                'requests', 'evidence' => [200, $visible + ['mimeType' => DriveSettings::FOLDER]],
+                'owner-sheet' => [200, ['parents' => ['requests']] + $visible + [
+                    'mimeType' => 'application/vnd.google-apps.spreadsheet',
+                    'owners' => [['emailAddress' => 'owner@example.invalid']],
+                    'capabilities' => ['canEdit' => $canEdit], 'version' => $version,
+                ]],
+                'evidence-one' => str_starts_with($request->getUri()->getQuery(), 'alt=media')
+                    ? [200, $media]
+                    : [200, ['parents' => [$wrongParent ? 'other-environment' : 'evidence']] + $visible
+                        + ['name' => $run . '-evidence.zip', 'size' => (string)strlen($media),
+                            'owners' => [['emailAddress' => 'worker@example.invalid']],
+                            'lastModifyingUser' => ['emailAddress' => $writer]] + $record],
+                default => null,
+            };
+        };
+        $client = $this->client();
+        self::assertSame([['request_id']], $client->queueRows());
+        $canEdit = true;
+        $this->failure('queue_permission', $client->queueRows(...));
+        $canEdit = false;
+        $mutateSheet = true;
+        self::assertTrue($this->failure('changed', $client->queueRows(...))->retryable);
+        $inspect = static function ($stream) use ($media): void {
+            self::assertSame($media, (string)$stream);
+        };
+        $client->inspectQueueArtifact($record, $run, 'evidence', $inspect);
+        $this->failure('changed', fn() => $client->inspectQueueArtifact(
+            ['version' => '6'] + $record,
+            $run,
+            'evidence',
+            $inspect,
+        ));
+        $this->failure('target', fn() => $client->download('evidence-one', 'unexpected.zip'));
+        $this->failure('target', fn() => $client->inspectQueueArtifact(
+            ['id' => 'https://example.invalid'] + $record,
+            $run,
+            'evidence',
+            $inspect,
+        ));
+        $writer = 'other@example.invalid';
+        $this->failure('queue_artifact_principal', fn() => $client->inspectQueueArtifact(
+            $record,
+            $run,
+            'evidence',
+            $inspect,
+        ));
+        $writer = 'worker@example.invalid';
+        $wrongParent = true;
+        $this->failure('target', fn() => $client->inspectQueueArtifact($record, $run, 'evidence', $inspect));
+        self::assertSame(0, $this->patches);
+    }
+
+    public function testFixedQueueReadBackRejectsRollbackAndUnmanagedWrites(): void
+    {
+        $this->profile([
+            'queue_enabled' => '1', 'queue_file_id' => 'fixed-queue', 'queue_sheet_id' => 'owner-sheet',
+            'queue_owner_email' => 'owner@example.invalid', 'queue_worker_email' => 'worker@example.invalid',
+            'request_folder_id' => 'requests', 'evidence_folder_id' => 'evidence', 'processed_folder_id' => 'processed',
+        ]);
+        $media = '{}';
+        $version = 1;
+        $lost = true;
+        $readBackFails = false;
+        $changedMedia = false;
+        $updates = 0;
+        $this->override = static function (RequestInterface $request) use (
+            &$media,
+            &$version,
+            &$lost,
+            &$updates,
+            &$readBackFails,
+            &$changedMedia,
+        ): ?array {
+            $id = basename($request->getUri()->getPath());
+            if ($id === 'requests') {
+                return [200, ['id' => $id, 'trashed' => false, 'parents' => ['exchange'],
+                    'mimeType' => DriveSettings::FOLDER]];
+            }
+            if ($id !== 'fixed-queue') {
+                return null;
+            }
+            if ($request->getMethod() === 'PATCH') {
+                self::assertSame('Bearer fixture-write', $request->getHeaderLine('Authorization'));
+                self::assertSame('application/json', $request->getHeaderLine('Content-Type'));
+                $media = (string)$request->getBody();
+                $version++;
+                $updates++;
+                $changedMedia = true;
+
+                return [$lost ? 503 : 200, '{}'];
+            }
+            if (str_starts_with($request->getUri()->getQuery(), 'alt=media')) {
+                if ($readBackFails && $changedMedia) {
+                    $changedMedia = false;
+
+                    return [200, 'partial'];
+                }
+
+                return [200, $media];
+            }
+
+            return [200, [
+                'id' => $id, 'trashed' => false, 'parents' => ['requests'], 'name' => 'queue.json',
+                'mimeType' => DriveSettings::JSON, 'version' => (string)$version, 'size' => (string)strlen($media),
+                'sha256Checksum' => hash('sha256', $media),
+            ]];
+        };
+        $client = $this->client();
+        $queue = new QueuePublication($this->work, $client);
+        $projection = ['environment' => 'staging', 'generation' => 'fixture', 'active' => null, 'entries' => []];
+        $this->failure('queue_managed', fn() => $client->update('queue'));
+        $first = $queue->sync($projection);
+        self::assertSame(1, $first['number']);
+        self::assertSame(hash('sha256', $media), $first['sha256']);
+        self::assertSame($first, $queue->sync($projection));
+        self::assertSame(1, $updates);
+        $original = $media;
+        $lost = false;
+        $changedMedia = false;
+        $readBackFails = true;
+        $next = ['active' => 'request'] + $projection;
+        self::assertTrue($this->failure('integrity', fn() => $queue->sync($next))->updateUnconfirmed);
+        $readBackFails = false;
+        $resumed = new QueuePublication($this->work, $this->client());
+        self::assertSame(2, $resumed->sync($next)['number']);
+        self::assertSame(2, $updates);
+        $this->failure('queue_generation', fn() => $queue->sync(['generation' => 'different'] + $projection));
+        $version++;
+        $media = $original;
+        $this->failure('queue_publication', fn() => $queue->sync($projection));
+        self::assertSame(2, $updates);
     }
 
     /** Exercise a freshly generated MySQL archive using the same fixture transport as the isolated Drive cases. */

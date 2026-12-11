@@ -1,0 +1,267 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Test\TestCase\Service\Content;
+
+use App\Service\Content\AutQualityRule;
+use App\Service\Content\Cnt122QualityRule;
+use App\Service\Content\Queue\ProductionQueue;
+use App\Service\Content\Queue\QueueDocument;
+use App\Service\Content\Queue\QueueProfile;
+use App\Service\Drive\DriveFailure;
+use App\Service\Drive\DriveRun;
+use App\Service\Drive\DriveSettings;
+use App\Service\Drive\QueueSubmissions;
+use Closure;
+use DateTimeImmutable;
+use PHPUnit\Framework\TestCase;
+
+final class ProductionQueueTest extends TestCase
+{
+    private string $private;
+    private QueueProfile $profile;
+    private DriveSettings $settings;
+    private string|false $rule;
+    private DateTimeImmutable $now;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->private = sys_get_temp_dir() . '/aut008-' . bin2hex(random_bytes(16));
+        self::assertTrue(mkdir($this->private, 0700));
+        $this->now = new DateTimeImmutable('-1 day');
+        $this->rule = getenv('AUT_QUALITY_APPROVED_RULE');
+        putenv('AUT_QUALITY_APPROVED_RULE=' . json_encode([
+            'environment' => 'staging', 'version' => AutQualityRule::VERSION, 'approval_ref' => AutQualityRule::APPROVAL,
+            'certification' => AutQualityRule::CERTIFICATION, 'exam' => AutQualityRule::EXAM, 'enabled' => true,
+            'media' => 'NONE', 'masters' => 'EXISTING_ONLY', 'required_checks' => Cnt122QualityRule::CHECKS,
+            'starts_at' => $this->now->modify('-1 day')->format('Y-m-d\TH:i:s\Z'),
+        ], JSON_THROW_ON_ERROR));
+        $slot = [
+            'knowledge' => 'FIRST', 'domains' => ['DOMAIN'], 'difficulty' => 'STANDARD', 'choice_count' => 4,
+            'learning_goal' => 'Fixture learning goal', 'syllabus_ids' => ['S1'], 'weight' => 1,
+        ];
+        QueueDocument::save($this->private . '/aut-queue-profile.json', [
+            'format' => 'aut-queue-profile-1', 'environment' => 'staging', 'generation' => 'generation-one',
+            'worker' => 'fixture-worker', 'observer' => 'fixture-observer', 'method' => 'INDEPENDENT_WITNESS',
+            'skill_commit' => str_repeat('a', 40), 'official_index_sha256' => str_repeat('b', 64),
+            'observer_email' => 'observer@example.invalid',
+            'max_requested' => 10, 'allocation' => [$slot, ['knowledge' => 'SECOND'] + $slot],
+        ]);
+        QueueDocument::save($this->private . '/drive.json', [
+            'environment' => 'staging', 'enabled' => '1', 'queue_enabled' => '1',
+            'exchange_folder_id' => 'exchange', 'support_folder_id' => 'support-folder', 'support_file_id' => 'support',
+            'pending_folder_id' => 'pending', 'results_folder_id' => 'results-folder', 'results_file_id' => 'results',
+            'request_folder_id' => 'requests', 'processed_folder_id' => 'processed', 'evidence_folder_id' => 'evidence',
+            'queue_sheet_id' => 'sheet', 'queue_owner_email' => 'owner@example.invalid',
+            'queue_file_id' => 'fixed-queue', 'queue_worker_email' => 'worker@example.invalid',
+            'service_account_email' => 'fixture@testing.invalid.iam.gserviceaccount.com',
+        ]);
+        touch($this->private . '/deploy.lock');
+        chmod($this->private . '/deploy.lock', 0600);
+        $this->profile = QueueProfile::load($this->private);
+        $this->settings = DriveSettings::load($this->private, 'staging');
+        $this->store(initialize: true);
+    }
+
+    protected function tearDown(): void
+    {
+        foreach (glob($this->private . '/*') as $file) {
+            unlink($file);
+        }
+        rmdir($this->private);
+        putenv($this->rule === false ? 'AUT_QUALITY_APPROVED_RULE' : 'AUT_QUALITY_APPROVED_RULE=' . $this->rule);
+        parent::tearDown();
+    }
+
+    public function testDailyPriorityTieStableAcrossSortingAndNoReuse(): void
+    {
+        $rows = [ProductionQueue::INPUTS, $this->row('first', 5), $this->row('second', 5), $this->row('urgent', 1),
+            $this->row('disabled', 0, false)];
+        $entry = $this->store()->claim($rows, 'work-one', $this->now);
+        self::assertSame('urgent', $entry['input']['request_id']);
+        $this->failure('queue_active', fn() => $this->store()->claim($rows, 'work-two', $this->now->modify('+1 day')));
+        $this->failure('queue_duplicate', fn() => $this->store()->claim(
+            [...$rows, $this->row('urgent', 1)],
+            'work-one',
+            $this->now,
+        ));
+        self::assertSame($entry, $this->store()->claim($rows, 'work-one', $this->now));
+        $this->store()->hold($entry, 'fixture_hold', $this->now);
+        self::assertSame('IDLE', $this->store()->claim($rows, 'work-two', $this->now)['state']);
+        [$header, $first, $second] = $rows;
+        $next = $this->store()->claim(
+            [$header, $second, $first, $rows[3], $rows[4]],
+            'work-two',
+            $this->now->modify('+1 day'),
+        );
+        self::assertSame('first', $next['input']['request_id']);
+        self::assertNotSame($entry['request']['run_id'], $next['request']['run_id']);
+        $this->failure('queue_request_changed', fn() => $this->store()->requireUnchanged(
+            [$header, $this->row('first', 9)],
+            $next,
+        ));
+        $this->failure('registration_disabled', $this->settings->requireQueueRegistration(...));
+
+        $lock = new DriveRun($this->private, 'staging');
+        $lock->exclusive(fn() => $this->failure('busy', fn() => $lock->exclusive(static fn() => null)));
+    }
+
+    public function testOneGrantAndExactSubmissionBeforeUnknownCommit(): void
+    {
+        $rows = [ProductionQueue::INPUTS, $this->row('first', 0), $this->row('second', 1)];
+        $store = $this->store();
+        $entry = $store->claim($rows, 'server', $this->now);
+        $entry = $this->plan($store, $entry);
+        self::assertSame('SECOND', $entry['request']['plan']['P0001']['knowledge']);
+        self::assertSame('FIRST', $entry['request']['plan']['P0002']['knowledge']);
+        $completion = ['id' => 'completion', 'size' => 15, 'sha256Checksum' => str_repeat('d', 64)];
+        $evidence = ['id' => 'private-artifact', 'size' => 20, 'sha256Checksum' => str_repeat('e', 64)];
+        $counts = ['requested' => 2, 'produced' => 2, 'passed' => 1, 'held' => 1, 'failed' => 0];
+        $ticket = ['file' => ['sha256Checksum' => str_repeat('a', 64)]];
+        $entry = $store->grant($entry, 'work-' . str_repeat('1', 32), $ticket);
+        $this->failure('queue_executor', fn() => $this->store()->grant($entry, 'work-' . str_repeat('2', 32), $ticket));
+        $version = ['version' => '9', 'mimeType' => DriveSettings::ZIP];
+        $first = $completion + $version;
+        $copy = ['id' => 'copy', 'version' => '1'] + $first;
+        $entry = $store->receive($entry, 'completion', [$first]);
+        self::assertSame('PRODUCING', $this->store()->active()['state']);
+        $this->failure('queue_artifact_changed', fn() => $this->store()->receive(
+            $entry,
+            'completion',
+            [['version' => '10'] + $first],
+        ));
+        $this->failure('queue_artifact_conflict', fn() => $this->store()->receive(
+            $entry,
+            'completion',
+            [['id' => 'corrupt-copy', 'sha256Checksum' => str_repeat('b', 64)] + $first],
+        ));
+        self::assertSame($first, QueueSubmissions::select([$copy, $first]));
+        self::assertSame($copy, QueueSubmissions::select([$first, $copy], 'copy'));
+        self::assertNull(QueueSubmissions::select([$copy], 'completion'));
+        $this->failure('queue_artifact_conflict', fn() => QueueSubmissions::select(
+            [$first, ['sha256Checksum' => str_repeat('b', 64)] + $copy],
+        ));
+        $this->failure('queue_counts', fn() => $store->submit(
+            $entry,
+            $evidence + $version,
+            null,
+            $counts,
+            null,
+            $this->now,
+        ));
+        $this->failure('queue_counts', fn() => $store->submit(
+            $entry,
+            $evidence + $version,
+            $first,
+            $counts,
+            null,
+            $this->now,
+        ));
+        $entry = $store->submit(
+            $entry,
+            $evidence + $version,
+            $first,
+            $counts,
+            ['id' => 'observer-record'],
+            $this->now,
+        );
+        self::assertSame('REGISTRATION_WAIT', $entry['state']);
+        $unknown = $store->beforeRegistration($entry);
+        self::assertSame('RESULT_UNKNOWN', $this->store()->active()['state']);
+        $this->failure('queue_transition', fn() => $store->hold($unknown, 'fixture_hold', $this->now));
+        $this->failure('queue_active', fn() => $this->store()->claim($rows, 'work-two', $this->now->modify('+1 day')));
+        $result = array_intersect_key($entry['request'], array_flip(['environment', 'request_id', 'run_id', 'package_id']))
+            + ['result_id' => '8', 'drive_file_id' => $completion['id'], 'drive_version' => '9',
+                'zip_sha256' => $completion['sha256Checksum'], 'status' => 'REGISTERED',
+                'retryable' => false, 'error' => null, 'counts' => $counts + ['registered' => 1]];
+        $this->failure('queue_result', fn() => $store->result(
+            $unknown,
+            ['drive_version' => '8'] + $result,
+            false,
+            $this->now,
+        ));
+        $unsent = $store->result($unknown, $result, false, $this->now);
+        self::assertSame('RESULT_UNSENT', $this->store()->active()['state']);
+        $partial = $store->result($unsent, $result, true, $this->now);
+        self::assertSame('PARTIALLY_REGISTERED', $partial['state']);
+        self::assertSame($result, $this->store()->checkpoint());
+        self::assertTrue($partial['archive_pending']);
+        self::assertNull($this->store()->active());
+        $next = $store->claim($rows, 'work-two', $this->now->modify('+1 day'));
+        self::assertSame('second', $next['input']['request_id']);
+        self::assertFalse($store->archive($partial)['archive_pending']);
+        self::assertSame($next, $this->store()->active());
+    }
+
+    public function testZeroPassDistinguishesHoldAndRejection(): void
+    {
+        $store = $this->store();
+        $rows = [ProductionQueue::INPUTS, $this->row('first', 0), $this->row('second', 1)];
+        foreach (['HELD', 'REJECTED'] as $day => $status) {
+            $now = $this->now->modify("+$day day");
+            $entry = $this->plan($store, $store->claim($rows, 'server', $now));
+            $entry = $store->grant($entry, 'work-' . str_repeat('3', 32), ['file' => ['id' => 'claim']]);
+            $evidence = ['id' => "artifact-$day", 'size' => 20, 'sha256Checksum' => str_repeat('e', 64)];
+            $counts = ['requested' => 2, 'produced' => 2, 'passed' => 0, 'held' => $day === 0 ? 2 : 0,
+                'failed' => $day === 0 ? 0 : 2];
+            $entry = $store->submit(
+                $entry,
+                $evidence + ['version' => '1', 'mimeType' => DriveSettings::ZIP],
+                null,
+                $counts,
+                null,
+                $now,
+            );
+            self::assertSame($status, $entry['state']);
+            self::assertNull($entry['completion']);
+            self::assertNull($store->active());
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $entry
+     * @return array<string,mixed>
+     */
+    private function plan(ProductionQueue $store, array $entry): array
+    {
+        $scope = ['certification' => AutQualityRule::CERTIFICATION, 'exam' => AutQualityRule::EXAM];
+        $coverage = [
+            'exam_knowledge' => [$scope + ['knowledge' => 'FIRST', 'active_inclusions' => 3],
+                $scope + ['knowledge' => 'SECOND', 'active_inclusions' => 0]],
+            'domain_knowledge' => [$scope + ['knowledge' => 'FIRST', 'domain' => 'DOMAIN'],
+                $scope + ['knowledge' => 'SECOND', 'domain' => 'DOMAIN']],
+        ];
+        $receipt = [
+            'manifest' => [
+                'snapshot_id' => str_repeat('a', 32), 'comparison_digest' => str_repeat('c', 64),
+                'environment' => 'staging', 'acquired_at' => $this->now->format('Y-m-d\TH:i:s\Z'),
+            ],
+            'drive_file_id' => 'support', 'drive_parent_id' => 'support-folder', 'mime_type' => DriveSettings::ZIP,
+            'drive_version' => '1', 'zip_sha256' => str_repeat('b', 64), 'zip_size' => 100,
+        ];
+
+        return $store->plan($entry, $receipt, $coverage, $this->now);
+    }
+
+    /** @return list<string|int|bool> */
+    private function row(string $id, int $priority, bool $enabled = true): array
+    {
+        return [$id, $priority, AutQualityRule::CERTIFICATION, AutQualityRule::EXAM, 2, '', $enabled];
+    }
+
+    private function store(bool $initialize = false): ProductionQueue
+    {
+        return new ProductionQueue($this->private . '/state.json', $this->profile, $initialize);
+    }
+
+    private function failure(string $category, Closure $work): void
+    {
+        try {
+            $work();
+            self::fail('Expected queue failure');
+        } catch (DriveFailure $failure) {
+            self::assertSame($category, $failure->category);
+        }
+    }
+}

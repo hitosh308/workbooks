@@ -32,12 +32,25 @@ final class DriveClient
     /** @return list<DriveRecord> */
     public function listPending(): array
     {
-        $this->folder($this->settings->id('exchange_folder_id'));
         $folder = $this->settings->id('pending_folder_id');
+
+        return $this->listFiles($folder);
+    }
+
+    /**
+     * @param array{parent:string,mime:string,name:string,pattern:string,principal:string}|null $target
+     * @return list<DriveRecord>
+     */
+    private function listFiles(string $folder, ?array $target = null): array
+    {
+        $this->folder($this->settings->id('exchange_folder_id'));
         $this->folder($folder, $this->settings->id('exchange_folder_id'));
+        $filter = $target === null ? '' : ($target['pattern'] === '' ? " and name = '{$target['name']}'"
+            : " and name contains '{$target['name']}'");
         $query = [
-            'q' => "'$folder' in parents and trashed = false",
-            'fields' => 'nextPageToken,incompleteSearch,files(' . self::FIELDS . ')',
+            'q' => "'$folder' in parents and trashed = false" . $filter,
+            'fields' => 'nextPageToken,incompleteSearch,files(' . self::FIELDS
+                . ($target === null ? '' : ',owners(emailAddress),lastModifyingUser(emailAddress)') . ')',
             'pageSize' => 100,
             'includeItemsFromAllDrives' => 'true',
         ];
@@ -58,7 +71,8 @@ final class DriveClient
                 if ($this->settings->isFolderId($id) || $this->fixed($id) !== null) {
                     throw new DriveFailure('target');
                 }
-                $files[$id] = $this->record($metadata, $id);
+                $files[$id] = $target === null ? $this->record($metadata, $id)
+                    : $this->queueRecord($metadata, $id, $target);
             }
             if (!array_key_exists('nextPageToken', $result)) {
                 return array_values($files);
@@ -81,14 +95,25 @@ final class DriveClient
         return $this->fetchRecord($id);
     }
 
-    /** @return DriveRecord */
-    public function download(string $id, string $name, bool $pendingOnly = false): array
-    {
+    /**
+     * @param DriveRecord|null $expected Server-pinned file for a registered queue run.
+     * @return DriveRecord
+     */
+    public function download(
+        string $id,
+        string $name,
+        bool $pendingOnly = false,
+        ?array $expected = null,
+    ): array {
         $this->files->validateName($name);
         if ($pendingOnly && $this->fixed($id) !== null) {
             throw new DriveFailure('target');
         }
-        [$record, $file] = $this->verified($this->metadata($id));
+        $metadata = $this->metadata($id);
+        if ($expected !== null && $expected !== $metadata) {
+            throw new DriveFailure('changed');
+        }
+        [$record, $file] = $this->verified($metadata);
         try {
             ($this->admit)();
             $this->files->publish($name, $file);
@@ -99,18 +124,171 @@ final class DriveClient
         }
     }
 
+    /** @return list<list<mixed>> Owner input from the one configured spreadsheet and range. */
+    public function queueRows(): array
+    {
+        $url = $this->settings->queueSheetUrl();
+        $id = $this->settings->id('queue_sheet_id');
+        $parent = $this->settings->id('request_folder_id');
+        $this->folder($this->settings->id('exchange_folder_id'));
+        $this->folder($parent, $this->settings->id('exchange_folder_id'));
+        $version = function () use ($id, $parent): string {
+            $meta = $this->json($this->get(
+                DriveHttp::API . '/' . $id,
+                ['fields' => self::IDENTITY . ',version,owners(emailAddress),capabilities(canEdit)'],
+                self::JSON_LIMIT,
+            ));
+            $this->identity($meta, $id, 'application/vnd.google-apps.spreadsheet', $parent);
+            if (
+                ($meta['owners'] ?? null) !== [['emailAddress' => $this->settings->id('queue_owner_email')]]
+                || ($meta['capabilities']['canEdit'] ?? null) !== false
+            ) {
+                throw new DriveFailure('queue_permission');
+            }
+            if (!is_string($meta['version'] ?? null) || !ctype_digit($meta['version'])) {
+                throw new DriveFailure('remote_response');
+            }
+
+            return $meta['version'];
+        };
+        $before = $version();
+        $response = $this->json($this->http->request(new Request('GET', $url, [
+            'Authorization' => $this->tokens->authorization(false),
+        ]), self::JSON_LIMIT));
+        $rows = $response['values'] ?? null;
+        if ($version() !== $before) {
+            throw new DriveFailure('changed', retryable: true);
+        }
+        if (!is_array($rows) || !array_is_list($rows)) {
+            throw new DriveFailure('remote_response');
+        }
+
+        return $rows;
+    }
+
+    /** @return list<DriveRecord> */
+    public function listQueueArtifacts(string $run, string $role, ?string $principal = null): array
+    {
+        $target = $this->queueTarget($run, $role, $principal);
+
+        return $this->listFiles($target['parent'], $target);
+    }
+
+    /**
+     * @param DriveRecord $expected
+     * @param \Closure(\Psr\Http\Message\StreamInterface):void $inspect
+     */
+    public function inspectQueueArtifact(
+        array $expected,
+        string $runId,
+        string $role,
+        Closure $inspect,
+        ?string $principal = null,
+    ): void {
+        $target = $this->queueTarget($runId, $role, $principal);
+        $id = $expected['id'];
+        if (
+            !DriveSettings::validId($id) || $this->settings->isFolderId($id) || $this->fixed($id) !== null
+            || $id === $this->settings->id('queue_sheet_id')
+        ) {
+            throw new DriveFailure('target');
+        }
+        $this->folder($this->settings->id('exchange_folder_id'));
+        $this->folder($target['parent'], $this->settings->id('exchange_folder_id'));
+        $fetch = function () use ($id, $target): array {
+            $meta = $this->json($this->get(
+                DriveHttp::API . '/' . $id,
+                ['fields' => self::FIELDS . ',owners(emailAddress),lastModifyingUser(emailAddress)'],
+                self::JSON_LIMIT,
+            ));
+
+            return $this->queueRecord($meta, $id, $target);
+        };
+        if ($fetch() !== $expected) {
+            throw new DriveFailure('changed');
+        }
+        [, $file] = $this->verified($expected, $fetch);
+        $body = Utils::streamFor($file);
+        try {
+            $inspect($body);
+        } finally {
+            $body->close();
+        }
+    }
+
+    /** @return array{parent:string,mime:string,name:string,pattern:string,principal:string} */
+    private function queueTarget(string $run, string $role, ?string $principal): array
+    {
+        $this->settings->requireQueue();
+        if (preg_match('/\Arun-[0-9a-f]{32}\z/', $run) !== 1) {
+            throw new DriveFailure('target');
+        }
+        [$folder, $suffix, $mime] = match ($role) {
+            'evidence' => ['evidence_folder_id', '-evidence.zip', DriveSettings::ZIP],
+            'completion' => ['pending_folder_id', '-completion.zip', DriveSettings::ZIP],
+            'processed' => ['processed_folder_id', '-completion.zip', DriveSettings::ZIP],
+            'claim' => ['evidence_folder_id', '-claim-', DriveSettings::JSON],
+            'observation' => ['evidence_folder_id', '-observation.json', DriveSettings::JSON],
+            default => throw new DriveFailure('target'),
+        };
+        $name = $run . $suffix;
+        if ($role === 'observation' && $principal === null) {
+            throw new DriveFailure('target');
+        }
+
+        return [
+            'parent' => $this->settings->id($folder), 'name' => $name, 'mime' => $mime,
+            'pattern' => $role === 'claim' ? '~\A' . $name . 'work-[a-f0-9]{32}\.json\z~' : '',
+            'principal' => $principal ?? $this->settings->id('queue_worker_email'),
+        ];
+    }
+
+    /**
+     * @param array<mixed> $meta
+     * @param array{parent:string,mime:string,name:string,pattern:string,principal:string} $target
+     * @return DriveRecord
+     */
+    private function queueRecord(array $meta, string $id, array $target): array
+    {
+        $principal = $target['principal'];
+        if (
+            ($meta['owners'] ?? null) !== [['emailAddress' => $principal]]
+            || ($meta['lastModifyingUser']['emailAddress'] ?? null) !== $principal
+        ) {
+            throw new DriveFailure('queue_artifact_principal');
+        }
+        $name = $meta['name'] ?? null;
+        if ($target['pattern'] !== '' && (!is_string($name) || preg_match($target['pattern'], $name) !== 1)) {
+            throw new DriveFailure('target');
+        }
+
+        return $this->record($meta, $id, [
+            'id' => $id, 'parent' => $target['parent'], 'mime' => $target['mime'],
+            'name' => $target['pattern'] === '' ? $target['name'] : $name,
+        ]);
+    }
+
     /**
      * Read back a configured fixed file without staging a local copy or requesting write access.
      *
      * @param \Closure(\Psr\Http\Message\StreamInterface):void $inspect Inspect the verified contents.
+     * @param DriveRecord|null $expected
+     * @return DriveRecord
      */
-    public function inspectFixed(string $role, Closure $inspect): void
+    public function inspectFixed(string $role, Closure $inspect, ?array $expected = null): array
     {
-        $this->inspectVerified($this->metadata($this->settings->writable($role)['id']), $inspect);
+        $record = $this->metadata($this->settings->writable($role)['id']);
+        if ($expected !== null && $expected !== $record) {
+            throw new DriveFailure('changed');
+        }
+        $this->inspectVerified($record, $inspect);
+
+        return $record;
     }
 
     /**
      * @param \Closure(\Psr\Http\Message\StreamInterface):void|null $checkCurrent Check the current verified bytes.
+     * @param DriveRecord|null $expectedBase
      * @return array{file:DriveRecord,result:string}
      */
     public function update(
@@ -118,7 +296,11 @@ final class DriveClient
         bool $verifyOnly = false,
         ?string $localName = null,
         ?Closure $checkCurrent = null,
+        ?array $expectedBase = null,
     ): array {
+        if ($role === 'queue' && !$verifyOnly && $expectedBase === null) {
+            throw new DriveFailure('queue_managed');
+        }
         $target = $this->settings->writable($role);
         $localName ??= $target['name'];
         $this->files->validateName($localName);
@@ -126,6 +308,9 @@ final class DriveClient
         try {
             $hash = $this->digest($source);
             $before = $this->metadata($target['id']);
+            if ($expectedBase !== null && $before !== $expectedBase) {
+                throw new DriveFailure('changed');
+            }
             if ($verifyOnly || hash_equals($hash, $before['sha256Checksum'])) {
                 return [
                     'file' => $this->verifyUpdate($before, $hash),
@@ -196,14 +381,15 @@ final class DriveClient
 
     /**
      * @param mixed $metadata Decoded Drive file resource.
+     * @param array{id:string,parent:string,name:string,mime:string}|null $target
      * @return DriveRecord
      */
-    private function record(mixed $metadata, string $id): array
+    private function record(mixed $metadata, string $id, ?array $target = null): array
     {
         if (!is_array($metadata)) {
             throw new DriveFailure('remote_response');
         }
-        $target = $this->fixed($id);
+        $target ??= $this->fixed($id);
         $mime = $target['mime'] ?? DriveSettings::ZIP;
         $parent = $target['parent'] ?? $this->settings->id('pending_folder_id');
         $this->identity($metadata, $id, $mime, $parent, $target['name'] ?? null);
@@ -251,7 +437,7 @@ final class DriveClient
     /** @return array{id:string,parent:string,name:string,mime:string}|null */
     private function fixed(string $id): ?array
     {
-        foreach (['support', 'results'] as $role) {
+        foreach ($this->settings->writableRoles() as $role) {
             $target = $this->settings->writable($role);
             if ($id === $target['id']) {
                 return $target;
@@ -263,9 +449,10 @@ final class DriveClient
 
     /**
      * @param DriveRecord $record Metadata confirmed just before fetching the media.
+     * @param (\Closure():DriveRecord)|null $fetch
      * @return array{DriveRecord,resource}
      */
-    private function verified(array $record): array
+    private function verified(array $record, ?Closure $fetch = null): array
     {
         $id = $record['id'];
         $response = $this->get(DriveHttp::API . '/' . $id, ['alt' => 'media'], $this->settings->maxBytes());
@@ -274,7 +461,7 @@ final class DriveClient
             if ($body->getSize() !== $record['size'] || !hash_equals($record['sha256Checksum'], $this->digest($body))) {
                 throw new DriveFailure('integrity');
             }
-            if ($this->fetchRecord($id) !== $record) {
+            if (($fetch === null ? $this->fetchRecord($id) : $fetch()) !== $record) {
                 throw new DriveFailure('changed');
             }
             $file = $body->detach();

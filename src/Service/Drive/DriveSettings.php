@@ -16,6 +16,8 @@ final class DriveSettings
     private const FOLDER_ID_FIELDS = [
         'exchange_folder_id', 'support_folder_id', 'pending_folder_id', 'results_folder_id',
     ];
+    private const QUEUE_FOLDERS = ['request_folder_id', 'evidence_folder_id', 'processed_folder_id'];
+    private const QUEUE_IDS = [...self::QUEUE_FOLDERS, 'queue_sheet_id', 'queue_file_id'];
     private const ID_FIELDS = [...self::FOLDER_ID_FIELDS, 'support_file_id', 'results_file_id'];
 
     /** @param array<string,string> $values Private Drive settings. */
@@ -65,7 +67,11 @@ final class DriveSettings
             throw new DriveFailure('configuration');
         }
         $ids = [];
-        foreach (self::ID_FIELDS as $field) {
+        $fields = self::ID_FIELDS;
+        if (array_intersect_key($this->values, array_flip(self::QUEUE_IDS))) {
+            $fields = [...$fields, ...self::QUEUE_IDS];
+        }
+        foreach ($fields as $field) {
             $id = $this->id($field);
             if (!self::validId($id) || isset($ids[$id])) {
                 throw new DriveFailure('configuration');
@@ -86,9 +92,9 @@ final class DriveSettings
         if (($other['environment'] ?? '') !== $expected || ($other['service_account_email'] ?? '') === $this->email()) {
             throw new DriveFailure('environment');
         }
-        foreach (self::ID_FIELDS as $field) {
-            foreach (self::ID_FIELDS as $otherField) {
-                if (($other[$otherField] ?? '') === $this->id($field)) {
+        foreach ([...self::ID_FIELDS, ...self::QUEUE_IDS] as $field) {
+            foreach ([...self::ID_FIELDS, ...self::QUEUE_IDS] as $otherField) {
+                if ($this->id($field) !== '' && ($other[$otherField] ?? '') === $this->id($field)) {
                     throw new DriveFailure('environment');
                 }
             }
@@ -136,14 +142,76 @@ final class DriveSettings
                 'id' => $this->id('results_file_id'), 'parent' => $this->id('results_folder_id'),
                 'name' => 'results.json', 'mime' => self::JSON,
             ],
+            'queue' => $this->queueTarget(),
             default => throw new DriveFailure('target'),
         };
+    }
+
+    /** @return array{id:string,parent:string,name:string,mime:string} */
+    private function queueTarget(): array
+    {
+        $this->requireQueue();
+
+        return [
+            'id' => $this->id('queue_file_id'), 'parent' => $this->id('request_folder_id'),
+            'name' => 'queue.json', 'mime' => self::JSON,
+        ];
+    }
+
+    /** @return list<string> */
+    public function writableRoles(): array
+    {
+        return $this->environment === 'staging' && ($this->values['queue_enabled'] ?? '0') === '1'
+            ? ['support', 'results', 'queue'] : ['support', 'results'];
     }
 
     /** Keep configured folder IDs out of file operations. */
     public function isFolderId(string $id): bool
     {
-        return in_array($id, array_map($this->id(...), self::FOLDER_ID_FIELDS), true);
+        return in_array($id, array_map($this->id(...), [...self::FOLDER_ID_FIELDS, ...self::QUEUE_FOLDERS]), true);
+    }
+
+    /** Only the admitted staging queue may read its fixed input range and scoped evidence. */
+    public function requireQueue(): void
+    {
+        if (
+            $this->environment !== 'staging' || ($this->values['queue_enabled'] ?? '0') !== '1'
+            || $this->id('queue_sheet_id') === '' || $this->id('queue_file_id') === ''
+            || !filter_var($this->id('queue_owner_email'), FILTER_VALIDATE_EMAIL)
+            || !filter_var($this->id('queue_worker_email'), FILTER_VALIDATE_EMAIL)
+            || strcasecmp($this->email(), $this->id('queue_owner_email')) === 0
+            || strcasecmp($this->id('queue_worker_email'), $this->id('queue_owner_email')) === 0
+            || strcasecmp($this->id('queue_worker_email'), $this->email()) === 0
+        ) {
+            throw new DriveFailure('queue_disabled');
+        }
+    }
+
+    /** @return array<string,string> The identity of the queue's authorized Drive exchange. */
+    public function queueScope(): array
+    {
+        return array_intersect_key($this->values, array_flip([
+            ...self::ID_FIELDS, ...self::QUEUE_IDS, 'queue_owner_email', 'queue_worker_email', 'service_account_email',
+        ]));
+    }
+
+    /** Exact Google Sheets read endpoint. Formula rendering lets the receiver reject computed inputs. */
+    public function queueSheetUrl(): string
+    {
+        $this->requireQueue();
+
+        return 'https://sheets.googleapis.com/v4/spreadsheets/' . $this->id('queue_sheet_id')
+            . '/values/Queue%21A%3AG?valueRenderOption=FORMULA';
+    }
+
+    /** Require the separate owner-controlled staging registration switch. */
+    public function requireQueueRegistration(): void
+    {
+        $this->requireQueue();
+        $this->requireRegistrationEnabled();
+        if (($this->values['queue_registration_enabled'] ?? '0') !== '1') {
+            throw new DriveFailure('registration_disabled');
+        }
     }
 
     /** Allow a Drive ID to be used as a path segment and a list-query value. */

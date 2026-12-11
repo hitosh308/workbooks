@@ -2,6 +2,7 @@
 <?php
 declare(strict_types=1);
 
+use App\Service\Content\Queue\QueueDocument;
 use App\Service\Drive\DriveClient;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveFiles;
@@ -9,6 +10,7 @@ use App\Service\Drive\DriveHttp;
 use App\Service\Drive\DriveRun;
 use App\Service\Drive\DriveSettings;
 use App\Service\Drive\DriveTokens;
+use App\Service\Drive\QueueCommands;
 use App\Service\Drive\RegistrationDrive;
 use App\Service\Drive\SupportRefresh;
 use App\Service\Release\GuestDatabase;
@@ -29,12 +31,16 @@ $command = $argv[1] ?? '';
 $id = $argv[2] ?? '';
 if ($command === '--help' && $argc === 2) {
     echo "Usage: php bin/content-drive {list|metadata ID|download ID LOCAL_NAME|update ROLE|verify ROLE|refresh-support|register-package ID|resend-results}\n";
-    echo "Fixed file roles: support, results\n";
+    echo "Fixed file roles: support, results (queue.json is managed by queue commands)\n";
+    echo "Staging queue commands: queue-initialize, queue-state, queue-tick, queue-register,\n";
+    echo "  queue-hold, queue-resume, queue-official\n";
     exit(0);
 }
 $expected = [
     'list' => 2, 'metadata' => 3, 'download' => 4, 'update' => 3, 'verify' => 3, 'refresh-support' => 2,
     'register-package' => 3, 'resend-results' => 2,
+    'queue-initialize' => 2, 'queue-state' => 2, 'queue-tick' => 2, 'queue-register' => 2,
+    'queue-hold' => 2, 'queue-resume' => 2, 'queue-official' => 2,
 ];
 if (!isset($expected[$command]) || $argc !== $expected[$command]) {
     fwrite(STDERR, "Invalid arguments. Use --help.\n");
@@ -46,9 +52,11 @@ $counts = null;
 $snapshotId = null;
 $acquiredAt = null;
 $registrationResult = null;
-$automation = in_array($command, ['refresh-support', 'register-package', 'resend-results'], true);
+$queueOperation = str_starts_with($command, 'queue-');
+$automation = $queueOperation || in_array($command, ['refresh-support', 'register-package', 'resend-results'], true);
 $target = match ($command) {
     'list' => 'pending',
+    'queue-register' => 'queue',
     'refresh-support' => 'support',
     'resend-results' => 'results',
     'metadata', 'download', 'register-package' => 'sha256:' . hash('sha256', $id),
@@ -120,6 +128,7 @@ try {
         $other,
         $run,
         $command,
+        $queueOperation,
         $id,
         $argv,
         $root,
@@ -161,6 +170,16 @@ try {
 
             return $connection;
         };
+        if ($queueOperation) {
+            $input = [];
+            if (!in_array($command, ['queue-initialize', 'queue-register', 'queue-tick', 'queue-official'], true)) {
+                $bytes = stream_get_contents(STDIN, 1048577);
+                QueueDocument::check(is_string($bytes) && strlen($bytes) <= 1048576, 'queue_capacity');
+                $input = trim($bytes) === '{}' ? [] : QueueDocument::decode($bytes);
+            }
+
+            return (new QueueCommands($private, $work, $settings, $run, $drive, $db))->execute($command, $input);
+        }
         if ($command === 'register-package') {
             $recorded = static function (array $result) use (&$registrationResult, $audit): void {
                 $registrationResult = [
@@ -173,6 +192,9 @@ try {
             return RegistrationDrive::register($settings, $run, $work, $id, $db, $drive, null, $recorded);
         }
         if ($command === 'resend-results') {
+            if ($settings->id('queue_sheet_id') !== '') {
+                throw new DriveFailure('registration_disabled');
+            }
             $settings->requireRegistrationEnabled();
 
             return RegistrationDrive::resend($settings, $db(), $drive(), $work);
