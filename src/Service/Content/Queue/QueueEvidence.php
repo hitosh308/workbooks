@@ -27,7 +27,7 @@ final readonly class QueueEvidence
     }
 
     /**
-     * Compare the observation read from the approved Drive principal with the Work index and preserved originals.
+     * Verify the configured evidence path and its preserved originals.
      *
      * @param array<string,mixed> $entry
      */
@@ -35,14 +35,22 @@ final readonly class QueueEvidence
         array $entry,
         string $archivePath,
         string $completionPath,
-        string $raw,
+        ?string $raw,
     ): AutRegistrationRequest {
+        $work = $this->profile->method === QueueProfile::WORK_PROCESS;
         QueueDocument::check(
-            ($entry['observation']['size'] ?? null) === strlen($raw)
-                && ($entry['observation']['sha256Checksum'] ?? null) === hash('sha256', $raw),
+            $work ? $raw === null && ($entry['observation'] ?? null) === null
+                : $raw !== null && ($entry['observation']['size'] ?? null) === strlen($raw)
+                    && ($entry['observation']['sha256Checksum'] ?? null) === hash('sha256', $raw),
             'evidence_observation',
         );
         $run = $entry['request'];
+        $policy = $this->profile->evidencePolicy();
+        QueueDocument::check(
+            $entry['approval_sha256'] === $this->profile->digest
+            && ImportPackage::digest($run['evidence_policy'] ?? []) === ImportPackage::digest($policy),
+            'queue_profile_changed',
+        );
         $file = $entry['completion'];
         $snapshotId = $run['support']['snapshot_id'];
         $receipt = SupportReceipts::readIssuance($this->work, $snapshotId);
@@ -82,62 +90,63 @@ final readonly class QueueEvidence
 
         $archive = new QueueEvidenceArchive($archivePath, $this->limit);
         try {
-            $observation = QueueDocument::decode($raw);
-            $intake = $observation['intake'] ?? [];
-            if (is_array($intake['binding'] ?? null) && !array_key_exists('drive_version', $intake['binding'])) {
-                // The Drive version is independently acquired by the receiver. Work needs only the actual file ID.
-                $intake['binding']['drive_version'] = $file['version'];
-            }
-            QueueDocument::check(
-                ($observation['format'] ?? null) === 'aut-receiver-observation-2'
-                    && ($observation['generation'] ?? null) === $this->profile->generation
-                    && ($observation['worker'] ?? null) === $this->profile->worker
-                    && ($observation['execution'] ?? null) === $entry['session']
-                    && ($observation['claim_sha256'] ?? null) === $entry['grant']['file']['sha256Checksum']
-                    && ($observation['request_sha256'] ?? null) === ImportPackage::digest($run)
-                    && is_array($intake) && ($intake['observer'] ?? null) === $this->profile->observer
-                    && ($intake['method'] ?? null) === $this->profile->method
-                    && ImportPackage::digest($intake['binding'] ?? null) === ImportPackage::digest($binding)
-                    && ($intake['parent_id'] ?? null) === $this->pendingParent
-                    && ($intake['mime_type'] ?? null) === $file['mimeType']
-                    && ImportPackage::digest($intake['plan'] ?? null) === ImportPackage::digest($run['plan'])
-                    && ($intake['support']['file_id'] ?? null) === $this->supportId
-                    && ($intake['support']['parent_id'] ?? null) === $this->supportParent,
-                'evidence_observation',
-            );
-            // Issuance comes from AUT-003's read-back, independently of the event transport.
-            $intake['support']['issuance'] = $receipt;
-            $origins = $observation['objects'] ?? null;
-            QueueDocument::check(is_array($origins), 'evidence_observation');
-            $read = static function (string $reference, string $version) use ($archive, $origins): array {
-                $object = $origins[$reference] ?? [];
+            $index = $archive->member('external-evidence.json', 4194304);
+            if ($work) {
+                $indexData = QueueDocument::decode($index);
                 QueueDocument::check(
-                    preg_match('/\Asha-[a-f0-9]{64}\z/', $reference) === 1
-                    && ($object['version'] ?? null) === $version && is_string($object['origin'] ?? null),
-                    'evidence_original',
+                    filesize($archivePath) === ($entry['evidence']['size'] ?? null)
+                    && hash_file('sha256', $archivePath) === ($entry['evidence']['sha256Checksum'] ?? null),
+                    'evidence_archive',
                 );
-                $bytes = $archive->member('objects/' . $reference);
-                QueueDocument::check('sha-' . hash('sha256', $bytes) === $reference, 'evidence_original');
+                $submission = QueueDocument::decode($archive->member('submission.json', 16384));
+                QueueDocument::check(ImportPackage::digest($submission) === ImportPackage::digest([
+                    'format' => 'aut-drive-submission-1', 'environment' => $run['environment'],
+                    'generation' => $this->profile->generation, 'run_id' => $run['run_id'],
+                    'package_id' => $run['package_id'], 'request_sha256' => ImportPackage::digest($run),
+                    'execution' => $entry['session'], 'claim_sha256' => $entry['grant']['file']['sha256Checksum'],
+                    'completion_id' => $file['id'],
+                ]), 'queue_submission');
+                $read = static function (string $reference, string $version, string $origin) use ($archive): array {
+                    // This transport preserves Work's own labels. It cannot attest a platform or witness origin.
+                    QueueDocument::check(
+                        preg_match('/\Asha-[a-f0-9]{64}\z/', $reference) === 1
+                        && $version === '1' && !in_array(strtolower($origin), ['platform', 'witness'], true),
+                        'evidence_original',
+                    );
+                    $bytes = $archive->member('objects/' . $reference);
+                    QueueDocument::check('sha-' . hash('sha256', $bytes) === $reference, 'evidence_original');
 
-                return ['bytes' => $bytes, 'origin' => $object['origin']];
-            };
+                    return ['bytes' => $bytes, 'origin' => $origin];
+                };
+                $intake = $this->workIntake($run, $indexData, $binding, $package->manifest['created_at']);
+            } else {
+                QueueDocument::check(is_string($raw), 'evidence_observation');
+                [$intake, $read] = $this->independentIntake($entry, $raw, $binding, $archive);
+                $this->verifyCaptures($run['run_id'], $intake, $read);
+            }
+            // Issuance comes from AUT-003's read-back in either mode.
+            $intake['support']['issuance'] = $receipt;
             $official = new OfficialExampleIndex($this->private, $this->profile);
             $populations = $intake['populations']['official_examples'] ?? [];
             QueueDocument::check(is_array($populations) && $populations !== [], 'official_index');
             foreach ($populations as $record) {
-                $bytes = $read($record['reference'], $record['version'])['bytes'];
+                QueueDocument::check(is_array($record) && is_string($record['reference'] ?? null)
+                    && is_string($record['version'] ?? null) && is_string($record['origin'] ?? null), 'official_index');
+                $bytes = $read($record['reference'], $record['version'], $record['origin'])['bytes'];
                 QueueDocument::check(ImportPackage::digest(QueueDocument::decode($bytes))
                     === ImportPackage::digest($official->population()), 'official_index');
             }
-            $this->verifyCaptures($run['run_id'], $intake, $read);
-            $index = $archive->member('external-evidence.json', 4194304);
-            $proof = AutEvidenceVerification::verify($package, $intake, $index, $read);
+            $proof = AutEvidenceVerification::verify($package, $intake, $index, $read, $policy);
             $record = $proof->record + [
                 'evidence_file' => $entry['evidence'], 'approval_sha256' => $entry['approval_sha256'],
-                'observation_file' => $entry['observation'], 'observer_principal' => $this->profile->observerEmail,
-                'observation_sha256' => hash('sha256', $raw), 'generation' => $this->profile->generation,
-                'support_issuance' => $receipt,
+                'generation' => $this->profile->generation, 'support_issuance' => $receipt,
             ];
+            if ($raw !== null) {
+                $record += [
+                    'observation_file' => $entry['observation'], 'observer_principal' => $this->profile->observerEmail,
+                    'observation_sha256' => hash('sha256', $raw),
+                ];
+            }
             $this->preserveReceipt($run['run_id'], $record);
         } finally {
             $archive->close();
@@ -157,6 +166,90 @@ final readonly class QueueEvidence
             $snapshotId,
             evidenceVerification: $proof,
         );
+    }
+
+    /**
+     * Calculate the receipt binding from verified queue, completion and support metadata.
+     * The Work index supplies local evidence references and its own production records.
+     *
+     * @param array<string,mixed> $run
+     * @param array<string,mixed> $index
+     * @param array<string,mixed> $binding
+     * @return array<string,mixed>
+     */
+    private function workIntake(array $run, array $index, array $binding, string $createdAt): array
+    {
+        $support = $run['support'];
+        $localSupport = $index['work_support'] ?? null;
+        QueueDocument::check(is_array($localSupport), 'support_integrity');
+
+        return [
+            'binding' => $binding, 'method' => QueueProfile::WORK_PROCESS,
+            'parent_id' => $this->pendingParent, 'mime_type' => 'application/zip', 'zip_fixed_at' => $createdAt,
+            'plan' => $run['plan'], 'populations' => $index['populations'] ?? null,
+            'produced_ids' => $index['produced_ids'] ?? null, 'final_records' => $index['final_records'] ?? null,
+            'support' => [
+                'original' => $index['support'] ?? null, 'file_id' => $this->supportId,
+                'parent_id' => $this->supportParent, 'mime_type' => $support['mime_type'],
+                'before_version' => $support['before_version'], 'after_version' => $support['after_version'],
+            ] + array_intersect_key($localSupport, array_flip(['downloaded_at', 'verified_at', 'use_started_at'])),
+        ];
+    }
+
+    /**
+     * Bind independently acquired observations to this queue entry and the preserved objects.
+     *
+     * @param array<string,mixed> $entry
+     * @param array<string,mixed> $binding
+     * @return array{array<string,mixed>,\Closure(string,string):array{bytes:string,origin:string}}
+     */
+    private function independentIntake(
+        array $entry,
+        string $raw,
+        array $binding,
+        QueueEvidenceArchive $archive,
+    ): array {
+        $run = $entry['request'];
+        $file = $entry['completion'];
+        $observation = QueueDocument::decode($raw);
+        $intake = $observation['intake'] ?? [];
+        if (is_array($intake['binding'] ?? null) && !array_key_exists('drive_version', $intake['binding'])) {
+            // The Drive version is independently acquired by the receiver. Work needs only the actual file ID.
+            $intake['binding']['drive_version'] = $file['version'];
+        }
+        QueueDocument::check(
+            ($observation['format'] ?? null) === 'aut-receiver-observation-2'
+                && ($observation['generation'] ?? null) === $this->profile->generation
+                && ($observation['worker'] ?? null) === $this->profile->worker
+                && ($observation['execution'] ?? null) === $entry['session']
+                && ($observation['claim_sha256'] ?? null) === $entry['grant']['file']['sha256Checksum']
+                && ($observation['request_sha256'] ?? null) === ImportPackage::digest($run)
+                && is_array($intake) && ($intake['observer'] ?? null) === $this->profile->observer
+                && ($intake['method'] ?? null) === $this->profile->method
+                && ImportPackage::digest($intake['binding'] ?? null) === ImportPackage::digest($binding)
+                && ($intake['parent_id'] ?? null) === $this->pendingParent
+                && ($intake['mime_type'] ?? null) === $file['mimeType']
+                && ImportPackage::digest($intake['plan'] ?? null) === ImportPackage::digest($run['plan'])
+                && ($intake['support']['file_id'] ?? null) === $this->supportId
+                && ($intake['support']['parent_id'] ?? null) === $this->supportParent,
+            'evidence_observation',
+        );
+        $origins = $observation['objects'] ?? null;
+        QueueDocument::check(is_array($origins), 'evidence_observation');
+        $read = static function (string $reference, string $version) use ($archive, $origins): array {
+            $object = $origins[$reference] ?? [];
+            QueueDocument::check(
+                preg_match('/\Asha-[a-f0-9]{64}\z/', $reference) === 1
+                && ($object['version'] ?? null) === $version && is_string($object['origin'] ?? null),
+                'evidence_original',
+            );
+            $bytes = $archive->member('objects/' . $reference);
+            QueueDocument::check('sha-' . hash('sha256', $bytes) === $reference, 'evidence_original');
+
+            return ['bytes' => $bytes, 'origin' => $object['origin']];
+        };
+
+        return [$intake, $read];
     }
 
     /** @param array<string,mixed> $record */

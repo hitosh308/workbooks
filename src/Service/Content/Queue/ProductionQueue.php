@@ -111,12 +111,13 @@ final class ProductionQueue
         $uuid = random_bytes(16);
         $uuid[6] = chr((ord($uuid[6]) & 0x0f) | 0x40);
         $uuid[8] = chr((ord($uuid[8]) & 0x3f) | 0x80);
+        $policy = $this->profile->evidencePolicy();
         $entry['request'] = $identity + [
             'request_id' => $id, 'run_id' => 'run-' . bin2hex(random_bytes(16)),
             'package_id' => vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($uuid), 4)),
             'requested' => $entry['input']['requested'], 'created_by' => $this->profile->worker,
             'conditions' => $entry['input']['conditions'],
-        ];
+        ] + ($policy === [] ? [] : ['evidence_policy' => $policy]);
         $entry['approval_sha256'] = $this->profile->digest;
         $entry['session'] = $execution;
         $entry['started_at'] = self::time($now);
@@ -319,7 +320,8 @@ final class ProductionQueue
         QueueDocument::check(count($counts) === 5 && ($counts['requested'] ?? null) === $requested
             && $counts['produced'] === $counts['passed'] + $counts['held'] + $counts['failed']
             && ($completion === null) === ($counts['passed'] === 0)
-            && ($completion === null) === ($observation === null), 'queue_counts');
+            && (($completion === null || $this->profile->method === QueueProfile::WORK_PROCESS)
+                === ($observation === null)), 'queue_counts');
         $entry['counts'] = $counts;
         $entry['observation'] = $observation;
         $entry['evidence'] = $evidence;

@@ -74,6 +74,13 @@ def begin(root, request, path):
     c.require(all(request.get(k) == v for k, v in c.RULE.items()), "formal scope")
     c.require(str(uuid.UUID(request["package_id"])) == request["package_id"]
               and re.fullmatch(r"[0-9a-f]{40}", request["skill_commit"]), "fixed package and commit required")
+    if "evidence_policy" in request:
+        policy = request["evidence_policy"]
+        c.require(policy.keys() == {"rule", "method", "official_mode", "official_index_sha256"}
+                  and policy["rule"] == c.EVIDENCE_RULE
+                  and policy["method"] in (c.WORK_PROCESS, "PLATFORM", "INDEPENDENT_WITNESS")
+                  and policy["official_mode"] in (c.PUBLIC_REFERENCE, "RETAINED_ORIGINAL")
+                  and re.fullmatch(r"[a-f0-9]{64}", policy["official_index_sha256"]), "unknown evidence policy")
     for key in ("request_id", "run_id", "created_by"):
         c.code(request[key])
     c.require(type(request["requested"]) is int and 1 <= request["requested"] <= 500, "request quantity")
@@ -264,6 +271,12 @@ def seal(root, ident, revision, data):
                       "previous reviewer context reused")
     c.require(context_id.lower() not in author_contexts
               and reviewer_id.lower() != history["author_id"].lower(), "author and reviewer must be separate")
+    if load(root / "run.json")["request"].get("evidence_policy", {}).get("method") == c.WORK_PROCESS:
+        launch = data.get("work_launch")
+        c.require(isinstance(launch, dict) and launch.get("inherited_context") == "NONE"
+                  and launch.get("reviewer_context_id") == context_id and launch.get("launched_at")
+                  and c.instant(launch["launched_at"]) <= c.instant(history["distributed_at"]),
+                  "actual new reviewer launch is required before sealing")
     originals = c.fields(data, ("distribution", "response"))
     distributed = c.parse(preserved(root, originals["distribution"]))
     response = c.parse(preserved(root, originals["response"]))
@@ -319,6 +332,80 @@ def population(path, name, request):
                       and re.fullmatch(r"[a-f0-9]{64}", row["sha256"]) and c.text(row["id"])
                       and type(row["revision"]) is int and row["revision"] > 0 for row in rows), "population rows")
     return document
+
+
+def public_comparison(root, request, target, assessment, history, sent_at, reviewed_at):
+    source = Path(assessment["file"]).read_bytes()
+    inventory = c.parse(source)
+    checksum = c.sha(source)
+    c.require(inventory["format"] == "aut-official-public-reference-1"
+              and c.digest(inventory) == request["evidence_policy"]["official_index_sha256"]
+              and all(inventory[key] == request[key] for key in ("certification", "exam")),
+              "public source inventory differs from the approved inventory")
+    raw_review = Path(assessment["review_file"]).read_bytes()
+    report = c.parse(raw_review)
+    c.require(report.keys() == {"format", "target_sha256", "source_sha256", "reviewer_id", "reviewer_context_id",
+                                "checked_at", "basis", "sources"}
+              and report["format"] == "aut-official-public-review-1"
+              and report["target_sha256"] == target["scope_hash"] and report["source_sha256"] == checksum
+              and all(report[key] == history[key] for key in ("reviewer_id", "reviewer_context_id"))
+              and sent_at is not None and c.instant(inventory["acquired_at"]) <= c.instant(report["checked_at"])
+              and c.instant(sent_at) <= c.instant(report["checked_at"]) <= c.instant(reviewed_at)
+              and c.text(report["basis"]) and isinstance(report["sources"], list)
+              and len(report["sources"]) == len(inventory["sources"]), "incomplete public source review")
+    results = set()
+    for reviewed, expected in zip(report["sources"], inventory["sources"]):
+        c.require(reviewed.keys() == {"id", "result", "basis", "examples"} and reviewed["id"] == expected["id"]
+                  and isinstance(reviewed["examples"], list) and len(reviewed["examples"]) == len(expected["examples"]),
+                  "public source coverage differs")
+        for example, identifier in zip(reviewed["examples"], expected["examples"]):
+            c.require(example.keys() == {"id", "result", "basis"} and example["id"] == identifier["id"],
+                      "public example identification differs")
+        for finding in [reviewed, *reviewed["examples"]]:
+            c.require(finding["result"] in ("CLEAR", "FOUND", "WARN", "NOT_CHECKED") and c.text(finding["basis"]),
+                      "public source review requires actual findings")
+            results.add(finding["result"])
+    result = next(value for value in ("FOUND", "NOT_CHECKED", "WARN", "CLEAR") if value in results)
+    original = preserve(root, source, "official_examples")
+    log = preserve(root, raw_review, "work")
+    return {"scope": c.POPULATIONS["official_examples"], "source_reference": original["reference"],
+            "acquired_at": inventory["acquired_at"], "count": inventory["count"], "sha256": checksum,
+            "method": c.PUBLIC_REFERENCE, "basis": report["basis"], "result": result,
+            "comparison_log": reference(log)}, log, original
+
+
+def work_process(root, run, history, record, sealed, evaluation, result, rights, sent_at):
+    launch = sealed["observation"].get("work_launch")
+    review_output = evaluation.get("review_output")
+    received_at = evaluation.get("review_received_at")
+    if (not launch or not review_output or not received_at or sent_at is None
+            or not c.instant(sent_at) <= c.instant(received_at) <= c.instant(history["reviewed_at"])
+            or review_output.get("origin") != "work"):
+        return None
+    output = c.parse(preserved(root, review_output))
+    expected = c.fields(result, ("suitability_evidence", "ratings", "major_defects", "critical_findings", "checks")) | {
+        "format": "aut-independent-review-output-1", "reviewer_id": history["reviewer_id"],
+        "reviewer_context_id": history["reviewer_context_id"], "question_id": record["blind"]["question_id"],
+        "disclosure_sha256": history["disclosure_sha256"],
+    }
+    if output != expected:
+        return None
+    events = [
+        {"event": name, "at": sent_at if name == "disclosed" else history[clock],
+         "sha256": history[digest] if digest else c.digest(sealed["fixed_answer"]["ids"])}
+        for name, clock, digest in (
+            ("target_fixed", "fixed_at", "scope_hash"), ("distributed", "distributed_at", "blind_sha256"),
+            ("answer_received", "received_at", None), ("answer_fixed", "answered_at", "answer_sha256"),
+            ("disclosed", "disclosed_at", "disclosure_sha256"),
+        )
+    ]
+    process = c.fields(history, ("author_id", "author_context_id", "reviewer_id", "reviewer_context_id", "revision")) | {
+        "format": "aut-work-process-1", "run_id": run["request"]["run_id"],
+        "production_id": record["target"]["production_id"], "launched_at": launch["launched_at"], "inherited_context": launch["inherited_context"],
+        "review_received_at": received_at, "disclosure_sent_at": sent_at, "events": events,
+        "review_output": review_output, "rights_sha256": c.digest(rights),
+    }
+    return process
 
 
 def comparisons(root, run, record, assessments):
@@ -416,13 +503,13 @@ def review(root, ident, revision, evaluation):
         and c.text(row["basis"]) and row["rights"]["status"] == "PERMITTED"
         and all(c.text(row["rights"].get(key)) for key in ("terms", "basis")) for row in checked)
     duplicates, logs, populations = {}, {}, {}
-    if evaluation.get("populations"):
-        c.require(evaluation["populations"].keys() == c.POPULATIONS.keys(), "three comparison populations required")
-        duplicates, logs, populations = comparisons(root, run, record, evaluation["populations"])
-    failed = (set(result["independent_answer_ids"]) != correct or bool(result["major_defects"]) or result["score"] < 90
-              or any(value["result"] == "FOUND" for value in findings.values())
-              or any(check["result"] == "FAIL" for check in checks)
-              or any(check["result"] == "FOUND" for check in duplicates.values()))
+    assessments = evaluation.get("populations")
+    policy = run["request"].get("evidence_policy", {})
+    public = policy.get("official_mode") == c.PUBLIC_REFERENCE
+    if assessments:
+        c.require(assessments.keys() == c.POPULATIONS.keys(), "three comparison populations required")
+        mechanical = {name: value for name, value in assessments.items() if not (public and name == "official_examples")}
+        duplicates, logs, populations = comparisons(root, run, record, mechanical)
     execution = evaluation["execution"]
     independent = evaluation.get("independent_observation")
     captured = evaluation.get("execution_originals", {})
@@ -439,15 +526,33 @@ def review(root, ident, revision, evaluation):
             "inherited_context": "NONE", "reviewer_context_id": result["reviewer"]["context_id"],
             "answer_sha256": result["answer_sha256"], "disclosure_sha256": c.digest(released),
         }.items())
+    if public and assessments and evidence_ok:
+        name = "official_examples"
+        duplicates[name], logs[name], populations[name] = public_comparison(
+            root, run["request"], record["target"], assessments[name], sealed["history"], sent_at, clock)
+    history = sealed["history"] | c.fields(result, ("disclosed_at", "reviewed_at")) | {
+        "disclosure_sha256": c.digest(released)}
+    work = policy.get("method") == c.WORK_PROCESS
+    process = work_process(root, run, history, record, sealed, evaluation,
+                           result, rights, sent_at) if work else None
+    evidence_ok = evidence_ok and (not work or process is not None)
+    failed = (set(result["independent_answer_ids"]) != correct or bool(result["major_defects"]) or result["score"] < 90
+              or any(value["result"] == "FOUND" for value in findings.values())
+              or any(check["result"] == "FAIL" for check in checks)
+              or any(check["result"] == "FOUND" for check in duplicates.values()))
     response = c.parse(preserved(root, originals["response"]))
     passed = (not failed and rights_ok and evidence_ok and bool(duplicates) and not c.text(response.get("concerns"))
+              and duplicates.keys() == c.POPULATIONS.keys()
               and all(check["result"] == "CLEAR" for check in duplicates.values())
               and all(value["result"] == "CLEAR" for value in findings.values())
               and all((check["result"] == "N/A" and c.text(check.get("reason"))) if check["check_code"] == "MEDIA_VALIDITY"
                       else check["result"] == "PASS" for check in checks))
     result["decision"] = "PASS" if passed else "FAIL" if failed else "HELD"
-    history = sealed["history"] | c.fields(result, ("disclosed_at", "reviewed_at", "decision")) | {
-        "disclosure_sha256": c.digest(released), "review_sha256": c.digest(result)}
+    history.update(decision=result["decision"], review_sha256=c.digest(result))
+    work_artifact = {}
+    if process is not None:
+        process["events"].append({"event": "reviewed", "at": history["reviewed_at"], "sha256": history["review_sha256"]})
+        work_artifact["work_process"] = preserve(root, c.json_bytes(process), "work")
     private = c.fields(record, ("target", "question", "inclusion", "blind", "neutral_mapping")) | {
         "history": history, "disclosure": released, "review": result, "fixed_answer": sealed["fixed_answer"],
         "rights": rights, "originals": originals, "authority_artifacts": authority,
@@ -455,7 +560,7 @@ def review(root, ident, revision, evaluation):
     original = preserve(root, c.json_bytes(private), "work")
     save(home / "review.json", private | {"original": original, "input": evaluation, "logs": logs,
                                         "execution_originals": captured, "populations": populations,
-                                        "duplicate_checks": duplicates})
+                                        "duplicate_checks": duplicates} | work_artifact)
     return result["decision"]
 
 
@@ -602,6 +707,8 @@ def finish(root):
     items, reviews, questions, inclusions, dispositions = [], [], [], [], []
     index_items, populations = {}, {"work_in_progress": {}, "official_examples": {}}
     targets = batch_targets(root, request)
+    policy = request.get("evidence_policy", {})
+    work = policy.get("method") == c.WORK_PROCESS
     final_records = {}
     pending_rechecks = []
     for prod_id, current in targets.items():
@@ -618,6 +725,11 @@ def finish(root):
                                  "evidence": reference(evidence)})
             continue
         archived = [load(stage) for stage in stages]
+        if work and any("work_process" not in entry for entry in archived):
+            dispositions.append({"target": current["target"], "decision": "HELD", "reason": "改訂の工程記録が不足",
+                                 "review": reference(archived[-1]["original"]),
+                                 "evidence": reference(final_records[prod_id])})
+            continue
         last = archived[-1]
         c.require(last["target"] == current["target"] and
                   c.fields(last, ("question", "inclusion")) == c.fields(current, ("question", "inclusion")),
@@ -643,14 +755,15 @@ def finish(root):
         index_items[prod_id] = {str(entry["history"]["revision"]): {
             "record": entry["original"], "execution": entry["execution_originals"], "comparisons": entry["logs"],
             "originals": entry["originals"], "authority_artifacts": entry["authority_artifacts"]}
-            for entry in archived}
+            | ({"work_process": entry["work_process"]} if work else {}) for entry in archived}
         if recheck:
             index_items[prod_id][str(latest)]["wip_recheck"] = recheck["artifact"]
             populations["work_in_progress"][snapshot["reference"]] = snapshot
         evidence = c.fields(last, ("target", "blind", "neutral_mapping", "fixed_answer", "duplicate_checks")) | last["rights"]
         evidence.update(history=history, execution=last["input"]["execution"], attestation={
             "reporter_id": request["created_by"], "separate_conversations": True, "answer_hidden_until_fixed": True,
-            "statement": "Local production record. Subject to independent verification at intake."})
+            "statement": ("Work process record. Originals and timeline are checked at intake." if work else
+                          "Local production record. Subject to independent verification at intake.")})
         items.append(evidence)
         reviews.append(last["review"])
         questions.append(last["question"])
@@ -705,7 +818,10 @@ def finish(root):
                     "requested": request["requested"], "snapshot_id": support["snapshot_id"],
                     "zip_sha256": result["zip_sha256"], "zip_size": len(archive)},
                 "support": run["original"], "items": index_items, "populations": populations,
-                "produced_ids": sorted(final_records), "final_records": final_records})
+                "produced_ids": sorted(final_records), "final_records": final_records}
+                | ({"evidence_policy": policy} if policy else {})
+                | ({"work_support": {"downloaded_at": run["downloaded_at"],
+                                     **c.fields(support, ("verified_at", "use_started_at"))}} if work else {}))
         if dispositions:
             save(stage / "dispositions.json", identity | {"format": "aut-dispositions-1", "items": dispositions,
                                                          "created_at": created})

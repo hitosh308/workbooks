@@ -23,8 +23,10 @@ final readonly class OfficialExampleIndex
         WorkbooksPrivateJson::directory($home, writable: false);
         $index = QueueDocument::read($home . '/index.json');
         $identity = $profile->identity();
+        $public = $profile->officialMode === QueueProfile::PUBLIC_REFERENCE;
         QueueDocument::check(ImportPackage::digest($index) === $profile->officialIndex
-            && ($index['format'] ?? null) === 'aut-official-example-index-1'
+            && ($index['format'] ?? null) === ($public
+                ? 'aut-official-public-reference-1' : 'aut-official-example-index-1')
             && ($index['status'] ?? null) === 'VERIFIED'
             && ($index['certification'] ?? null) === $identity['certification']
             && ($index['exam'] ?? null) === $identity['exam']
@@ -33,6 +35,13 @@ final readonly class OfficialExampleIndex
             && AutContentPackage::instant($index['acquired_at']) <= new DateTimeImmutable()
             && is_array($index['sources'] ?? null) && array_is_list($index['sources']) && $index['sources'] !== []
             && is_int($index['count'] ?? null) && $index['count'] >= 0 && $index['count'] <= 500, 'official_index');
+
+        if ($public) {
+            self::checkPublicIndex($index);
+            $this->population = $index;
+
+            return;
+        }
 
         $rows = [];
         foreach ($index['sources'] as $source) {
@@ -69,6 +78,59 @@ final readonly class OfficialExampleIndex
     public function population(): array
     {
         return $this->population;
+    }
+
+    /**
+     * Accept only a complete inventory of identifiers and permission to consult the public sources.
+     *
+     * @param array<string,mixed> $index
+     */
+    private static function checkPublicIndex(array $index): void
+    {
+        $sources = $examples = [];
+        $acquired = AutContentPackage::instant($index['acquired_at']);
+        QueueDocument::check(!array_diff_key($index, array_flip([
+            'format', 'status', 'certification', 'exam', 'basis', 'acquired_at', 'count', 'sources',
+        ])), 'official_index');
+        foreach ($index['sources'] as $source) {
+            QueueDocument::check(is_array($source) && !array_diff_key($source, array_flip([
+                'id', 'url', 'scope', 'edition', 'terms', 'checked_at', 'checked_by',
+                'result', 'count', 'examples',
+            ])) && QueueDocument::code($source['id'] ?? null) && !isset($sources[$source['id']])
+                && self::publicUrl($source['url'] ?? null)
+                && self::text($source['scope'] ?? null) && self::text($source['edition'] ?? null)
+                && self::text($source['terms'] ?? null) && self::text($source['checked_by'] ?? null)
+                && ($source['result'] ?? null) === 'REFERENCE_PERMITTED'
+                && is_string($source['checked_at'] ?? null)
+                && AutContentPackage::instant($source['checked_at']) <= $acquired
+                && is_array($source['examples'] ?? null) && array_is_list($source['examples'])
+                && ($source['count'] ?? null) === count($source['examples']), 'official_index');
+            $sources[$source['id']] = true;
+            foreach ($source['examples'] as $example) {
+                QueueDocument::check(is_array($example) && !array_diff_key($example, array_flip([
+                    'id', 'example_number', 'location',
+                ])) && QueueDocument::code($example['id'] ?? null) && !isset($examples[$example['id']])
+                    && self::text($example['example_number'] ?? null)
+                    && self::text($example['location'] ?? null), 'official_index');
+                $examples[$example['id']] = true;
+            }
+        }
+        QueueDocument::check(count($examples) === $index['count'], 'official_index');
+    }
+
+    /** Check the recorded URL without contacting it. */
+    private static function publicUrl(mixed $value): bool
+    {
+        $url = is_string($value) ? parse_url($value) : false;
+
+        return is_array($url) && ($url['scheme'] ?? null) === 'https' && !empty($url['host'])
+            && !isset($url['user']) && !isset($url['pass']);
+    }
+
+    /** Require a reason or identifier with visible content. */
+    private static function text(mixed $value): bool
+    {
+        return is_string($value) && trim($value) !== '';
     }
 
     /** @param array<string,mixed> $source */

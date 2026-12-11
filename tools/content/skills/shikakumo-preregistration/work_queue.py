@@ -332,6 +332,12 @@ def main():
     if args.step == "official":
         value = queue.get("official_examples")
         c.require(isinstance(value, dict), "official examples are not available for this run")
+        policy = entry(queue)["request"].get("evidence_policy", {})
+        if policy.get("official_mode") == c.PUBLIC_REFERENCE:
+            c.require(value.get("format") == "aut-official-public-reference-1"
+                      and c.digest(value) == policy["official_index_sha256"], "unapproved public source inventory")
+        else:
+            c.require(value.get("format") == "aut-comparison-population-1", "retained official examples required")
         p.save(args.out, value)
         return c.file_record(args.out.read_bytes())
     if args.step == "claim":

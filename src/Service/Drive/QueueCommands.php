@@ -269,11 +269,13 @@ final readonly class QueueCommands
                 return $entry;
             }
             QueueDocument::check($completion['sha256Checksum'] === $report['zip_sha256'], 'queue_artifact_conflict');
-            $observations = $client->listQueueArtifacts($run, 'observation', $profile->observerEmail);
-            $observation = QueueSubmissions::select($observations);
-            $entry = $queue->receive($entry, 'observation', $observations);
-            if ($observation === null) {
-                return $queue->note($entry, 'observation_pending', true);
+            if ($profile->method !== QueueProfile::WORK_PROCESS) {
+                $observations = $client->listQueueArtifacts($run, 'observation', $profile->observerEmail);
+                $observation = QueueSubmissions::select($observations);
+                $entry = $queue->receive($entry, 'observation', $observations);
+                if ($observation === null) {
+                    return $queue->note($entry, 'observation_pending', true);
+                }
             }
             $client->inspectQueueArtifact($completion, $run, 'completion', static function (): void {
             });
@@ -325,24 +327,34 @@ final readonly class QueueCommands
         QueueDocument::check($entry['state'] !== 'REGISTRATION_WAIT' || $prior === null, 'queue_result');
         $queue->requireUnchanged($client->queueRows(), $entry);
         $runId = $entry['request']['run_id'];
-        foreach (['completion', 'evidence', 'observation'] as $role) {
+        $workProcess = $profile->method === QueueProfile::WORK_PROCESS;
+        $roles = $workProcess ? ['completion', 'evidence'] : ['completion', 'evidence', 'observation'];
+        $observedFile = null;
+        foreach ($roles as $role) {
             $principal = $role === 'observation' ? $profile->observerEmail : null;
             $current = QueueSubmissions::select(
                 $client->listQueueArtifacts($runId, $role, $principal),
                 $entry[$role]['id'],
             );
             QueueDocument::check($current === $entry[$role], 'queue_artifact_changed');
+            if ($role === 'observation') {
+                $observedFile = $current;
+            }
         }
-        QueueDocument::check(is_array($entry['evidence']) && is_array($entry['observation']), 'queue_submission');
+        QueueDocument::check(is_array($entry['evidence']), 'queue_submission');
         $evidencePath = $this->preserve($client, $entry['evidence'], $runId);
-        $observation = $this->readJson(
-            $client,
-            $entry['observation'],
-            $runId,
-            'observation',
-            4194304,
-            $profile->observerEmail,
-        );
+        $observation = null;
+        if (!$workProcess) {
+            QueueDocument::check($observedFile !== null, 'queue_submission');
+            $observation = $this->readJson(
+                $client,
+                $observedFile,
+                $runId,
+                'observation',
+                4194304,
+                $profile->observerEmail,
+            );
+        }
         $provider = new QueueEvidence(
             $this->private,
             $this->work,

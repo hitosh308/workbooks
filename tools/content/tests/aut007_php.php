@@ -13,8 +13,11 @@ use App\Service\Content\PreregistrationReview;
 use App\Service\Content\QualityScore;
 use App\Service\Content\QuestionContent;
 use App\Service\Content\Queue\OfficialExampleIndex;
+use App\Service\Content\Queue\QueueDocument;
+use App\Service\Content\Queue\QueueEvidence;
 use App\Service\Content\Queue\QueueProfile;
 use App\Service\Drive\SupportArchive;
+use App\Service\Drive\SupportReceipts;
 
 require dirname(__DIR__) . '/bootstrap.php';
 require ROOT . '/vendor/autoload.php';
@@ -86,6 +89,32 @@ function aut007Fixture(array $args): mixed
             AutQualityRule::requireActive($input['identity'], AutContentPackage::instant($input['created_at']));
 
             return 'ACTIVE';
+        case 'work-receive':
+            [, $home, $zip, $supportPath, $evidence] = $args;
+            putenv('APP_ENV=staging');
+            putenv('AUT_QUALITY_APPROVED_RULE=' . json_encode($input['rule'], JSON_THROW_ON_ERROR));
+            $support = SupportArchive::verify($supportPath, 'staging', 32 * 1024 * 1024);
+            $entry = $input['entry'];
+            $issuance = $entry['request']['support'];
+            SupportReceipts::confirm($home, $support);
+            SupportReceipts::confirmIssuance($home, $support, [
+                'id' => $issuance['file_id'], 'version' => $issuance['version'], 'size' => $issuance['size'],
+                'sha256Checksum' => $issuance['sha256'], 'mimeType' => $issuance['mime_type'],
+            ], $issuance['parent_id']);
+            $profile = QueueProfile::load($home);
+            $entry['approval_sha256'] = $profile->digest;
+            $provider = new QueueEvidence(
+                $home,
+                $home,
+                $profile,
+                32 * 1024 * 1024,
+                'pending-folder',
+                $issuance['parent_id'],
+                $issuance['file_id'],
+            );
+            $provider->verify($entry, $evidence, $zip, null);
+
+            return QueueDocument::read($home . '/verification-' . $entry['request']['run_id'] . '.json');
         case 'receive':
             [, $zip, $supportPath, $objects] = $args;
             $support = SupportArchive::verify($supportPath, 'staging', 32 * 1024 * 1024);
