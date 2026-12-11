@@ -31,18 +31,16 @@ $command = $argv[1] ?? '';
 $id = $argv[2] ?? '';
 if ($command === '--help' && $argc === 2) {
     echo "Usage: php bin/content-drive {list|metadata ID|download ID LOCAL_NAME|update ROLE|verify ROLE|refresh-support|register-package ID|resend-results}\n";
-    echo "Fixed file roles: support, results\n";
-    echo "Staging queue commands (JSON stdin): queue-initialize, queue-state, queue-claim, queue-plan,\n";
-    echo "  queue-reserve, queue-seal, queue-submit, queue-register, queue-note, queue-hold, queue-resume,\n";
-    echo "  queue-official, queue-archived\n";
+    echo "Fixed file roles: support, results (queue.json is managed by queue commands)\n";
+    echo "Staging queue commands: queue-initialize, queue-state, queue-tick, queue-register,\n";
+    echo "  queue-hold, queue-resume, queue-official\n";
     exit(0);
 }
 $expected = [
     'list' => 2, 'metadata' => 3, 'download' => 4, 'update' => 3, 'verify' => 3, 'refresh-support' => 2,
     'register-package' => 3, 'resend-results' => 2,
-    'queue-initialize' => 2, 'queue-state' => 2, 'queue-claim' => 2, 'queue-plan' => 2, 'queue-reserve' => 2,
-    'queue-seal' => 2, 'queue-submit' => 2, 'queue-register' => 2, 'queue-note' => 2, 'queue-hold' => 2,
-    'queue-official' => 2, 'queue-archived' => 2, 'queue-resume' => 2,
+    'queue-initialize' => 2, 'queue-state' => 2, 'queue-tick' => 2, 'queue-register' => 2,
+    'queue-hold' => 2, 'queue-resume' => 2, 'queue-official' => 2,
 ];
 if (!isset($expected[$command]) || $argc !== $expected[$command]) {
     fwrite(STDERR, "Invalid arguments. Use --help.\n");
@@ -174,7 +172,7 @@ try {
         };
         if ($queueOperation) {
             $input = [];
-            if (!in_array($command, ['queue-initialize', 'queue-register', 'queue-official'], true)) {
+            if (!in_array($command, ['queue-initialize', 'queue-register', 'queue-tick', 'queue-official'], true)) {
                 $bytes = stream_get_contents(STDIN, 1048577);
                 QueueDocument::check(is_string($bytes) && strlen($bytes) <= 1048576, 'queue_capacity');
                 $input = trim($bytes) === '{}' ? [] : QueueDocument::decode($bytes);

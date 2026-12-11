@@ -18,11 +18,13 @@ use App\Service\Content\ImportPlan;
 use App\Service\Content\PreregistrationReview;
 use App\Service\Content\Publication;
 use App\Service\Content\QuestionContent;
+use App\Service\Content\Queue\ProductionQueue;
 use App\Service\Content\Queue\QueueDocument;
 use App\Service\Content\Queue\QueueEvidence;
 use App\Service\Content\Queue\QueueProfile;
 use App\Service\Drive\DriveRun;
 use App\Service\Drive\DriveSettings;
+use App\Service\Drive\QueueCommands;
 use App\Service\Drive\RegistrationDrive;
 use App\Service\Drive\SupportArchive;
 use App\Service\Drive\SupportReceipts;
@@ -33,6 +35,7 @@ use Cake\Database\Driver\Mysql;
 use Cake\Database\Exception\QueryException;
 use Cake\Database\StatementInterface;
 use Closure;
+use DateTimeImmutable;
 use Psr\Http\Message\RequestInterface;
 use RuntimeException;
 use ZipArchive;
@@ -275,6 +278,221 @@ final class AutRegistrationMysqlTest extends DriveClientTest
         }
     }
 
+    public function testAsyncTickDoesNotAdmitPartialOrUngrantableSubmissions(): void
+    {
+        $this->fixture(seed: false);
+        $this->profile([
+            'queue_enabled' => '1', 'queue_file_id' => 'fixed-queue', 'queue_sheet_id' => 'owner-sheet',
+            'queue_owner_email' => 'owner@example.invalid', 'queue_worker_email' => 'worker@example.invalid',
+            'request_folder_id' => 'requests', 'evidence_folder_id' => 'evidence', 'processed_folder_id' => 'processed',
+        ]);
+        $now = new DateTimeImmutable();
+        $time = $now->format('Y-m-d\TH:i:s.u\Z');
+        $fixtureSource = 'fictional reviewed empty source';
+        $originalHash = hash('sha256', $fixtureSource);
+        $index = [
+            'format' => 'aut-official-example-index-1', 'status' => 'VERIFIED',
+            'certification' => AutQualityRule::CERTIFICATION, 'exam' => AutQualityRule::EXAM,
+            'basis' => 'fixture', 'acquired_at' => $time, 'count' => 0,
+            'sources' => [[
+                'url' => 'https://fixture.invalid/examples', 'edition' => 'test', 'terms' => 'test',
+                'acquired_at' => $time, 'original' => 'sha-' . $originalHash, 'sha256' => $originalHash,
+                'size' => strlen($fixtureSource), 'count' => 0, 'examples' => [],
+            ]],
+        ];
+        self::assertTrue(mkdir($this->private . '/aut-official', 0700));
+        $this->write($this->private . '/aut-official/sha-' . $originalHash, $fixtureSource);
+        QueueDocument::save($this->private . '/aut-official/index.json', $index);
+        QueueDocument::save($this->private . '/aut-queue-profile.json', [
+            'format' => 'aut-queue-profile-1', 'environment' => 'staging', 'generation' => 'fixture-generation',
+            'worker' => 'fixture-worker', 'observer' => 'fixture-platform', 'method' => 'PLATFORM',
+            'observer_email' => 'exporter@example.invalid', 'skill_commit' => str_repeat('a', 40),
+            'official_index_sha256' => ImportPackage::digest($index), 'max_requested' => 5,
+            'allocation' => [[
+                'knowledge' => 'fixture', 'domains' => ['fixture'], 'difficulty' => 'BASIC',
+                'choice_count' => 4, 'learning_goal' => 'fixture', 'syllabus_ids' => ['fixture'], 'weight' => 1,
+            ]],
+        ]);
+        $settings = DriveSettings::load($this->private, 'staging');
+        $profile = QueueProfile::load($this->private, $settings);
+        $rows = [ProductionQueue::INPUTS,
+            ['request-one', 0, AutQualityRule::CERTIFICATION, AutQualityRule::EXAM, 1, '', true]];
+        $rule = getenv('AUT_QUALITY_APPROVED_RULE');
+        putenv('AUT_QUALITY_APPROVED_RULE=' . self::encode([
+            'version' => AutQualityRule::VERSION, 'enabled' => true, 'approval_ref' => AutQualityRule::APPROVAL,
+            'environment' => 'staging', 'certification' => AutQualityRule::CERTIFICATION,
+            'exam' => AutQualityRule::EXAM, 'media' => 'NONE', 'masters' => 'EXISTING_ONLY',
+            'starts_at' => $now->modify('-1 minute')->format('Y-m-d\TH:i:s.u\Z'),
+            'required_checks' => Cnt122QualityRule::CHECKS,
+        ]));
+        try {
+            $queue = new ProductionQueue($this->private . '/aut-queue-state.json', $profile, initialize: true);
+            $entry = $queue->claim($rows, 'server', $now);
+            $scope = ['certification' => AutQualityRule::CERTIFICATION, 'exam' => AutQualityRule::EXAM,
+                'knowledge' => 'fixture'];
+            $entry = $queue->plan($entry, [
+                'manifest' => ['snapshot_id' => str_repeat('b', 32), 'comparison_digest' => str_repeat('c', 64),
+                    'environment' => 'staging', 'acquired_at' => $time],
+                'drive_file_id' => 'support', 'drive_parent_id' => 'support-folder', 'drive_version' => '1',
+                'mime_type' => DriveSettings::ZIP, 'zip_sha256' => str_repeat('d', 64), 'zip_size' => 10,
+            ], [
+                'exam_knowledge' => [$scope + ['active_inclusions' => 0]],
+                'domain_knowledge' => [$scope + ['domain' => 'fixture']],
+            ], $now);
+            $this->exerciseAsyncTick($settings, $profile, $rows, $entry);
+        } finally {
+            putenv($rule === false ? 'AUT_QUALITY_APPROVED_RULE' : 'AUT_QUALITY_APPROVED_RULE=' . $rule);
+        }
+    }
+
+    /**
+     * @param list<list<mixed>> $rows
+     * @param array<string,mixed> $entry
+     */
+    private function exerciseAsyncTick(DriveSettings $settings, QueueProfile $profile, array $rows, array $entry): void
+    {
+        $run = $entry['request']['run_id'];
+        $media = ['fixed-queue' => '{}'];
+        $version = 1;
+        $files = [];
+        $worker = 'worker@example.invalid';
+        $put = static function (
+            string $id,
+            string $name,
+            string $parent,
+            string $mime,
+            string $raw,
+            string $principal,
+        ) use (
+            &$files,
+            &$media,
+): void {
+            $media[$id] = $raw;
+            $files[$id] = ['id' => $id, 'name' => $name, 'parents' => [$parent], 'mimeType' => $mime,
+                'size' => (string)strlen($raw), 'sha256Checksum' => hash('sha256', $raw), 'version' => '7',
+                'trashed' => false, 'owners' => [['emailAddress' => $principal]],
+                'lastModifyingUser' => ['emailAddress' => $principal]];
+        };
+        $this->override = static function (RequestInterface $request) use (&$media, &$version, &$files, $rows): ?array {
+            $uri = $request->getUri();
+            $id = basename($uri->getPath());
+            parse_str($uri->getQuery(), $query);
+            if ($uri->getHost() === 'sheets.googleapis.com') {
+                return [200, ['values' => $rows]];
+            }
+            if (isset($query['q']) && $id === 'files') {
+                preg_match("/name (=|contains) '([^']+)'/", $query['q'], $match);
+                preg_match("/^'([^']+)' in parents/", $query['q'], $parent);
+
+                return [200, ['files' => array_values(array_filter($files, static fn(array $file): bool => $file['parents'] === [$parent[1]] && ($match[1] === '='
+                        ? $file['name'] === $match[2] : str_starts_with($file['name'], $match[2]))))]];
+            }
+            if ($request->getMethod() === 'PATCH' && $id === 'fixed-queue') {
+                $media[$id] = (string)$request->getBody();
+                $version++;
+
+                return [200, '{}'];
+            }
+            if (isset($media[$id]) && ($query['alt'] ?? null) === 'media') {
+                return [200, $media[$id]];
+            }
+            if (isset($files[$id])) {
+                return [200, $files[$id]];
+            }
+            $metadata = ['id' => $id, 'trashed' => false];
+
+            return match ($id) {
+                'fixed-queue' => [200, $metadata + [
+                    'name' => 'queue.json', 'parents' => ['requests'], 'mimeType' => DriveSettings::JSON,
+                    'size' => (string)strlen($media[$id]), 'sha256Checksum' => hash('sha256', $media[$id]),
+                    'version' => (string)$version,
+                ]],
+                'requests', 'evidence', 'processed' => [200, $metadata + [
+                    'parents' => ['exchange'], 'mimeType' => DriveSettings::FOLDER,
+                ]],
+                'owner-sheet' => [200, $metadata + [
+                    'parents' => ['requests'], 'mimeType' => 'application/vnd.google-apps.spreadsheet',
+                    'version' => '2', 'owners' => [['emailAddress' => 'owner@example.invalid']],
+                    'capabilities' => ['canEdit' => false],
+                ]],
+                default => null,
+            };
+        };
+        $driveRun = new DriveRun($this->private, 'staging');
+        $commands = new QueueCommands(
+            $this->private,
+            $this->work,
+            $settings,
+            $driveRun,
+            $this->client(...),
+            fn(): Connection => $this->db,
+        );
+        $tick = fn(): array => $driveRun->exclusive(fn() => $commands->execute('queue-tick', []));
+        self::assertArrayNotHasKey('grant', $tick());
+        $projection = QueueDocument::decode($media['fixed-queue']);
+        $execution = 'work-' . str_repeat('1', 32);
+        $claim = [
+            'format' => 'aut-drive-claim-1', 'environment' => 'staging', 'generation' => $profile->generation,
+            'run_id' => $run, 'package_id' => $entry['request']['package_id'], 'execution' => $execution,
+        ];
+        $put(
+            'claim-older',
+            $run . '-claim-' . $execution . '.json',
+            'evidence',
+            DriveSettings::JSON,
+            self::encode($claim + ['number' => 0, 'queue_sha256' => str_repeat('0', 64)]),
+            $worker,
+        );
+        self::assertArrayNotHasKey('grant', $tick());
+        $claimBytes = self::encode($claim + ['number' => $projection['number'],
+            'queue_sha256' => hash('sha256', $media['fixed-queue'])]);
+        $put(
+            'claim-current',
+            $run . '-claim-' . $execution . '.json',
+            'evidence',
+            DriveSettings::JSON,
+            $claimBytes,
+            $worker,
+        );
+        self::assertSame('claim-current', $tick()['grant']['file']['id']);
+        $raw = 'fictional-media';
+        $put('completion', $run . '-completion.zip', 'pending', DriveSettings::ZIP, $raw, $worker);
+        self::assertSame('PRODUCING', $tick()['state']);
+        $archivePath = $this->work . '/async-evidence.zip';
+        $archive = new ZipArchive();
+        self::assertTrue($archive->open($archivePath, ZipArchive::CREATE | ZipArchive::EXCL));
+        self::assertTrue($archive->addFromString('result.json', self::encode([
+            'counts' => ['requested' => 1, 'produced' => 1, 'passed' => 1, 'held' => 0, 'failed' => 0],
+            'zip_sha256' => hash('sha256', $raw),
+        ])));
+        self::assertTrue($archive->addFromString('submission.json', self::encode([
+            'format' => 'aut-drive-submission-1', 'environment' => 'staging', 'generation' => $profile->generation,
+            'run_id' => $run, 'package_id' => $entry['request']['package_id'], 'execution' => $execution,
+            'claim_sha256' => hash('sha256', $claimBytes), 'request_sha256' => ImportPackage::digest($entry['request']),
+            'completion_id' => 'completion',
+        ])));
+        self::assertTrue($archive->close());
+        $put('archive', $run . '-evidence.zip', 'evidence', DriveSettings::ZIP, file_get_contents($archivePath), $worker);
+        $completion = $files['completion'];
+        unset($files['completion']);
+        self::assertSame('PRODUCING', $tick()['state']);
+        $files['completion'] = $completion;
+        self::assertSame('observation_pending', $tick()['error']);
+        $put(
+            'observation',
+            $run . '-observation.json',
+            'evidence',
+            DriveSettings::JSON,
+            '{"transport_only":true}',
+            'exporter@example.invalid',
+        );
+        self::assertSame('REGISTRATION_WAIT', $tick()['state']);
+        self::assertSame('completion', $tick()['completion']['id']);
+        $this->failure('registration_disabled', fn() => $driveRun->exclusive(
+            fn() => $commands->execute('queue-register', []),
+        ));
+    }
+
     /**
      * Exercise the receiver adapter on the real four-member archive and the existing DB fixture's original evidence.
      *
@@ -312,12 +530,9 @@ final class AutRegistrationMysqlTest extends DriveClientTest
             ]],
         ];
         QueueDocument::save($home . '/index.json', $index);
-        $key = openssl_pkey_new(['private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 2048]);
-        self::assertNotFalse($key);
-        $publicKey = openssl_pkey_get_details($key)['key'];
-        $this->write($sandbox . '/aut-observer.pem', $publicKey);
+        $intake['method'] = 'PLATFORM';
         $policy = [
-            'observer_key_sha256' => hash('sha256', $publicKey),
+            'observer_email' => 'native-export@example.invalid',
             'format' => 'aut-queue-profile-1', 'environment' => 'staging', 'generation' => 'fake-generation',
             'worker' => 'fixture-worker', 'observer' => $intake['observer'], 'method' => $intake['method'],
             'skill_commit' => $request['skill_commit'], 'official_index_sha256' => ImportPackage::digest($index),
@@ -336,22 +551,43 @@ final class AutRegistrationMysqlTest extends DriveClientTest
             'mimeType' => $issuance['mime_type'],
         ], $issuance['drive_parent_id']);
         unset($intake['support']['issuance']);
-        $observation = self::encode([
-            'format' => 'aut-receiver-observation-1', 'generation' => $profile->generation,
-            'worker' => $profile->worker, 'request_sha256' => ImportPackage::digest($request), 'intake' => $intake,
-            'objects' => array_map(
-                static fn(string $origin) => ['origin' => $origin, 'version' => '1'],
-                $fixture['fixture_origins'],
-            ),
-        ]);
-        self::assertTrue(openssl_sign($observation, $signature, $key, OPENSSL_ALGO_SHA256));
+        $execution = 'work-' . str_repeat('c', 32);
+        $claim = str_repeat('a', 64);
+        $origins = array_map(
+            static fn(string $origin) => ['origin' => $origin, 'version' => '1'],
+            $fixture['fixture_origins'],
+        );
         $archivePath = $sandbox . '/evidence.zip';
         $archive = new ZipArchive();
         self::assertTrue($archive->open($archivePath, ZipArchive::CREATE | ZipArchive::EXCL));
         self::assertTrue($archive->addFromString('external-evidence.json', self::encode($fixture['index'])));
-        // A one-byte mutation retains valid JSON while invalidating the observer's signature.
-        self::assertTrue($archive->addFromString('observation.json', $observation . ' '));
-        self::assertTrue($archive->addFromString('observation.sig', base64_encode($signature)));
+        foreach ($intake['items'] as $id => &$revisions) {
+            foreach ($revisions as $revision => &$observationEntry) {
+                $keys = ['events', 'inherited_context', 'author_context_id', 'reviewer_context_id',
+                    'author_id', 'reviewer_id', 'launched_at', 'disclosure_sent_at'];
+                $capture = self::encode(array_intersect_key($observationEntry, array_flip($keys)) + [
+                    'format' => 'aut-execution-capture-1', 'method' => 'PLATFORM', 'run_id' => $request['run_id'],
+                    'production_id' => $id, 'revision' => (int)$revision, 'capture_id' => 'fixture-native-export',
+                    'event_sources' => [
+                        'target_fixed' => 'PROCESS', 'distributed' => 'PLATFORM', 'answer_received' => 'PLATFORM',
+                        'answer_fixed' => 'PROCESS', 'disclosed' => 'PLATFORM', 'reviewed' => 'PLATFORM',
+                    ],
+                ]);
+                $hash = hash('sha256', $capture);
+                $ref = 'sha-' . $hash;
+                $observationEntry['execution_capture'] = ['reference' => $ref, 'version' => '1', 'sha256' => $hash];
+                $origins[$ref] = ['origin' => 'platform', 'version' => '1'];
+                self::assertTrue($archive->addFromString('objects/' . $ref, $capture));
+            }
+            unset($observationEntry);
+        }
+        unset($revisions);
+        $document = [
+            'format' => 'aut-receiver-observation-2', 'generation' => $profile->generation,
+            'worker' => $profile->worker, 'request_sha256' => ImportPackage::digest($request),
+            'execution' => $execution, 'claim_sha256' => $claim, 'intake' => $intake, 'objects' => $origins,
+        ];
+        $observation = self::encode($document);
         foreach (glob($run . '/objects/sha-*') as $path) {
             self::assertTrue($archive->addFile($path, 'objects/' . basename($path)));
         }
@@ -367,22 +603,32 @@ final class AutRegistrationMysqlTest extends DriveClientTest
         );
         $entry = [
             'request' => $request, 'completion' => $file, 'evidence' => ['id' => 'fictional-evidence-id'],
+            'session' => $execution, 'grant' => ['file' => ['sha256Checksum' => $claim]],
             'counts' => $package->manifest['counts'], 'approval_sha256' => $profile->digest,
         ];
-        $verify = fn(): AutRegistrationRequest => $provider->verify(
-            $entry,
+        $identify = static fn(string $raw): array => [
+            'id' => 'fixture-observation-id', 'version' => '2', 'size' => strlen($raw),
+            'sha256Checksum' => hash('sha256', $raw),
+        ];
+        $verify = static fn(string $raw, array $pin): AutRegistrationRequest => $provider->verify(
+            $entry + ['observation' => $pin],
             $archivePath,
             $run . '/complete/completion.zip',
+            $raw,
         );
-        $this->failure('evidence_signature', $verify);
-        self::assertTrue($archive->open($archivePath));
-        self::assertTrue($archive->addFromString('observation.json', $observation));
-        self::assertTrue($archive->close());
-        $verified = $verify();
+        // A Work-only archive or replacement of the independently read bytes is insufficient.
+        $this->failure('evidence_observation', fn() => $verify($observation, []));
+        $this->failure('evidence_observation', fn() => $verify($observation . ' ', $identify($observation)));
+        $altered = $document;
+        $first = array_key_first($altered['intake']['items']);
+        $altered['intake']['items'][$first][1]['inherited_context'] = 'WORK';
+        $changed = self::encode($altered);
+        $this->failure('evidence_capture', fn() => $verify($changed, $identify($changed)));
+        $verified = $verify($observation, $identify($observation));
         self::assertNotNull($verified->evidenceVerification);
         self::assertFileExists($this->work . '/verification-' . $request['run_id'] . '.json');
         $this->write($home . '/sha-' . $digest, str_repeat('x', strlen($original)));
-        $this->failure('official_original', $verify);
+        $this->failure('official_original', fn() => $verify($observation, $identify($observation)));
 
         return $verified;
     }

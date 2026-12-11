@@ -11,6 +11,7 @@ use App\Service\Content\Queue\QueueProfile;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveRun;
 use App\Service\Drive\DriveSettings;
+use App\Service\Drive\QueueSubmissions;
 use Closure;
 use DateTimeImmutable;
 use PHPUnit\Framework\TestCase;
@@ -44,7 +45,7 @@ final class ProductionQueueTest extends TestCase
             'format' => 'aut-queue-profile-1', 'environment' => 'staging', 'generation' => 'generation-one',
             'worker' => 'fixture-worker', 'observer' => 'fixture-observer', 'method' => 'INDEPENDENT_WITNESS',
             'skill_commit' => str_repeat('a', 40), 'official_index_sha256' => str_repeat('b', 64),
-            'observer_key_sha256' => str_repeat('c', 64),
+            'observer_email' => 'observer@example.invalid',
             'max_requested' => 10, 'allocation' => [$slot, ['knowledge' => 'SECOND'] + $slot],
         ]);
         QueueDocument::save($this->private . '/drive.json', [
@@ -53,6 +54,7 @@ final class ProductionQueueTest extends TestCase
             'pending_folder_id' => 'pending', 'results_folder_id' => 'results-folder', 'results_file_id' => 'results',
             'request_folder_id' => 'requests', 'processed_folder_id' => 'processed', 'evidence_folder_id' => 'evidence',
             'queue_sheet_id' => 'sheet', 'queue_owner_email' => 'owner@example.invalid',
+            'queue_file_id' => 'fixed-queue', 'queue_worker_email' => 'worker@example.invalid',
             'service_account_email' => 'fixture@testing.invalid.iam.gserviceaccount.com',
         ]);
         touch($this->private . '/deploy.lock');
@@ -105,33 +107,65 @@ final class ProductionQueueTest extends TestCase
         $lock->exclusive(fn() => $this->failure('busy', fn() => $lock->exclusive(static fn() => null)));
     }
 
-    public function testFixedPlanUploadRetryAndUnknownCommitBlockLaterClaims(): void
+    public function testOneGrantAndExactSubmissionBeforeUnknownCommit(): void
     {
         $rows = [ProductionQueue::INPUTS, $this->row('first', 0), $this->row('second', 1)];
         $store = $this->store();
-        $entry = $store->claim($rows, 'work-one', $this->now);
+        $entry = $store->claim($rows, 'server', $this->now);
         $entry = $this->plan($store, $entry);
         self::assertSame('SECOND', $entry['request']['plan']['P0001']['knowledge']);
         self::assertSame('FIRST', $entry['request']['plan']['P0002']['knowledge']);
         $completion = ['id' => 'completion', 'size' => 15, 'sha256Checksum' => str_repeat('d', 64)];
         $evidence = ['id' => 'private-artifact', 'size' => 20, 'sha256Checksum' => str_repeat('e', 64)];
         $counts = ['requested' => 2, 'produced' => 2, 'passed' => 1, 'held' => 1, 'failed' => 0];
-        $input = ['counts' => $counts, 'completion' => $completion, 'evidence_id' => $evidence['id']];
-        $this->failure('queue_artifact', fn() => $store->reserve(
-            $entry,
-            ['evidence_id' => 'https://example.invalid'] + $input,
-            $this->settings,
-        ));
-        $entry = $store->reserve($entry, $input, $this->settings);
-        self::assertSame($entry, $this->store()->reserve($entry, $input, $this->settings));
-        $this->failure('queue_artifact_changed', fn() => $store->reserve(
-            $entry,
-            ['evidence_id' => 'different'] + $input,
-            $this->settings,
-        ));
-        $entry = $store->sealEvidence($entry, $evidence, $this->settings);
+        $ticket = ['file' => ['sha256Checksum' => str_repeat('a', 64)]];
+        $entry = $store->grant($entry, 'work-' . str_repeat('1', 32), $ticket);
+        $this->failure('queue_executor', fn() => $this->store()->grant($entry, 'work-' . str_repeat('2', 32), $ticket));
         $version = ['version' => '9', 'mimeType' => DriveSettings::ZIP];
-        $entry = $store->submit($entry, $evidence + $version, $completion + $version, $this->now);
+        $first = $completion + $version;
+        $copy = ['id' => 'copy', 'version' => '1'] + $first;
+        $entry = $store->receive($entry, 'completion', [$first]);
+        self::assertSame('PRODUCING', $this->store()->active()['state']);
+        $this->failure('queue_artifact_changed', fn() => $this->store()->receive(
+            $entry,
+            'completion',
+            [['version' => '10'] + $first],
+        ));
+        $this->failure('queue_artifact_conflict', fn() => $this->store()->receive(
+            $entry,
+            'completion',
+            [['id' => 'corrupt-copy', 'sha256Checksum' => str_repeat('b', 64)] + $first],
+        ));
+        self::assertSame($first, QueueSubmissions::select([$copy, $first]));
+        self::assertSame($copy, QueueSubmissions::select([$first, $copy], 'copy'));
+        self::assertNull(QueueSubmissions::select([$copy], 'completion'));
+        $this->failure('queue_artifact_conflict', fn() => QueueSubmissions::select(
+            [$first, ['sha256Checksum' => str_repeat('b', 64)] + $copy],
+        ));
+        $this->failure('queue_counts', fn() => $store->submit(
+            $entry,
+            $evidence + $version,
+            null,
+            $counts,
+            null,
+            $this->now,
+        ));
+        $this->failure('queue_counts', fn() => $store->submit(
+            $entry,
+            $evidence + $version,
+            $first,
+            $counts,
+            null,
+            $this->now,
+        ));
+        $entry = $store->submit(
+            $entry,
+            $evidence + $version,
+            $first,
+            $counts,
+            ['id' => 'observer-record'],
+            $this->now,
+        );
         self::assertSame('REGISTRATION_WAIT', $entry['state']);
         $unknown = $store->beforeRegistration($entry);
         self::assertSame('RESULT_UNKNOWN', $this->store()->active()['state']);
@@ -166,16 +200,16 @@ final class ProductionQueueTest extends TestCase
         $rows = [ProductionQueue::INPUTS, $this->row('first', 0), $this->row('second', 1)];
         foreach (['HELD', 'REJECTED'] as $day => $status) {
             $now = $this->now->modify("+$day day");
-            $entry = $this->plan($store, $store->claim($rows, 'work-one', $now));
+            $entry = $this->plan($store, $store->claim($rows, 'server', $now));
+            $entry = $store->grant($entry, 'work-' . str_repeat('3', 32), ['file' => ['id' => 'claim']]);
             $evidence = ['id' => "artifact-$day", 'size' => 20, 'sha256Checksum' => str_repeat('e', 64)];
             $counts = ['requested' => 2, 'produced' => 2, 'passed' => 0, 'held' => $day === 0 ? 2 : 0,
                 'failed' => $day === 0 ? 0 : 2];
-            $entry = $store->reserve($entry, ['counts' => $counts, 'completion' => null,
-                'evidence_id' => $evidence['id']], $this->settings);
-            $entry = $store->sealEvidence($entry, $evidence, $this->settings);
             $entry = $store->submit(
                 $entry,
                 $evidence + ['version' => '1', 'mimeType' => DriveSettings::ZIP],
+                null,
+                $counts,
                 null,
                 $now,
             );

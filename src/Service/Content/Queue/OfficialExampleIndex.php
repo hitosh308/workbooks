@@ -49,6 +49,10 @@ final readonly class OfficialExampleIndex
                     && !array_filter($entry['choices'], static fn($choice) => !is_string($choice)
                         || trim($choice) === ''), 'official_index');
                 $projection = array_intersect_key($entry, array_flip(['id', 'revision', 'body', 'choices']));
+                $projection['choices'] = array_map(
+                    static fn(string $choice): array => ['body' => $choice],
+                    $projection['choices'],
+                );
                 $rows[$entry['id']] = $projection + ['sha256' => ImportPackage::digest($projection)];
             }
         }

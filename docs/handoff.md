@@ -2,7 +2,7 @@
 
 ## 現在の作業状況
 
-- AUT-008（`feature/aut-008`）は、検証の制作キュー、日次直列制御、Work受渡し、独立観測の署名検証、公式例題索引、下書き登録・結果再照合を接続。DB変更0件。基準main `6b006889` のCI #281は全13ジョブ成功（7分35秒）。通常DB登録は既定無効。実環境の有効化とWorkの実測はAUT-010・011で確認する。[AUT-008の受入と復旧](aut-008.md) · [基準CI #281](https://github.com/hitosh308/workbooks/actions/runs/48723734834)
+- AUT-008-REV01（PR #93）はWork・さくら間をDrive非同期へ変更。固定 `queue.json`、`support.zip`、`results.json` と実行要求・証跡の読戻しを使用する。独立観測の署名必須とWorkのSSH・生OAuthを廃止し、取得主体・原本・時系列の検証を維持。非空公式例題の比較形式を是正。基準HEAD `deff200` のCI #282は全13ジョブ成功（7分34秒）。実Workと定期実行はAUT-010・011へ。[REV01の受入と復旧](aut-008.md) · [基準CI #282](https://github.com/hitosh308/workbooks/actions/runs/48728905626)
 
 - AUT-007-REV01（PR #92）は、CI #279の私有ZIP権限・候補ルール拒否文言と、同一バッチの最終改訂と重複照合の不一致を是正。AUT-008は保留・不合格を含めた `final_records` と重複のみの追記 `wip_recheck` を独立に確認する受信契約を引き継ぐ。AUT-010・011のWork実測は未実施。[REV01の対応](aut-007.md#rev01-ciと同一バッチ内の最終改訂照合) · [PR #92](https://github.com/hitosh308/workbooks/pull/92)
 - AUT-007-C02（`feature/aut-007`）は、固定SHAの制作スキル、Pythonの完成ZIP生成、`CNT122-PRE-1.0` と登録・公開の正式判定、受信証跡の照合、制作中・保留台帳を追加。自動登録は隔離経路のみ。本番適用は別承認。AUT-008は信頼済み依頼・Drive受信・証跡保管と公式例題索引の接続、AUT-010・011は手動Work・定期実行での実測を引き継ぐ。[実装・受入・次工程](aut-007.md) · [PR一覧](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Faut-007)

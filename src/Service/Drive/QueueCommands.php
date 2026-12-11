@@ -67,71 +67,116 @@ final readonly class QueueCommands
             return isset($input['request_id']) ? $queue->entry($this->code($input, 'request_id'))
                 : ($queue->active() ?? ['state' => 'IDLE']);
         }
-        if ($command === 'queue-register') {
-            $this->settings->requireQueueRegistration();
-            try {
-                return $this->register($queue, $profile, $now);
-            } catch (DriveFailure $failure) {
-                $entry = $queue->active();
-                if ($entry !== null) {
-                    $retryable = $failure->retryable || in_array($failure->category, ['busy', 'deadline'], true);
-                    $queue->note($entry, $failure->category, $retryable);
-                }
-                throw $failure;
-            }
-        }
         if ($command === 'queue-hold' || $command === 'queue-resume') {
             $entry = $queue->entry($this->code($input, 'request_id'));
 
             return $command === 'queue-hold' ? $queue->hold($entry, $this->code($input, 'reason'), $now)
                 : $queue->resume($entry);
         }
+        QueueDocument::check(in_array($command, ['queue-tick', 'queue-register'], true), 'queue_command');
+        if ($command === 'queue-register') {
+            $this->settings->requireQueueRegistration();
+        }
+        $db = ($this->database)();
         $client = ($this->drive)();
-        if ($command === 'queue-claim') {
-            $this->requireLedger($queue, ($this->database)(), $client);
-
-            return $queue->claim($client->queueRows(), $this->code($input, 'session'), $now);
+        $this->requireLedger($queue, $db, $client);
+        $publication = new QueuePublication($this->work, $client);
+        $projection = fn(): array => $queue->projection() + [
+            'official_examples' => $queue->active() !== null && isset($queue->active()['request']['plan'])
+                ? (new OfficialExampleIndex($this->private, $profile))->population() : null,
+        ];
+        $this->run->admitQueue();
+        $published = $publication->sync($projection());
+        try {
+            $result = $command === 'queue-register'
+                ? $this->register($queue, $profile, $now, $db, $client)
+                : $this->tick($queue, $profile, $client, $now, $published);
+        } catch (DriveFailure $failure) {
+            $entry = $queue->active();
+            if ($entry !== null) {
+                $retryable = $failure->retryable || in_array($failure->category, ['busy', 'deadline'], true);
+                $queue->note($entry, $failure->category, $retryable);
+            }
+            throw $failure;
         }
-        if ($command === 'queue-archived') {
-            return $this->archived($queue, $client, $input);
-        }
+        $this->run->admitQueue();
+        $publication->sync($projection());
 
-        $entry = $queue->owned($this->code($input, 'session'), $this->code($input, 'run_id'));
-        $queue->requireUnchanged($client->queueRows(), $entry);
-
-        return match ($command) {
-            'queue-plan' => $this->plan($queue, $entry, $client, $input, $now),
-            'queue-reserve' => $queue->reserve($entry, $input, $this->settings),
-            'queue-seal' => $queue->sealEvidence($entry, $input['evidence'] ?? [], $this->settings),
-            'queue-submit' => $this->submit($queue, $entry, $client, $input, $now),
-            'queue-note' => $queue->note($entry, $this->code($input, 'reason'), ($input['retryable'] ?? null) === true),
-            default => throw new DriveFailure('queue_command'),
-        };
+        return $result;
     }
 
     /**
-     * @param array<string,mixed> $entry
-     * @param array<string,mixed> $input
+     * @param array{number:int,sha256:string} $published
      * @return array<string,mixed>
      */
-    private function plan(
+    private function tick(
         ProductionQueue $queue,
-        array $entry,
+        QueueProfile $profile,
         DriveClient $client,
-        array $input,
         DateTimeImmutable $now,
+        array $published,
     ): array {
-        if (isset($entry['request']['plan'])) {
-            QueueDocument::check(
-                ($input['snapshot_id'] ?? null) === $entry['request']['support']['snapshot_id'],
-                'queue_plan_changed',
-            );
+        $this->confirmArchives($queue, $client);
+        $entry = $queue->active();
+        if ($entry === null) {
+            if ($queue->dispatchSpent($now)) {
+                return ['state' => 'IDLE'];
+            }
+            // Check today's support before spending the day's single dispatch slot.
+            [$receipt, $coverage] = $this->support($client, $now);
+            $entry = $queue->claim($client->queueRows(), 'server', $now);
+            if ($entry['state'] === 'IDLE') {
+                return $entry;
+            }
+
+            return $queue->plan($entry, $receipt, $coverage, $now);
+        }
+        if (!in_array($entry['state'], ['PRODUCING', 'EXECUTION_ERROR'], true)) {
+            return $entry;
+        }
+        $queue->requireUnchanged($client->queueRows(), $entry);
+        if (!isset($entry['request']['plan'])) {
+            [$receipt, $coverage] = $this->support($client, $now);
+
+            return $queue->plan($entry, $receipt, $coverage, $now);
+        }
+        $run = $entry['request']['run_id'];
+        if (!isset($entry['grant'])) {
+            $claims = $client->listQueueArtifacts($run, 'claim');
+            usort($claims, static fn(array $left, array $right): int => strcmp($left['id'], $right['id']));
+            foreach ($claims as $file) {
+                $raw = $this->readJson($client, $file, $run, 'claim', 16384);
+                $claim = QueueDocument::decode($raw);
+                $execution = $claim['execution'] ?? null;
+                if (
+                    ($claim['format'] ?? null) === 'aut-drive-claim-1'
+                    && ($claim['environment'] ?? null) === $profile->environment
+                    && ($claim['generation'] ?? null) === $profile->generation
+                    && ($claim['run_id'] ?? null) === $run
+                    && ($claim['package_id'] ?? null) === $entry['request']['package_id']
+                    && ($claim['number'] ?? null) === $published['number']
+                    && ($claim['queue_sha256'] ?? null) === $published['sha256']
+                    && is_string($execution) && preg_match('/\Awork-[a-f0-9]{32}\z/', $execution) === 1
+                ) {
+                    return $queue->grant($entry, $execution, ['file' => $file] + $published);
+                }
+            }
 
             return $entry;
         }
-        $snapshot = $input['snapshot_id'] ?? null;
-        QueueDocument::check(is_string($snapshot), 'support_receipt');
-        $receipt = SupportReceipts::readIssuance($this->work, $snapshot);
+
+        return $this->submit($queue, $profile, $entry, $client, $now);
+    }
+
+    /** @return array{array<string,mixed>,array<string,mixed>} */
+    private function support(DriveClient $client, DateTimeImmutable $now): array
+    {
+        $local = SupportArchive::verify(
+            $this->work . '/support.zip',
+            $this->settings->environment,
+            $this->settings->maxBytes(),
+        );
+        $receipt = SupportReceipts::readIssuance($this->work, $local['snapshot_id']);
         $jst = new DateTimeZone('Asia/Tokyo');
         $issued = new DateTimeImmutable($receipt['manifest']['generated_at']);
         QueueDocument::check(
@@ -164,68 +209,102 @@ final readonly class QueueCommands
             $zip->close();
         }
 
-        return $queue->plan($entry, $receipt, $coverage, $now);
+        return [$receipt, $coverage];
     }
 
     /**
      * @param array<string,mixed> $entry
-     * @param array<string,mixed> $input
      * @return array<string,mixed>
      */
     private function submit(
         ProductionQueue $queue,
+        QueueProfile $profile,
         array $entry,
         DriveClient $client,
-        array $input,
         DateTimeImmutable $now,
     ): array {
         $run = $entry['request']['run_id'];
-        $evidence = $this->record($entry['evidence_seal'] ?? [], $input['evidence_version'] ?? null);
-        $completion = $entry['reservation']['completion'] ?? null;
-        if ($completion !== null) {
-            $completion = $this->record($completion, $input['completion_version'] ?? null);
-        }
-        if (isset($entry['evidence'])) {
-            QueueDocument::check(
-                $entry['evidence'] === $evidence && $entry['completion'] === $completion,
-                'queue_artifact_changed',
-            );
-
+        $evidenceFiles = $client->listQueueArtifacts($run, 'evidence');
+        $evidence = QueueSubmissions::select($evidenceFiles);
+        $completions = $client->listQueueArtifacts($run, 'completion');
+        QueueSubmissions::select($completions);
+        $entry = $queue->receive($entry, 'completion', $completions);
+        $entry = $queue->receive($entry, 'evidence', $evidenceFiles);
+        if ($evidence === null) {
             return $entry;
         }
         $path = $this->preserve($client, $evidence, $run);
         $archive = new QueueEvidenceArchive($path, $this->settings->maxBytes());
         try {
             $report = QueueDocument::decode($archive->member('result.json', 262144));
-            QueueDocument::check(ImportPackage::digest($report['counts'] ?? null)
-                === ImportPackage::digest($entry['counts'])
-                && array_key_exists('zip_sha256', $report)
-                && $report['zip_sha256'] === ($completion['sha256Checksum'] ?? null), 'queue_counts');
+            $submission = QueueDocument::decode($archive->member('submission.json', 16384));
+            $hold = $archive->has('queue-hold.json')
+                ? QueueDocument::decode($archive->member('queue-hold.json', 262144))
+                : [];
         } finally {
             $archive->close();
         }
-        if ($completion !== null) {
+        QueueDocument::check(
+            ($submission['format'] ?? null) === 'aut-drive-submission-1'
+            && ($submission['environment'] ?? null) === $profile->environment
+            && ($submission['generation'] ?? null) === $profile->generation
+            && ($submission['run_id'] ?? null) === $run
+            && ($submission['package_id'] ?? null) === $entry['request']['package_id']
+            && ($submission['execution'] ?? null) === $entry['session']
+            && ($submission['claim_sha256'] ?? null) === $entry['grant']['file']['sha256Checksum']
+            && ($submission['request_sha256'] ?? null) === ImportPackage::digest($entry['request'])
+            && is_array($report['counts'] ?? null) && array_key_exists('zip_sha256', $report)
+            && array_key_exists('completion_id', $submission),
+            'queue_submission',
+        );
+        $completion = null;
+        $observation = null;
+        if ($report['zip_sha256'] !== null) {
+            QueueDocument::check(
+                is_string($submission['completion_id']) && QueueDocument::digest($report['zip_sha256']),
+                'queue_submission',
+            );
+            $completion = QueueSubmissions::select($completions, $submission['completion_id']);
+            if ($completion === null) {
+                return $entry;
+            }
+            QueueDocument::check($completion['sha256Checksum'] === $report['zip_sha256'], 'queue_artifact_conflict');
+            $observations = $client->listQueueArtifacts($run, 'observation', $profile->observerEmail);
+            $observation = QueueSubmissions::select($observations);
+            $entry = $queue->receive($entry, 'observation', $observations);
+            if ($observation === null) {
+                return $queue->note($entry, 'observation_pending', true);
+            }
             $client->inspectQueueArtifact($completion, $run, 'completion', static function (): void {
-                // DriveClient has read and checked all bytes against the reservation.
             });
+        } else {
+            QueueDocument::check(
+                $completions === [] && empty($entry['received']['completion']) && $submission['completion_id'] === null,
+                'queue_artifact_conflict',
+            );
         }
 
-        return $queue->submit($entry, $evidence, $completion, $now);
+        $reason = $hold['reason'] ?? 'quality_disposition';
+        QueueDocument::check(QueueDocument::code($reason), 'queue_submission');
+
+        return $queue->submit($entry, $evidence, $completion, $report['counts'], $observation, $now, $reason);
     }
 
     /** @return array<string,mixed> */
-    private function register(ProductionQueue $queue, QueueProfile $profile, DateTimeImmutable $now): array
-    {
+    private function register(
+        ProductionQueue $queue,
+        QueueProfile $profile,
+        DateTimeImmutable $now,
+        Connection $db,
+        DriveClient $client,
+    ): array {
         $entry = $queue->active();
         $ready = ['REGISTRATION_WAIT', 'RESULT_UNKNOWN', 'RESULT_UNSENT'];
         if ($entry === null || !in_array($entry['state'], $ready, true)) {
             return ['state' => 'IDLE'];
         }
-        $db = ($this->database)();
         $admission = new QueueRegistrationAdmission($this->settings);
         $admission->verify($db);
-        $client = ($this->drive)();
-        $this->requireLedger($queue, $db, $client);
         $expected = $entry['completion'];
         $prior = AutRegistrationResults::previous($db, $expected['sha256Checksum']);
         if (isset($entry['result'])) {
@@ -246,7 +325,24 @@ final readonly class QueueCommands
         QueueDocument::check($entry['state'] !== 'REGISTRATION_WAIT' || $prior === null, 'queue_result');
         $queue->requireUnchanged($client->queueRows(), $entry);
         $runId = $entry['request']['run_id'];
+        foreach (['completion', 'evidence', 'observation'] as $role) {
+            $principal = $role === 'observation' ? $profile->observerEmail : null;
+            $current = QueueSubmissions::select(
+                $client->listQueueArtifacts($runId, $role, $principal),
+                $entry[$role]['id'],
+            );
+            QueueDocument::check($current === $entry[$role], 'queue_artifact_changed');
+        }
+        QueueDocument::check(is_array($entry['evidence']) && is_array($entry['observation']), 'queue_submission');
         $evidencePath = $this->preserve($client, $entry['evidence'], $runId);
+        $observation = $this->readJson(
+            $client,
+            $entry['observation'],
+            $runId,
+            'observation',
+            4194304,
+            $profile->observerEmail,
+        );
         $provider = new QueueEvidence(
             $this->private,
             $this->work,
@@ -277,11 +373,12 @@ final readonly class QueueCommands
                     $expected,
                     $provider,
                     $evidencePath,
+                    $observation,
                     $queue,
                     &$entry,
                 ) {
                     ProductionQueue::matchFile($expected, $file);
-                    $request = $provider->verify($entry, $evidencePath, $path);
+                    $request = $provider->verify($entry, $evidencePath, $path, $observation);
                     $entry = $queue->beforeRegistration($entry);
 
                     return $request;
@@ -313,20 +410,47 @@ final readonly class QueueCommands
         );
     }
 
-    /**
-     * @param array<string,mixed> $input
-     * @return array<string,mixed>
-     */
-    private function archived(ProductionQueue $queue, DriveClient $client, array $input): array
+    /** Confirm the move only after independently reading the known ID in the processed folder. */
+    private function confirmArchives(ProductionQueue $queue, DriveClient $client): void
     {
-        $entry = $queue->entry($this->code($input, 'request_id'));
-        QueueDocument::check(in_array($entry['state'], ['REGISTERED', 'PARTIALLY_REGISTERED'], true)
-            && $entry['session'] === $this->code($input, 'session'), 'queue_transition');
-        $file = $this->record($entry['completion'], $input['version'] ?? null);
-        $client->inspectQueueArtifact($file, $entry['request']['run_id'], 'processed', static function (): void {
-        });
+        foreach ($queue->pendingArchives() as $entry) {
+            $run = $entry['request']['run_id'];
+            $expected = $entry['completion'];
+            try {
+                $moved = QueueSubmissions::select($client->listQueueArtifacts($run, 'processed'), $expected['id']);
+                if ($moved === null) {
+                    continue;
+                }
+                ProductionQueue::matchFile(array_diff_key($expected, ['version' => true]), $moved);
+                QueueDocument::check(
+                    QueuePublication::newer($moved['version'], $expected['version']),
+                    'queue_artifact_changed',
+                );
+                $client->inspectQueueArtifact($moved, $run, 'processed', static function (): void {
+                });
+                $queue->archive($entry);
+            } catch (DriveFailure $failure) {
+                $queue->archiveFailed($entry, $failure->category);
+            }
+        }
+    }
 
-        return $queue->archive($entry);
+    /** @param array{id:string,mimeType:string,size:int,sha256Checksum:string,version:string} $file */
+    private function readJson(
+        DriveClient $client,
+        array $file,
+        string $run,
+        string $role,
+        int $limit,
+        ?string $principal = null,
+    ): string {
+        QueueDocument::check($file['size'] <= $limit, 'queue_capacity');
+        $raw = '';
+        $client->inspectQueueArtifact($file, $run, $role, static function (StreamInterface $body) use (&$raw): void {
+            $raw = (string)$body;
+        }, $principal);
+
+        return $raw;
     }
 
     /** @param array{id:string,mimeType:string,size:int,sha256Checksum:string,version:string} $expected */
@@ -355,21 +479,6 @@ final readonly class QueueCommands
         } finally {
             fclose($source);
         }
-    }
-
-    /**
-     * @param array<string,mixed> $expected
-     * @return array{id:string,mimeType:string,size:int,sha256Checksum:string,version:string}
-     */
-    private function record(array $expected, mixed $version): array
-    {
-        QueueDocument::check(isset($expected['id'], $expected['size'], $expected['sha256Checksum'])
-            && is_string($version) && preg_match('/\A[1-9][0-9]{0,19}\z/', $version) === 1, 'queue_artifact');
-
-        return [
-            'id' => $expected['id'], 'mimeType' => DriveSettings::ZIP, 'size' => $expected['size'],
-            'sha256Checksum' => $expected['sha256Checksum'], 'version' => $version,
-        ];
     }
 
     /** @param array<string,mixed> $input */

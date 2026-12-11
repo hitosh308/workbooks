@@ -17,7 +17,7 @@ final class DriveSettings
         'exchange_folder_id', 'support_folder_id', 'pending_folder_id', 'results_folder_id',
     ];
     private const QUEUE_FOLDERS = ['request_folder_id', 'evidence_folder_id', 'processed_folder_id'];
-    private const QUEUE_IDS = [...self::QUEUE_FOLDERS, 'queue_sheet_id'];
+    private const QUEUE_IDS = [...self::QUEUE_FOLDERS, 'queue_sheet_id', 'queue_file_id'];
     private const ID_FIELDS = [...self::FOLDER_ID_FIELDS, 'support_file_id', 'results_file_id'];
 
     /** @param array<string,string> $values Private Drive settings. */
@@ -142,8 +142,27 @@ final class DriveSettings
                 'id' => $this->id('results_file_id'), 'parent' => $this->id('results_folder_id'),
                 'name' => 'results.json', 'mime' => self::JSON,
             ],
+            'queue' => $this->queueTarget(),
             default => throw new DriveFailure('target'),
         };
+    }
+
+    /** @return array{id:string,parent:string,name:string,mime:string} */
+    private function queueTarget(): array
+    {
+        $this->requireQueue();
+
+        return [
+            'id' => $this->id('queue_file_id'), 'parent' => $this->id('request_folder_id'),
+            'name' => 'queue.json', 'mime' => self::JSON,
+        ];
+    }
+
+    /** @return list<string> */
+    public function writableRoles(): array
+    {
+        return $this->environment === 'staging' && ($this->values['queue_enabled'] ?? '0') === '1'
+            ? ['support', 'results', 'queue'] : ['support', 'results'];
     }
 
     /** Keep configured folder IDs out of file operations. */
@@ -157,9 +176,12 @@ final class DriveSettings
     {
         if (
             $this->environment !== 'staging' || ($this->values['queue_enabled'] ?? '0') !== '1'
-            || $this->id('queue_sheet_id') === ''
+            || $this->id('queue_sheet_id') === '' || $this->id('queue_file_id') === ''
             || !filter_var($this->id('queue_owner_email'), FILTER_VALIDATE_EMAIL)
+            || !filter_var($this->id('queue_worker_email'), FILTER_VALIDATE_EMAIL)
             || strcasecmp($this->email(), $this->id('queue_owner_email')) === 0
+            || strcasecmp($this->id('queue_worker_email'), $this->id('queue_owner_email')) === 0
+            || strcasecmp($this->id('queue_worker_email'), $this->email()) === 0
         ) {
             throw new DriveFailure('queue_disabled');
         }
@@ -169,7 +191,7 @@ final class DriveSettings
     public function queueScope(): array
     {
         return array_intersect_key($this->values, array_flip([
-            ...self::ID_FIELDS, ...self::QUEUE_IDS, 'queue_owner_email', 'service_account_email',
+            ...self::ID_FIELDS, ...self::QUEUE_IDS, 'queue_owner_email', 'queue_worker_email', 'service_account_email',
         ]));
     }
 

@@ -8,11 +8,9 @@ use App\Service\Content\AutEvidenceVerification;
 use App\Service\Content\AutQualityRule;
 use App\Service\Content\AutRegistrationRequest;
 use App\Service\Content\ImportPackage;
-use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveSettings;
 use App\Service\Drive\SupportReceipts;
-use RuntimeException;
-use WorkbooksPrivateJson;
+use Closure;
 
 final readonly class QueueEvidence
 {
@@ -29,12 +27,21 @@ final readonly class QueueEvidence
     }
 
     /**
-     * Authenticate the observation independently of the Work index and resolve only signed original bytes.
+     * Compare the observation read from the approved Drive principal with the Work index and preserved originals.
      *
      * @param array<string,mixed> $entry
      */
-    public function verify(array $entry, string $archivePath, string $completionPath): AutRegistrationRequest
-    {
+    public function verify(
+        array $entry,
+        string $archivePath,
+        string $completionPath,
+        string $raw,
+    ): AutRegistrationRequest {
+        QueueDocument::check(
+            ($entry['observation']['size'] ?? null) === strlen($raw)
+                && ($entry['observation']['sha256Checksum'] ?? null) === hash('sha256', $raw),
+            'evidence_observation',
+        );
         $run = $entry['request'];
         $file = $entry['completion'];
         $snapshotId = $run['support']['snapshot_id'];
@@ -75,15 +82,18 @@ final readonly class QueueEvidence
 
         $archive = new QueueEvidenceArchive($archivePath, $this->limit);
         try {
-            $raw = $archive->member('observation.json', 4194304);
-            $signature = base64_decode(trim($archive->member('observation.sig', 8192)), true);
-            $this->authenticate($raw, $signature);
             $observation = QueueDocument::decode($raw);
             $intake = $observation['intake'] ?? [];
+            if (is_array($intake['binding'] ?? null) && !array_key_exists('drive_version', $intake['binding'])) {
+                // The Drive version is independently acquired by the receiver. Work needs only the actual file ID.
+                $intake['binding']['drive_version'] = $file['version'];
+            }
             QueueDocument::check(
-                ($observation['format'] ?? null) === 'aut-receiver-observation-1'
+                ($observation['format'] ?? null) === 'aut-receiver-observation-2'
                     && ($observation['generation'] ?? null) === $this->profile->generation
                     && ($observation['worker'] ?? null) === $this->profile->worker
+                    && ($observation['execution'] ?? null) === $entry['session']
+                    && ($observation['claim_sha256'] ?? null) === $entry['grant']['file']['sha256Checksum']
                     && ($observation['request_sha256'] ?? null) === ImportPackage::digest($run)
                     && is_array($intake) && ($intake['observer'] ?? null) === $this->profile->observer
                     && ($intake['method'] ?? null) === $this->profile->method
@@ -95,7 +105,7 @@ final readonly class QueueEvidence
                     && ($intake['support']['parent_id'] ?? null) === $this->supportParent,
                 'evidence_observation',
             );
-            // Issuance comes from AUT-003's read-back, never from the signed event transport itself.
+            // Issuance comes from AUT-003's read-back, independently of the event transport.
             $intake['support']['issuance'] = $receipt;
             $origins = $observation['objects'] ?? null;
             QueueDocument::check(is_array($origins), 'evidence_observation');
@@ -119,10 +129,12 @@ final readonly class QueueEvidence
                 QueueDocument::check(ImportPackage::digest(QueueDocument::decode($bytes))
                     === ImportPackage::digest($official->population()), 'official_index');
             }
+            $this->verifyCaptures($run['run_id'], $intake, $read);
             $index = $archive->member('external-evidence.json', 4194304);
             $proof = AutEvidenceVerification::verify($package, $intake, $index, $read);
             $record = $proof->record + [
                 'evidence_file' => $entry['evidence'], 'approval_sha256' => $entry['approval_sha256'],
+                'observation_file' => $entry['observation'], 'observer_principal' => $this->profile->observerEmail,
                 'observation_sha256' => hash('sha256', $raw), 'generation' => $this->profile->generation,
                 'support_issuance' => $receipt,
             ];
@@ -162,28 +174,56 @@ final readonly class QueueEvidence
         QueueDocument::save($path, $record);
     }
 
-    /** Verify the exact observation bytes with the configured observer public key. */
-    private function authenticate(string $raw, string|false $signature): void
+    /**
+     * Match native captures to the events the receiver passes to the existing AUT-007 validator.
+     *
+     * @param array<string,mixed> $intake
+     * @param \Closure(string,string):array{bytes:string,origin:string} $read
+     */
+    private function verifyCaptures(string $run, array $intake, Closure $read): void
     {
-        QueueDocument::check(is_string($signature) && strlen($signature) >= 256, 'evidence_signature');
-        try {
-            $key = WorkbooksPrivateJson::open($this->private . '/aut-observer.pem');
-            try {
-                $pem = stream_get_contents($key, 8193);
-            } finally {
-                fclose($key);
+        $method = $this->profile->method;
+        $sources = [
+            'target_fixed' => 'PROCESS', 'distributed' => $method, 'answer_received' => $method,
+            'answer_fixed' => 'PROCESS', 'disclosed' => $method, 'reviewed' => $method,
+        ];
+        QueueDocument::check(is_array($intake['items'] ?? null) && $intake['items'] !== [], 'evidence_capture');
+        foreach ($intake['items'] as $id => $revisions) {
+            QueueDocument::check(is_array($revisions), 'evidence_capture');
+            foreach ($revisions as $revision => $observation) {
+                $ref = $observation['execution_capture'] ?? [];
+                QueueDocument::check(
+                    is_array($ref) && is_string($ref['reference'] ?? null)
+                    && is_string($ref['version'] ?? null) && QueueDocument::digest($ref['sha256'] ?? null),
+                    'evidence_capture',
+                );
+                $origin = $read($ref['reference'], $ref['version']);
+                $bytes = $origin['bytes'];
+                QueueDocument::check(
+                    $origin['origin'] === ($method === 'PLATFORM' ? 'platform' : 'witness')
+                        && hash('sha256', $bytes) === $ref['sha256'],
+                    'evidence_capture',
+                );
+                $capture = QueueDocument::decode($bytes);
+                QueueDocument::check(
+                    ($capture['format'] ?? null) === 'aut-execution-capture-1'
+                        && ($capture['method'] ?? null) === $method
+                        && ($capture['run_id'] ?? null) === $run && ($capture['production_id'] ?? null) === $id
+                        && ($capture['revision'] ?? null) === (int)$revision
+                        && QueueDocument::code($capture['capture_id'] ?? null)
+                        && ImportPackage::digest($capture['event_sources'] ?? null) === ImportPackage::digest($sources),
+                    'evidence_capture',
+                );
+                $keys = array_flip([
+                    'events', 'inherited_context', 'author_context_id', 'reviewer_context_id',
+                    'author_id', 'reviewer_id', 'launched_at', 'disclosure_sent_at',
+                ]);
+                QueueDocument::check(
+                    ImportPackage::digest(array_intersect_key($capture, $keys))
+                        === ImportPackage::digest(array_intersect_key($observation, $keys)),
+                    'evidence_capture',
+                );
             }
-        } catch (RuntimeException) {
-            throw new DriveFailure('evidence_signature');
         }
-        QueueDocument::check(is_string($pem) && strlen($pem) <= 8192
-            && hash('sha256', $pem) === $this->profile->observerKey, 'evidence_signature');
-        $publicKey = openssl_pkey_get_public($pem);
-        $details = $publicKey === false ? false : openssl_pkey_get_details($publicKey);
-        QueueDocument::check(
-            $publicKey !== false && is_array($details) && $details['type'] === OPENSSL_KEYTYPE_RSA
-            && $details['bits'] >= 2048 && openssl_verify($raw, $signature, $publicKey, OPENSSL_ALGO_SHA256) === 1,
-            'evidence_signature',
-        );
     }
 }

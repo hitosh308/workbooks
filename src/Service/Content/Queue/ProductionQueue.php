@@ -5,7 +5,6 @@ namespace App\Service\Content\Queue;
 
 use App\Service\Content\AutContentPackage;
 use App\Service\Content\AutQualityRule;
-use App\Service\Content\ImportPackage;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveSettings;
 use DateTimeImmutable;
@@ -145,6 +144,65 @@ final class ProductionQueue
         QueueDocument::check($entry['approval_sha256'] === $this->profile->digest, 'queue_profile_changed');
     }
 
+    /** @return list<array<string,mixed>> */
+    public function pendingArchives(): array
+    {
+        return array_values(array_filter(
+            $this->state['entries'],
+            static fn(array $entry): bool => ($entry['archive_pending'] ?? false) === true,
+        ));
+    }
+
+    /** Report whether the configured environment has spent today's dispatch slot. */
+    public function dispatchSpent(DateTimeImmutable $now): bool
+    {
+        $day = $now->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d');
+        QueueDocument::check($this->state['last_day'] === null || $day >= $this->state['last_day'], 'queue_clock');
+
+        return $day === $this->state['last_day'];
+    }
+
+    /**
+     * Publish the private state without the DB checkpoint or private publication journal.
+     *
+     * @return array<string,mixed>
+     */
+    public function projection(): array
+    {
+        $entries = $this->state['entries'];
+        foreach ($entries as &$entry) {
+            unset($entry['approval_sha256'], $entry['resume_state']);
+        }
+        unset($entry);
+
+        return [
+            'environment' => $this->profile->environment, 'generation' => $this->profile->generation,
+            'active' => $this->state['active'], 'entries' => $entries,
+        ];
+    }
+
+    /**
+     * Grant one execution once, after the plan has been frozen and published.
+     *
+     * @param array<string,mixed> $entry
+     * @param array<string,mixed> $ticket
+     * @return array<string,mixed>
+     */
+    public function grant(array $entry, string $execution, array $ticket): array
+    {
+        $this->requireProduction($entry);
+        QueueDocument::check(
+            $entry['session'] === 'server' && !isset($entry['grant'])
+            && isset($entry['request']['plan']) && preg_match('/\Awork-[a-f0-9]{32}\z/', $execution) === 1,
+            'queue_executor',
+        );
+        $entry['session'] = $execution;
+        $entry['grant'] = $ticket;
+        $this->replace($entry);
+
+        return $entry;
+    }
+
     /** @return array<string,mixed>|null */
     public function active(): ?array
     {
@@ -159,19 +217,6 @@ final class ProductionQueue
         QueueDocument::check(isset($this->state['entries'][$id]), 'queue_request');
 
         return $this->state['entries'][$id];
-    }
-
-    /** @return array<string,mixed> */
-    public function owned(string $session, string $run): array
-    {
-        $entry = $this->active();
-        QueueDocument::check(
-            $entry !== null && $entry['session'] === $session && $entry['request']['run_id'] === $run
-                && $entry['approval_sha256'] === $this->profile->digest,
-            'queue_executor',
-        );
-
-        return $entry;
     }
 
     /**
@@ -208,76 +253,41 @@ final class ProductionQueue
         return $entry;
     }
 
-    /**
-     * Pin Drive-generated IDs before either upload. Retrying may only use these IDs and the same bytes.
-     *
-     * @param array<string,mixed> $entry
-     * @param array<string,mixed> $input
-     * @return array<string,mixed>
-     */
-    public function reserve(array $entry, array $input, DriveSettings $settings): array
-    {
-        $this->requireProduction($entry);
-        QueueDocument::check(isset($entry['request']['plan']), 'queue_plan');
-        $counts = $input['counts'] ?? [];
-        QueueDocument::check(is_array($counts), 'queue_counts');
-        $requested = $entry['input']['requested'];
-        foreach (['produced', 'passed', 'held', 'failed'] as $key) {
-            $n = $counts[$key] ?? null;
-            QueueDocument::check(is_int($n) && $n >= 0 && $n <= $requested, 'queue_counts');
-        }
-        QueueDocument::check(count($counts) === 5 && ($counts['requested'] ?? null) === $requested
-            && $counts['produced'] === $counts['passed'] + $counts['held'] + $counts['failed'], 'queue_counts');
-        $evidenceId = $input['evidence_id'] ?? null;
-        $this->requireFileId($evidenceId, $settings);
-        $completion = $counts['passed'] === 0 ? null : $this->artifact($input['completion'] ?? null, $settings);
-        QueueDocument::check($completion === null ? ($input['completion'] ?? null) === null
-            : $completion['id'] !== $evidenceId && $completion['size'] <= 8388608, 'queue_artifact');
-        $reservation = ['counts' => $counts, 'evidence_id' => $evidenceId, 'completion' => $completion];
-        if (isset($entry['reservation'])) {
-            QueueDocument::check(
-                ImportPackage::digest($entry['reservation']) === ImportPackage::digest($reservation),
-                'queue_artifact_changed',
-            );
-
-            return $entry;
-        }
-        $entry['reservation'] = $reservation;
-        $entry['counts'] = $counts;
-        $this->replace($entry);
-
-        return $entry;
-    }
-
-    /**
-     * The observer can now sign the actual completion Drive version. Pin the resulting evidence bytes before upload.
-     *
-     * @param array<string,mixed> $entry
-     * @param array<string,mixed> $input
-     * @return array<string,mixed>
-     */
-    public function sealEvidence(array $entry, array $input, DriveSettings $settings): array
-    {
-        $this->requireProduction($entry);
-        $evidence = $this->artifact($input, $settings);
-        QueueDocument::check(
-            ($entry['reservation']['evidence_id'] ?? null) === $evidence['id'],
-            'queue_artifact_changed',
-        );
-        QueueDocument::check(
-            !isset($entry['evidence_seal']) || $entry['evidence_seal'] === $evidence,
-            'queue_artifact_changed',
-        );
-        $entry['evidence_seal'] = $evidence;
-        $this->replace($entry);
-
-        return $entry;
-    }
-
     /** @return array<string,mixed>|null */
     public function checkpoint(): ?array
     {
         return $this->state['checkpoint'] ?? null;
+    }
+
+    /**
+     * Remember independently observed versions while waiting for the other artifacts.
+     *
+     * @param array<string,mixed> $entry
+     * @param list<array<string,mixed>> $files
+     * @return array<string,mixed>
+     */
+    public function receive(array $entry, string $role, array $files): array
+    {
+        $this->requireProduction($entry);
+        QueueDocument::check($this->active() === $entry && isset($entry['grant'])
+            && in_array($role, ['completion', 'evidence', 'observation'], true), 'queue_executor');
+        $prior = $entry['received'][$role] ?? [];
+        $seen = $prior;
+        $baseline = reset($prior);
+        foreach ($files as $file) {
+            $existing = $seen[$file['id']] ?? null;
+            QueueDocument::check($existing === null || $existing === $file, 'queue_artifact_changed');
+            QueueDocument::check($baseline === false || ($baseline['sha256Checksum'] === $file['sha256Checksum']
+                && $baseline['size'] === $file['size']), 'queue_artifact_conflict');
+            $seen[$file['id']] = $file;
+        }
+        QueueDocument::check(count($seen) <= 100, 'queue_capacity');
+        if ($seen !== $prior) {
+            $entry['received'][$role] = $seen;
+            $this->replace($entry);
+        }
+
+        return $entry;
     }
 
     /**
@@ -286,17 +296,32 @@ final class ProductionQueue
      * @param array<string,mixed> $entry
      * @param array<string,mixed> $evidence
      * @param array<string,mixed>|null $completion
+     * @param array<string,mixed> $counts
+     * @param array<string,mixed>|null $observation
      * @return array<string,mixed>
      */
-    public function submit(array $entry, array $evidence, ?array $completion, DateTimeImmutable $now): array
-    {
+    public function submit(
+        array $entry,
+        array $evidence,
+        ?array $completion,
+        array $counts,
+        ?array $observation,
+        DateTimeImmutable $now,
+        string $holdReason = 'quality_disposition',
+    ): array {
         $this->requireProduction($entry);
-        self::matchFile($entry['evidence_seal'] ?? [], $evidence);
-        if ($completion !== null) {
-            self::matchFile($entry['reservation']['completion'] ?? [], $completion);
-        } else {
-            QueueDocument::check(!isset($entry['reservation']['completion']), 'queue_artifact');
+        QueueDocument::check($this->active() === $entry && isset($entry['grant']), 'queue_executor');
+        $requested = $entry['input']['requested'];
+        foreach (['produced', 'passed', 'held', 'failed'] as $key) {
+            $n = $counts[$key] ?? null;
+            QueueDocument::check(is_int($n) && $n >= 0 && $n <= $requested, 'queue_counts');
         }
+        QueueDocument::check(count($counts) === 5 && ($counts['requested'] ?? null) === $requested
+            && $counts['produced'] === $counts['passed'] + $counts['held'] + $counts['failed']
+            && ($completion === null) === ($counts['passed'] === 0)
+            && ($completion === null) === ($observation === null), 'queue_counts');
+        $entry['counts'] = $counts;
+        $entry['observation'] = $observation;
         $entry['evidence'] = $evidence;
         $entry['completion'] = $completion;
         $entry['error'] = null;
@@ -304,7 +329,7 @@ final class ProductionQueue
         if ($completion === null) {
             $entry['state'] = $entry['counts']['failed'] === $entry['counts']['requested'] ? 'REJECTED' : 'HELD';
             $entry['ended_at'] = self::time($now);
-            $entry['error'] = 'quality_disposition';
+            $entry['error'] = $holdReason;
         }
         $this->replace($entry);
 
@@ -439,9 +464,19 @@ final class ProductionQueue
             'queue_transition',
         );
         $entry['archive_pending'] = false;
+        unset($entry['archive_error']);
         $this->replace($entry);
 
         return $entry;
+    }
+
+    /** @param array<string,mixed> $entry */
+    public function archiveFailed(array $entry, string $category): void
+    {
+        if (($entry['archive_error'] ?? null) !== $category) {
+            $entry['archive_error'] = $category;
+            $this->replace($entry);
+        }
     }
 
     /**
@@ -458,27 +493,6 @@ final class ProductionQueue
             && is_bool($row[6]), 'queue_sheet');
 
         return array_combine(self::INPUTS, $row);
-    }
-
-    /**
-     * @return array{id:string,size:int,sha256Checksum:string}
-     */
-    private function artifact(mixed $value, DriveSettings $settings): array
-    {
-        QueueDocument::check(is_array($value) && count($value) === 3 && is_int($value['size'] ?? null)
-            && $value['size'] > 0 && $value['size'] <= $settings->maxBytes()
-            && QueueDocument::digest($value['sha256Checksum'] ?? null), 'queue_artifact');
-        $this->requireFileId($value['id'] ?? null, $settings);
-
-        return ['id' => $value['id'], 'size' => $value['size'], 'sha256Checksum' => $value['sha256Checksum']];
-    }
-
-    /** Keep fixed Drive IDs and folders out of upload reservations. */
-    private function requireFileId(mixed $id, DriveSettings $settings): void
-    {
-        QueueDocument::check(is_string($id) && DriveSettings::validId($id) && !$settings->isFolderId($id)
-            && !in_array($id, [$settings->id('support_file_id'), $settings->id('results_file_id'),
-                $settings->id('queue_sheet_id')], true), 'queue_artifact');
     }
 
     /**

@@ -16,7 +16,7 @@ final readonly class QueueProfile
     public string $method;
     public string $digest;
     public string $officialIndex;
-    public string $observerKey;
+    public string $observerEmail;
     public int $maxRequested;
 
     /**
@@ -34,7 +34,10 @@ final readonly class QueueProfile
             && is_string($data['skill_commit'] ?? null)
             && preg_match('/\A[0-9a-f]{40}\z/', $data['skill_commit']) === 1
             && QueueDocument::digest($data['official_index_sha256'] ?? null)
-            && QueueDocument::digest($data['observer_key_sha256'] ?? null)
+            && is_string($data['observer_email'] ?? null)
+            && filter_var($data['observer_email'], FILTER_VALIDATE_EMAIL)
+            && strcasecmp($data['observer_email'], $driveScope['queue_worker_email'] ?? '') !== 0
+            && strcasecmp($data['observer_email'], $driveScope['service_account_email'] ?? '') !== 0
             && is_int($data['max_requested'] ?? null) && $data['max_requested'] >= 1 && $data['max_requested'] <= 500
             && is_array($data['allocation'] ?? null) && array_is_list($data['allocation'])
             && count($data['allocation']) >= 1 && count($data['allocation']) <= 100, 'queue_configuration');
@@ -63,7 +66,7 @@ final readonly class QueueProfile
         $this->observer = $data['observer'];
         $this->method = $data['method'];
         $this->officialIndex = $data['official_index_sha256'];
-        $this->observerKey = $data['observer_key_sha256'];
+        $this->observerEmail = $data['observer_email'];
         $this->maxRequested = $data['max_requested'];
         $this->digest = ImportPackage::digest(['profile' => $data, 'drive' => $driveScope]);
     }

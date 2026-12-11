@@ -631,6 +631,13 @@ final readonly class AutEvidenceVerification
      */
     public static function duplicateKey(array $question): array
     {
+        $choices = $question['choices'] ?? null;
+        self::require(
+            is_string($question['body'] ?? null) && trim($question['body']) !== ''
+                && is_array($choices) && array_is_list($choices) && $choices !== []
+                && !array_filter($choices, static fn($choice) => !is_array($choice)
+                    || !is_string($choice['body'] ?? null) || trim($choice['body']) === ''),
+        );
         $normalize = static function (string $text): string {
             $unicode = Normalizer::normalize($text, Normalizer::FORM_KC);
             if ($unicode === false) {
@@ -641,7 +648,7 @@ final readonly class AutEvidenceVerification
 
             return trim((string)preg_replace('/[\s\x{001C}-\x{001F}]+/u', ' ', $folded));
         };
-        $choices = array_map($normalize, array_column($question['choices'], 'body'));
+        $choices = array_map($normalize, array_column($choices, 'body'));
         sort($choices, SORT_STRING);
 
         return [$normalize($question['body']), $choices];

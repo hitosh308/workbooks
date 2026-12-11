@@ -1,9 +1,12 @@
-"""Offline AUT-008 fault cases using the normal Work-side commands."""
+"""Offline AUT-008 regression for the connector exchange and official example projection."""
 
+import io
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "shikakumo-preregistration"))
@@ -11,100 +14,174 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "shikaku
 import contract as c
 import official_examples as official
 import produce as p
-import work_queue as transport
+import work_queue as exchange
 
-PROFILE = {"format": "aut-work-profile-1", "environment": "staging", "ssh_host": "fixture",
-           **{key + "_id": key for key in ("exchange_folder", "request_folder", "queue_sheet", "status_sheet",
-                                         "support_folder", "support_file", "pending_folder", "results_folder",
-                                         "results_file", "processed_folder", "evidence_folder")}}
+RUN = "run-" + "f" * 32
+EXECUTION = "work-" + "e" * 32
+GENERATION = "fixture-generation"
 
 
-class FakeWork(transport.Work):
-    def __init__(self, root):
-        super().__init__(root, PROFILE)
-        self.record = None
-        self.raw = b"fictitious ZIP"
-        self.creates = 0
-        self.moves = 0
-        self.receipts = 0
-
-    def folder(self, role):
-        return PROFILE[role + "_folder_id"]
-
-    def metadata(self, ident, missing=False):
-        if self.record is None and not missing:
-            raise AssertionError("metadata missing")
-        return self.record
-
-    def google(self, method, url, query=None, raw=None, mime=None, limit=262144, missing=False):
-        if method == "POST":
-            self.creates += 1
-            self.record = {"id": "reserved-id", "name": "run-fixture-completion.zip",
-                           "parents": ["pending_folder"], "trashed": False, "mimeType": transport.MIME,
-                           "size": str(len(self.raw)), "sha256Checksum": c.sha(self.raw), "version": "1"}
-            raise TimeoutError("response lost after Drive stored bytes")
-        if method == "PATCH":
-            self.moves += 1
-            self.record = self.record | {"parents": ["processed_folder"], "version": "2"}
-            raise TimeoutError("response lost after Drive moved bytes")
-        return self.raw
-
-    def read_result(self, entry):
-        self.receipts += 1
-
-    def receiver(self, operation, data=None):
-        if operation != "archived" or data["version"] != "2":
-            raise AssertionError("unexpected receiver operation")
-        return {"archive_pending": False}
+def snapshot(number, granted):
+    request = c.RULE | {"run_id": RUN, "package_id": "fake-package", "request_id": "request-one",
+                        "plan": {"P0001": {}}, "requested": 1, "support": {"file_id": "support-file"}}
+    row = {"state": "PRODUCING", "sequence": 0, "request": request, "session": EXECUTION if granted else "server"}
+    if granted:
+        row["grant"] = {"number": 1, "file": {"id": "claim-id", "sha256Checksum": "a" * 64}}
+    return {"format": "aut-drive-queue-1", "environment": "staging", "generation": GENERATION, "number": number,
+            "active": "request-one", "entries": {"request-one": row}}
 
 
 class WorkFaults(unittest.TestCase):
-    def test_creation_and_move_reconcile_the_original_id_after_a_lost_response(self):
+    def test_claim_and_grant_use_fresh_matching_queue_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
-            work = FakeWork(Path(directory))
-            artifact = work.artifact("reserved-id", work.raw)
-            with self.assertRaises(TimeoutError):
-                work.upload("pending", artifact, "run-fixture-completion.zip", work.raw)
-            self.assertEqual("1", work.upload("pending", artifact, "run-fixture-completion.zip", work.raw))
-            self.assertEqual(1, work.creates)
-            with self.assertRaisesRegex(ValueError, "reserved bytes changed"):
-                work.upload("pending", artifact, "run-fixture-completion.zip", b"changed")
-            entry = {"archive_pending": True, "completion": artifact | {"version": "1"},
-                     "request": {"run_id": "run-fixture"}, "input": {"request_id": "fixture"}, "session": "work-one"}
-            with self.assertRaises(TimeoutError):
-                work.archive(entry)
-            self.assertEqual({"archive_pending": False}, work.archive(entry))
-            self.assertEqual((1, 1, 2), (work.creates, work.moves, work.receipts))
+            root = Path(directory)
+            first, second = root / "first.json", root / "second.json"
+            p.save(first, snapshot(1, False))
+            p.save(second, snapshot(2, True))
+            with self.assertRaisesRegex(ValueError, "queue changed"):
+                exchange.queue_read(first, second, GENERATION)
+            with self.assertRaisesRegex(ValueError, "unexpected queue generation"):
+                exchange.queue_read(second, second, "old-generation")
+            offered, digest = exchange.queue_read(first, first, GENERATION)
+            claim = exchange.claim(offered, digest, EXECUTION)
+            self.assertEqual((1, digest, EXECUTION), (claim["number"], claim["queue_sha256"], claim["execution"]))
+            with self.assertRaisesRegex(ValueError, "not been granted"):
+                exchange.grant(offered, exchange.entry(offered))
+            granted, digest = exchange.queue_read(second, second, GENERATION)
+            self.assertEqual(EXECUTION, exchange.grant(granted, exchange.entry(granted))["execution"])
+            with self.assertRaisesRegex(ValueError, "no unclaimed"):
+                exchange.claim(granted, digest, EXECUTION)
 
-    def test_launch_checkpoint_can_advance_while_artifacts_remain_immutable(self):
+    def test_checkpoint_recovers_fixed_originals_and_rejects_missing_versions_and_forks(self):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "launch.json"
-            transport.save_launch(path, {"session": "work-one"})
-            transport.save_launch(path, {"session": "work-one", "request_id": "fixture"})
-            self.assertEqual("fixture", p.load(path)["request_id"])
-            self.assertEqual(0o600, path.stat().st_mode & 0o777)
+            root = Path(directory)
+            queue = snapshot(2, True)
+            selected = exchange.entry(queue)
+            home = root / "work" / RUN
+            revision = home / "questions" / "P0001" / "1"
+            revision.mkdir(parents=True)
+            p.save(home / "run.json", {"request": selected["request"]})
+            p.save(revision / "fixed.json", {"body": "frozen question"})
+            name, raw = exchange.checkpoint(queue, selected, home.parent, None)
+            first = root / name
+            p.atomic(first, raw)
+            p.save(revision / "answer.json", {"answer": "captured once"})
+            name, raw = exchange.checkpoint(queue, selected, home.parent, first)
+            second = root / name
+            p.atomic(second, raw)
+            new_work = root / "recovered"
+            with self.assertRaisesRegex(ValueError, "chain is missing"):
+                exchange.restore(queue, selected, new_work, [second])
+            returned = exchange.restore(queue, selected, new_work, [second, first, first])
+            self.assertEqual(2, returned["sequence"])
+            self.assertEqual((revision / "answer.json").read_bytes(),
+                             (new_work / RUN / "questions/P0001/1/answer.json").read_bytes())
+            tampered = exchange.archive_members(raw)
+            tampered["questions/P0001/1/answer.json"] = b"fake"
+            corrupt = root / "corrupt.zip"
+            p.atomic(corrupt, exchange.archive_bytes(tampered))
+            with self.assertRaisesRegex(ValueError, "checkpoint digest"):
+                exchange.restore(queue, selected, new_work, [first, corrupt])
+            p.save(revision / "disclosure.json", {"shown": True})
+            _, forked = exchange.checkpoint(queue, selected, home.parent, first)
+            fork = root / "fork.zip"
+            p.atomic(fork, forked)
+            with self.assertRaisesRegex(ValueError, "checkpoint fork"):
+                exchange.restore(queue, selected, new_work, [first, second, fork])
+
+    def test_missing_capture_can_be_held_without_inventing_a_completion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            queue = snapshot(2, True)
+            selected = exchange.entry(queue)
+            raw = exchange.hold(queue, selected, Path(directory), "CAPTURE_UNAVAILABLE")
+            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                self.assertEqual({"queue-hold.json", "result.json", "submission.json"}, set(archive.namelist()))
+                self.assertEqual("CAPTURE_UNAVAILABLE", c.parse(archive.read("queue-hold.json"))["reason"])
+                self.assertIsNone(c.parse(archive.read("submission.json"))["completion_id"])
+                self.assertIsNone(c.parse(archive.read("result.json"))["zip_sha256"])
 
     def test_official_acquisition_failure_is_not_an_empty_population(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             output = root / "retained"
             output.mkdir(mode=0o700)
-            body = b"fictional official list reviewed as empty"
-            stamp = c.now()
-            source = {"url": "https://fictional.invalid/list", "status": "ACQUIRED", "capture_id": "inventory",
-                      "edition": "2027-02", "terms": "test only", "acquired_at": stamp,
-                      "examples": [], "count": 0, "sha256": c.sha(body)}
-            manifest = {"format": "aut-official-capture-1", "status": "VERIFIED", "basis": "fixture scope",
-                        "certification": c.RULE["certification"], "exam": c.RULE["exam"], "acquired_at": stamp,
-                        "count": 0, "sources": [source]}
+            raw, manifest = self.official_fixture([])
             with self.assertRaisesRegex(ValueError, "original is missing"):
                 official.capture(manifest, root, output)
             self.assertFalse((output / "index.json").exists())
-            (root / "inventory").write_bytes(body)
+            (root / "inventory").write_bytes(raw)
+            source = manifest["sources"][0]
             with self.assertRaisesRegex(ValueError, "acquisition is incomplete"):
                 official.capture(manifest | {"sources": [source | {"status": "FAILED"}]}, root, output)
             self.assertEqual(0, official.capture(manifest, root, output)["count"])
-            self.assertEqual(body, (output / ("sha-" + c.sha(body))).read_bytes())
+
+    def test_non_empty_official_examples_match_php_comparison(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "aut-official"
+            output.mkdir(mode=0o700)
+            row = {"id": "SAMPLE-1", "example_number": "1", "location": "p1", "revision": 1,
+                   "body": "ＡＢＣ\u3000 Sample", "choices": ["ＯＮＥ", "Ｔｗｏ"]}
+            raw, manifest = self.official_fixture([row])
+            p.atomic(root / "inventory", raw)
+            policy = {"format": "aut-queue-profile-1", "environment": "staging", "generation": GENERATION,
+                      "worker": "fixture-worker", "observer": "fixture-observer",
+                      "observer_email": "native-export@example.invalid", "method": "PLATFORM",
+                      "skill_commit": "a" * 40, "max_requested": 3,
+                      "allocation": [{"knowledge": "K1", "domains": ["D1"], "difficulty": "BASIC", "choice_count": 2,
+                                      "learning_goal": "fixture", "syllabus_ids": ["S1"], "weight": 1}]}
+            policy |= {"official_index_sha256": official.capture(manifest, root, output)["official_index_sha256"]}
+            p.save(root / "aut-queue-profile.json", policy)
+            choices = [{"body": "ＯＮＥ"}, {"body": "Ｔｗｏ"}]
+            normalized = [{"body": "one"}, {"body": "two"}]
+            targets = [{"body": row["body"], "choices": choices},
+                       {"body": "abc sample", "choices": normalized},
+                       {"body": "abc sample", "choices": normalized[::-1]},
+                       {"body": "different stem", "choices": normalized}]
+            result = self.php(root, targets)
+            self.assertEqual(choices, result["population"]["rows"][0]["choices"])
+            self.assertEqual(c.digest({"id": row["id"], "revision": 1, "body": row["body"], "choices": choices}),
+                             result["population"]["rows"][0]["sha256"])
+            key = c.normalized(row["body"], choices)
+            self.assertEqual([*key], result["keys"][0])
+            self.assertEqual([True, True, True, False], result["matches"])
+            self.assertEqual(result["matches"], [target["body"] == row["body"] or
+                            c.normalized(target["body"], target["choices"]) == key for target in targets])
+            with self.assertRaisesRegex(ValueError, "comparison choices"):
+                c.normalized(row["body"], ["one", "two"])
+            self.php(root, [{"body": row["body"], "choices": ["one", "two"]}], success=False)
+            broken = output / ("sha-" + c.sha(raw))
+            broken.write_bytes(b"changed")
+            self.php(root, targets, success=False)
+            broken.unlink()
+            self.php(root, targets, success=False)
+            source = manifest["sources"][0]
+            with self.assertRaisesRegex(ValueError, "invalid example projection"):
+                official.capture(manifest | {"sources": [source | {
+                    "examples": [row | {"choices": [{"body": "wrong source format"}]}]}]}, root, output)
+
+    @staticmethod
+    def php(root, targets, success=True):
+        helper = Path(__file__).with_name("aut007_php.php")
+        response = subprocess.run([os.getenv("PHP_CLI", "php"), str(helper), "official", str(root)],
+                                  input=c.json_bytes({"targets": targets}), capture_output=True, check=False)
+        if success:
+            if response.returncode:
+                raise AssertionError(response.stderr.decode())
+            return c.parse(response.stdout)
+        if not response.returncode:
+            raise AssertionError("PHP accepted invalid official example evidence")
+
+    @staticmethod
+    def official_fixture(examples):
+        raw = b"fictional official inventory"
+        stamp = c.now()
+        source = {"url": "https://fictional.invalid/list", "status": "ACQUIRED", "capture_id": "inventory",
+                  "edition": "2027-02", "terms": "test only", "acquired_at": stamp,
+                  "examples": examples, "count": len(examples), "sha256": c.sha(raw)}
+        return raw, {"format": "aut-official-capture-1", "status": "VERIFIED", "basis": "fixture scope",
+                     "certification": c.RULE["certification"], "exam": c.RULE["exam"], "acquired_at": stamp,
+                     "count": len(examples), "sources": [source]}
 
 
 if __name__ == "__main__":

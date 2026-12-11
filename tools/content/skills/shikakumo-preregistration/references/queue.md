@@ -1,26 +1,26 @@
 # AUT-008 Work起動手順
 
-オーナーが承認した検証環境の作業領域、入力シート、固定SHAを使う。GitHubの指定SHAで [SKILL.md](../SKILL.md) と同じ版のPythonを読む。初回運用はAUT-010・011の受入に従う。
+GitHubの承認済み40桁SHAで [SKILL.md](../SKILL.md) と同じ版のPythonを使う。オーナーから環境、世代、固定キュー・支援・結果のID、証跡・完成・移動先のフォルダID、自動反映シートIDとResultsタブIDを受け取る。
 
-## 起動文
+> シカクモ検証の制作キューについて、承認済みGitHub SHAの `tools/content/skills/shikakumo-preregistration/SKILL.md` とこの手順を読んでください。まず固定キューと前回の確定結果を照合し、現在の実行許可を確認してください。私有Driveから保全済み原本を復元し、固定計画と独立レビューに従って進めてください。必要な実記録が得られないときは保留理由を残してください。最終公開はオーナーがS051で承認します。
 
-> シカクモ検証環境の制作キューを、`hitosh308/workbooks@<承認済み40桁SHA>` の `tools/content/skills/shikakumo-preregistration/SKILL.md` と `references/queue.md` を読み込んで処理してください。最初に前回の受信結果を照合し、確定していなければ同じrunの復旧だけを扱ってください。受信側から今回の依頼を1件取得し、固定された範囲、支援、計画を使って制作してください。独立会話・実際の配布・受領・固定成功・開示・レビューは取得できた原本で記録してください。実観測がない工程は登録保留とし、固定原本を保持してください。公開はオーナーがS051で承認します。
+## コネクタと決定処理
 
-## 手順
+- 固定ファイルと提出物はDriveの `get_file_metadata` と `fetch(download_raw_file=true, include_base64=false)` で取得する。認証済みファイル参照から元バイトを私有作業領域に置く。同じ固定キューIDを独立に2回読み直し、`work_queue.py <queue> <queue_recheck> <generation> <step>` に渡す。ダウンロードの説明テキストを原本として扱わない。
+- 提出はDriveの `upload_file(file_uri, file_name, mime_type, parent_folder_id)` を使う。作成前と応答不明時は `list_folder_page` の継続トークンを最後まで読み、対象名の実ID・親と保存バイトを確認する。ゼロ件が確認できた場合だけ新規作成する。異なる内容は受信側の競合として扱う。
+- 自動反映は `work_queue.py … results <results.json> --sheet-id <ResultsタブID> [--store <ledger>]` の `requests` をSheetsの `batch_update_spreadsheet` に渡す。既存行が別の依頼IDに割り当てられていないことを読み取ってから更新し、結果を同じ範囲から読戻す。出力は文字列・数値・真偽値を明示した `userEnteredValue`。
+- 移動は `results` の登録確認済み `moves` の実IDだけを対象にする。読戻しバイトをSHA-256とサイズで照合し、Driveの `update_file(fileId, addParents, removeParents)` で `03` から `05` に移動する。応答不明時は両フォルダの実IDとバイトを確認する。さくら側が移動後の版・ハッシュを読戻して確定する。
 
-コマンド例では `SKILL` を指定SHAのスキルディレクトリ、`STORE` を環境別の永続私有領域、`PROFILE` を承認済みのWork設定ファイルとする。資格情報を会話、設定JSON、共有領域、ログへ貼らない。
+## 制作手順
 
-1. `python3 -B "$SKILL/work_queue.py" "$STORE" "$PROFILE" reconcile` で前回の状態と結果を確認する。未確定なら照合を優先する。移動失敗だけなら同じ依頼IDで後から再照合できる。
-2. 同じCLIの `claim` で依頼を選ぶ。 `IDLE` はその回を終了。`queue_active` は別セッションを開始せず、元の永続作業領域を照合する。
-3. `prepare` で固定SHA、実行ID、支援ZIPの実バイト、固定の発行版・比較値と計画を照合する。 `prepare` が返す `request` と `store` を使用する。支援が更新されるまでは当日の新規制作に進まない。
-4. `official` で承認済み公式例題の投影を取得し、原本と適用範囲を確認する。制作台帳は `python3 -B "$SKILL/produce.py" "$STORE/ledger" <run_id> ledger` で取得する。
-5. 承認済み計画と支援を使用し、STD-001と [制作標準](production.md) に従って作問する。`fix` で対象を固定する。
-6. 実際に利用可能で作問文脈を継承しない独立会話を使う。中立データだけを実配布し、回答を保存して `seal`、成功確認後に `disclose`、実開示を記録して `review` する。
-7. 修正が必要な場合は同じ制作IDの新改訂で独立解答から最大2回やり直す。作問側の原票や前回の解答を、独立解答前の会話に渡さない。
-8. `finish` 前に同一バッチの全最終改訂を照合する。古い照合だけを `recheck-wip` で最新台帳と再比較する。根拠を揃えても解消できない場合は `hold-wip` で固定済み原本と追記を保全する。
-9. `finish` が合格分のZIP、索引、保留・不合格の記録を作る。0件ならZIPなし。完了ZIPを作り直したり、証跡原本を上書きしたりしない。
-10. `completion` がDrive予約IDを受信側で固定し、合格ZIPを送信・読戻しする。実ID・版・ハッシュを独立観測者へ伝え、観測者が実記録から用意した署名付き観測を取得する。0件はこの送信を省略する。
-11. `submit --observation <独立観測の受領ディレクトリ>` が証跡をZIP化、封印、送信、読戻しし、状態を更新する。合格0件は `--observation` を省略できる。証跡不足や実行障害では元のrunを保持し、`note --reason <分類>` で記録する。オーナー確認が必要なときは `--owner-review` を併用する。
-12. 次回または受信後に `reconcile` し、`results.json` の依頼ID、run、package、ZIP SHA-256、Drive ID・版を照合する。実登録数を更新し、確定登録のZIPだけを移動・読戻しする。移動失敗は `archive_pending` を維持し追加制作を起動しない。
+1. `results` で前回の確定結果を照合する。`RESULT_UNKNOWN`／`RESULT_UNSENT` なら受信側の照合を優先する。
+2. 初回は現在の未許可依頼に対して `claim <output.json>` を実行し、指定名のJSONを `06` に提出する。後続Work実行で固定キューを読み直し、採用された `grant.file.id` と実行識別子を確認する。拒否・競合時は新しい実行として制作しない。
+3. 再開前には `06` の対象runのチェックポイント全版を確認し、`restore <ledger> <checkpoint1.zip> …` で連鎖を復元する。比較に必要な過去の保留台帳も `--request-id` で復元する。過去のDB結果を `results --store <ledger>` で取り込み、実登録済みの合格原本を制作中集合から除く。最初の着手であることを確認できない状態で保存済み原本が欠けている場合は保留する。
+4. 固定支援を実IDで読戻し、`prepare <ledger> <support.zip> <実ID> <実取得UTC時刻>` を実行する。両読戻しと元バイトを保全する。`official <population.json>` が返す投影、`produce.py <ledger> <run_id> ledger` の制作中集合を使用する。
+5. [制作標準](production.md) に従い、対象を `fix` して中立版を実配布する。作問コンテキストを継承しない独立会話で回答を受領し、`seal` の固定成功を記録してから `disclose` する。実開示と `review` を別工程として保全する。
+6. 各確定工程の後、特に解答固定から開示へ進む前に `checkpoint <ledger> <出力ディレクトリ> [--previous <直前ZIP>]` を実行し、`06` へ提出して読戻す。工程原本、保全参照、固定解答、レビュー、追記は含める。異なるバイトで同じチェックポイント番号を公開しない。
+7. 必要な改訂は最大2回。古くなった同一バッチの重複照合は `recheck-wip` で再確認し、解消不能なら `hold-wip` で確定保留を記録する。証跡を失った場合、プラットフォーム観測が取得できない場合は、既存原本を保存し、`hold <ledger> <evidence.zip> <理由>` で保留を提出できる。完成ZIPを既に送信した場合は同一IDを照合し、受信側で保留を判断する。
+8. `finish` が完成ZIPを生成した場合は `03` へアップロードし、実ID・原バイトを読戻す。ゼロ件の場合はZIPの送信を省略する。観測側へ実IDを伝え、承認済み取得主体が実記録を別ファイルの観測JSONとして `06` に保存する。会話・実開示・固定成功は観測できた記録のみを扱う。
+9. `evidence <ledger> <evidence.zip> [--completion-id <実ID> --completion-readback <読戻しZIP>]` を実行して `06` へ提出する。合格分がある場合は両引数を必ず指定する。次回実行は現在のキューと確定結果を再取得してから進める。
 
-利用可能な機能をWorkの実行環境で確認してから使う。標準のPythonとGit、既存のさくらSSH、Google Drive・SheetsのAPIを使用する手順。Work固有の内部APIや未確認の子エージェント起動コマンドを前提にしない。ログや取得原本から分離・固定成功・開示を確認できなければ、当該工程の `NOT_CHECKED` または実行不能の理由を保存する。
+実際のWorkで取得可能なコネクタファイル参照、履歴、分離・固定・開示の観測元はAUT-010・011で確認する。元バイトや会話の真正性を確認できない場合は `NOT_CHECKED` として扱う。

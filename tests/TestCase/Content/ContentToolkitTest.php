@@ -80,7 +80,8 @@ final class ContentToolkitTest extends TestCase
     {
         $root = dirname(__DIR__, 3);
         $lines = [];
-        $command = 'python3 -B ' . escapeshellarg($root . '/tools/content/tests/aut008_work.py') . ' 2>&1';
+        $command = 'PHP_CLI=' . escapeshellarg(PHP_BINARY) . ' python3 -B '
+            . escapeshellarg($root . '/tools/content/tests/aut008_work.py') . ' 2>&1';
         exec($command, $lines, $status);
         $this->assertSame(0, $status, implode("\n", $lines));
     }

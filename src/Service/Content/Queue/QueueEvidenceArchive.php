@@ -35,6 +35,12 @@ final class QueueEvidenceArchive
         $this->zip->close();
     }
 
+    /** Check for an optional allowed member without reading its contents. */
+    public function has(string $name): bool
+    {
+        return $this->zip->locateName($name, ZipArchive::FL_UNCHANGED) !== false;
+    }
+
     /** Load one exact member by logical name, with no extraction onto disk. */
     public function member(string $name, int $limit = self::LIMIT): string
     {
@@ -62,7 +68,7 @@ final class QueueEvidenceArchive
             $total += $entry['size'];
             QueueDocument::check(!isset($seen[$name]) && $total <= $limit && $entry['encryption_method'] === 0
                 && in_array($entry['comp_method'], [ZipArchive::CM_STORE, ZipArchive::CM_DEFLATE], true)
-                && preg_match('~\A(?:objects/sha-[a-f0-9]{64}|external-evidence\.json|observation\.(?:json|sig)'
+                && preg_match('~\A(?:objects/sha-[a-f0-9]{64}|external-evidence\.json|submission\.json'
                     . '|result\.json|dispositions\.json|queue-hold\.json)\z~', $name) === 1, 'evidence_archive');
             $seen[$name] = true;
         }
