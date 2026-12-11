@@ -1,0 +1,508 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Service\Content;
+
+use App\Service\Admin\AdminDenied;
+use App\Service\Deletion\MemberAdmission;
+use Cake\Database\Connection;
+use Closure;
+
+/** Read and revalidate the original AUT-005 receipt and its current publication target. */
+final class AutPublication
+{
+    public const TYPE = 'AUT_PREREGISTRATION';
+    public const CONTRACT = 'aut-preregistration-publication-1';
+    public const REASON = '自動制作問題の公開承認';
+    public const PAGE_SIZE = 100;
+
+    /**
+     * @var array<int,array<string,mixed>>
+     */
+    private array $lockedReceipts = [];
+
+    /**
+     * The optional rule is a dependency for the isolated MySQL harness. Web requests never supply it.
+     *
+     * @param \Closure(array<string,mixed>):bool|null $isolatedRule Fixture policy.
+     */
+    public function __construct(private Connection $db, private ?Closure $isolatedRule = null)
+    {
+    }
+
+    /**
+     * One package and one page are shown at a time. Counts cover the whole displayed package.
+     *
+     * @return array<string,mixed>
+     */
+    public function dashboard(int $resultId, int $before, int $page, bool $owner): array
+    {
+        $receipts = $this->db->execute(
+            'SELECT id,package_id,request_id,status,processed_at FROM aut_registration_results
+             WHERE id<? ORDER BY id DESC LIMIT 21',
+            [$before],
+        )->fetchAll('assoc');
+        $older = count($receipts) > 20 ? (int)$receipts[19]['id'] : null;
+        $receipts = array_slice($receipts, 0, 20);
+        $resultId = $resultId ?: (int)($receipts[0]['id'] ?? 0);
+        $package = $resultId ? $this->receiptRow($resultId, false) : null;
+        $receipt = null;
+        $issue = null;
+        $counts = ['published' => 0, 'pending' => 0, 'held' => 0];
+        $rows = [];
+        if ($package && $package['status'] === 'REGISTERED') {
+            try {
+                $receipt = $this->documents($package);
+            } catch (AdminDenied $error) {
+                $issue = $error->getMessage();
+            }
+            $mapping = $this->mappings($resultId, false);
+            if ($receipt !== null && !$this->sameMemberSet($receipt, array_column($mapping, 'production_id'))) {
+                $issue = '登録結果と問題版・収録の対応件数が一致しません。';
+            }
+            $page = min($page, max(1, (int)ceil(count($mapping) / self::PAGE_SIZE)));
+            foreach (array_values($mapping) as $index => $row) {
+                $version = (int)$row['question_version_id'];
+                $row['review'] = $receipt['reviews'][$row['production_id']] ?? null;
+                $row['item'] = $receipt['items'][$row['production_id']] ?? null;
+                $row['content'] = null;
+                $row['basis'] = null;
+                $row['maintenance'] = null;
+                $row['blocked'] = $issue;
+                $state = 'held';
+                $visible = intdiv($index, self::PAGE_SIZE) + 1 === $page;
+                if ($row['status'] === 'PUBLISHED' && $row['inclusion_status'] === 'ACTIVE') {
+                    $state = 'published';
+                } elseif ($receipt !== null && $issue === null) {
+                    try {
+                        [$target, $basis] = $this->inspect($receipt, $row, false);
+                        $this->requireWorkflow($target, false);
+                        $row['basis'] = $basis;
+                        $state = 'pending';
+                    } catch (AdminDenied $error) {
+                        $row['blocked'] = $error->getMessage();
+                    }
+                }
+                $counts[$state]++;
+                if ($visible) {
+                    $row['content'] = $target['content'] ?? QuestionContent::read($this->db, $version);
+                    if (
+                        $owner && $row['approved_quality_review_id'] && (
+                        $row['status'] === 'SUSPENDED'
+                        || ($row['status'] === 'PUBLISHED' && $row['inclusion_status'] === 'SUSPENDED')
+                        )
+                    ) {
+                        $row['maintenance'] = (new Publication($this->db))->autMaintenance(
+                            (int)$row['approved_quality_review_id'],
+                        );
+                    }
+                    $row['state'] = $state;
+                    $rows[] = $row;
+                }
+                unset($target);
+            }
+        }
+
+        return compact('receipts', 'older', 'package', 'receipt', 'rows', 'counts', 'page', 'owner', 'issue');
+    }
+
+    /**
+     * Resolve only explicit selections, under the authenticated write transaction.
+     *
+     * @param array<string,mixed> $input Submitted selections and optional version decisions.
+     * @return array<int,array{array<string,mixed>,array<string,mixed>,array<string,mixed>}>
+     */
+    public function select(array $input): array
+    {
+        $id = self::id($input['result'] ?? null);
+        $selected = $input['selected'] ?? [];
+        if ($id === null || !is_array($selected) || !$selected || count($selected) > self::PAGE_SIZE) {
+            throw new AdminDenied('公開対象を1〜100件選択してください。', 422);
+        }
+        $claims = [];
+        foreach ($selected as $selection) {
+            if (!is_string($selection) || !preg_match('/\A([1-9][0-9]*):([a-f0-9]{64})\z/', $selection, $parts)) {
+                throw new AdminDenied('選択した公開対象を確認してください。', 422);
+            }
+            $version = self::id($parts[1]);
+            if ($version === null || isset($claims[$version])) {
+                throw new AdminDenied('公開対象または重複選択を確認してください。', 422);
+            }
+            $claims[$version] = $parts[2];
+        }
+        ksort($claims, SORT_NUMERIC);
+        $receipt = $this->lockedReceipt($id);
+        $mapping = $this->mappings($id, true, array_keys($claims));
+        $targets = [];
+        foreach ($claims as $version => $revision) {
+            $member = $mapping[$version] ?? null;
+            if ($member === null) {
+                throw new AdminDenied('選択した問題が登録結果と一致しません。', 409);
+            }
+            try {
+                [$target, $basis] = $this->inspect($receipt, $member, true);
+                $this->requireWorkflow($target, true);
+            } catch (AdminDenied $error) {
+                throw new AdminDenied($error->getMessage(), 409);
+            }
+            if (!hash_equals($basis['revision'], $revision)) {
+                throw new AdminDenied('画面表示後に問題・収録・品質証跡が変更されました。再確認してください。', 409);
+            }
+            $targets[$version] = [$target, $basis, $receipt['reviews'][$member['production_id']]];
+        }
+
+        return $targets;
+    }
+
+    /**
+     * Revalidate the adopted review against the same locked originals and current workflow.
+     *
+     * @param array<string,mixed> $adopted Current quality review, items and immutable adoption record.
+     * @return array<string,mixed>
+     */
+    public function recheck(array $adopted, bool $resuming): array
+    {
+        $record = $adopted['record'];
+        $id = (int)$record['registration_result_id'];
+        $receipt = $this->lockedReceipt($id);
+        $version = (int)$record['version_id'];
+        $member = $this->mappings($id, true, [$version])[$version] ?? null;
+        if ($member === null) {
+            throw new AdminDenied('採用レビューの登録結果が見つかりません。', 409);
+        }
+        [$target, $basis] = $this->inspect($receipt, $member, true, (int)$adopted['id'], $resuming);
+        if (!$resuming) {
+            $this->requireWorkflow($target, true);
+        }
+        unset($basis['revision']);
+        if (ImportPackage::digest($record) !== ImportPackage::digest($basis)) {
+            throw new AdminDenied('採用レビューの証跡が変更されました。', 409);
+        }
+
+        $review = $receipt['reviews'][$member['production_id']];
+        $checks = array_column($review['checks'], null, 'check_code');
+        if (
+            $adopted['result'] !== 'PASS' || $adopted['rule_version'] !== $basis['rule_version']
+            || $adopted['reviewed_at'] !== AutContentPackage::instant($review['reviewed_at'])->format('Y-m-d H:i:s.u')
+            || count($adopted['items']) !== count($checks)
+        ) {
+            throw new AdminDenied('採用レビューの内容が原本と一致しません。', 409);
+        }
+        foreach ($adopted['items'] as $item) {
+            $check = $checks[$item['check_code']] ?? null;
+            if (
+                $check === null || $item['result'] !== $check['result'] || $item['findings'] !== $check['findings']
+                || json_decode($item['evidence'], true) !== $check['evidence']
+                || $item['resolution'] !== ($check['result'] === 'N/A' ? $check['reason'] : null)
+                || $item['resolved_at'] !== null || $item['resolved_by'] !== null
+            ) {
+                throw new AdminDenied('採用レビューのチェックが原本と一致しません。', 409);
+            }
+        }
+
+        return $target;
+    }
+
+    /** Clear transaction-local originals before a new writer operation. */
+    public function reset(): void
+    {
+        $this->lockedReceipts = [];
+    }
+
+    /** Parse an integer ID without overflow or numeric aliases. */
+    public static function id(mixed $input): ?int
+    {
+        $id = filter_var($input, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+
+        return $id === false ? null : $id;
+    }
+
+    /** @return array<string,mixed>|null */
+    private function receiptRow(int $id, bool $lock): ?array
+    {
+        return $this->db->execute(
+            'SELECT *,LOWER(HEX(zip_sha256)) AS zip_digest FROM aut_registration_results WHERE id=?'
+            . ($lock ? ' FOR SHARE' : ''),
+            [$id],
+        )->fetch('assoc') ?: null;
+    }
+
+    /** @return array<string,mixed> */
+    private function lockedReceipt(int $id): array
+    {
+        if (!isset($this->lockedReceipts[$id])) {
+            $receipt = $this->receiptRow($id, true);
+            if (!$receipt || $receipt['status'] !== 'REGISTERED') {
+                throw new AdminDenied('登録済みの制作パッケージを確認してください。', 409);
+            }
+            $documents = $this->documents($receipt);
+            $members = $this->db->execute(
+                'SELECT production_id FROM aut_preregistration_reviews WHERE result_id=? FOR SHARE',
+                [$id],
+            )->fetchAll('num');
+            if (!$this->sameMemberSet($documents, array_column($members, 0))) {
+                throw new AdminDenied('登録結果と問題版・収録の対応件数が一致しません。', 409);
+            }
+            $this->lockedReceipts[$id] = $documents;
+        }
+
+        return $this->lockedReceipts[$id];
+    }
+
+    /**
+     * @param array<string,mixed> $receipt Validated package evidence.
+     * @param list<string> $members Production IDs in the registration mapping.
+     */
+    private function sameMemberSet(array $receipt, array $members): bool
+    {
+        return count($receipt['reviews']) === count($members)
+            && !array_diff_key($receipt['reviews'], array_fill_keys($members, true));
+    }
+
+    /**
+     * @param list<int> $versions Explicitly selected version IDs, or all rows for the package view.
+     * @return array<int,array<string,mixed>>
+     */
+    private function mappings(int $result, bool $lock, array $versions = []): array
+    {
+        $filter = $versions
+            ? ' AND a.question_version_id IN (' . implode(',', array_fill(0, count($versions), '?')) . ')'
+            : '';
+        $rows = $this->db->execute(
+            "SELECT a.*,LOWER(HEX(a.registered_version_hash)) AS version_hash,
+                LOWER(HEX(a.registered_scope_hash)) AS scope_hash,
+                v.status,v.version_no,v.change_type,v.change_reason,v.predecessor_version_id,
+                prior.version_no AS prior_no,prior.id AS prior_id,
+                q.code AS question_code,c.code AS certification,e.code AS exam,
+                c.status AS cert_status,e.status AS exam_status,
+                i.status AS inclusion_status,v.approved_quality_review_id
+            FROM aut_preregistration_reviews a JOIN question_versions v ON v.id=a.question_version_id
+            JOIN questions q ON q.id=v.question_id JOIN exam_questions i ON i.id=a.exam_question_id
+            JOIN exam_versions e ON e.id=i.exam_version_id JOIN certifications c ON c.id=e.certification_id
+            LEFT JOIN exam_questions active ON active.exam_version_id=i.exam_version_id
+                AND active.question_id=q.id AND active.status='ACTIVE'
+            LEFT JOIN question_versions prior ON prior.id=active.question_version_id
+            WHERE a.result_id=?" . $filter . ' ORDER BY a.question_version_id' . ($lock ? ' FOR SHARE' : ''),
+            [$result, ...$versions],
+        )->fetchAll('assoc');
+
+        return array_column($rows, null, 'question_version_id');
+    }
+
+    /**
+     * @param array<string,mixed> $row Committed AUT-005 receipt with original document bytes.
+     * @return array<string,mixed>
+     */
+    private function documents(array $row): array
+    {
+        $r = AutContentArchive::document($row['reviews'], 'aut-reviews-1');
+        $e = AutContentArchive::document($row['evidence'], 'aut-evidence-1');
+        $result = json_decode($row['result'], true, flags: JSON_THROW_ON_ERROR);
+        $identityKeys = ['package_id', 'request_id', 'run_id', 'environment', 'certification', 'exam', 'rule_version'];
+        foreach ($identityKeys as $key) {
+            AutContentPackage::require($r[$key] === $e[$key], '登録前レビューと証跡の識別情報が一致しません。');
+        }
+        AutContentPackage::require(
+            $r['package_id'] === $row['package_id'] && $r['request_id'] === $row['request_id']
+                && $r['package_id'] === ($result['package_id'] ?? null)
+                && $r['request_id'] === ($result['request_id'] ?? null)
+                && $r['run_id'] === ($result['run_id'] ?? null)
+                && $r['environment'] === ($result['environment'] ?? null)
+                && $row['zip_digest'] === ($result['zip_sha256'] ?? null)
+                && ($result['status'] ?? null) === 'REGISTERED'
+                && $row['processed_at'] === AutContentPackage::instant($result['processed_at'])->format('Y-m-d H:i:s.u')
+                && $row['actor'] === AutRegistrationResults::ACTOR,
+            '登録結果と登録前レビューの識別情報が一致しません。',
+        );
+        $reviews = [];
+        foreach ($r['reviews'] as $review) {
+            $reviews[$review['target']['production_id']] = $review;
+        }
+        $items = [];
+        foreach ($e['items'] as $item) {
+            $items[$item['target']['production_id']] = $item;
+        }
+        AutContentPackage::require(
+            count($reviews) === count($r['reviews']) && count($items) === count($e['items'])
+                && count($reviews) === ($result['counts']['registered'] ?? null)
+                && is_array($result['registered'] ?? null) && count($reviews) === count($result['registered'])
+                && count($reviews) === count($items) && !array_diff_key($reviews, $items),
+            '登録件数・制作ID・レビュー・証跡の対応が一致しません。',
+        );
+        $registered = [];
+        foreach ($result['registered'] as $version) {
+            AutContentPackage::require(
+                is_array($version) && is_string($version['question_code'] ?? null)
+                    && is_int($version['version_no'] ?? null),
+                '登録結果の問題コードと版番号の形式が一致しません。',
+            );
+            AutContentPackage::require(
+                !isset($registered[$version['question_code']][$version['version_no']]),
+                '登録結果の問題コードと版番号が重複しています。',
+            );
+            $registered[$version['question_code']][$version['version_no']] = true;
+        }
+        AutContentPackage::validateSupport($r + ['support' => $e['support']['identity']], $e['support'], null);
+
+        return array_diff_key($r, ['reviews' => true]) + [
+            'id' => (int)$row['id'], 'registered_at' => $row['processed_at'], 'registered' => $registered,
+            'reviews' => $reviews, 'items' => $items, 'support' => $e['support'],
+            'documents' => [hash('sha256', $row['reviews']), hash('sha256', $row['evidence'])],
+        ];
+    }
+
+    /**
+     * @param array<string,mixed> $receipt Validated package evidence.
+     * @param array<string,mixed> $member Real problem version and inclusion mapping.
+     * @return array{array<string,mixed>,array<string,mixed>}
+     */
+    private function inspect(
+        array $receipt,
+        array $member,
+        bool $lock,
+        ?int $adopted = null,
+        bool $resuming = false,
+    ): array {
+        $production = $member['production_id'];
+        $review = $receipt['reviews'][$production] ?? null;
+        $item = $receipt['items'][$production] ?? null;
+        $identity = [
+            'question_code' => $member['question_code'], 'version_no' => (int)$member['version_no'],
+            'certification' => $member['certification'], 'exam' => $member['exam'],
+        ];
+        $claim = $review['target'] ?? [];
+        $code = $claim['import_id'] ?? '';
+        if ($identity['version_no'] === 1) {
+            $code = ImportPlan::codeForLocalQuestion($receipt['package_id'], $code);
+        }
+        AutContentPackage::require(
+            $item !== null && ImportPackage::digest($claim) === ImportPackage::digest($item['target'])
+                && $claim['production_revision'] === (int)$member['production_revision']
+                && $claim['environment'] === $receipt['environment']
+                && $claim['certification'] === $receipt['certification']
+                && $claim['exam'] === $receipt['exam']
+                && $claim['certification'] === $identity['certification'] && $claim['exam'] === $identity['exam']
+                && $claim['import_version_no'] === $identity['version_no']
+                && $code === $identity['question_code']
+                && isset($receipt['registered'][$code][$identity['version_no']]),
+            '制作改訂と実問題版・収録の対応が一致しません。',
+        );
+        if (!$resuming && $adopted === null && $member['status'] !== 'DRAFT') {
+            throw new AdminDenied('問題の現在状態は「' . $member['status'] . '」です。下書きを選び直してください。', 409);
+        }
+        $version = (int)$member['question_version_id'];
+        $target = ReviewTarget::inspectAut($this->db, $identity, $lock);
+        $reviewed = AutContentPackage::instant($review['reviewed_at']);
+        $registered = AutContentPackage::instant(str_replace(' ', 'T', $receipt['registered_at']) . 'Z');
+        if ($target['similar']) {
+            throw new AdminDenied('本文一致候補があります。' . implode('、', $target['similar']), 409);
+        }
+        if (
+            $target['recheck_after'] !== null
+            && $reviewed->format('Y-m-d H:i:s.u') <= $target['recheck_after']
+        ) {
+            throw new AdminDenied('重大な公開停止の後は再レビューが必要です。', 409);
+        }
+        $lastEdit = max($target['modified'], $target['inclusion_modified']);
+        AutContentPackage::require(
+            (int)$target['id'] === $version && (int)$target['inclusion'] === (int)$member['exam_question_id']
+                && $target['digest'] === $member['version_hash']
+                && $target['scope_hash'] === $member['scope_hash']
+                && $target['registration_digest'] === $claim['content_hash']
+                && QuestionContent::hash($this->db, $version, $lock) === $member['version_hash']
+                && $target['content']['knowledge'] === $claim['knowledge']
+                && in_array($target['knowledge_status'], ['DRAFT', 'PUBLISHED'], true)
+                && !$target['has_media'] && $reviewed <= $registered
+                && $target['scope_changed_at'] <= $receipt['registered_at']
+                && ($adopted !== null || $lastEdit <= $receipt['registered_at']),
+            '問題内容・分野・知識項目・根拠資料または登録後の変更を確認してください。'
+                . '再レビューが必要です。',
+        );
+        $domains = array_values(array_unique(array_column($target['domains'], 'code')));
+        sort($domains, SORT_STRING);
+        AutContentPackage::require(
+            $domains === $claim['domains']
+                && in_array($claim['knowledge'], array_column($target['domains'], 'knowledge'), true),
+            '出題分野と知識項目が登録前レビューの対象に一致しません。',
+        );
+        PreregistrationReview::verify(
+            $review,
+            $item,
+            $target['content'],
+            array_column($target['sources'], null, 'code'),
+            $receipt['support'],
+            $registered,
+        );
+        $share = $lock ? ' FOR SHARE' : '';
+        $latest = $this->db->execute(
+            'SELECT id FROM quality_reviews WHERE question_version_id=? ORDER BY id DESC LIMIT 1' . $share,
+            [$version],
+        )->fetchColumn(0);
+        $latestReview = $latest === false ? null : (int)$latest;
+        $current = $target['approved_quality_review_id'];
+        if ($latestReview !== $adopted || ($current !== null && (int)$current !== $adopted)) {
+            throw new AdminDenied('採用済みまたは後続のレビューがあります。現在のレビューを確認してください。', 409);
+        }
+        $this->requireRule($receipt);
+
+        $basis = $identity + [
+            'contract' => self::CONTRACT, 'scope_only' => false, 'environment' => $receipt['environment'],
+            'rule_version' => $receipt['rule_version'], 'scope_hash' => $target['scope_hash'],
+            'content_hash' => $target['digest'], 'version_id' => $version,
+            'inclusion_id' => (int)$target['inclusion'],
+            'registration_result_id' => $receipt['id'], 'registration_package_id' => $receipt['package_id'],
+            'registration_actor' => AutRegistrationResults::ACTOR, 'production_id' => $production,
+            'production_revision' => $claim['production_revision'], 'documents' => $receipt['documents'],
+            'score' => $review['score'], 'major_defects' => $review['major_defects'],
+        ];
+        $basis['revision'] = ImportPackage::digest([$basis, $target]);
+
+        return [$target, $basis];
+    }
+
+    /** @param array<string,mixed> $receipt Validated identity from the original documents. */
+    private function requireRule(array $receipt): void
+    {
+        if (
+            $this->isolatedRule !== null && MemberAdmission::isolatedDatabase($this->db)
+            && $receipt['environment'] === 'staging' && ($this->isolatedRule)($receipt)
+        ) {
+            return;
+        }
+        if ($receipt['environment'] !== getenv('APP_ENV')) {
+            throw new AdminDenied(
+                '登録時の環境と公開先環境が一致しません。候補ルールでは公開できません。',
+                409,
+            );
+        }
+        // No preregistration contract is approved for deployment. AUT-007 supplies the formal contract.
+        throw new AdminDenied('登録前レビューの正式ルールが未承認です。候補ルールでは公開できません。', 409);
+    }
+
+    /** @param array<string,mixed> $target Validated target shown to the owner. */
+    private function requireWorkflow(array $target, bool $lock): void
+    {
+        $version = (int)$target['id'];
+        $latest = $this->db->execute(
+            'SELECT id FROM question_versions WHERE question_id=? ORDER BY version_no DESC LIMIT 1'
+            . ($lock ? ' FOR UPDATE' : ''),
+            [$target['question_id']],
+        )->fetchColumn(0);
+        $active = $target['active'];
+        if (
+            (int)$latest !== $version || $target['inclusion_status'] !== 'DRAFT'
+            || !in_array($target['exam_status'], ['DRAFT', 'PUBLISHED'], true)
+            || !in_array($target['cert_status'], ['DRAFT', 'PUBLISHED'], true)
+            || !in_array($target['question_status'], ['DRAFT', 'PUBLISHED'], true)
+            || ($active === null && !(new Publication($this->db))->canPublishInitially($version, $lock))
+            || ($active !== null && (
+                (int)$target['predecessor_version_id'] !== (int)$active['question_version_id']
+                || $active['version_status'] !== 'PUBLISHED'
+                || !in_array($target['change_type'], ['MINOR', 'SCORING'], true)
+                || !trim((string)$target['change_reason'])
+            ))
+        ) {
+            throw new AdminDenied('最新版・実際の置換前版・収録先の状態を確認してください。', 409);
+        }
+    }
+}

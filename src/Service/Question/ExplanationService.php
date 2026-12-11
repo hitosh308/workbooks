@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Question;
 
+use App\Service\Content\AutPublication;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Http\Exception\ServiceUnavailableException;
@@ -49,17 +50,22 @@ final class ExplanationService
      *
      * @param list<string> $requiredChecks Trusted mandatory check codes.
      */
-    public function checkReview(int $version, int $review, string $ruleVersion, array $requiredChecks): void
-    {
+    public function checkReview(
+        int $version,
+        int $review,
+        string $ruleVersion,
+        array $requiredChecks,
+        string $reviewType = 'INDEPENDENT_AI',
+    ): void {
         if (!$requiredChecks || trim($ruleVersion) === '') {
             throw new DomainException('承認済みの必須検証項目を確認してください。');
         }
         $record = $this->db->execute(
             "SELECT r.reviewed_at FROM quality_reviews r JOIN question_versions v ON v.id = r.question_version_id
              WHERE r.id = ? AND v.id = ? AND r.content_hash = v.content_hash AND r.rule_version = ?
-                AND r.review_type = 'INDEPENDENT_AI' AND r.result IN ('PASS', 'WARN')"
+                AND r.review_type = ? AND r.result IN ('PASS', 'WARN')"
             . $this->sharedLock(true),
-            [$review, $version, $ruleVersion],
+            [$review, $version, $ruleVersion, $reviewType],
         )->fetch('assoc');
         $items = $this->items([$review], true)[$review] ?? [];
         if (
@@ -84,9 +90,10 @@ final class ExplanationService
             "SELECT v.id AS version_id, r.id AS review_id, r.reviewed_at
              FROM question_versions v JOIN quality_reviews r ON r.id = v.approved_quality_review_id
              WHERE v.id IN ($marks) AND r.question_version_id = v.id AND r.content_hash = v.content_hash
-                 AND r.review_type = 'INDEPENDENT_AI' AND r.result IN ('PASS', 'WARN')"
+                 AND ((r.review_type = 'INDEPENDENT_AI' AND r.result IN ('PASS', 'WARN'))
+                     OR (r.review_type = ? AND r.result = 'PASS' AND r.import_batch_id IS NULL))"
             . $readLock,
-            $versions,
+            [...$versions, AutPublication::TYPE],
         )->fetchAll('assoc');
         if (!$reviews) {
             return [];

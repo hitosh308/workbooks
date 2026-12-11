@@ -5,6 +5,9 @@ $this->assign('title', $title);
 ?>
 <h1><?= h($title) ?></h1>
 <?= $this->element('admin_content_navigation') ?>
+<?php if (isset($aut)) : ?>
+    <?= $this->element('aut_publication') ?>
+<?php endif; ?>
 <h2>ファイルの検証</h2>
 <?= $this->Form->create(null, ['type' => 'file', 'url' => $base . '/validate']) ?>
 <?= $this->Form->control('file', ['type' => 'file', 'label' => $reviewMode ? '独立AIレビューJSON（2 MiBまで）' : '登録用JSONまたはZIP（8 MiBまで）', 'accept' => $reviewMode ? '.json' : '.json,.zip', 'required' => true]) ?>

@@ -134,6 +134,8 @@ return function (RouteBuilder $routes): void {
         $builder->get('/admin/quality', ['controller' => 'AdminImports', 'action' => 'index', 'reviews' => true]);
         $builder->post('/admin/quality/actions/{operation}', 'AdminImports::qualityChange')
             ->setPatterns(['operation' => 'verify|resolve|accept-warn|approve|publish|draft|archive|republish'])->setPass(['operation']);
+        $builder->post('/admin/quality/aut/{operation}', 'AdminImports::autQualityChange')
+            ->setPatterns(['operation' => 'publish|republish|archive'])->setPass(['operation']);
         foreach (['/admin/quality', '/admin/api/v1/reviews'] as $base) {
             $builder->post($base . '/validate', ['controller' => 'AdminImports', 'action' => 'validatePackage', 'reviews' => true]);
             $builder->post($base . '/{id}/commit', ['controller' => 'AdminImports', 'action' => 'commit', 'reviews' => true])->setPass(['id']);

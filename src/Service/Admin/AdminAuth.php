@@ -125,11 +125,19 @@ final class AdminAuth
         ?string $password = null,
         string $targetType = 'import_batch',
         ?Closure $beforeTransaction = null,
+        bool $ownerOnly = false,
     ): mixed {
-        return $this->operation(function () use ($token, $action, $work, $password, $targetType) {
+        return $this->operation(function () use ($token, $action, $work, $password, $targetType, $ownerOnly) {
+            if ($ownerOnly) {
+                // Serialize owner approvals before acquiring individual account and content locks.
+                $this->lockDirectory();
+            }
             $session = $this->session($token, $action, false);
-            if ($password !== null) {
-                $this->verify($session, $password, $action);
+            if ($ownerOnly && $session['role'] !== 'OWNER') {
+                $this->deny((int)$session['id'], $action, 403);
+            }
+            if ($password !== null || $ownerOnly) {
+                $this->verify($session, $password ?? '', $action);
             }
             $actor = (int)$session['id'];
             $this->db->createSavePoint('content_import');

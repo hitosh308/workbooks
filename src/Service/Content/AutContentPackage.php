@@ -168,7 +168,7 @@ final readonly class AutContentPackage
      * @param array<string,mixed> $proof Claimed support metadata.
      * @param array<string,mixed>|null $trusted Independently verified AUT-003 manifest.
      */
-    private static function validateSupport(array $manifest, array $proof, ?array $trusted): void
+    public static function validateSupport(array $manifest, array $proof, ?array $trusted): void
     {
         $support = $manifest['support'];
         self::require(

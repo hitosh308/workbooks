@@ -66,7 +66,7 @@ def run(directory):
         server.wait(timeout=5)
 
 
-def tls_proxy(directory, backend):
+def tls_proxy(directory, backend, extra_headers=()):
     """Create the pinned loopback TLS endpoint used by administrator browser tests."""
     certificate, key = directory / "cert.pem", directory / "key.pem"
     subprocess.run(
@@ -98,7 +98,7 @@ def tls_proxy(directory, backend):
                 headers = {key: value for key, value in self.headers.items()
                            if key.lower() in {"cookie", "content-type", "content-length", "host", "x-csrf-token",
                                               "x-actor-context", "x-operation-context", "sec-fetch-dest",
-                                              "authorization"}}
+                                              "authorization", *extra_headers}}
                 connection.request(self.command, self.path, self.rfile.read(length), headers)
                 response = connection.getresponse()
                 self.send_response(response.status)

@@ -1,13 +1,36 @@
 <?php
 declare(strict_types=1);
 
+use App\Service\Content\AutContentPackage;
+use App\Service\Content\AutPublication;
+use Cake\Database\Connection;
+use Cake\Datasource\ConnectionManager;
+use Cake\Event\EventManager;
+
 // Only this loopback TLS test backend is started with the fixture as auto_prepend_file.
 if (
-    PHP_SAPI === 'cli-server' && getenv('APP_ENV') === 'dev004-isolated' && (getenv('DEV014_SETTINGS') === '1' || getenv('DEV021_GUEST_RELEASE') === '1')
+    PHP_SAPI === 'cli-server' && getenv('APP_ENV') === 'dev004-isolated' && (getenv('DEV014_SETTINGS') === '1' || getenv('DEV021_GUEST_RELEASE') === '1' || getenv('AUT006_PUBLICATION') === '1')
     && str_starts_with($_SERVER['HTTP_HOST'] ?? '', '127.0.0.1:')
     && ($_SERVER['HTTP_HOST'] ?? '') !== '127.0.0.1:' . (getenv('DEV008_HTTP_PORT') ?: '8769')
 ) {
     $_SERVER['HTTPS'] = 'on';
+    if (getenv('AUT006_PUBLICATION') === '1') {
+        if (($_SERVER['HTTP_X_AUT006_FIXTURE'] ?? '') === '1') {
+            require_once dirname(__DIR__, 3) . '/vendor/autoload.php';
+            EventManager::instance()->on('Application.buildContainer', static function ($event, $container): void {
+                /** @var \Cake\Database\Connection $db */
+                $db = ConnectionManager::get('default');
+                $container->add(AutPublication::class, static fn() => new AutPublication(
+                    $db,
+                    static fn(array $r): bool => $db instanceof Connection
+                        && $r['certification'] === 'FIXTURE-CERT' && $r['exam'] === 'FIXTURE-EXAM'
+                        && $r['rule_version'] === AutContentPackage::RULE_VERSION,
+                ));
+            });
+        }
+
+        return;
+    }
     if (getenv('DEV021_GUEST_RELEASE') === '1') {
         return;
     }

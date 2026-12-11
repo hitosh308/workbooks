@@ -147,7 +147,8 @@ final class GuestDataInventory
                 OR (target_type IS NULL AND target_id IS NULL
                     OR BINARY target_type='publication_event' AND target_id IS NOT NULL)
                     AND BINARY action IN ('quality-verify','quality-resolve','quality-accept-warn','quality-approve',
-                        'quality-publish','quality-draft','quality-archive','quality-republish')
+                        'quality-publish','quality-draft','quality-archive','quality-republish',
+                        'quality-aut-publish','quality-aut-republish','quality-aut-archive')
                 OR (target_type IS NULL AND target_id IS NULL
                     OR BINARY target_type IN ('certifications','exam_versions',
                     'questions','question_versions','exam_questions','materials','material_links')
@@ -161,6 +162,7 @@ final class GuestDataInventory
             NOT (BINARY target_type IN
                     ('certifications','exam_versions','questions','question_versions','exam_questions')
                 AND BINARY action IN ('publish','verify','resolve','accept-warn','approve','draft','archive',
+                    'adopt-preregistration',
                     'republish','switch-inclusion','verify-scope','resolve-scope','accept-warn-scope','approve-scope',
                     'publish-scope','draft-scope','archive-scope','republish-scope',
                     'stop-certification','stop-exam','stop-question','stop-version','stop-inclusion')))";
