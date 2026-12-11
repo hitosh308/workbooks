@@ -2,11 +2,11 @@
 
 ## 現在の作業状況
 
+- AUT-010-D-FIX01-REV01（PR #103、`fix/aut-010-d-fix01`）は基準HEAD `ea75a0f2` のR01・R02に限定し、登録する完成ZIPの実取得前後でqueueRecordの主体・対象検証を再利用。最新一覧と既存registration-observationのversionを下限として減少を拒否し、採用値・品質証跡・DB結果は維持。固定スキルSHA・DBスキーマ・設定変更なし。関連179件・隔離MySQL75件、PHPCS・PHPStan成功、自己レビュー完了。前HEADのCIは全13ジョブ成功（7分25秒）。次回はREV01最新HEADのCI結果・実測時間とレビューを確認。実機操作・Drive更新・制作・実登録・公開は未実施。[修正範囲・復旧・移行](aut-010-d-fix01.md)
 - AUT-010-A-FIX02（`fix/aut-010-a-fix02`）は基準main `0e48faa3` から、固定検証ルートに限り `AUT_QUALITY_APPROVED_RULE` の私有設定を完全一致で許可。値検証・外部値競合・本番無効・手動ルールを維持。実ローダー27件、関連159件、隔離MySQL59件、PHPCS・PHPStan・環境チェック成功、自己レビュー完了。固定スキルSHAと新配備SHAは共存可能（実承認SHAは未取得）。次回はPRのCI結果・実測時間とオーナーレビューを確認。実機操作・制作・登録・公開は未実施。[修正・試験・SHA条件](aut-010-a-fix02.md)
 - AUT-010-C-FIX01（`feature/aut-010-c-fix01`）は検証向けのtar・gzip・OpenSSLバックアップを追加。現行配備 `d78de6a6` から承認済み私有CLIを使って取得し、配備用SQLはアーカイブ全体の照合後に準備する。基準mainは `4106b139`。MySQL 8.4.13でGNU tar・bsdtarの隔離試験と既存のゲストrestic復元試験が成功。次回はPRとCIの結果、オーナーによる実機受入、配備前取得と復元結果を確認する。restic終了コード137の原因は未確定。[取得・運用・隔離試験](aut-010-c-fix01.md)
 - REV01（PR #95）は全回帰のDBジョブに `staging_archive` を必須化した。深さ1のcheckoutとMySQL 8.0.46・8.4.13で検証。旧HEADのCI #287の `admission-3` はMicrosoftのAPT配信元HTTP 403で失敗。PR最新HEADの全回帰を確認する。[PR #95](https://github.com/hitosh308/workbooks/pull/95) · [CI #287](https://github.com/hitosh308/workbooks/actions/runs/48752586550)
 - REV02はCI #288の `Test / database` で不足していた `rg` を、DBアクセス拒否の判定箇所で `grep -Fq` に変更した。`rg` がないPATHでMySQL 8.0.46・8.4.13の隔離試験が成功。次回はPR最新HEADの全回帰を確認する。[CI #288のDBジョブ](https://github.com/hitosh308/workbooks/actions/runs/48753622822/job/149875714657)
-
 - AUT-009（`feature/aut-009`）はS050・S051、手動／自動品質ルール、問題版・採用レビュー・学習履歴との互換性を机上確認した。既存データの再登録・一律再評価・履歴削除は不要。変更は `docs/aut-009.md`、`docs/deployment.md`、`docs/aut-008.md`、本書。日次バックアップ外の保全と復元照合、キュー設定下の再送・停止手順を追記。コード変更なし、差分確認と `git diff --check` を実施。基準 main `9b94611` のCI #284は全13ジョブ成功（7分50秒）。[AUT-009](aut-009.md) · [CI #284](https://github.com/hitosh308/workbooks/actions/runs/48734258290)
 - AUT-010-A-FIX01（`feature/aut-010-a-fix01`）は基準 main `cf82a59e` にAUT010-J08・J09を反映。通常は `WORK_PROCESS` と、利用条件・対象範囲に応じた公式例題方式を選ぶ。旧プロファイルは厳格方式を継続。関連PHPUnit 171件、PHPCS、PHPStanが成功。次回はPR・CIと承認済みの索引・プロファイル・固定スキルSHAを確認してから検証受入へ進む。実機操作、登録、制作、公開は未実施。[設定と切替](aut-008.md#証跡方式の切替) · [AUT-010・011受入](aut-009.md#aut-010-手動workによる統合受入)
 

@@ -49,12 +49,16 @@ final readonly class QueuePublication
             'queue_generation',
         );
 
+        $last = $saved['last_observed'] ?? $saved['confirmed'];
+        QueueDocument::check(DriveClient::matches([
+            'id' => $last['id'], 'version' => $last['version'],
+        ], $observed), 'queue_publication');
         if (isset($saved['pending'])) {
             $saved = $this->deliver($saved, $observed);
             QueueDocument::save($path, $saved, self::LIMIT);
             $observed = $saved['confirmed'];
         }
-        QueueDocument::check($observed === $saved['confirmed'], 'queue_publication');
+        QueueDocument::check(DriveClient::matches($saved['confirmed'], $observed), 'queue_publication');
         $digest = ImportPackage::digest($projection);
         if ($digest !== $saved['projection_sha256']) {
             $number = $saved['number'] + 1;
@@ -68,6 +72,15 @@ final readonly class QueuePublication
             ];
             QueueDocument::save($path, $saved, self::LIMIT);
             $saved = $this->deliver($saved, $observed);
+            QueueDocument::save($path, $saved, self::LIMIT);
+        }
+
+        $latest = $saved['confirmed'];
+        if (self::newer($observed['version'], $latest['version'])) {
+            $latest = $observed;
+        }
+        if (($saved['last_observed'] ?? null) !== $latest) {
+            $saved['last_observed'] = $latest;
             QueueDocument::save($path, $saved, self::LIMIT);
         }
 
@@ -85,7 +98,7 @@ final readonly class QueuePublication
         $body = $pending['body'];
         $hash = hash('sha256', $body);
         $previous = $saved['confirmed'];
-        if ($observed === $previous) {
+        if (DriveClient::matches($previous, $observed)) {
             // QueueDocument saves normalized objects. Store the exact encoded projection as a byte string separately.
             AtomicFile::replace($this->work . '/queue.json', $body);
             $observed = $this->drive->update('queue', expectedBase: $observed)['file'];

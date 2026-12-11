@@ -193,8 +193,18 @@ final readonly class QueueCommands
             'support_integrity',
         );
 
+        foreach (glob($this->work . '/support-observation-' . $local['snapshot_id'] . '-*.json') ?: [] as $path) {
+            $prior = QueueDocument::read($path);
+            ProductionQueue::matchFile($prior['after'], $file);
+        }
         $name = 'queue-plan-support.zip';
-        $client->inspectFixed('support', fn(StreamInterface $body) => $this->saveBody($name, $body), $file);
+        $observed = $client->inspectFixed('support', fn(StreamInterface $body) => $this->saveBody($name, $body), $file);
+        // Preserve issuance values; record this later, byte-verified observation separately.
+        $audit = $this->work . '/support-observation-' . $local['snapshot_id'] . '-'
+            . $observed['version'] . '.json';
+        if (!DriveSettings::exists($audit)) {
+            QueueDocument::save($audit, ['issuance' => $receipt, 'before' => $file, 'after' => $observed]);
+        }
         $path = $this->work . '/in-' . $name;
         $limit = $this->settings->maxBytes();
         QueueDocument::check(SupportArchive::verify($path, $this->settings->environment, $limit)
@@ -329,20 +339,30 @@ final readonly class QueueCommands
         $runId = $entry['request']['run_id'];
         $workProcess = $profile->method === QueueProfile::WORK_PROCESS;
         $roles = $workProcess ? ['completion', 'evidence'] : ['completion', 'evidence', 'observation'];
+        $completionFile = null;
         $observedFile = null;
+        $evidenceFile = null;
         foreach ($roles as $role) {
             $principal = $role === 'observation' ? $profile->observerEmail : null;
             $current = QueueSubmissions::select(
                 $client->listQueueArtifacts($runId, $role, $principal),
                 $entry[$role]['id'],
             );
-            QueueDocument::check($current === $entry[$role], 'queue_artifact_changed');
+            QueueDocument::check(
+                $current !== null && DriveClient::matches($entry[$role], $current),
+                'queue_artifact_changed',
+            );
+            if ($role === 'completion') {
+                $completionFile = $current;
+            }
+            if ($role === 'evidence') {
+                $evidenceFile = $current;
+            }
             if ($role === 'observation') {
                 $observedFile = $current;
             }
         }
-        QueueDocument::check(is_array($entry['evidence']), 'queue_submission');
-        $evidencePath = $this->preserve($client, $entry['evidence'], $runId);
+        $evidencePath = $this->preserve($client, $evidenceFile, $runId);
         $observation = null;
         if (!$workProcess) {
             QueueDocument::check($observedFile !== null, 'queue_submission');
@@ -395,6 +415,8 @@ final readonly class QueueCommands
 
                     return $request;
                 },
+                current: $completionFile,
+                queueRun: $runId,
             );
         } catch (AdminDenied) {
             throw new DriveFailure('external_evidence');

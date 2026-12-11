@@ -5,6 +5,7 @@ namespace App\Service\Content\Queue;
 
 use App\Service\Content\AutContentPackage;
 use App\Service\Content\AutQualityRule;
+use App\Service\Drive\DriveClient;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveSettings;
 use DateTimeImmutable;
@@ -277,7 +278,10 @@ final class ProductionQueue
         $baseline = reset($prior);
         foreach ($files as $file) {
             $existing = $seen[$file['id']] ?? null;
-            QueueDocument::check($existing === null || $existing === $file, 'queue_artifact_changed');
+            QueueDocument::check(
+                $existing === null || DriveClient::matches($existing, $file),
+                'queue_artifact_changed',
+            );
             QueueDocument::check($baseline === false || ($baseline['sha256Checksum'] === $file['sha256Checksum']
                 && $baseline['size'] === $file['size']), 'queue_artifact_conflict');
             $seen[$file['id']] = $file;
@@ -503,10 +507,8 @@ final class ProductionQueue
      */
     public static function matchFile(array $expected, array $actual): void
     {
-        QueueDocument::check($expected !== [] && array_intersect_key($actual, $expected)
-                === array_replace(array_intersect_key($actual, $expected), $expected)
-            && ($actual['mimeType'] ?? null) === DriveSettings::ZIP
-            && is_string($actual['version'] ?? null) && ctype_digit($actual['version']), 'queue_artifact_changed');
+        QueueDocument::check(DriveClient::matches($expected, $actual)
+            && ($actual['mimeType'] ?? null) === DriveSettings::ZIP, 'queue_artifact_changed');
     }
 
     /** @param array<string,mixed> $entry */
