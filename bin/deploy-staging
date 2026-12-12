@@ -6,7 +6,7 @@ declare(strict_types=1);
 final class StagingDeploy
 {
     private const ROOT = '/home/heibon-salaryman/staging.workbooks';
-    private const FILES = ['deploy-staging', 'deploy', 'deploy-lock.php', 'backup', 'backup-archive.php', 'deploy-staging-aut.php'];
+    private const FILES = ['deploy-staging', 'deploy', 'deploy-lock.php', 'backup', 'backup-archive.php', 'deploy-staging-aut.php', 'DriveHttp.php', 'DriveSettings.php'];
     private string $private;
     private string $tools;
     private $lock = null;
@@ -16,6 +16,7 @@ final class StagingDeploy
     private ?array $jobs = null;
     private array $markers = [];
     private string $phase = 'arguments';
+    private bool $restoreAttempted = false;
     private array $record;
 
     public function __construct(private string $root, private string $target, private bool $resume)
@@ -167,7 +168,8 @@ final class StagingDeploy
         }
         $this->path($this->tools, true);
         foreach (self::FILES as $name) {
-            $bytes = $this->git('show', $this->target . ':bin/' . $name);
+            $source = in_array($name, ['DriveHttp.php', 'DriveSettings.php'], true) ? 'src/Service/Drive/' : 'bin/';
+            $bytes = $this->git('show', $this->target . ':' . $source . $name);
             $path = $this->tools . '/' . $name;
             if (!file_exists($path) && !is_link($path)) {
                 self::put($path, $bytes);
@@ -290,6 +292,57 @@ final class StagingDeploy
         }
     }
 
+    private function stopRestoredJobs(): void
+    {
+        if (!$this->restoreAttempted) {
+            return;
+        }
+        $this->record['external_stop'] = 'unconfirmed';
+        try {
+            // Preserve the original snapshot; re-stop must cover every job that restore could have started.
+            $this->jobs('stop');
+            $this->jobs('drained');
+            $this->record['external_stop'] = 'confirmed';
+        } catch (Throwable) {
+            $this->record['operation_state'] = 'external_stop_unconfirmed';
+        }
+    }
+
+    public function inspect(): int
+    {
+        self::need($this->root === self::ROOT && realpath($this->root) === self::ROOT, 'staging_only');
+        $report = ['php' => PHP_VERSION, 'environment' => 'staging', 'files' => [],
+            'unverifiable' => ['external_Work_stop', 'ungated_workers', 'inflight_Web_and_DB_writers'],
+            'gated' => ['backup_and_content_drive' => 'deploy.lock', 'HTTP_new_writes' => 'write-window',
+                'queue_new_work' => 'aut-queue.stop'], 'lock_state' => 'not_probed', 'Web_drain' => 'not_confirmed'];
+        foreach (['write-window', 'aut-queue.stop', 'deploy.lock', 'drive.json', 'aut-queue-profile.json',
+            'aut-queue-state.json', 'aut-batch-state.json', 'aut-official', 'drive-work',
+            'deploy-staging-jobs.php'] as $name) {
+            $path = $this->private . '/' . $name;
+            $stat = @lstat($path);
+            $report['files'][$name] = $stat === false ? ['exists' => false] : [
+                'exists' => true, 'mode' => decoct($stat['mode'] & 0777), 'uid' => $stat['uid'],
+                'regular' => ($stat['mode'] & 0170000) === 0100000, 'canonical' => realpath($path) === $path];
+        }
+        try {
+            $cron = $this->command(['crontab', '-l']);
+            $report['crontab_sha256'] = hash('sha256', $cron);
+            $report['cron'] = [];
+            foreach (explode("\n", $cron) as $index => $line) {
+                if (trim($line) === '' || str_starts_with(ltrim($line), '#')) {
+                    continue;
+                }
+                $report['cron'][] = ['line' => $index + 1, 'classification' =>
+                    str_contains($line, self::ROOT) && preg_match('~bin/(?:backup|content-drive)(?:\s|$)~', $line)
+                    ? 'review_deploy_lock_client' : 'requires_local_review', 'sha256' => hash('sha256', $line)];
+            }
+        } catch (Throwable) {
+            $report['cron'] = 'unavailable_or_empty_not_confirmed';
+        }
+        echo json_encode($report, JSON_THROW_ON_ERROR) . "\n";
+        return 0;
+    }
+
     private function keepStopped(): void
     {
         foreach (array_keys($this->markers) as $name) {
@@ -379,6 +432,9 @@ final class StagingDeploy
                     return;
                 }
                 // External jobs are restored while both admission markers and the shared lock remain held.
+                $this->restoreAttempted = true;
+                $this->record['operation_state'] = 'restore_attempting';
+                $this->save();
                 $this->jobs('restore');
                 foreach ($this->markers as $name => $bytes) {
                     if ($bytes !== null) {
@@ -408,7 +464,11 @@ final class StagingDeploy
                 }
             }
             // Do not rollback or resume after any failure. Re-establish any markers this run removed.
-            $this->keepStopped();
+            try {
+                $this->keepStopped();
+            } finally {
+                $this->stopRestoredJobs();
+            }
         } finally {
             $this->record['result'] = $ok ? 'success' : 'failure';
             $this->record['finished_at'] = gmdate('c');
@@ -419,7 +479,11 @@ final class StagingDeploy
                 $ok = false;
                 $this->record['result'] = 'failure';
                 $this->record['reason'] = 'result_write';
-                $this->keepStopped();
+                try {
+                    $this->keepStopped();
+                } finally {
+                    $this->stopRestoredJobs();
+                }
             }
         }
         echo json_encode($this->record, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n";
@@ -461,6 +525,9 @@ try {
     if (($argv[1] ?? '') === '--help' && $argc === 2) {
         echo "Usage: php deploy-staging.php {install|run} FULL_SHA [--resume-previous]\n";
         exit(0);
+    }
+    if (($argv[1] ?? '') === 'inspect' && $argc === 2) {
+        exit((new StagingDeploy(getcwd(), '', false))->inspect());
     }
     $action = $argv[1] ?? '';
     $resume = ($argv[3] ?? '') === '--resume-previous';

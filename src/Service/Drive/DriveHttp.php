@@ -63,7 +63,12 @@ final class DriveHttp
             'POST' => $uri === DriveSettings::TOKEN_URI || ($sheet && $uri === $this->settings->resultsSheetUrl(true)),
             'GET' => preg_match('~\A' . preg_quote(self::API, '~') . '(?:/[A-Za-z0-9_-]+)?(?:\?[^#]*)?\z~', $uri) === 1
                 || ($sheet && $uri === $this->settings->resultsSheetUrl())
-                || ($this->settings->id('queue_sheet_id') !== '' && $uri === $this->settings->queueSheetUrl()),
+                || ($this->settings->id('queue_sheet_id') !== ''
+                    && in_array($uri, [
+                        $this->settings->queueSheetUrl(),
+                        ...($this->settings->id('legacy_results_sheet_id') === ''
+                            ? [] : [$this->settings->legacyResultsSheetUrl()]),
+                    ], true)),
             'PATCH' => in_array($uri, array_map(
                 fn(string $role): string => self::uploadUrl($this->settings->writable($role)['id']),
                 $this->settings->writableRoles(),

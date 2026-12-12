@@ -289,6 +289,9 @@ for name in ('deploy-staging', 'deploy-staging-aut.php', 'deploy-lock.php'):
     content = (source / 'bin' / name).read_text().replace('/home/heibon-salaryman/staging.workbooks', str(root))
     content = content.replace('https://github.com/hitosh308/workbooks.git', str(remote))
     (root / 'bin' / name).write_text(content)
+(root / 'src/Service/Drive').mkdir(parents=True, exist_ok=True)
+for name in ('DriveSettings.php', 'DriveHttp.php'):
+    shutil.copyfile(source / 'src/Service/Drive' / name, root / 'src/Service/Drive' / name)
 shutil.copyfile(source / 'bin/backup', root / 'bin/backup')
 # The private archive CLI uses the fixture's fixed HOME and staging paths.
 (root / 'bin/backup').write_text((root / 'bin/backup').read_text().replace('/home/heibon-salaryman', str(sandbox)))
@@ -320,14 +323,17 @@ $action = $argv[1];
 if ($action === 'drained' && getenv('AUTO_FIXTURE_CASE') === 'drain') {
     echo '{"ok":false}'; exit;
 }
+if ($action === 'stop' && file_exists(__DIR__ . '/fixture-restored') && getenv('AUTO_FIXTURE_CASE') === 'restop') { echo '{"ok":false}'; exit; }
+if ($action === 'stop') { @unlink(__DIR__ . '/fixture-restored'); }
 if ($action === 'restore') {
     file_put_contents(__DIR__ . '/fixture-restored', json_encode($input['snapshot']));
+    if (in_array(getenv('AUTO_FIXTURE_CASE'), ['restore', 'restop'])) { echo '{"ok":false}'; exit; }
 }
-echo json_encode(['ok' => true, 'snapshot' => ['aut_running' => false, 'cron_running' => false]]);
+echo json_encode(['ok' => true, 'snapshot' => ['aut_running' => false, 'cron_running' => true]]);
 ''')
 (private / 'deploy-staging-jobs.sha256').write_text(hashlib.sha256(controller.read_bytes()).hexdigest())
 (root / 'bin/deploy-staging').chmod(0o700)
-git('add', 'bin')
+git('add', 'bin', 'src/Service/Drive/DriveSettings.php', 'src/Service/Drive/DriveHttp.php')
 git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Coordinator fixture')
 git('switch', '-q', '-C', 'main')
 previous = git('rev-parse', 'HEAD')
@@ -365,6 +371,16 @@ def clear_test_stops():
         (private / name).unlink(missing_ok=True)
 
 
+cron_probe = tools / 'crontab'
+cron_probe.write_text("#!/bin/sh\nprintf '%s\\n' '* * * * * SECRET_DO_NOT_PRINT arbitrary-job'\n")
+cron_probe.chmod(0o700)
+inspected_before = {p: p.read_bytes() for p in private.iterdir() if p.is_file()}
+probe = run('php', runner, 'inspect')
+assert b'SECRET_DO_NOT_PRINT' not in probe
+assert json.loads(probe)['cron'][0]['classification'] == 'requires_local_review'
+stdin_probe = run('php', '/dev/stdin', 'inspect', payload=runner.read_bytes())
+assert json.loads(stdin_probe) == json.loads(probe)
+assert all(p.read_bytes() == content for p, content in inspected_before.items())
 target = next_target()
 clear_test_stops()
 assert automatic(target, 'ci')['failed_step'] == 'target-main-ci'
@@ -430,6 +446,16 @@ assert not (private / 'write-window').exists()
 assert not (private / 'deploy-aut').exists()
 assert result['operation_state'] == 'previous'
 assert automatic(target)['reason'] == 'already_deployed'
+# A partial restore must be stopped again; inability to confirm is an explicit abnormal state.
+for case, expected in [('restore', 'confirmed'), ('restop', 'unconfirmed')]:
+    clear_test_stops()
+    result = automatic(next_target(), case)
+    assert result['failed_step'] == 'resume' and result['external_stop'] == expected, result
+    assert (private / 'write-window').exists() and (private / 'aut-queue.stop').exists()
+    if expected == 'confirmed':
+        assert not (private / 'fixture-restored').exists()
+    else:
+        assert result['operation_state'] == 'external_stop_unconfirmed'
 # With no resume approval both markers stay closed and jobs are never restored.
 clear_test_stops()
 result = automatic(next_target(), resume=False, ok=True)
@@ -442,7 +468,7 @@ supplement_cli = private / ('deploy-tools-' + result['target']) / 'backup'
 backup('restore', supplement_id, script=supplement_cli)
 preserved = private / 'archive-restores' / supplement_id / private.name / 'deploy-aut'
 assert (preserved / 'inventory.json').is_file()
-assert any(p.name.startswith('local-') for p in preserved.iterdir())
+assert any(p.name.startswith('blob-') for p in preserved.iterdir())
 # Inherited-lock spoofing fails; a genuine descriptor remains held across children.
 lock_test = r'''
 require $argv[1];

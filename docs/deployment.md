@@ -446,7 +446,7 @@ cd /home/heibon-salaryman/staging.workbooks
 
 1. fetchした最新mainと対象、cleanなmainとfast-forward、同一SHAのmain push CIの最新attemptの `checks`・`Full regression` 成功、既存配備statusを確認する。配備済みSHAの再指定はapplyせず拒否する。
 2. `write-window` と `aut-queue.stop` を置き、元の有無を記録する。ジョブ停止・排出を確認する。未終端依頼、DB結果不明、結果／シート／移動未反映があれば停止する。依頼の保留化や世代更新は行わない。
-3. AUTの私有状態・設定・原本・発行／送信記録・公式索引と実行／監査ログ、Drive固定3ファイル、03／05／06の全原本、入力・ResultsV2シートを読み取る。実ID・親・版・サイズ・SHA-256とローカルの取得元対応を `deploy-aut/inventory.json` に保全する。フォルダ一覧も再照合し、取得中の追加・移動・差替えを拒否する。参照は既存のDrive認証・固定接続先検査を再利用し、外部ファイルは更新しない。
+3. AUTの私有状態・設定・原本・発行／送信記録・公式索引と実行／監査ログ、Drive固定3ファイル、03／05／06の全原本、入力・旧Results・ResultsV2シートを読み取る。実ID・親・版・サイズ・SHA-256とローカルの取得元対応を `deploy-aut/inventory.json` に保全する。フォルダ一覧も再照合し、取得中の追加・移動・差替えを拒否する。参照は既存のDrive認証・固定接続先検査を再利用し、外部ファイルは更新しない。
 4. `predeploy` に限り、補完物をSQL・媒体と**同じ暗号化archive**へ収録する。archiveを読戻し、predeploy・現行配備SHA・ID・取得UTC・SHA-256を照合する。日次バックアップの対象と保持は変更しない。古い方式の結果シートなど必要な原本を現行読取り経路で取得できない場合は省略せず停止する。
 5. 既存check・dry-runで環境・reader/writer DB・署名・停止HTTPを検査する。公開設定差分があれば、個別reviewが必要な旨を記録して停止する。ランナーは `--approve-public` を付けない。
 6. `prepare-deploy` のSQLと記録のSHA-256を照合し、AUT原本・外部世代・排出・最新mainを再確認する。既存applyで反映し、そのスモークと配備後statusを確認する。
@@ -457,6 +457,33 @@ cd /home/heibon-salaryman/staging.workbooks
 SIGKILL・停電等では子が継承したロックと停止マーカーを維持する。残存 `deploy-aut`、`deployment.json`、一時SQLを消して再実行する手順にはしない。実行中の子の終了、配備工程、archiveと原本の世代を照合し、既存の障害時手順で前進修正または承認済み復旧を行う。
 
 隔離受入は既存 `DEPLOY_TEST_MODE=staging-archive bin/codex-dev exec bash tests/Support/Deployment/run.sh` を再利用する。実MySQL、暗号化・SQL読戻し・復元と補完物収録を実処理し、配備エンジン／CI／HTTPと現地ジョブ制御はfixtureにする。既存の実HTTP・migrationの配備回帰は `DEPLOY_TEST_MODE=staging` のランナーで扱う。実機の停止接続・実Drive・さくらFreeBSDは別の受入対象とする。
+
+### AUTO01-REV01 PMレビュー対応
+
+R01：旧Resultsはオーナーが実物を照合して `drive.json` の `legacy_results_sheet_id` に明示したスプレッドシートの `Results!A:P`、新版は設定済み結果スプレッドシートの `ResultsV2!A:T` を両方読み、同じDrive版の前後照合と実バイトの再照合を行う。旧ID未設定、または片方が取得不能なら停止する。入力／V2のIDから推測せず、同じファイルならそのIDを明示する。Sheetsの許可追加はこの固定GETだけで、更新先は増やさない。稼働checkoutを先に変えずに新しい読取りを使えるよう、対象SHAのDriveSettings／DriveHttpを同じ私有ツール束へ取り出す。
+
+補完保全は次の役割を明示する。`aut-*` や `drive-work/` 全体を収集しない。環境ファイル全体、Drive設定全体、DB接続資格情報、サービスアカウント鍵、archive鍵は収録せず、既存の別保管方針を維持する。品質ルールは `environment.json` の承認済み2キーだけを抽出する。
+
+- 状態：`aut-queue-state.json`、`aut-batch-state.json`、`aut-queue-profile.json`、接続照合用verification記録、共有MySQL承認、success記録。
+- 原本：専用 `aut-official/index.json` と索引がSHA-256で参照する原本、Drive作業領域のsupport、固定したbatch queue、完成・証跡ZIP（既存命名のin-batch／in-run evidence／completion）。
+- 発行・観測・送信：queue／batch-publication、registration-results、support-receipt／issuance／observation、registration-observation。
+- 監査：アプリの `logs/*.log` とそのローテーション。
+
+同一内容のローカル・外部原本はSHA-256により1つのpayloadにまとめ、取得元ごとのハッシュ対応はinventoryに残す。過去のbackup、任意スクリプト、無関係な作業物は対象外。元ファイルは正規配置・所有UID・通常ファイル・非group/world書込み・単一linkを確認する。元ファイルの0640／0644等を0600へ変更する必要はなく、chmodしない。生成する保全物は従来どおり私有0700／0600にする。
+
+R02：既存のbackup／content-driveは `deploy.lock` の取得で排出済みとなる。HTTPの**新規**書込みは `write-window`、AUTの新規受付は `aut-queue.stop` で抑制する。現地アダプターはこれらを重ねて停止せず、ロック外のワーカー、既に受け付けたWeb・DB接続、外部Work／手動操作だけを担当する。Work停止や管理サービス側スケジュールはサーバーから証明できないため、独立した確認と対象を結び付ける。未設定時の停止は維持する。
+
+オーナーはレビュー済みのこのリポジトリから、次の**1回の読取り専用SSH**で配置・実権限・マーカー有無・cron分類を取得できる。サーバーへのランナー設置前も使用可能。実行は本タスクでは行わない。
+
+```sh
+ssh <検証用SSH接続先> 'cd /home/heibon-salaryman/staging.workbooks && /usr/local/bin/php /dev/stdin inspect' < bin/deploy-staging
+```
+
+設定本文・鍵・DSN・crontab本文・プロセス引数は出力しない。cronは行番号、分類、ハッシュだけを返し、未知の行は現地管理画面等で確認する。空のcrontabと読取り権限不足を成功扱いで区別せず、確認未完了を返す。調査はマーカー作成、Git fetch、ロック取得、cron書換えをしない。Web排出・Work停止は `not_confirmed`／unverifiableとして出力し、架空の停止成功にはしない。
+
+R03：restore直前に `operation_state=restore_attempting` を永続化する。SIGKILL・電源断でこの状態が残った場合は外部の停止状態を人手で確認する。`restore` を呼び始めた後の捕捉可能な失敗では、マーカーを閉じ直した上で、**同じ元snapshotのまま**現地 `stop`→`drained` を再実行する。stopはrestoreが一部だけ開始したジョブも含めて冪等に停止できること。新しいstop応答で元snapshotを上書きせず、元から停止していた処理は復帰しない。確認成功は `external_stop=confirmed`、停止・排出のいずれかが確認不能なら `external_stop=unconfirmed` と `operation_state=external_stop_unconfirmed` を結果に記録する。後者はマーカーだけで停止成功と判断せず、外部管理側で即時確認する。
+
+REV01の関連試験：既存DriveClientTest 61件・4185 assertions成功（4.254秒）。既存staging-archiveランナーは22.609秒で成功し、読取り専用調査（標準入力での起動、秘密の非出力、既存ファイル不変）、部分restore後の再停止成功／確認不能、既存AUT停止維持と暗号化保全を確認。PHPStanエラーなし（8.064秒）、CS 315ファイル違反なし（10.35秒）。前HEADの [CI #312](https://github.com/hitosh308/workbooks/actions/runs/48960633626) は成功、開始から最終更新まで7分59秒。実機残作業は、調査出力による配置・実権限の確認、旧Resultsの所在と読取り権限の照合、ロック外の対象だけに絞った現地接続、Work停止の独立確認、部分再開失敗時の外部再停止受入である。これらは未実施で、実機受入BLOCKEDを維持する。
 
 ### AUTO01の隔離検証記録（2026年12月12日）
 

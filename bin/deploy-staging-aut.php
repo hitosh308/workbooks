@@ -55,18 +55,38 @@ final class StagingAutPreservation
     private function sources(): array
     {
         $paths = [];
-        foreach (['environment.json', 'drive.json', 'verification.json', 'sakura-shared-mysql.json', 'success.json',
-            'aut-*', 'drive-work', 'verification-*.json'] as $pattern) {
-            foreach (glob($this->private . '/' . $pattern) as $path) {
+        // Fixed state and evidence roles only. Credentials, scripts and backup trees stay in their separate stores.
+        foreach (['aut-queue-state.json', 'aut-batch-state.json', 'aut-queue-profile.json', 'aut-official/index.json',
+            'verification.json', 'verification-*.json', 'sakura-shared-mysql.json', 'success.json',
+            'drive-work/queue-publication.json', 'drive-work/batch-publication.json',
+            'drive-work/registration-results.json', 'drive-work/support.zip',
+            'drive-work/support-receipt-*.json', 'drive-work/support-issuance-*.json',
+            'drive-work/support-observation-*.json', 'drive-work/registration-observation-*.json',
+            'drive-work/batch-queue-*.json', 'drive-work/in-batch-*.zip',
+            'drive-work/in-*-evidence.zip', 'drive-work/in-*-completion.zip',
+            'logs/*.log', 'logs/*.log.*'] as $pattern) {
+            $base = str_starts_with($pattern, 'logs/') ? $this->root : $this->private;
+            foreach (glob($base . '/' . $pattern) as $path) {
                 $paths[$path] = true;
             }
         }
-        // Execution and audit records are required evidence, including failed/partial operations.
-        $paths[$this->root . '/logs'] = true;
+        $indexPath = $this->private . '/aut-official/index.json';
+        if (file_exists($indexPath)) {
+            $index = json_decode(file_get_contents($indexPath), true, flags: JSON_THROW_ON_ERROR);
+            if (($index['format'] ?? '') === 'aut-official-example-index-1') {
+                foreach ($index['sources'] as $source) {
+                    self::need(preg_match('/\A[0-9a-f]{64}\z/', $source['sha256'] ?? '') === 1
+                        && ($source['original'] ?? '') === 'sha-' . $source['sha256']);
+                    $path = dirname($indexPath) . '/' . $source['original'];
+                    self::need(hash_file('sha256', $path) === $source['sha256']);
+                    $paths[$path] = true;
+                }
+            }
+        }
         $result = [];
         foreach (array_keys($paths) as $path) {
             if (is_dir($path) && !is_link($path)) {
-                WorkbooksPrivateJson::directory($path);
+                $this->sourceFile($path, true);
                 $iterator = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($path, FilesystemIterator::SKIP_DOTS));
                 foreach ($iterator as $file) {
                     self::need(!$file->isLink() && $file->isFile());
@@ -78,11 +98,21 @@ final class StagingAutPreservation
         }
         ksort($result);
         foreach ($result as $path => $digest) {
-            $handle = WorkbooksPrivateJson::open($path);
-            fclose($handle);
+            $this->sourceFile($path);
             self::need(is_string($digest));
         }
         return $result;
+    }
+
+    // Source files need not have the stricter generated-file mode 0600. Never chmod originals.
+    private function sourceFile(string $path, bool $directory = false): void
+    {
+        $stat = lstat($path);
+        $owner = stat($this->private)['uid'];
+        self::need(realpath($path) === $path && $stat['uid'] === $owner
+            && ($stat['mode'] & 0022) === 0
+            && ($stat['mode'] & 0170000) === ($directory ? 0040000 : 0100000)
+            && ($directory || $stat['nlink'] === 1));
     }
 
     private function admitted(): void
@@ -153,7 +183,7 @@ final class StagingAutPreservation
         $this->settings = DriveSettings::load($this->private, 'staging', dirname($this->root) . '/.workbooks-private');
         $this->settings->requireQueue();
         $this->phase = 'external_results_sheet_unavailable';
-        self::need($this->settings->id('results_sheet_id') !== '');
+        self::need($this->settings->id('results_sheet_id') !== '' && DriveSettings::validId($this->settings->id('legacy_results_sheet_id')));
         $this->phase = 'drive_readback';
         $work = $this->output . '/http';
         if (!is_dir($work)) {
@@ -162,9 +192,9 @@ final class StagingAutPreservation
         $this->http = new DriveHttp($this->settings, new DriveFiles($work), $this->admit, $this->send);
         $this->tokens = new DriveTokens($this->settings->credentials($this->private), $this->http);
         $ids = [];
-        foreach (['queue_file_id', 'support_file_id', 'results_file_id', 'queue_sheet_id', 'results_sheet_id'] as $key) {
+        foreach (['queue_file_id', 'support_file_id', 'results_file_id', 'queue_sheet_id', 'results_sheet_id', 'legacy_results_sheet_id'] as $key) {
             $ids[$this->settings->id($key)] = $this->settings->id(match ($key) {
-                'queue_file_id', 'queue_sheet_id', 'results_sheet_id' => 'request_folder_id',
+                'queue_file_id', 'queue_sheet_id', 'results_sheet_id', 'legacy_results_sheet_id' => 'request_folder_id',
                 'support_file_id' => 'support_folder_id',
                 default => 'results_folder_id',
             });
@@ -185,13 +215,16 @@ final class StagingAutPreservation
         foreach (array_keys($ids) as $id) {
             $meta = $this->metadata($id);
             self::need(($meta['parents'] ?? []) === [$ids[$id]]);
-            if (in_array($id, [$this->settings->id('queue_sheet_id'), $this->settings->id('results_sheet_id')], true)) {
-                self::need($meta['mimeType'] === 'application/vnd.google-apps.spreadsheet');
+            $sheets = [];
+            foreach (['queue_sheet_id' => 'queueSheetUrl', 'legacy_results_sheet_id' => 'legacyResultsSheetUrl',
+                'results_sheet_id' => 'resultsSheetUrl'] as $role => $method) {
+                if ($id === $this->settings->id($role)) {
+                    self::need($meta['mimeType'] === 'application/vnd.google-apps.spreadsheet');
+                    $sheets[$role] = json_decode($this->request($this->settings->$method()), true, flags: JSON_THROW_ON_ERROR);
+                }
             }
-            if ($id === $this->settings->id('queue_sheet_id')) {
-                $bytes = $this->request($this->settings->queueSheetUrl());
-            } elseif ($id === $this->settings->id('results_sheet_id')) {
-                $bytes = $this->request($this->settings->resultsSheetUrl());
+            if ($sheets) {
+                $bytes = self::encode($sheets);
             } else {
                 self::need(!str_starts_with($meta['mimeType'], 'application/vnd.google-apps.'));
                 $response = $this->http->request(new Request('GET', DriveHttp::API . '/' . $id . '?alt=media', [
@@ -199,7 +232,9 @@ final class StagingAutPreservation
                 ]), $this->settings->maxBytes());
                 $stream = $response->getBody()->detach();
                 self::need(is_resource($stream));
-                $destination = $capture ? fopen($this->output . '/remote-' . $id, 'x+b') : tmpfile();
+                $payload = 'blob-' . $meta['sha256Checksum'];
+                $destination = $capture && !file_exists($this->output . '/' . $payload)
+                    ? fopen($this->output . '/' . $payload, 'x+b') : tmpfile();
                 try {
                     $size = stream_copy_to_stream($stream, $destination);
                     self::need(fflush($destination) && fsync($destination) && rewind($destination));
@@ -212,13 +247,14 @@ final class StagingAutPreservation
                     fclose($stream);
                 }
                 self::need($this->metadata($id) === $meta);
-                $result['files'][$id] = ['metadata' => $meta, 'sha256' => $digest, 'size' => $size];
+                $result['files'][$id] = ['metadata' => $meta, 'sha256' => $digest, 'size' => $size, 'payload' => $payload];
                 continue;
             }
             self::need($this->metadata($id) === $meta);
-            $result['files'][$id] = ['metadata' => $meta, 'sha256' => hash('sha256', $bytes), 'size' => strlen($bytes)];
-            if ($capture) {
-                self::put($this->output . '/remote-' . $id, $bytes);
+            $payload = 'blob-' . hash('sha256', $bytes);
+            $result['files'][$id] = ['metadata' => $meta, 'sha256' => hash('sha256', $bytes), 'size' => strlen($bytes), 'payload' => $payload];
+            if ($capture && !file_exists($this->output . '/' . $payload)) {
+                self::put($this->output . '/' . $payload, $bytes);
             }
         }
         // Detect additions, removals and moves during the capture, not only changes to known files.
@@ -236,18 +272,29 @@ final class StagingAutPreservation
             $sources = $this->sources();
             $local = [];
             foreach ($sources as $path => $digest) {
-                $name = 'local-' . hash('sha256', $path);
-                self::need(copy($path, $this->output . '/' . $name));
+                $name = 'blob-' . $digest;
+                if (!file_exists($this->output . '/' . $name)) {
+                    self::need(copy($path, $this->output . '/' . $name));
+                }
                 self::need(hash_file('sha256', $this->output . '/' . $name) === $digest);
                 $local[$name] = ['path' => $path, 'sha256' => $digest];
             }
+            $environment = json_decode(file_get_contents($this->private . '/environment.json'), true, flags: JSON_THROW_ON_ERROR);
+            $rules = array_intersect_key($environment, array_flip(['AUT_QUALITY_APPROVED_RULE', 'AUT_QUALITY_APPROVED_RULE_V2']));
+            self::put($this->output . '/quality-rules.json', self::encode($rules));
             $remote = $this->remote(true);
             self::need($this->sources() === $sources);
-            self::put($this->output . '/inventory.json', self::encode(['sources' => $sources, 'local' => $local, 'remote' => $remote]));
+            self::put($this->output . '/inventory.json', self::encode(['rules' => $rules, 'sources' => $sources, 'local' => $local, 'remote' => $remote]));
         } else {
             $this->phase = 'original_generation_changed';
             $record = json_decode(file_get_contents($this->output . '/inventory.json'), true, flags: JSON_THROW_ON_ERROR);
+            $environment = json_decode(file_get_contents($this->private . '/environment.json'), true, flags: JSON_THROW_ON_ERROR);
+            self::need(file_get_contents($this->output . '/quality-rules.json') === self::encode($record['rules']));
+            self::need($record['rules'] === array_intersect_key($environment, array_flip(['AUT_QUALITY_APPROVED_RULE', 'AUT_QUALITY_APPROVED_RULE_V2'])));
             self::need($record['sources'] === $this->sources() && $record['remote'] === $this->remote(false));
+            foreach ($record['remote']['files'] ?? [] as $file) {
+                self::need(hash_file('sha256', $this->output . '/' . $file['payload']) === $file['sha256']);
+            }
             foreach ($record['local'] as $name => $file) {
                 self::need(hash_file('sha256', $this->output . '/' . $name) === $file['sha256']);
             }
@@ -272,6 +319,8 @@ try {
         throw new RuntimeException();
     }
     require_once $root . '/vendor/autoload.php';
+    require_once __DIR__ . '/DriveSettings.php';
+    require_once __DIR__ . '/DriveHttp.php';
     require_once $root . '/config/environment.php';
     $preservation = new StagingAutPreservation($root);
     $preservation->run($argv[1] === 'capture');
