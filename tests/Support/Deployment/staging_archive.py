@@ -408,6 +408,22 @@ assert automatic(target)['reason'] == 'aut_publication_unconfirmed'
 (private / 'drive-work/queue-publication.json').unlink()
 (private / 'drive-work').rmdir()
 clear_test_stops()
+# Retain older issued support even after the fixed support.zip advances. The old
+# queue's read-back and the snapshot archive may share bytes, but retain both paths.
+support_work = private / 'drive-work'
+support_work.mkdir(mode=0o700)
+support_snapshot = 'a' * 32
+issued_support = b'previous issued support original'
+current_support = b'new current support original'
+support_hash = hashlib.sha256(issued_support).hexdigest()
+(support_work / 'support.zip').write_bytes(current_support)
+(support_work / ('support-' + support_snapshot + '.zip')).write_bytes(issued_support)
+(support_work / 'in-queue-plan-support.zip').write_bytes(issued_support)
+(support_work / 'support-backup.zip').write_bytes(b'excluded arbitrary archive')
+write_json(support_work / ('support-receipt-' + support_snapshot + '.json'), {'snapshot_id': support_snapshot})
+write_json(support_work / ('support-issuance-' + support_snapshot + '.json'), {
+    'manifest': {'snapshot_id': support_snapshot}, 'zip_sha256': support_hash,
+})
 for bad_target, extra_env in ((target[:12], {}), ('a' * 40, {}), (target, {'APP_ENV': 'production'})):
     rejected_runner = subprocess.run(['php', runner, 'run', bad_target], cwd=root,
                                     env=os.environ | extra_env, capture_output=True)
@@ -469,6 +485,18 @@ backup('restore', supplement_id, script=supplement_cli)
 preserved = private / 'archive-restores' / supplement_id / private.name / 'deploy-aut'
 assert (preserved / 'inventory.json').is_file()
 assert any(p.name.startswith('blob-') for p in preserved.iterdir())
+inventory = json.loads((preserved / 'inventory.json').read_bytes())
+for name in ('support-' + support_snapshot + '.zip', 'in-queue-plan-support.zip'):
+    assert inventory['sources'][str(support_work / name)] == support_hash
+assert inventory['sources'][str(support_work / 'support.zip')] == hashlib.sha256(current_support).hexdigest()
+assert str(support_work / 'support-backup.zip') not in inventory['sources']
+assert (preserved / ('blob-' + support_hash)).read_bytes() == issued_support
+assert len([p for p in preserved.iterdir() if p.name == 'blob-' + support_hash]) == 1
+issuance_path = support_work / ('support-issuance-' + support_snapshot + '.json')
+issuance_hash = inventory['sources'][str(issuance_path)]
+assert json.loads((preserved / ('blob-' + issuance_hash)).read_bytes())['zip_sha256'] == support_hash
+assert (support_work / 'in-queue-plan-support.zip').read_bytes() == issued_support
+
 # Inherited-lock spoofing fails; a genuine descriptor remains held across children.
 lock_test = r'''
 require $argv[1];

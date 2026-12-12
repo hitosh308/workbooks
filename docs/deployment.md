@@ -485,6 +485,22 @@ R03：restore直前に `operation_state=restore_attempting` を永続化する�
 
 REV01の関連試験：既存DriveClientTest 61件・4185 assertions成功（4.254秒）。既存staging-archiveランナーは22.609秒で成功し、読取り専用調査（標準入力での起動、秘密の非出力、既存ファイル不変）、部分restore後の再停止成功／確認不能、既存AUT停止維持と暗号化保全を確認。PHPStanエラーなし（8.064秒）、CS 315ファイル違反なし（10.35秒）。前HEADの [CI #312](https://github.com/hitosh308/workbooks/actions/runs/48960633626) は成功、開始から最終更新まで7分59秒。実機残作業は、調査出力による配置・実権限の確認、旧Resultsの所在と読取り権限の照合、ロック外の対象だけに絞った現地接続、Work停止の独立確認、部分再開失敗時の外部再停止受入である。これらは未実施で、実機受入BLOCKEDを維持する。
 
+### AUTO01-REV02 支援原本の保存名と保全対象
+
+`BatchCommands::prepare()` が保存する `drive-work/support-<snapshot_id>.zip`（snapshot_idは小文字16進32桁）と、旧 `QueueCommands::support()` の読戻し原本 `drive-work/in-queue-plan-support.zip` を明示して補完保全へ追加した。保存コードと `DriveFiles::publish()` の `in-` 接頭辞を照合し、次の対応を確認した。その他の収集範囲・配備機能は変更しない。
+
+| 保存処理 | 実保存名（drive-work配下） | 保全と対応 |
+|---|---|---|
+| SupportRefresh | `support.zip` | 現在の固定支援。従来から対象。 |
+| BatchCommands::prepare | `support-<snapshot_id>.zip` | 発行時点の原本。新たに追加。同IDのreceipt／issuanceと一緒に保持。 |
+| 旧QueueCommands::support → DriveFiles::publish | `in-queue-plan-support.zip` | 旧方式で使用した読戻し原本。新たに追加。観測・発行記録と併せて保全。 |
+| SupportReceipts | `support-receipt-<snapshot_id>.json`、`support-issuance-<snapshot_id>.json`、`support-observation-<snapshot_id>-*.json` | 従来から対象。manifestのsnapshot_id、ZIPのSHA-256・サイズ、Drive観測を原本と対応付ける。 |
+| SupportRefreshの処理途中 | `pending-support.zip`、`.support-build-*/` | 従来どおり排出未完了なら停止。作業物を通常の原本として収録しない。 |
+
+inventoryの `sources` は実保存パスごとのSHA-256を残す。同じ内容の固定ZIP・世代別ZIP・旧読戻しZIPは既存の `blob-<SHA-256>` 1件へ集約する。任意の `support-backup.zip` 等を広く収集しない。現存しない過去原本は生成し直さず、保存されている新旧原本と記録を保持する。
+
+REV02は既存staging-archiveランナー（実MySQL 8.4.13、21.780秒）で成功。固定支援が更新された後も過去snapshot原本と旧読戻し原本が暗号化archiveから復元でき、発行記録のSHAと一致し、同一内容のpayloadが1件になることを確認した。構文・差分検査も成功。前HEADのCI #313は成功（7分57秒）。実機操作・mainへのマージは行わない。
+
 ### AUTO01の隔離検証記録（2026年12月12日）
 
 開始時のmain `6e5b522a` を確認後、作業中にAUT-013-FIX01が統合されたmain `385c3cc3` へ追随した。基準mainの [CI #311](https://github.com/hitosh308/workbooks/actions/runs/48959001368) は成功、開始から最終更新まで7分47秒。本変更は専用ブランチ・別PRに分離し、mainへのmergeは行っていない。

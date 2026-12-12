@@ -60,6 +60,8 @@ final class StagingAutPreservation
             'verification.json', 'verification-*.json', 'sakura-shared-mysql.json', 'success.json',
             'drive-work/queue-publication.json', 'drive-work/batch-publication.json',
             'drive-work/registration-results.json', 'drive-work/support.zip',
+            'drive-work/support-' . str_repeat('[0-9a-f]', 32) . '.zip',
+            'drive-work/in-queue-plan-support.zip',
             'drive-work/support-receipt-*.json', 'drive-work/support-issuance-*.json',
             'drive-work/support-observation-*.json', 'drive-work/registration-observation-*.json',
             'drive-work/batch-queue-*.json', 'drive-work/in-batch-*.zip',
