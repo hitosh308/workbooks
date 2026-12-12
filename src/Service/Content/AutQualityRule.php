@@ -56,10 +56,29 @@ final class AutQualityRule
         $reading = $batch && $stored;
         if ($batch) {
             $holds = $config['publication_holds'] ?? null;
+            if ($reading && ($config['skill_commit'] ?? null) !== $identity['skill_commit']) {
+                // Historical approvals only supply a bounded creation window for this same rule and scope.
+                $history = $config['previous_skills'] ?? [];
+                AutContentPackage::require(is_array($history) && array_is_list($history), '旧スキル設定が不正です。');
+                $matches = array_values(array_filter($history, static fn($row) => is_array($row)
+                    && ($row['skill_commit'] ?? null) === $identity['skill_commit']));
+                $old = $matches[0] ?? [];
+                AutContentPackage::require(
+                    count($matches) === 1 && is_string($old['starts_at'] ?? null)
+                    && is_string($old['stops_at'] ?? null) && is_string($config['starts_at'] ?? null)
+                    && self::validSkill($config['skill_commit'] ?? null)
+                    && AutContentPackage::instant($old['stops_at']) <= AutContentPackage::instant($config['starts_at']),
+                    '旧スキルの承認期間を確認してください。',
+                );
+                $config = array_replace($config, array_intersect_key($old, array_flip([
+                    'skill_commit', 'starts_at', 'stops_at',
+                ])));
+            }
             AutContentPackage::require(
                 is_array($holds) && array_is_list($holds)
                 && (!$reading || !in_array($identity['package_id'], $holds, true))
-                && ($config['skill_commit'] ?? null) === $identity['skill_commit'],
+                && self::validSkill($config['skill_commit'] ?? null)
+                && $config['skill_commit'] === $identity['skill_commit'],
                 '固定スキル・公開前抽出結果または全体保留を確認してください。',
             );
         }
@@ -83,6 +102,12 @@ final class AutQualityRule
         ) {
             throw new AdminDenied('登録前品質ルールの適用が停止中か、承認済みの設定と一致しません。', 409);
         }
+    }
+
+    /** Accept only full commit identifiers from the approved profile. */
+    private static function validSkill(mixed $sha): bool
+    {
+        return is_string($sha) && preg_match('/\A[0-9a-f]{40}\z/', $sha) === 1;
     }
 
     /** @param array<string,mixed> $question S050 question. */

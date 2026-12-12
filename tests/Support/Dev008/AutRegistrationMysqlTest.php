@@ -162,7 +162,9 @@ final class AutRegistrationMysqlTest extends DriveClientTest
         self::assertNull($held->submission['completion']);
         self::assertSame(47, $held->report['unproduced']);
         $archive->close();
+        self::assertNull($proof->supportVersion);
         $this->checkBatchMutations($fixture, $queue, $data, $pkg);
+        $this->checkMixedAttempts($fixture, $queue, $data);
         self::assertSame(2, $proof->report['quality_summary']['detected_major_defects']);
         self::assertSame(
             ['passed' => 0, 'registration' => null, 'publication' => null],
@@ -225,6 +227,7 @@ final class AutRegistrationMysqlTest extends DriveClientTest
             );
             $archive = new QueueEvidenceArchive($fixture . '/alternate/evidence.zip', self::LIMIT);
             $alternate = BatchEvidence::verify($archive, $request, $data, $queue['official_examples'], $other);
+            self::assertSame('3', $alternate->supportVersion);
             $archive->close();
             self::assertNotSame($proof->submission['attempt_id'], $alternate->submission['attempt_id']);
             self::assertSame('request_registered', $process($otherPath, $other, $alternate)['error']);
@@ -251,6 +254,27 @@ final class AutRegistrationMysqlTest extends DriveClientTest
                 $payload['selected'][] = $id . ':' . $row['basis']['revision'];
                 $payload['parents'][$id] = '1';
             }
+            $config['skill_commit'] = str_repeat('a', 40);
+            $config['previous_skills'] = [[
+                'skill_commit' => $request['skill_commit'], 'starts_at' => $config['starts_at'],
+                'stops_at' => BatchQueue::now(),
+            ]];
+            $config['starts_at'] = BatchQueue::now();
+            $history = $config['previous_skills'];
+            foreach ([[], [$history[0], $history[0]], [['stops_at' => $pkg->manifest['created_at']] + $history[0]]] as $bad) {
+                putenv('AUT_QUALITY_APPROVED_RULE_V2=' . self::encode(['previous_skills' => $bad] + $config));
+                $page = (new AutPublication($db))->dashboard((int)$registered['result_id'], PHP_INT_MAX, 1, true);
+                self::assertSame(48, $page['counts']['held']);
+            }
+            putenv('AUT_QUALITY_APPROVED_RULE_V2=' . self::encode($config));
+            try {
+                AutQualityRule::requireActive($pkg->manifest, new DateTimeImmutable(), 'staging');
+                self::fail('Historical SHA authorized a new submission');
+            } catch (AdminDenied $denied) {
+                self::assertSame(422, $denied->getCode());
+            }
+            $rotated = (new AutPublication($db))->dashboard((int)$registered['result_id'], PHP_INT_MAX, 1, true);
+            self::assertSame(48, $rotated['counts']['pending']);
             $config['enabled'] = false;
             $config['publication_holds'] = [$registered['package_id']];
             putenv('AUT_QUALITY_APPROVED_RULE_V2=' . self::encode($config));
@@ -268,6 +292,20 @@ final class AutRegistrationMysqlTest extends DriveClientTest
             );
             self::assertNotEmpty($approved['group']);
             self::assertCount(48, (new ExplanationService($db))->ready(array_keys($payload['parents'])));
+            $version = array_key_first($payload['parents']);
+            $adopted = (int)$db->execute(
+                'SELECT approved_quality_review_id FROM question_versions WHERE id=?',
+                [$version],
+            )->fetchColumn(0);
+            $db->execute("UPDATE question_versions SET status='SUSPENDED' WHERE id=?", [$version]);
+            $publication = new Publication($db);
+            $owner = (int)$db->execute("SELECT id FROM admins WHERE login_id='aut006-owner'")->fetchColumn(0);
+            $db->transactional(static fn() => $publication->change('republish', [
+                'selected' => [$adopted], 'revision' => [$adopted => $publication->autMaintenance($adopted)['revision']],
+                'reason' => 'fixture',
+            ], $owner, true));
+            self::assertSame($adopted, (int)$db->execute("SELECT approved_quality_review_id FROM question_versions
+                WHERE id=? AND status='PUBLISHED'", [$version])->fetchColumn(0));
         } finally {
             putenv('APP_ENV=dev004-isolated');
             putenv($rule === false ? 'AUT_QUALITY_APPROVED_RULE_V2' : 'AUT_QUALITY_APPROVED_RULE_V2=' . $rule);
@@ -290,7 +328,10 @@ final class AutRegistrationMysqlTest extends DriveClientTest
                 self::assertStringContainsString('Schema', $error->getMessage());
             }
         }
-        foreach (['batch_independence', 'batch_process', 'evidence_hash', 'batch_quality'] as $category) {
+        foreach (
+            ['batch_independence', 'batch_process', 'evidence_hash', 'batch_quality', 'attempt_counts',
+            'worker', 'zip_size', 'zip_sha256', 'version', 'batch_reason'] as $category
+        ) {
             $path = $fixture . '/' . $category . '.zip';
             copy($fixture . '/evidence.zip', $path);
             $zip = new ZipArchive();
@@ -309,11 +350,22 @@ final class AutRegistrationMysqlTest extends DriveClientTest
                     'sha256' => $sha, 'reference' => 'sha-' . $sha, 'size' => strlen($raw),
                 ] + $ref;
                 $zip->addFromString('objects/sha-' . $sha, $raw);
+            } elseif ($category === 'batch_reason') {
+                $dispositions = QueueDocument::decode($zip->getFromName('dispositions.json'));
+                unset($dispositions['reasons']['P0001']);
+                $zip->addFromString('dispositions.json', self::encode($dispositions));
             } elseif ($category === 'evidence_hash') {
                 $zip->addFromString('objects/' . $ref['reference'], '{}');
+            } elseif (in_array($category, ['worker', 'zip_size', 'zip_sha256', 'version'], true)) {
+                $index['observation'][$category] = 'other';
+                $category = 'batch_support';
             } else {
                 $report = QueueDocument::decode($zip->getFromName('result.json'));
-                $report['quality_summary']['detected_major_defects'] = 0;
+                if ($category === 'attempt_counts') {
+                    $report['counts']['passed']++;
+                } else {
+                    $report['quality_summary']['detected_major_defects'] = 0;
+                }
                 $zip->addFromString('result.json', self::encode($report));
             }
             $zip->addFromString('external-evidence.json', self::encode($index));
@@ -330,6 +382,52 @@ final class AutRegistrationMysqlTest extends DriveClientTest
         }
     }
 
+    /** @return array<string,mixed> */
+    private function batchFile(string $path, string $attempt, string $id): array
+    {
+        $bytes = file_get_contents($path);
+        $sha = hash('sha256', $bytes);
+        $this->write($this->work . '/in-batch-' . $sha . '.zip', $bytes);
+
+        return ['id' => $id, 'mimeType' => DriveSettings::ZIP, 'sha256Checksum' => $sha,
+            'size' => strlen($bytes), 'version' => '3', 'attempt' => $attempt, 'submitted_at' => BatchQueue::now()];
+    }
+
+    /**
+     * @param array<string,mixed> $queue
+     * @param array<string,mixed> $data
+     */
+    private function checkMixedAttempts(string $fixture, array $queue, array $data): void
+    {
+        $first = $this->batchAttempt($fixture);
+        $next = $this->batchAttempt($fixture . '/alternate');
+        $files = new BatchFiles($this->work, $this->client(), self::LIMIT);
+        $entry = ['request' => $queue['request'], 'attempts' => [
+            $first => ['completion' => ['completion' => $this->batchFile($fixture . '/completion.zip', $first, 'completion')]],
+            $next => ['completion' => ['alternate' => $this->batchFile($fixture . '/alternate/completion.zip', $next, 'alternate')],
+                'evidence' => ['second' => $this->batchFile($fixture . '/alternate/evidence.zip', $next, 'second')]],
+        ]];
+        $official = $queue['official_examples'];
+        foreach (['evidence_pending', 'attempt_counts', 'batch_reason', 'batch_process', 'evidence_hash'] as $reason) {
+            if ($reason !== 'evidence_pending') {
+                $bad = $this->batchFile($fixture . '/' . $reason . '.zip', $first, 'first');
+                $entry['attempts'][$first]['evidence'] = ['first' => $bad];
+                self::assertFileExists($this->work . '/in-batch-' . $bad['sha256Checksum'] . '.zip');
+            }
+            if (in_array($reason, ['batch_process', 'evidence_hash'], true)) {
+                $this->failure($reason, static fn() => $files->select($entry, $data, $official));
+                continue;
+            }
+            $selected = $files->select($entry, $data, $official);
+            self::assertSame($next, $selected[0]->submission['attempt_id']);
+            self::assertSame($reason, $entry['attempts'][$first]['error']);
+            if ($reason === 'attempt_counts') {
+                $fixed = ['attempt_id' => $first, 'evidence' => $bad] + $entry;
+                $this->failure($reason, static fn() => $files->select($fixed, $data, $official));
+            }
+        }
+    }
+
     /**
      * @param array<string,mixed> $request
      * @param array<string,mixed> $result
@@ -337,6 +435,7 @@ final class AutRegistrationMysqlTest extends DriveClientTest
     private function checkBatchProjection(string $fixture, array $request, array $result, Connection $db): void
     {
         $this->profile([
+            'results_sheet_id' => 'display', 'results_tab_id' => '42',
             'queue_enabled' => '1', 'queue_file_id' => 'fixed-queue', 'queue_sheet_id' => 'owner-sheet',
             'queue_worker_email' => 'worker@example.invalid', 'queue_owner_email' => 'owner@example.invalid',
             'request_folder_id' => 'requests', 'evidence_folder_id' => 'evidence', 'processed_folder_id' => 'processed',
@@ -403,7 +502,95 @@ final class AutRegistrationMysqlTest extends DriveClientTest
         $this->failure('capacity', static fn() => SupportArchive::verify($next . '/support.zip', 'staging', 100));
         $this->write($this->work . '/in-batch-' . $sha . '.zip', 'changed');
         $this->failure('evidence_hash', static fn() => $files->projection($batch, $db));
+        $this->checkPartial($fixture, $request, $db, $batch, $policy);
         $this->override = null;
+    }
+
+    /** @param array<string,mixed> $request */
+    private function checkPartial(
+        string $fixture,
+        array $request,
+        Connection $db,
+        BatchQueue $batch,
+        QueueProfile $policy,
+    ): void {
+        $attempt = $this->batchAttempt($fixture);
+        $other = $this->batchAttempt($fixture . '/alternate');
+        $first = $this->batchFile($fixture . '/completion.zip', $attempt, 'completion');
+        $second = $this->batchFile($fixture . '/alternate/evidence.zip', $other, 'second');
+        $id = $request['request_id'];
+        $entry = ['state' => 'HELD', 'db_resolution_required' => false, 'request' => $request,
+            'attempts' => [$attempt => ['completion' => ['completion' => $first], 'error' => 'evidence_pending'],
+                $other => ['evidence' => ['second' => $second], 'error' => 'completion_pending']]];
+        QueueDocument::save($this->private . '/aut-batch-state.json', ['entries' => [$id => $entry]] + $batch->state());
+        $this->override = static function (RequestInterface $http) use (&$first, $second, $request, $fixture): ?array {
+            $id = basename($http->getUri()->getPath());
+            if (in_array($id, ['pending', 'evidence'], true)) {
+                return [200, ['id' => $id, 'trashed' => false, 'parents' => ['exchange'], 'mimeType' => DriveSettings::FOLDER]];
+            }
+            if ($id === 'completion' && str_contains($http->getUri()->getQuery(), 'alt=media')) {
+                return [200, file_get_contents($fixture . '/completion.zip')];
+            }
+            if ($id !== 'files' && $id !== 'completion') {
+                return null;
+            }
+            $pending = $id === 'completion' || str_contains($http->getUri()->getQuery(), 'pending');
+            $file = $pending ? $first : $second;
+            $name = $request['run_id'] . '-' . $file['attempt'] . ($pending ? '-completion.zip' : '-evidence.zip');
+
+            $metadata = [
+                'parents' => [$pending ? 'pending' : 'evidence'], 'name' => $name,
+                'createdTime' => $file['submitted_at'], 'size' => (string)$file['size'], 'trashed' => false,
+                'owners' => [['emailAddress' => 'worker@example.invalid']],
+                'lastModifyingUser' => ['emailAddress' => 'worker@example.invalid'],
+            ] + $file;
+
+            return [200, $id === 'files' ? ['files' => [$metadata]] : $metadata];
+        };
+        $this->write($this->private . '/aut-queue.stop', 'stop');
+        $commands = new QueueCommands(
+            $this->private,
+            $this->work,
+            DriveSettings::load($this->private, 'staging'),
+            new DriveRun($this->private, 'staging'),
+            $this->client(...),
+            static fn() => $db,
+        );
+        $files = new BatchFiles($this->work, $this->client(), self::LIMIT);
+        $project = fn() => $files->projection(new BatchQueue($this->private, $policy), $db);
+        $this->failure('comparison_missing', $project);
+        $input = ['request_id' => $id, 'reason' => 'owner_checked'];
+        $review = $commands->execute('queue-hold', $input + ['partial' => 'inspect']);
+        self::assertSame(['P0001', 'P0002'], $review['scope'][0]['unconfirmed']);
+        self::assertSame('completion', $review['scope'][1]['missing']);
+        $this->failure('comparison_missing', $project);
+        $this->failure('comparison_changed', static fn() => $commands->execute(
+            'queue-hold',
+            $input + ['partial' => str_repeat('b', 64)],
+        ));
+        $commands->execute('queue-hold', $input + ['partial' => $review['sha256']]);
+        $projection = $project();
+        self::assertSame(['HELD' => 98], $projection['counts']);
+        self::assertSame($review['scope'], $projection['incomplete']);
+        self::assertSame($first['sha256Checksum'], $projection['rows'][0]['original']['sha256']);
+        $next = $fixture . '/after-partial';
+        mkdir($next, 0700);
+        $manifest = SupportArchive::create($db, $next, 'staging', self::LIMIT, $projection);
+        self::assertSame(['HELD' => 98], $manifest['projection']['counts']);
+        $reader = 'import sys,contract; data=contract.read_support(open(sys.argv[1],"rb").read(),"staging",batch=True);'
+            . 'assert len(data[3]["rows"])==98 and len(data[3]["incomplete"][0]["unconfirmed"])==2';
+        exec('cd ' . escapeshellarg(ROOT . '/tools/content/skills/shikakumo-preregistration')
+            . ' && python3 -B -c ' . escapeshellarg($reader) . ' ' . escapeshellarg($next . '/support.zip')
+            . ' 2>&1', $output, $status);
+        self::assertSame(0, $status, implode("\n", $output));
+        $first['version'] = '4';
+        self::assertSame($projection['rows'], $project()['rows']);
+        $first['version'] = '3';
+        $this->failure('queue_artifact_changed', $project);
+        $first['version'] = '4';
+        $first['sha256Checksum'] = str_repeat('c', 64);
+        $this->failure('queue_artifact_changed', $project);
+        unlink($this->private . '/aut-queue.stop');
     }
 
     /** Read the actual attempt UUID from the Work fixture. */

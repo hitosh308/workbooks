@@ -6,8 +6,8 @@
 
 ## 固定と制作
 
-1. 着手時刻をスキル取得前から記録する。WorkのDrive接続で01の固定 `queue.json` の最新実バイトを取得し、対象の `READY`、新契約、承認参照、計画、提出先を照合する。02の支援ZIPを1回取得。各取得前後にID、名前、親、許可主体、MIME、版、サイズ、生SHA-256を確認する。変動中は再照合し、取得不能・対象違いは保留する。
-2. `start input.json` に `queue`（文書全体）、`support_path`（実ZIP）、`observation`（generation, file_id, parent_id, version, after_version, started_at, downloaded_at）を渡す。版は文字列。36時間以内の利用開始、発行記録、全資格・全状態の全登録版、保留等の比較投影・原本対応、公式索引を確認する。旧支援への切替や対象削減は禁止。出力の `prefix` と5グループの割当を固定する。
+1. 着手時刻をスキル取得前から記録する。WorkのDrive接続で01の固定 `queue.json` の最新実バイトを取得し、対象の `READY`、新契約、承認参照、計画、提出先を照合する。02の支援ZIPを1回取得。各取得前後にID、名前、親、許可主体、MIMEを確認し、取得した実バイトのサイズとSHA-256を照合する。版はコネクタが返したときだけ記録する。版の非提供だけでは止めない。内容の変動、主体や原本を確認できない場合は保留する。
+2. `start input.json` に `queue`（文書全体）、`support_path`（実ZIP）、`observation`（generation, file_id, parent_id, worker, started_at, downloaded_at と取得前の version、取得後の after_version）を渡す。worker は接続主体を確認した上で対応する承認済みの識別子を使い、依頼の created_by と照合する。版は観測した側のみ正の10進文字列、未観測側は省略またはnullとする。発行値 drive_version の転記・前後の補完は禁止。実ZIPから算出する zip_size、zip_sha256 と発行値の一致、観測版の非逆行を確認する。36時間以内の利用開始、発行記録、全資格・全状態の全登録版、保留等の比較投影・原本対応、公式索引を確認する。旧支援への切替や対象削減は禁止。出力の incomplete は過去の部分提出範囲。recovered は保留原本として比較し、missing と unconfirmed は未確認のまま報告する。未確認範囲を比較済み・未制作と推定しない。出力の `prefix` と5グループの割当を固定する。
 3. 実際に使える並列数に応じ、10問ずつの作問を並列または順次実行する。STD-001に従い計画枠・範囲・難易度・根拠を渡す。資料の版、適用日、具体箇所、利用条件を確認する。作問者は正解の一意性、全誤答の理由、全体解説、権利を自己検査する。資料未確認をPASSにしない。
 4. `freeze drafts.json --revision 1` に制作IDをキーとした `{author,question}` を全組まとめて渡す。author は id, context_id, model_name（不明はnull）。question はS050の問題行から certification を除く。新規は local_id、version_no=1、question_type=SINGLE、required_selection_count=null、media=[]。choices は code, body, explanation, is_correct。sources は code, reference_location, purpose。参照・正解数等を確認し中立束を得る。未着手は入力から除き、最終処置に理由を残す。
 

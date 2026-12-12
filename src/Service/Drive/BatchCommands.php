@@ -14,7 +14,6 @@ use App\Service\Content\Queue\BatchEvidence;
 use App\Service\Content\Queue\BatchQueue;
 use App\Service\Content\Queue\OfficialExampleIndex;
 use App\Service\Content\Queue\QueueDocument;
-use App\Service\Content\Queue\QueueEvidenceArchive;
 use App\Service\Content\Queue\QueueProfile;
 use Cake\Database\Connection;
 use Closure;
@@ -59,6 +58,16 @@ final class BatchCommands
                 : ($entry ?? ['state' => 'IDLE']) + ['sheet_error' => $queue->state()['sheet_error'] ?? null];
         }
         if ($command === 'queue-hold') {
+            if (isset($input['partial'])) {
+                $id = $input['request_id'] ?? '';
+                $held = $queue->state()['entries'][$id] ?? null;
+                QueueDocument::check(($held['state'] ?? null) === 'HELD' && !isset($held['attempt_id'])
+                    && !$held['db_resolution_required'] && !isset($input['finding']), 'queue_transition');
+                $files = new BatchFiles($this->work, ($this->client)(), $this->settings->maxBytes());
+                $scope = $files->partial($held)['scope'];
+
+                return $queue->partial($id, $held['attempts'], $scope, $input['partial'], $input['reason'] ?? '');
+            }
             if (isset($input['finding'])) {
                 return $queue->finding($input['request_id'] ?? '', $input['finding']);
             }
@@ -199,6 +208,7 @@ final class BatchCommands
         $acquired = AutContentPackage::instant($receipt['manifest']['acquired_at']);
         QueueDocument::check(
             $projection['rows'] === $data['projection']['rows'] && $data['authoring']['sources']
+            && ($projection['incomplete'] ?? []) === ($data['projection']['incomplete'] ?? [])
             && $projection['registered_originals'] === $data['projection']['registered_originals']
             && $acquired->modify('+36 hours') >= new DateTimeImmutable(),
             'support_stale',
@@ -223,19 +233,14 @@ final class BatchCommands
         $current = $this->files->projection($this->queue, $this->db);
         if (
             $support['projection']['rows'] !== $current['rows']
+            || ($support['projection']['incomplete'] ?? []) !== ($current['incomplete'] ?? [])
             || $support['projection']['registered_originals'] !== $current['registered_originals']
         ) {
             $this->hold($entry, 'comparison_changed');
 
             return;
         }
-        $observed = [];
-        foreach (['completion', 'evidence'] as $role) {
-            foreach ($this->drive->listQueueArtifacts($run, 'batch-' . $role) as $file) {
-                QueueDocument::check(isset($file['attempt']), 'queue_submission');
-                $observed[$file['attempt']][$role][$file['id']] = $file;
-            }
-        }
+        $observed = $this->files->inventory($run);
         try {
             self::observe($entry, $observed);
         } catch (DriveFailure $failure) {
@@ -244,87 +249,37 @@ final class BatchCommands
             return;
         }
         $this->queue->put($entry);
-        foreach ($entry['attempts'] as $attempt => $files) {
-            if (isset($entry['attempt_id']) && $attempt !== $entry['attempt_id']) {
-                continue;
+        try {
+            $selected = $this->files->select($entry, $support, $official);
+            if ($selected !== null) {
+                SupportReceipts::observe(
+                    $this->work,
+                    $this->settings,
+                    $this->drive,
+                    $request['support'],
+                    static function (): void {
+                    },
+                    $selected[0]->supportVersion,
+                );
             }
-            $evidence = QueueSubmissions::select(
-                array_values($files['evidence'] ?? []),
-                $entry['evidence']['id'] ?? null,
-            );
-            if ($evidence === null) {
-                $entry['attempts'][$attempt]['error'] = 'evidence_pending';
-                $this->queue->put($entry);
-                continue;
+        } catch (Throwable $error) {
+            if (
+                $error instanceof DriveFailure && ($error->retryable || in_array($error->category, [
+                'transport', 'deadline', 'queue_stopped', 'maintenance', 'local_io',
+                ], true))
+            ) {
+                throw $error;
             }
-            $path = $this->files->preserve($evidence, $run, 'batch-evidence');
-            $zip = null;
-            try {
-                $zip = new QueueEvidenceArchive($path, $this->settings->maxBytes());
-                $submission = QueueDocument::decode($zip->member('submission.json', 16384));
-                QueueDocument::check(($submission['format'] ?? null) === 'aut-drive-submission-2'
-                    && ($submission['attempt_id'] ?? null) === $attempt
-                    && ($submission['request_sha256'] ?? null) === $request['request_sha256']
-                    && ($submission['run_id'] ?? null) === $run
-                    && ($submission['generation'] ?? null) === $request['generation']
-                    && ($submission['request_id'] ?? null) === $request['request_id']
-                    && is_array($submission['slots'] ?? null) && count($submission['slots']) === 50
-                    && array_key_exists('completion', $submission)
-                    && ($submission['completion'] === null
-                        || (is_string($submission['completion']['id'] ?? null)
-                            && DriveSettings::validId($submission['completion']['id'])
-                            && QueueDocument::digest($submission['completion']['sha256'] ?? null)
-                            && is_int($submission['completion']['size'] ?? null))), 'queue_submission');
-            } catch (DriveFailure $failure) {
-                $zip?->close();
-                if (isset($entry['attempt_id'])) {
-                    throw $failure;
-                }
-                $entry['attempts'][$attempt]['error'] = $failure->category;
-                $this->queue->put($entry);
-                continue;
-            }
-            try {
-                $completion = null;
-                $package = null;
-                if ($submission['completion'] !== null) {
-                    $completion = QueueSubmissions::select(
-                        array_values($files['completion'] ?? []),
-                        $submission['completion']['id'],
-                    );
-                    if (!$completion) {
-                        $entry['attempts'][$attempt]['error'] = 'completion_pending';
-                        $this->queue->put($entry);
-                        continue;
-                    }
-                    $path = $this->files->preserve($completion, $run, 'batch-completion');
-                    $package = AutContentPackage::verify(
-                        $path,
-                        $request['environment'],
-                        $request['certification'],
-                        $request['exam'],
-                        $request['support']['manifest'],
-                        rule: AutQualityRule::BATCH,
-                    );
-                } else {
-                    QueueDocument::check(empty($files['completion']), 'batch_completion');
-                }
-                $proof = BatchEvidence::verify($zip, $request, $support, $official, $package);
-                QueueDocument::check(is_string($evidence['submitted_at'] ?? null), 'queue_submission');
-                AutContentPackage::instant($evidence['submitted_at']);
-            } catch (Throwable $error) {
-                if ($error instanceof DriveFailure && $error->retryable) {
-                    throw $error;
-                }
-                $entry['attempts'][$attempt]['error'] = $error instanceof DriveFailure
-                    ? $error->category : 'batch_invalid';
-                $this->hold($entry, $entry['attempts'][$attempt]['error']);
+            $this->hold($entry, $error instanceof DriveFailure ? $error->category : 'batch_invalid');
 
-                return;
-            } finally {
-                $zip->close();
-            }
-            unset($entry['attempts'][$attempt]['error']);
+            return;
+        } finally {
+            $this->queue->put($entry);
+        }
+        if ($selected !== null) {
+            [$proof, $evidence, $completion, $path] = $selected;
+            $submission = $proof->submission;
+            $attempt = $submission['attempt_id'];
             $entry += [
                 'evidence' => $evidence, 'completion' => $completion, 'attempt_id' => $attempt,
                 'submitted_at' => $evidence['submitted_at'], 'package_id' => $submission['package_id'],

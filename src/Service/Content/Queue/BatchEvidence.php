@@ -25,6 +25,7 @@ final readonly class BatchEvidence
         public array $submission,
         public array $report,
         public array $issueIds,
+        public ?string $supportVersion,
     ) {
     }
 
@@ -78,7 +79,7 @@ final readonly class BatchEvidence
         $totals = ['requested' => 50, 'produced' => 50 - ($counts['UNPRODUCED'] ?? 0),
             'passed' => $counts['PASS'] ?? 0, 'held' => $counts['HELD'] ?? 0, 'failed' => $counts['FAIL'] ?? 0];
         QueueDocument::check($totals['produced'] === $totals['passed'] + $totals['held'] + $totals['failed']
-            && self::same($report['counts'], $totals) && ($package === null) === ($totals['passed'] === 0)
+            && ($package === null) === ($totals['passed'] === 0)
             && ($submission['completion'] === null) === ($package === null)
             && $report['zip_sha256'] === $package?->zipSha256
             && count($index['items']) === $totals['produced']
@@ -86,6 +87,17 @@ final readonly class BatchEvidence
         $items = $reviews = $questions = $inclusions = [];
         $observation = $index['observation'];
         $issued = $request['support'];
+        $version = null;
+        foreach (['version', 'after_version'] as $key) {
+            $value = $observation[$key] ?? null;
+            if ($value !== null) {
+                QueueDocument::check(DriveClient::matches(
+                    ['version' => $version ?? $issued['drive_version'], 'id' => $issued['drive_file_id']],
+                    ['version' => $value, 'id' => $observation['file_id']],
+                ), 'batch_support');
+                $version = $value;
+            }
+        }
         $started = AutContentPackage::instant($observation['started_at']);
         $downloaded = AutContentPackage::instant($observation['downloaded_at']);
         QueueDocument::check($observation['generation'] === $request['generation']
@@ -93,11 +105,9 @@ final readonly class BatchEvidence
             && $downloaded <= AutContentPackage::instant($index['support']['verified_at'])
             && $issued['drive_file_id'] === $observation['file_id']
             && $issued['drive_parent_id'] === $observation['parent_id']
-            && $observation['version'] === $observation['after_version']
-            && DriveClient::matches(
-                ['id' => $issued['drive_file_id'], 'version' => $issued['drive_version']],
-                ['id' => $observation['file_id'], 'version' => $observation['version']],
-            )
+            && ($observation['worker'] ?? null) === $request['created_by']
+            && ($observation['zip_size'] ?? null) === $issued['zip_size']
+            && ($observation['zip_sha256'] ?? null) === $issued['zip_sha256']
             && $issued['manifest']['files']['comparison-content.json']['sha256']
                 === $index['support']['projection_sha256']
             && $issued['manifest']['snapshot_id'] === $index['support']['snapshot_id'], 'batch_support');
@@ -123,8 +133,6 @@ final readonly class BatchEvidence
         $finals = $defects = $contexts = $authors = $timeline = $bundles = [];
         foreach ($slots as $id => $decision) {
             QueueDocument::check(isset($reviews[$id]) === ($decision === 'PASS'), 'batch_selection');
-            QueueDocument::check($decision === 'PASS'
-                || trim($dispositions['reasons'][$id] ?? '') !== '', 'batch_reason');
             if ($decision === 'UNPRODUCED') {
                 continue;
             }
@@ -248,8 +256,7 @@ final readonly class BatchEvidence
                 $defects[$id]['affected'] = $affected;
             }
         }
-        QueueDocument::check($report['batch_hold'] === $common && (!$common || $package === null)
-            && $report['unproduced'] === 50 - $totals['produced'], 'batch_major');
+        QueueDocument::check($report['batch_hold'] === $common && (!$common || $package === null), 'batch_major');
         $quality = ['detected_major_defects' => count($defects), 'residual_major_defects' => [
             'passed' => $package === null ? null : 0, 'registration' => null, 'publication' => null,
         ]];
@@ -266,7 +273,21 @@ final readonly class BatchEvidence
             $reviews,
         );
 
-        return new self($submission, $report, array_keys($defects));
+        foreach ($slots as $id => $decision) {
+            $reason = $dispositions['reasons'][$id] ?? null;
+            QueueDocument::check(
+                $decision === 'PASS' || (is_string($reason) && trim($reason) !== ''),
+                $common ? 'batch_major' : 'batch_reason',
+            );
+        }
+        // A bad summary is local to an attempt only after originals, independence and quality are verified.
+        QueueDocument::check(
+            self::same($report['counts'] ?? null, $totals)
+            && ($report['unproduced'] ?? null) === 50 - $totals['produced'],
+            $common ? 'batch_major' : 'attempt_counts',
+        );
+
+        return new self($submission, $report, array_keys($defects), $version);
     }
 
     /**

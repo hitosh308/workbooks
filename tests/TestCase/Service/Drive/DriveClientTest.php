@@ -210,6 +210,15 @@ class DriveClientTest extends TestCase
             . $manifest['snapshot_id'] . '-9.json'), true);
         self::assertSame('8', $audit['issuance']['drive_version']);
         self::assertSame('9', $audit['after']['version']);
+        $this->failure('queue_artifact_changed', fn() => SupportReceipts::observe(
+            $this->work,
+            $settings,
+            $this->client(),
+            $receipt,
+            static function (): void {
+            },
+            '10',
+        ));
         self::assertSame(0, $this->patches);
         $this->version = 8;
         $this->failure('queue_artifact_changed', fn() => $method->invoke(

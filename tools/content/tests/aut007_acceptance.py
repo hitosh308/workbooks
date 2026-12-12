@@ -726,8 +726,14 @@ def batch_fixture(directory, raw, common=False, original=None):
     queue = {"environment": "staging", "request": request, "generation": "fixture", "format": "aut-drive-queue-2",
              "state": "READY", "official_examples": official}
     p.save(directory / "queue.json", queue)
-    batch.start(directory, queue, raw, {"generation": "fixture", "file_id": "support", "parent_id": "parent",
-                "version": "2", "after_version": "2", "started_at": c.now(), "downloaded_at": c.now()}, "f"*40)
+    observed = {"generation": "fixture", "file_id": "support", "parent_id": "parent",
+                "worker": "work", "started_at": c.now(), "downloaded_at": c.now()}
+    if original:
+        observed.update(version="2", after_version="3")
+    batch.start(directory, queue, raw, observed, "f"*40)
+    saved = p.load(directory / "run.json")["observation"]
+    assert saved["version"] == observed.get("version") and saved["after_version"] == observed.get("after_version")
+    assert saved["zip_sha256"] == c.sha(raw) and saved["zip_size"] == len(raw)
     agent = {"id": "author", "context_id": "author-context", "model_name": None}
     ref = {"code": source["code"], "reference_location": "fictional section", "purpose": "ANSWER"}
     drafts = {key: {"author": agent, "question": {"local_id": key, "version_no": 1, "question_type": "SINGLE",

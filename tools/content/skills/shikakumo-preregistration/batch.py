@@ -3,6 +3,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import subprocess
 import uuid
 from collections import Counter
@@ -17,6 +18,25 @@ CHECKS = {"REQUIRED_" + code for code in (
     "ANSWER_ACCURACY", "ANSWER_UNIQUENESS", "EXPLANATION_ACCURACY", "CLARITY", "SOURCE_VALIDITY",
     "SYLLABUS_ALIGNMENT", "DUPLICATION_COPYRIGHT", "DATA_REGISTRATION")}
 METHOD = "nfkc-casefold-bigram-jaccard-55-v1"
+
+
+def support_observation(request, raw, observation):
+    pinned = request["support"]
+    digest = c.sha(raw)
+    c.require(observation.get("worker") == request["created_by"]
+              and observation.get("file_id") == pinned["drive_file_id"]
+              and observation.get("parent_id") == pinned["drive_parent_id"]
+              and digest == pinned["zip_sha256"] and len(raw) == pinned["zip_size"], "support observation")
+    floor = pinned["drive_version"]
+    c.require(isinstance(floor, str) and re.fullmatch("[1-9][0-9]*", floor), "support issuance")
+    # A connector may omit either reading. Never copy the issued version into a Work observation.
+    measured = {key: observation.get(key) for key in ("version", "after_version")}
+    for value in measured.values():
+        if value is not None:
+            c.require(isinstance(value, str) and re.fullmatch("[1-9][0-9]*", value)
+                      and (len(value), value) >= (len(floor), floor), "support version")
+            floor = value
+    return observation | measured | {"zip_size": len(raw), "zip_sha256": digest}
 
 
 def start(root, queue, raw, observation, commit):
@@ -39,11 +59,8 @@ def start(root, queue, raw, observation, commit):
               "request, generation, rule, official inventory or skill mismatch")
     manifest, authoring, coverage, projection = c.read_support(raw, "staging", batch=True)
     verified = c.now()
-    c.require(pinned["manifest"] == manifest and pinned["zip_sha256"] == c.sha(raw) and pinned["zip_size"] == len(raw)
-              and pinned["drive_file_id"] == observation["file_id"]
-              and pinned["drive_parent_id"] == observation["parent_id"]
-              and int(pinned["drive_version"]) <= int(observation["version"])
-              and observation["version"] == observation["after_version"]
+    observation = support_observation(request, raw, observation)
+    c.require(pinned["manifest"] == manifest
               and c.instant(manifest["generated_at"]) <= c.instant(request["prepared_at"])
               <= c.instant(observation["started_at"]) <= c.instant(observation["downloaded_at"]) <= c.instant(verified), "support observation")
     support = c.fields(manifest, ("format", "snapshot_id", "comparison_digest", "acquired_at", "generated_at")) | {
@@ -57,7 +74,8 @@ def start(root, queue, raw, observation, commit):
     (root / "questions").mkdir(mode=0o700)
     p.atomic(root / "support.zip", raw)
     p.save(root / "run.json", {"request": request, "support": support, "observation": observation, "official": official})
-    return {"prefix": request["run_id"] + "-" + request["attempt_id"], "groups": [
+    return {"prefix": request["run_id"] + "-" + request["attempt_id"],
+            "incomplete": projection.get("incomplete", []), "groups": [
         {key: request["plan"][key] for key in sorted(request["plan"])[i:i+10]} for i in range(0, 50, 10)]}
 
 

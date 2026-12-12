@@ -194,6 +194,44 @@ final class BatchQueue
         $this->save();
     }
 
+    /**
+     * Keep the observed originals and owner decision without reopening a terminal request.
+     *
+     * @param array<string,mixed> $attempts
+     * @param list<array<string,mixed>> $scope
+     * @return array<string,mixed>
+     */
+    public function partial(string $id, array $attempts, array $scope, string $decision, string $reason): array
+    {
+        $entry = &$this->state['entries'][$id];
+        QueueDocument::check($entry['state'] === 'HELD' && !$entry['db_resolution_required']
+            && !isset($entry['attempt_id']) && !isset($entry['result']) && !isset($entry['evidence'])
+            && $scope && !isset($entry['partial']['approved_at']), 'queue_transition');
+        $digest = ImportPackage::digest($scope);
+        $record = ['scope' => $scope, 'sha256' => $digest];
+        if ($decision !== 'inspect') {
+            QueueDocument::check($decision === $digest && ($entry['partial']['sha256'] ?? null) === $digest
+                && QueueDocument::code($reason), 'comparison_changed');
+            $record += ['approved_at' => self::now(), 'reason' => $reason];
+        }
+        $entry['attempts'] = $attempts;
+        $entry['partial'] = $record;
+        $this->save();
+
+        return $record;
+    }
+
+    /** @param array<string,mixed> $attempts Latest verified versions, separate from the owner decision. */
+    public function observePartial(string $id, array $attempts): void
+    {
+        $entry = &$this->state['entries'][$id];
+        QueueDocument::check($entry['state'] === 'HELD' && isset($entry['partial']['approved_at']), 'queue_transition');
+        if ($entry['attempts'] !== $attempts) {
+            $entry['attempts'] = $attempts;
+            $this->save();
+        }
+    }
+
     /** @param array<string,mixed> $file Late evidence is a duplicate, never a replacement. */
     public function duplicate(string $id, array $file): void
     {

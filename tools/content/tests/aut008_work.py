@@ -33,6 +33,23 @@ def snapshot(number, granted):
 
 
 class WorkFaults(unittest.TestCase):
+    def test_batch_support_observations(self):
+        raw = b"actual zip bytes"
+        request = {"created_by": "work", "support": {"drive_version": "8", "drive_file_id": "zip",
+                   "drive_parent_id": "parent", "zip_size": len(raw), "zip_sha256": c.sha(raw)}}
+        obs = {"worker": "work", "file_id": "zip", "parent_id": "parent"}
+        for before, after in ((None, None), ("9", None), (None, "10"), ("9", "10")):
+            result = batch.support_observation(request, raw, obs | {"version": before, "after_version": after})
+            self.assertEqual((before, after), (result["version"], result["after_version"]))
+        for change in ({"version": "7"}, {"after_version": "7"}, {"version": "10", "after_version": "9"},
+                       {"version": 8}, {"version": "08"}, {"worker": None}, {"file_id": "other"},
+                       {"parent_id": "other"}):
+            with self.assertRaises(ValueError):
+                batch.support_observation(request, raw, obs | change)
+        with self.assertRaises(ValueError):
+            batch.support_observation(request, raw.upper(), obs)
+
+
     def test_batch_candidates_without_top_n_truncation(self):
         def row(text, choices, knowledge):
             return {"body": text, "choices": [{"body": x} for x in choices],

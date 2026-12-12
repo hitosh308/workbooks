@@ -19,5 +19,6 @@
     "REQUIRED_DATA_REGISTRATION"
   ],
   "skill_commit": null,
+  "previous_skills": [],
   "publication_holds": []
 }

@@ -3,9 +3,14 @@ declare(strict_types=1);
 
 namespace App\Service\Drive;
 
+use App\Service\Admin\AdminDenied;
+use App\Service\Content\AutContentArchive;
+use App\Service\Content\AutContentPackage;
+use App\Service\Content\AutQualityRule;
 use App\Service\Content\AutRegistrationResults;
 use App\Service\Content\ImportPackage;
 use App\Service\Content\QuestionContent;
+use App\Service\Content\Queue\BatchEvidence;
 use App\Service\Content\Queue\BatchQueue;
 use App\Service\Content\Queue\QueueDocument;
 use App\Service\Content\Queue\QueueEvidenceArchive;
@@ -46,6 +51,288 @@ final readonly class BatchFiles
     }
 
     /**
+     * @param array<string,array<string,mixed>>|null $history
+     * @return array<string,mixed>
+     */
+    public function inventory(string $run, ?array $history = null): array
+    {
+        $observed = [];
+        foreach (['completion', 'evidence'] as $role) {
+            $known = $role === 'evidence' ? $history : null;
+            foreach ($known ?? $this->drive->listQueueArtifacts($run, 'batch-' . $role) as $file) {
+                QueueDocument::check(isset($file['attempt']), 'queue_submission');
+                $observed[$file['attempt']][$role][$file['id']] = $file;
+            }
+        }
+
+        return $observed;
+    }
+
+    /**
+     * Inspect attempts in observation order. Never replace a previously selected submission.
+     *
+     * @param array<string,mixed> $entry
+     * @param array{authoring:array<string,mixed>,coverage:array<string,mixed>,projection:array<string,mixed>} $support
+     * @param array<string,mixed> $official
+     * @return array{\App\Service\Content\Queue\BatchEvidence,array<string,mixed>,array<string,mixed>|null,string}|null
+     */
+    public function select(array &$entry, array $support, array $official): ?array
+    {
+        $request = $entry['request'];
+        $run = $request['run_id'];
+        foreach ($entry['attempts'] as $attempt => $files) {
+            if (isset($entry['attempt_id']) && $attempt !== $entry['attempt_id']) {
+                continue;
+            }
+            $available = QueueSubmissions::select(array_values($files['completion'] ?? []));
+            if ($available !== null) {
+                $this->preserve($available, $run, 'batch-completion', false);
+            }
+            $evidence = QueueSubmissions::select(
+                array_values($files['evidence'] ?? []),
+                $entry['evidence']['id'] ?? null,
+            );
+            if ($evidence === null) {
+                QueueDocument::check(!isset($entry['attempt_id']), 'queue_artifact_changed');
+                $entry['attempts'][$attempt]['error'] = 'evidence_pending';
+                continue;
+            }
+            $path = $this->preserve($evidence, $run, 'batch-evidence', false);
+            $zip = null;
+            try {
+                $zip = new QueueEvidenceArchive($path, $this->limit);
+                $submission = QueueDocument::decode($zip->member('submission.json', 16384));
+                QueueDocument::check(($submission['format'] ?? null) === 'aut-drive-submission-2'
+                    && ($submission['attempt_id'] ?? null) === $attempt
+                    && ($submission['request_sha256'] ?? null) === $request['request_sha256']
+                    && ($submission['run_id'] ?? null) === $run
+                    && ($submission['generation'] ?? null) === $request['generation']
+                    && ($submission['request_id'] ?? null) === $request['request_id']
+                    && is_array($submission['slots'] ?? null) && count($submission['slots']) === 50
+                    && array_key_exists('completion', $submission)
+                    && ($submission['completion'] === null
+                        || (is_string($submission['completion']['id'] ?? null)
+                            && DriveSettings::validId($submission['completion']['id'])
+                            && QueueDocument::digest($submission['completion']['sha256'] ?? null)
+                            && is_int($submission['completion']['size'] ?? null))), 'queue_submission');
+            } catch (DriveFailure $failure) {
+                $zip?->close();
+                if (isset($entry['attempt_id'])) {
+                    throw $failure;
+                }
+                $entry['attempts'][$attempt]['error'] = $failure->category;
+                continue;
+            }
+            try {
+                $completion = null;
+                $package = null;
+                if ($submission['completion'] !== null) {
+                    $completion = QueueSubmissions::select(
+                        array_values($files['completion'] ?? []),
+                        $submission['completion']['id'],
+                    );
+                    if (!$completion) {
+                        QueueDocument::check(!isset($entry['attempt_id']), 'queue_artifact_changed');
+                        $entry['attempts'][$attempt]['error'] = 'completion_pending';
+                        continue;
+                    }
+                    QueueDocument::check($completion['size'] === $submission['completion']['size']
+                        && $completion['sha256Checksum'] === $submission['completion']['sha256'], 'evidence_hash');
+                    $path = $this->preserve($completion, $run, 'batch-completion', false);
+                    $package = self::completion($path, $request);
+                }
+                $proof = BatchEvidence::verify($zip, $request, $support, $official, $package);
+                QueueDocument::check(
+                    $completion !== null || empty($files['completion']),
+                    $proof->report['batch_hold'] ? 'batch_major' : 'batch_completion',
+                );
+                QueueDocument::check(is_string($evidence['submitted_at'] ?? null), 'queue_submission');
+                AutContentPackage::instant($evidence['submitted_at']);
+            } catch (DriveFailure $error) {
+                if (
+                    isset($entry['attempt_id']) || !in_array($error->category, [
+                    'attempt_counts', 'batch_completion', 'attempt_format', 'batch_reason',
+                    ], true)
+                ) {
+                    throw $error;
+                }
+                $entry['attempts'][$attempt]['error'] = $error->category;
+                continue;
+            } finally {
+                $zip->close();
+            }
+            unset($entry['attempts'][$attempt]['error']);
+
+            return [$proof, $evidence, $completion, $path];
+        }
+
+        QueueDocument::check(!isset($entry['attempt_id']), 'queue_selection');
+
+        return null;
+    }
+
+    /** @param array<string,mixed> $request */
+    private static function completion(string $path, array $request): AutContentPackage
+    {
+        try {
+            return AutContentPackage::verify(
+                $path,
+                $request['environment'],
+                $request['certification'],
+                $request['exam'],
+                $request['support']['manifest'],
+                rule: AutQualityRule::BATCH,
+            );
+        } catch (AdminDenied $failure) {
+            // Only a malformed outer container or manifest is a format error. Never downgrade a
+            // failed member hash, internal binding, quality check or independence check.
+            try {
+                $archive = AutContentArchive::read($path);
+                AutContentArchive::document($archive['files']['manifest.json'], 'aut-content-2');
+            } catch (AdminDenied $format) {
+                if (in_array($format->getCode(), [413, 422], true)) {
+                    throw new DriveFailure('attempt_format');
+                }
+            }
+            throw $failure;
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $entry
+     * @param array<string,mixed> $target
+     * @param array<string,mixed> $file
+     * @return array<string,mixed>
+     */
+    private static function identity(array $entry, array $target, array $file, string $hash, string $state): array
+    {
+        $request = $entry['request'];
+        $key = $target['production_id'];
+        QueueDocument::check(isset($request['plan'][$key]), 'comparison_hash');
+
+        return [
+            'environment' => $request['environment'], 'request_id' => $request['request_id'],
+            'run_id' => $request['run_id'], 'attempt_id' => $entry['attempt_id'] ?? null, 'production_id' => $key,
+            'revision' => $target['production_revision'], 'sha256' => $target['content_hash'],
+            'state' => $state === 'PASS' ? 'PENDING' : $state,
+            'learning_goal' => $request['plan'][$key]['learning_goal'],
+            'original' => ['id' => $file['id'], 'version' => $file['version'],
+                'sha256' => $file['sha256Checksum'], 'object' => $hash],
+        ];
+    }
+
+    /**
+     * @param array<string,mixed> $question
+     * @return array<string,mixed>
+     */
+    private static function fields(array $question): array
+    {
+        return array_intersect_key($question, array_flip(['body', 'choices', 'knowledge', 'explanation', 'sources']));
+    }
+
+    /**
+     * Recover comparison material only. Never infer a review, registration or disposition from one ZIP.
+     *
+     * @param array<string,mixed> $entry
+     * @param array<string,array<string,mixed>>|null $history
+     * @return array{scope:list<array<string,mixed>>,rows:list<array<string,mixed>>}
+     */
+    public function partial(array &$entry, ?array $history = null): array
+    {
+        $request = $entry['request'];
+        $run = $request['run_id'];
+        $rows = $scope = [];
+        QueueDocument::check(empty($entry['counts']['produced']) && !isset($entry['attempt_id'])
+            && !isset($entry['result']) && !$entry['db_resolution_required'], 'comparison_missing');
+        $previous = $entry['attempts'];
+        BatchCommands::observe($entry, $this->inventory($run, $history));
+        foreach ($entry['attempts'] as $attempt => $files) {
+            $completion = QueueSubmissions::select(array_values($files['completion'] ?? []));
+            $evidence = QueueSubmissions::select(array_values($files['evidence'] ?? []));
+            QueueDocument::check(($completion === null) !== ($evidence === null), 'comparison_missing');
+            $role = $completion ? 'completion' : 'evidence';
+            $originals = $files[$role];
+            ksort($originals, SORT_STRING);
+            $file = $completion ?? $evidence ?? throw new DriveFailure('comparison_missing');
+            $approved = $entry['partial']['scope'][count($scope)]['originals'] ?? [];
+            if (isset($entry['partial']['approved_at'])) {
+                // A newer version of the same bytes must not change the owner's frozen comparison scope.
+                QueueDocument::check(array_keys($approved) === array_keys($originals), 'comparison_changed');
+                foreach ($originals as $key => $current) {
+                    QueueDocument::check(DriveClient::matches($approved[$key], $current), 'comparison_changed');
+                    if ($current['version'] !== $previous[$attempt][$role][$key]['version']) {
+                        $this->preserve($current, $run, 'batch-' . $role);
+                    }
+                }
+                $originals = $approved;
+                $file = $originals[$file['id']];
+            }
+            $path = $this->preserve($file, $run, 'batch-' . $role, false);
+            $records = [];
+            if ($completion) {
+                $package = self::completion($path, $request);
+                $binding = $package->manifest;
+                $questions = [];
+                foreach ($package->content->data['questions'] as $question) {
+                    $questions[$question['local_id'] ?? $question['code']] = $question;
+                }
+                foreach ($package->reviews['reviews'] as $review) {
+                    $target = $review['target'];
+                    $records[$target['production_id']] = [$target, $questions[$target['import_id']],
+                        $binding['files']['content.json']['sha256']];
+                }
+            } else {
+                $zip = new QueueEvidenceArchive($path, $this->limit);
+                try {
+                    $submission = QueueDocument::decode($zip->member('submission.json', 16384));
+                    $index = QueueDocument::decode($zip->member('external-evidence.json', 4194304));
+                    $binding = $index['binding'];
+                    $produced = array_filter($submission['slots'], static fn($s) => $s !== 'UNPRODUCED');
+                    QueueDocument::check($submission['format'] === 'aut-drive-submission-2'
+                        && $index['format'] === 'aut-external-evidence-2' && is_array($submission['completion'])
+                        && ImportPackage::digest($binding)
+                            === ImportPackage::digest(array_intersect_key($submission, $binding))
+                        && count($submission['slots']) === 50 && !array_diff_key($request['plan'], $submission['slots'])
+                        && count($index['items']) === count($produced)
+                        && count($index['final_records']) === count($produced)
+                        && !array_diff_key($produced, $index['final_records']), 'comparison_missing');
+                    foreach ($index['final_records'] as $key => $ref) {
+                        $revisions = $index['items'][$key] ?? [];
+                        QueueDocument::check(array_is_list($revisions) && in_array(count($revisions), [1, 2], true)
+                            && ImportPackage::digest($revisions[array_key_last($revisions)]['fixed'])
+                                === ImportPackage::digest($ref), 'comparison_hash');
+                        $record = $zip->original($ref);
+                        QueueDocument::check(
+                            $record['target']['production_revision'] === count($revisions),
+                            'comparison_hash',
+                        );
+                        $records[$key] = [$record['target'], $record['question'], $ref['sha256']];
+                    }
+                } finally {
+                    $zip->close();
+                }
+            }
+            $keys = AutContentPackage::identityKeys(AutQualityRule::BATCH);
+            $expected = array_intersect_key($request, array_flip($keys));
+            $expected['attempt_id'] = $attempt;
+            QueueDocument::check($records && ImportPackage::digest(array_intersect_key($binding, $expected))
+                === ImportPackage::digest($expected), 'comparison_hash');
+            foreach ($records as $key => [$target, $question, $hash]) {
+                QueueDocument::check($key === $target['production_id']
+                    && QuestionContent::registrationDigest($question) === $target['content_hash'], 'comparison_hash');
+                $rows[] = self::identity(['attempt_id' => $attempt] + $entry, $target, $file, $hash, 'HELD')
+                    + self::fields($question);
+            }
+            $scope[] = ['request_id' => $request['request_id'], 'run_id' => $run, 'attempt_id' => $attempt,
+                'missing' => $completion ? 'evidence' : 'completion', 'originals' => $originals,
+                'recovered' => array_keys($records),
+                'unconfirmed' => array_keys(array_diff_key($request['plan'], $records))];
+        }
+
+        return ['scope' => $scope, 'rows' => $rows];
+    }
+
+    /**
      * Keep every final original, including mappings of already registered work. Never infer an empty
      * comparison set from a missing archive. Ignore only unissued inputs and the current competing run.
      *
@@ -53,7 +340,7 @@ final readonly class BatchFiles
      */
     public function projection(BatchQueue $queue, Connection $db): array
     {
-        $rows = $mapped = [];
+        $rows = $mapped = $incomplete = [];
         $cutoff = BatchQueue::now();
         $history = [];
         $runs = [];
@@ -75,6 +362,20 @@ final readonly class BatchFiles
                 $run = $request['run_id'];
                 $batch = isset($entry['attempts']);
                 $file = $entry['evidence'] ?? null;
+                if ($batch && !$file && $entry['state'] === 'HELD') {
+                    $partial = $this->partial($entry, $history[$run] ?? []);
+                    if ($partial['scope'] || isset($entry['partial'])) {
+                        QueueDocument::check(
+                            isset($entry['partial']['approved_at'])
+                            && $entry['partial']['sha256'] === ImportPackage::digest($partial['scope']),
+                            'comparison_missing',
+                        );
+                        $queue->observePartial($id, $entry['attempts']);
+                        array_push($rows, ...$partial['rows']);
+                        array_push($incomplete, ...$partial['scope']);
+                    }
+                    continue;
+                }
                 if ($batch) {
                     $known = $entry['attempts'];
                     QueueDocument::check(!$file || isset($history[$run][$file['id']]), 'comparison_missing');
@@ -148,24 +449,13 @@ final readonly class BatchFiles
                             'comparison_hash',
                         );
                         $state = $slots[$key] ?? ($member === 'queue-hold.json' ? 'HELD' : 'PASS');
-                        $identity = [
-                            'environment' => $request['environment'], 'request_id' => $id, 'run_id' => $run,
-                            'attempt_id' => $entry['attempt_id'] ?? null, 'production_id' => $key,
-                            'revision' => $target['production_revision'], 'sha256' => $target['content_hash'],
-                            'state' => isset($registered[$key])
-                                ? 'REGISTERED'
-                                : ($state === 'PASS' ? 'PENDING' : $state),
-                            'learning_goal' => $request['plan'][$key]['learning_goal'],
-                            'original' => ['id' => $file['id'], 'version' => $file['version'],
-                                'sha256' => $file['sha256Checksum'], 'object' => $ref['sha256']],
-                        ];
+                        $identity = self::identity($entry, $target, $file, $ref['sha256'], $state);
                         if (isset($registered[$key])) {
                             QueueDocument::check($state === 'PASS', 'comparison_hash');
-                            $mapped[] = $identity + $registered[$key];
+                            $mapped[] = ['state' => 'REGISTERED'] + $identity + $registered[$key];
                             unset($registered[$key]);
                         } else {
-                            $fields = ['body', 'choices', 'knowledge', 'explanation', 'sources'];
-                            $rows[] = $identity + array_intersect_key($question, array_flip($fields));
+                            $rows[] = $identity + self::fields($question);
                         }
                     }
                     QueueDocument::check(!$registered, 'comparison_missing');
@@ -177,7 +467,7 @@ final readonly class BatchFiles
 
         return ['format' => 'aut-comparison-2', 'cutoff' => $cutoff,
             'counts' => array_count_values(array_column($rows, 'state')), 'rows' => $rows,
-            'registered_originals' => $mapped, 'mapped_count' => count($mapped)];
+            'incomplete' => $incomplete, 'registered_originals' => $mapped, 'mapped_count' => count($mapped)];
     }
 
     /**

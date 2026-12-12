@@ -4,6 +4,9 @@ declare(strict_types=1);
 namespace App\Service\Drive;
 
 use App\Poc07\AtomicFile;
+use App\Service\Content\Queue\ProductionQueue;
+use App\Service\Content\Queue\QueueDocument;
+use Closure;
 use Throwable;
 use WorkbooksPrivateJson;
 
@@ -45,6 +48,50 @@ final class SupportReceipts
         }
 
         return $receipt;
+    }
+
+    /**
+     * Verify the current support bytes and append server observations without modifying issuance.
+     *
+     * @param array<string,mixed> $receipt
+     * @param \Closure(\Psr\Http\Message\StreamInterface):void $inspect
+     */
+    public static function observe(
+        string $work,
+        DriveSettings $settings,
+        DriveClient $client,
+        array $receipt,
+        Closure $inspect,
+        ?string $workVersion = null,
+    ): void {
+        QueueDocument::check(
+            self::readIssuance($work, $receipt['manifest']['snapshot_id']) === $receipt,
+            'support_integrity',
+        );
+        $file = $client->metadata($settings->id('support_file_id'));
+        ProductionQueue::matchFile([
+            'id' => $receipt['drive_file_id'], 'sha256Checksum' => $receipt['zip_sha256'],
+            'size' => $receipt['zip_size'], 'version' => $receipt['drive_version'],
+        ], $file);
+        QueueDocument::check(
+            $receipt['drive_parent_id'] === $settings->id('support_folder_id'),
+            'support_integrity',
+        );
+
+        if ($workVersion !== null) {
+            ProductionQueue::matchFile(['id' => $receipt['drive_file_id'], 'version' => $workVersion], $file);
+        }
+        $prefix = $work . '/support-observation-' . $receipt['manifest']['snapshot_id'] . '-';
+        foreach (glob($prefix . '*.json') ?: [] as $path) {
+            $prior = QueueDocument::read($path);
+            ProductionQueue::matchFile($prior['after'], $file);
+        }
+        $observed = $client->inspectFixed('support', $inspect, $file);
+        // Preserve issuance values; record this later, byte-verified observation separately.
+        $audit = $prefix . $observed['version'] . '.json';
+        if (!DriveSettings::exists($audit)) {
+            QueueDocument::save($audit, ['issuance' => $receipt, 'before' => $file, 'after' => $observed]);
+        }
     }
 
     /** @param array<string,mixed> $record */
