@@ -8,17 +8,20 @@ use App\Service\Content\AutQualityRule;
 use App\Service\Content\Cnt122QualityRule;
 use App\Service\Content\Queue\BatchQueue;
 use App\Service\Content\Queue\ProductionQueue;
+use App\Service\Content\Queue\ProductionSnapshot;
 use App\Service\Content\Queue\QueueDocument;
 use App\Service\Content\Queue\QueueProfile;
 use App\Service\Drive\BatchCommands;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveRun;
 use App\Service\Drive\DriveSettings;
+use App\Service\Drive\ProductionProfiles;
 use App\Service\Drive\QueueCommands;
 use App\Service\Drive\QueueSubmissions;
 use Closure;
 use DateTimeImmutable;
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
 
 final class ProductionQueueTest extends TestCase
 {
@@ -78,6 +81,106 @@ final class ProductionQueueTest extends TestCase
         parent::tearDown();
     }
 
+    public function testProductionSheetsValidateAndFreezeOnlyProductionInputs(): void
+    {
+        $raw = ['version' => '7', 'profiles' => [ProductionProfiles::PROFILES,
+            ['passport', AutQualityRule::CERTIFICATION, AutQualityRule::EXAM, 'SINGLE_CHOICE', 4, true, 50]],
+            'allocations' => [ProductionProfiles::ALLOCATIONS,
+                ['passport', 'FIRST', '["DOMAIN"]', 'STANDARD', 'Learning goal', '["S1"]', 3]]];
+        $snapshot = ProductionProfiles::snapshot($raw);
+        $invalid = $raw;
+        $invalid['profiles'][1][5] = false;
+        $this->failure('queue_configuration', fn() => ProductionProfiles::snapshot($invalid));
+        $invalid = $raw;
+        $invalid['profiles'][2] = array_replace($raw['profiles'][1], [0 => 'second']);
+        $invalid['allocations'][] = array_replace($raw['allocations'][1], [0 => 'second']);
+        $this->failure('queue_configuration', fn() => ProductionProfiles::snapshot($invalid));
+        $frozen = $this->profile->withProduction($snapshot, $this->settings->queueScope());
+        self::assertSame($raw, $frozen->production()['original']);
+        $path = $this->private . '/aut-queue-profile.json';
+        $data = QueueDocument::read($path);
+        $data['allocation'][0]['weight'] = 99;
+        $data['production_source'] = 'sheets';
+        $data['profile_id'] = 'changed';
+        QueueDocument::save($path, $data);
+        $current = QueueProfile::load($this->private, $this->settings);
+        self::assertSame($frozen->digest, $current->withProduction($snapshot, $this->settings->queueScope())->digest);
+        $data['skill_commit'] = str_repeat('c', 40);
+        QueueDocument::save($path, $data);
+        self::assertNotSame($frozen->digest, QueueProfile::load($this->private, $this->settings)
+            ->withProduction($snapshot, $this->settings->queueScope())->digest);
+        $this->failure('queue_configuration', fn() => $this->profile->productionSource());
+        $this->failure('queue_plan_scope', fn() => ProductionProfiles::snapshot($raw, 'missing'));
+        $this->failure('queue_plan_scope', fn() => $frozen->plan(50, []));
+        foreach ([0, '3', 101, -1, true] as $weight) {
+            $invalid = $raw;
+            $invalid['allocations'][1][6] = $weight;
+            $this->failure('queue_configuration', fn() => ProductionProfiles::snapshot($invalid, 'passport'));
+        }
+        foreach (
+            [['profiles', 5, 'TRUE', 'queue_configuration'], ['profiles', 5, false, 'queue_plan_scope'],
+            ['profiles', 1, 'OTHER', 'queue_plan_scope'], ['allocations', 4, '=computed()', 'queue_sheet'],
+            ['allocations', 2, '["DOMAIN","DOMAIN"]', 'queue_duplicate'],
+            ['allocations', 0, 'unknown', 'queue_configuration'],
+            ['allocations', 5, '[]', 'queue_configuration']] as [$tab, $column, $value, $reason]
+        ) {
+            $invalid = $raw;
+            $invalid[$tab][1][$column] = $value;
+            $this->failure($reason, fn() => ProductionProfiles::snapshot($invalid, 'passport'));
+        }
+        $invalid = $raw;
+        $invalid['allocations'][] = $invalid['allocations'][1];
+        $this->failure('queue_duplicate', fn() => ProductionProfiles::snapshot($invalid, 'passport'));
+        $invalid = $raw;
+        $invalid['profiles'][] = $invalid['profiles'][1];
+        $this->failure('queue_configuration', fn() => ProductionProfiles::snapshot($invalid, 'passport'));
+        $invalid = $raw;
+        $invalid['profiles'] = array_fill(0, 102, $raw['profiles'][1]);
+        $invalid['profiles'][0] = ProductionProfiles::PROFILES;
+        $this->failure('queue_sheet', fn() => ProductionProfiles::snapshot($invalid, 'passport'));
+        $invalid = $raw;
+        $invalid['extra'] = str_repeat('x', 1048576);
+        $this->failure('queue_capacity', fn() => ProductionProfiles::snapshot($invalid, 'passport'));
+    }
+
+    public function testProductionOriginalsDeduplicateAcrossSheetVersionsAndRejectDamage(): void
+    {
+        $snapshot = ['allocation' => [], 'original' => ['version' => '7', 'profiles' => [['same settings']],
+            'allocations' => [['same allocation']]]];
+        $first = ProductionSnapshot::preserve($this->private, $snapshot);
+        $snapshot['original']['version'] = '8';
+        $second = ProductionSnapshot::preserve($this->private, $snapshot);
+        self::assertSame($first['sha256'], $second['sha256']);
+        self::assertSame('7', $first['sheet_version']);
+        self::assertSame('8', $second['sheet_version']);
+        self::assertSame($snapshot, ProductionSnapshot::restore($this->private, $second));
+        self::assertSame('7', ProductionSnapshot::restore($this->private, $first)['original']['version']);
+        $path = $this->private . '/aut-production-' . $first['sha256'] . '.json';
+        self::assertSame($first['sha256'], hash_file('sha256', $path));
+        self::assertArrayNotHasKey('version', QueueDocument::read($path)['original']);
+        self::assertCount(1, glob($this->private . '/aut-production-*.json'));
+        $original = file_get_contents($path);
+        $snapshot['original']['profiles'][0][0] = 'different settings';
+        $different = ProductionSnapshot::preserve($this->private, $snapshot);
+        self::assertNotSame($first['sha256'], $different['sha256']);
+        self::assertCount(2, glob($this->private . '/aut-production-*.json'));
+        $this->failure('queue_document', fn() => ProductionSnapshot::restore(
+            $this->private,
+            ['sha256' => '../invalid', 'sheet_version' => '7'],
+        ));
+        $this->failure('queue_capacity', fn() => ProductionSnapshot::preserve(
+            $this->private,
+            ['allocation' => [], 'too_large' => str_repeat('x', 8388608)],
+        ));
+        QueueDocument::save($path, ['modified' => true]);
+        $this->failure('queue_storage', fn() => ProductionSnapshot::restore($this->private, $first));
+        $snapshot['original']['profiles'][0][0] = 'same settings';
+        $this->failure('queue_storage', fn() => ProductionSnapshot::preserve($this->private, $snapshot));
+        self::assertNotSame($original, file_get_contents($path));
+        unlink($path);
+        $this->failure('queue_storage', fn() => ProductionSnapshot::restore($this->private, $first));
+    }
+
     public function testDrainedGenerationAndBatchAttemptSelection(): void
     {
         $file = $this->private . '/aut-queue-profile.json';
@@ -89,7 +192,13 @@ final class ProductionQueueTest extends TestCase
             'official_mode' => QueueProfile::RETAINED_ORIGINAL, 'rule_version' => AutQualityRule::BATCH,
             'approval_ref' => AutQualityRule::BATCH_APPROVAL,
         ] + $profile);
+        $driveData = QueueDocument::read($this->private . '/drive.json');
+        QueueDocument::save($this->private . '/drive.json', $driveData + [
+            'results_sheet_id' => 'display', 'results_tab_id' => '42',
+        ]);
+        $this->settings = DriveSettings::load($this->private, 'staging');
         $policy = QueueProfile::load($this->private);
+        $policy = $policy->withProduction($policy->production(), $this->settings->queueScope());
         $old = $this->store();
         $claimed = $old->claim([ProductionQueue::INPUTS, $this->row('used', 0)], 'server', $this->now);
         $path = $this->private . '/aut-queue-state.json';
@@ -123,6 +232,39 @@ final class ProductionQueueTest extends TestCase
             $input = $queue->next([ProductionQueue::INPUTS, array_replace($this->row('new', 1), [4 => 50])], $now);
             $entry = $queue->stage($input, [], $coverage, [], $this->settings);
             self::assertCount(50, $entry['request']['plan']);
+            self::assertArrayNotHasKey('production_snapshot', $entry);
+            $snapshot = ProductionSnapshot::restore($this->private, $entry['production_ref']);
+            self::assertSame($policy->production(), $snapshot);
+            self::assertSame($policy->digest, QueueProfile::load($this->private, $this->settings)
+                ->withProduction($snapshot, $this->settings->queueScope())->digest);
+            $live = QueueDocument::read($file = $this->private . '/aut-queue-profile.json');
+            $changed = $live;
+            $changed['allocation'][0]['weight'] = 99;
+            $changed['production_source'] = 'invalid';
+            QueueDocument::save($file, $changed);
+            $commands = new BatchCommands(
+                $this->private,
+                $this->private,
+                $this->settings,
+                new DriveRun($this->private, 'staging'),
+                static fn() => throw new RuntimeException('Must not fetch live settings'),
+                static fn() => throw new RuntimeException('Must not access DB for state'),
+                QueueProfile::load($this->private, $this->settings),
+            );
+            self::assertSame($entry + ['sheet_error' => null], $commands->execute('queue-state', []));
+            // Existing inline entries remain readable without migrating their saved records.
+            $journalPath = $this->private . '/aut-batch-state.json';
+            $journal = QueueDocument::read($journalPath);
+            $legacy = $entry;
+            unset($legacy['production_ref']);
+            $legacy['production_snapshot'] = $snapshot;
+            $oldJournal = $journal;
+            $oldJournal['entries']['new'] = $legacy;
+            QueueDocument::save($journalPath, $oldJournal);
+            self::assertSame($legacy + ['sheet_error' => null], $commands->execute('queue-state', []));
+            QueueDocument::save($journalPath, $journal);
+
+            QueueDocument::save($file, $live);
             self::assertArrayNotHasKey('grant', $entry);
             self::assertArrayNotHasKey('package_id', $entry['request']);
             $file = ['id' => 'first', 'version' => '1', 'sha256Checksum' => str_repeat('a', 64),
@@ -169,6 +311,8 @@ final class ProductionQueueTest extends TestCase
             $input = $queue->next($rows, $now, true);
             self::assertSame('additional', $input['request_id']);
             $additional = $queue->stage($input, [], $coverage, [], $this->settings);
+            self::assertSame($entry['production_ref'], $additional['production_ref']);
+            self::assertCount(1, glob($this->private . '/aut-production-*.json'));
             self::assertNotSame($entry['request']['run_id'], $additional['request']['run_id']);
             self::assertSame($previous['last_day'], $queue->state()['last_day']);
             self::assertSame($previous['entries'], array_diff_key($queue->state()['entries'], ['additional' => true]));

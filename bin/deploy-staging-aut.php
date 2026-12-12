@@ -57,6 +57,7 @@ final class StagingAutPreservation
         $paths = [];
         // Fixed state and evidence roles only. Credentials, scripts and backup trees stay in their separate stores.
         foreach (['aut-queue-state.json', 'aut-batch-state.json', 'aut-queue-profile.json', 'aut-official/index.json',
+            'aut-production-' . str_repeat('[0-9a-f]', 64) . '.json',
             'verification.json', 'verification-*.json', 'sakura-shared-mysql.json', 'success.json',
             'drive-work/queue-publication.json', 'drive-work/batch-publication.json',
             'drive-work/registration-results.json', 'drive-work/support.zip',
@@ -223,6 +224,9 @@ final class StagingAutPreservation
                 if ($id === $this->settings->id($role)) {
                     self::need($meta['mimeType'] === 'application/vnd.google-apps.spreadsheet');
                     $sheets[$role] = json_decode($this->request($this->settings->$method()), true, flags: JSON_THROW_ON_ERROR);
+                    if ($role === 'queue_sheet_id') {
+                        $sheets['production_profiles'] = json_decode($this->request($this->settings->profilesSheetUrl()), true, flags: JSON_THROW_ON_ERROR);
+                    }
                 }
             }
             if ($sheets) {

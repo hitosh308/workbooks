@@ -1,6 +1,7 @@
 # Codex引継ぎ
 
 ## 現在の作業状況
+- AUT-015-REV01は基準main `ddfc69b3` の `feature/aut-015`・PR #108を継続。R01はQueueと設定取得の前後版を通して照合し、取得間の変更を拒否。R02はSHA名の固定原本を重複排除して依頼にSHA・取得版を保存し、既存暗号化保全に追加。旧インライン読取互換・品質・容量・登録・環境分離を維持。関連PHPUnit 214件（11.145秒）、隔離MySQL 78件（46.997秒）、CS 317ファイル・PHPStan成功。前HEAD CI #316成功（7分29秒）。実環境・Drive・cron・本番・main未操作。[列定義・移行・運用・試験](aut-015.md)。次回は最新CIとレビュー、別承認の現地切替・復元受入を確認する。
 - DEV-021-DEPLOY-AUTO01-REV02はPR #107を継続し、世代別 `support-<snapshot_id>.zip` と旧 `in-queue-plan-support.zip` の保全漏れを修正。保存名・発行記録の対応とSHA重複排除を既存実MySQLランナーで確認済み（21.780秒）。前HEAD CI #313は成功（7分57秒）。DEV-021-DEPLOY-AUTO01-REV01はPR #107を継続。R01は旧Results＋V2、明示原本・SHA重複排除・秘密の別保管、R02は読取り専用SSH調査と既存ゲート／現地責任の分離、R03は部分再開失敗後の外部再停止・排出確認と確認不能の異常記録を追加。REV01はDrive 61件・4185 assertions、隔離archive 22.609秒、PHPStan・CS成功。旧Results実IDの明示と現地停止接続・実機受入は残る。実機未操作。DEV-021-DEPLOY-AUTO01は開始時main `6e5b522a` から最新main `385c3cc3`（AUT-013-FIX01統合後）へ追随し `feature/dev-021-deploy-auto01` で実装。検証専用の私有ランナーから対象SHAの既存deploy・archive backupを呼ぶ。共有ロック継承、main CI、停止・排出、AUT私有／Drive／Sheets原本の同世代暗号化保全、SQL照合、apply・status、再検証・一時平文削除、明示承認時のみ元状態へ復帰を実装。AUT-013-FIX01とは別。実機配備・cron変更・本番操作・mergeなし。[設置・通常操作・現地ジョブ接続条件](deployment.md#dev-021-deploy-auto01-検証の通常更新)
 - AUTO01は既存の実MySQL archive受入20.516秒、HTTP回帰255.096秒（実配備結合17.803秒）、Drive PHPUnit 61件・3992 assertions、CSに成功。基準main CI #311は成功（7分47秒）。現地Work／cron／ワーカー／Web排出コマンドは未確認。私有のレビュー済み停止接続がない場合は書込み停止・AUT停止を保持してBLOCKED。旧方式の結果シートを取得できない構成も保全省略せず停止する。隔離試験の現地制御・CIはfixtureであり実機受入を示さない。次回はPRのCI・実測時間、オーナーレビュー、現地停止接続・実Drive・FreeBSD受入を確認する。
 

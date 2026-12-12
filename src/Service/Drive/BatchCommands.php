@@ -13,6 +13,7 @@ use App\Service\Content\ImportPackage;
 use App\Service\Content\Queue\BatchEvidence;
 use App\Service\Content\Queue\BatchQueue;
 use App\Service\Content\Queue\OfficialExampleIndex;
+use App\Service\Content\Queue\ProductionSnapshot;
 use App\Service\Content\Queue\QueueDocument;
 use App\Service\Content\Queue\QueueProfile;
 use Cake\Database\Connection;
@@ -52,6 +53,17 @@ final class BatchCommands
         $this->settings->resultsSheetUrl();
         $queue = $this->queue = new BatchQueue($this->private, $this->profile, $command === 'queue-initialize');
         $entry = $queue->active();
+        if (isset($entry['production_ref']) || isset($entry['production_snapshot'])) {
+            $this->profile = $this->profile->withProduction(
+                isset($entry['production_ref'])
+                    ? ProductionSnapshot::restore($this->private, $entry['production_ref'])
+                    : $entry['production_snapshot'],
+                $this->settings->queueScope(),
+            );
+            QueueDocument::check($entry['profile'] === $this->profile->digest, 'queue_profile_changed');
+            $queue = $this->queue = new BatchQueue($this->private, $this->profile);
+        }
+
         if ($command === 'queue-initialize' || $command === 'queue-state') {
             return isset($input['request_id'])
                 ? $queue->state()['entries'][$input['request_id']] ?? throw new DriveFailure('queue_request')
@@ -95,6 +107,7 @@ final class BatchCommands
         $this->ledger();
         if (!$entry && $command === 'queue-tick') {
             $entry = $this->prepare($manualIssue);
+            $queue = $this->queue;
         }
         if (!$entry) {
             if ($queue->state()['waiting']) {
@@ -186,10 +199,17 @@ final class BatchCommands
     /** @return array<string,mixed>|null */
     private function prepare(bool $manualIssue): ?array
     {
-        $input = $this->queue->next($this->drive->queueRows(), new DateTimeImmutable(), $manualIssue);
+        $sheet = $this->drive->queueSnapshot();
+        $input = $this->queue->next($sheet['rows'], new DateTimeImmutable(), $manualIssue);
         if ($input === null) {
             return null;
         }
+        $source = $this->profile->productionSource();
+        $snapshot = $source === 'sheets'
+            ? ProductionProfiles::snapshot($this->drive->productionRows($sheet['version']))
+            : $this->profile->production();
+        $this->profile = $this->profile->withProduction($snapshot, $this->settings->queueScope());
+        $this->queue = new BatchQueue($this->private, $this->profile);
         $official = (new OfficialExampleIndex($this->private, $this->profile))->population();
         $projection = $this->files->projection($this->queue, $this->db);
         $update = SupportRefresh::run(

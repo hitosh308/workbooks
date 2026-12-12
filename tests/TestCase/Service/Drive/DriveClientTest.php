@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Test\TestCase\Service\Drive;
 
 use App\Service\Content\Queue\BatchQueue;
+use App\Service\Content\Queue\ProductionSnapshot;
 use App\Service\Drive\DriveClient;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveFiles;
@@ -667,6 +668,14 @@ class DriveClientTest extends TestCase
             $visible = ['id' => $id, 'trashed' => false, 'parents' => ['exchange']];
             if ($request->getUri()->getHost() === 'sheets.googleapis.com') {
                 self::assertSame('Bearer fixture-read', $request->getHeaderLine('Authorization'));
+                if (str_ends_with($path, '/values:batchGet')) {
+                    if ($mutateSheet) {
+                        $version = '6';
+                    }
+
+                    return [200, ['valueRanges' => [['range' => 'Profiles!A1:G2', 'values' => [['profiles']]],
+                        ['range' => 'Allocations!A1:G2', 'values' => [['allocations']]]]]];
+                }
                 self::assertSame('/v4/spreadsheets/owner-sheet/values/Queue%21A%3AG', $path);
                 self::assertSame('valueRenderOption=FORMULA', $request->getUri()->getQuery());
                 if ($mutateSheet) {
@@ -694,11 +703,31 @@ class DriveClientTest extends TestCase
         };
         $client = $this->client();
         self::assertSame([['request_id']], $client->queueRows());
+        self::assertSame(
+            ['version' => '4', 'profiles' => [['profiles']], 'allocations' => [['allocations']]],
+            $client->productionRows(),
+        );
+        $input = $client->queueSnapshot();
+        self::assertSame(['version' => '4', 'rows' => [['request_id']]], $input);
+        self::assertSame('4', $client->productionRows($input['version'])['version']);
+        // Each individual read is stable, but a change between reads must reject issuance.
+        $version = '5';
+        self::assertTrue($this->failure('changed', fn() => $client->productionRows($input['version']))->retryable);
+        $version = '4';
         $canEdit = true;
         $this->failure('queue_permission', $client->queueRows(...));
         $canEdit = false;
         $mutateSheet = true;
         self::assertTrue($this->failure('changed', $client->queueRows(...))->retryable);
+        self::assertTrue($this->failure('changed', $client->productionRows(...))->retryable);
+        $version = '4';
+        self::assertTrue($this->failure('changed', fn() => $client->productionRows('4'))->retryable);
+        $mutateSheet = false;
+        $transport = $this->override;
+        $this->override = static fn(RequestInterface $request): ?array => str_ends_with($request->getUri()->getPath(), '/values:batchGet') ? [200, []] : $transport($request);
+        $this->failure('remote_response', $client->productionRows(...));
+        $this->override = $transport;
+
         $inspect = static function ($stream) use ($media): void {
             self::assertSame($media, (string)$stream);
         };
@@ -976,9 +1005,10 @@ class DriveClientTest extends TestCase
         ]);
         $version = '1';
         $legacy = 'old Results';
+        $production = 'Profiles and Allocations';
         $extra = false;
         $corrupt = false;
-        $this->override = static function (RequestInterface $request) use (&$version, &$extra, &$corrupt, &$legacy): ?array {
+        $this->override = static function (RequestInterface $request) use (&$version, &$extra, &$corrupt, &$legacy, &$production): ?array {
             if ($request->getMethod() === 'POST') {
                 self::assertSame(DriveSettings::TOKEN_URI, (string)$request->getUri());
 
@@ -989,6 +1019,10 @@ class DriveClientTest extends TestCase
             parse_str($uri->getQuery(), $query);
             $id = basename($uri->getPath());
             if ($uri->getHost() === 'sheets.googleapis.com') {
+                if (str_ends_with($uri->getPath(), '/values:batchGet')) {
+                    return [200, ['valueRanges' => [['values' => [[$production]]]]]];
+                }
+
                 return [200, ['values' => [[str_contains((string)$uri, 'Results%21') ? $legacy : 'fixture sheet']]]];
             }
             if ($id === 'files') {
@@ -1028,12 +1062,16 @@ class DriveClientTest extends TestCase
             $reflection->getProperty($key)->setValue($preserver, $value);
         }
         $this->write($this->private . '/aut-queue-state.json', '{}');
+        $originalRef = ProductionSnapshot::preserve($this->private, ['allocation' => []]);
+        $originalPath = $this->private . '/aut-production-' . $originalRef['sha256'] . '.json';
         $this->write($this->private . '/aut-backup.sql', 'excluded old backup');
         $this->write($this->private . '/aut-helper.php', 'excluded script');
         $this->write($this->work . '/arbitrary-backup.zip', 'excluded duplicate');
         chmod($this->private . '/aut-queue-state.json', 0640);
         $sources = (new ReflectionMethod($preserver, 'sources'))->invoke($preserver);
         self::assertArrayHasKey($this->private . '/aut-queue-state.json', $sources);
+        self::assertArrayHasKey($originalPath, $sources);
+        self::assertSame($originalRef['sha256'], hash_file('sha256', $originalPath));
         foreach (['aut-backup.sql', 'aut-helper.php', 'drive-service-account.json', 'drive.json'] as $excluded) {
             self::assertArrayNotHasKey($this->private . '/' . $excluded, $sources);
         }
@@ -1044,6 +1082,9 @@ class DriveClientTest extends TestCase
         self::assertCount(7, $record['files']);
         self::assertSame('original bytes', file_get_contents($output . '/blob-' . hash('sha256', 'original bytes')));
         self::assertSame($record, $remote->invoke($preserver, false));
+        $production = 'changed allocation weight';
+        self::assertNotSame($record, $remote->invoke($preserver, false));
+        $production = 'Profiles and Allocations';
         $legacy = 'changed legacy rows';
         self::assertNotSame($record, $remote->invoke($preserver, false));
         $legacy = 'old Results';

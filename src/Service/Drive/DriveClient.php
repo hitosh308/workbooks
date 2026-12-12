@@ -135,6 +135,12 @@ final class DriveClient
     /** @return list<list<mixed>> Owner input from the one configured spreadsheet and range. */
     public function queueRows(): array
     {
+        return $this->queueSnapshot()['rows'];
+    }
+
+    /** @return array{version:string,rows:list<list<mixed>>} */
+    public function queueSnapshot(): array
+    {
         $url = $this->settings->queueSheetUrl();
         $before = $this->sheetVersion(false);
         $response = $this->json($this->http->request(new Request('GET', $url, [
@@ -148,7 +154,41 @@ final class DriveClient
             throw new DriveFailure('remote_response');
         }
 
-        return $rows;
+        return ['version' => $before, 'rows' => $rows];
+    }
+
+    /** @return array<string,mixed> */
+    public function productionRows(?string $queueVersion = null): array
+    {
+        $before = $this->sheetVersion(false);
+        if ($queueVersion !== null && $before !== $queueVersion) {
+            throw new DriveFailure('changed', retryable: true);
+        }
+        $response = $this->json($this->http->request(new Request('GET', $this->settings->profilesSheetUrl(), [
+            'Authorization' => $this->tokens->authorization(false),
+        ]), 1048576));
+        if ($this->sheetVersion(false) !== $before) {
+            throw new DriveFailure('changed', retryable: true);
+        }
+        $ranges = $response['valueRanges'] ?? null;
+        if (!is_array($ranges) || !array_is_list($ranges) || count($ranges) !== 2) {
+            throw new DriveFailure('remote_response');
+        }
+
+        foreach (['Profiles', 'Allocations'] as $index => $title) {
+            if (
+                !is_array($ranges[$index] ?? null) || !is_string($ranges[$index]['range'] ?? null)
+                || preg_match(
+                    '/\\A\'?' . $title . '\'?![A-Z]+[0-9]+(?::[A-Z]+[0-9]+)?\\z/',
+                    $ranges[$index]['range'] ?? '',
+                ) !== 1
+            ) {
+                throw new DriveFailure('remote_response');
+            }
+        }
+
+        return ['version' => $before, 'profiles' => $ranges[0]['values'] ?? [],
+            'allocations' => $ranges[1]['values'] ?? []];
     }
 
     /** Check the owner, parent and effective server permissions before and after a Sheets read. */
