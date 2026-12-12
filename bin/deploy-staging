@@ -1,0 +1,542 @@
+#!/usr/bin/env php
+<?php
+declare(strict_types=1);
+
+/** Staging-only coordinator. Deployment, DB checks, encryption and smoke remain in the existing CLIs. */
+final class StagingDeploy
+{
+    private const ROOT = '/home/heibon-salaryman/staging.workbooks';
+    private const FILES = ['deploy-staging', 'deploy', 'deploy-lock.php', 'backup', 'backup-archive.php', 'deploy-staging-aut.php', 'DriveHttp.php', 'DriveSettings.php'];
+    private string $private;
+    private string $tools;
+    private $lock = null;
+    private $log = null;
+    private ?string $sql = null;
+    private ?array $backup = null;
+    private ?array $jobs = null;
+    private array $markers = [];
+    private string $phase = 'arguments';
+    private bool $restoreAttempted = false;
+    private array $record;
+
+    public function __construct(private string $root, private string $target, private bool $resume)
+    {
+        $this->private = dirname($root) . '/.staging.workbooks-private';
+        $this->tools = $this->private . '/deploy-tools-' . $target;
+        $this->record = ['environment' => 'staging', 'target' => $target, 'started_at' => gmdate('c'),
+            'resume_approved' => $resume, 'steps' => []];
+    }
+
+    private static function need(bool $ok, string $reason): void
+    {
+        if (!$ok) {
+            throw new RuntimeException($reason);
+        }
+    }
+
+    private function path(string $path, bool $directory = false): void
+    {
+        clearstatcache(true, $path);
+        $stat = lstat($path);
+        $uid = fstat($this->log ?? $this->identity())['uid'];
+        self::need(realpath($path) === $path && $stat['uid'] === $uid
+            && ($stat['mode'] & 0177777) === ($directory ? 0040700 : 0100600)
+            && ($directory || $stat['nlink'] === 1), 'private_path');
+    }
+
+    private function identity()
+    {
+        // tmpfile also works on Sakura PHP without ext-posix.
+        static $identity;
+        return $identity ??= tmpfile();
+    }
+
+    private static function json(string $path): array
+    {
+        $value = json_decode(file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
+        self::need(is_array($value), 'record_format');
+        return $value;
+    }
+
+    private static function put(string $path, string $bytes): void
+    {
+        $file = fopen($path, 'xb');
+        try {
+            self::need(fwrite($file, $bytes) === strlen($bytes) && fflush($file) && fsync($file), 'private_write');
+        } finally {
+            fclose($file);
+        }
+    }
+
+    private function command(array $args, string $input = '', bool $aut = false, bool $allowFailure = false): string
+    {
+        $stdin = tmpfile();
+        $stdout = tmpfile();
+        try {
+            fwrite($stdin, $input);
+            rewind($stdin);
+            $fds = [$stdin, $stdout, ['file', '/dev/null', 'w']];
+            $env = getenv();
+            unset($env['WORKBOOKS_DEPLOY_LOCK_FD'], $env['WORKBOOKS_DEPLOY_AUT']);
+            if ($this->lock !== null) {
+                $fds[3] = $this->lock;
+                $env['WORKBOOKS_DEPLOY_LOCK_FD'] = '3';
+            }
+            if ($aut) {
+                $env['WORKBOOKS_DEPLOY_AUT'] = '1';
+            }
+            $process = proc_open($args, $fds, $pipes, $this->root, $env);
+            self::need(is_resource($process), 'child_start');
+            $code = proc_close($process);
+            $this->record['child_exit_code'] = $code;
+            rewind($stdout);
+            $result = stream_get_contents($stdout);
+            if ($code !== 0 && in_array(basename($args[1] ?? ''), ['backup', 'deploy-staging-aut.php'], true)) {
+                $detail = json_decode($result, true);
+                $phase = $detail['phase'] ?? '';
+                if (in_array($phase, ['local_originals', 'drive_configuration', 'external_results_sheet_unavailable',
+                    'drive_readback', 'original_generation_changed', 'staging_lock_environment', 'archive-configuration',
+                    'database-identity', 'mysqldump', 'archive-verify', 'deploy-sql-conditions', 'cleanup'], true)) {
+                    $this->record['child_phase'] = $phase;
+                }
+            }
+            self::need($allowFailure || $code === 0, 'child_failed');
+            return $result;
+        } finally {
+            fclose($stdin);
+            fclose($stdout);
+        }
+    }
+
+    private function git(string ...$args): string
+    {
+        return $this->command(['git', '--no-optional-locks', '-c', 'core.hooksPath=/dev/null', ...$args]);
+    }
+
+    private function step(string $name, callable $work): mixed
+    {
+        $this->phase = $name;
+        $start = hrtime(true);
+        $ok = false;
+        try {
+            $result = $work();
+            $ok = true;
+            return $result;
+        } finally {
+            $this->record['steps'][] = ['step' => $name, 'result' => $ok ? 'success' : 'failure',
+                'duration_ms' => (int)((hrtime(true) - $start) / 1000000)];
+            $this->save();
+        }
+    }
+
+    private function save(): void
+    {
+        if ($this->log !== null) {
+            rewind($this->log);
+            $bytes = json_encode($this->record, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n";
+            self::need(fwrite($this->log, $bytes) === strlen($bytes) && ftruncate($this->log, strlen($bytes))
+                && fflush($this->log) && fsync($this->log), 'result_write');
+        }
+    }
+
+    private function validate(): void
+    {
+        self::need(PHP_SAPI === 'cli' && PHP_VERSION_ID >= 80300 && PHP_INT_SIZE === 8, 'php_cli');
+        self::need($this->root === self::ROOT && realpath($this->root) === self::ROOT, 'staging_only');
+        self::need(preg_match('/\A[0-9a-f]{40}\z/', $this->target) === 1, 'full_sha_required');
+        self::need(getenv('APP_ENV') === false || getenv('APP_ENV') === 'staging', 'environment_mismatch');
+        $this->path($this->private, true);
+        $this->path($this->private . '/environment.json');
+        $env = self::json($this->private . '/environment.json');
+        self::need(($env['APP_ENV'] ?? null) === 'staging' && ($env['DEBUG'] ?? null) === 'false'
+            && ($env['APP_FULL_BASE_URL'] ?? null) === 'https://staging-shikakumo.heibon-salaryman.com'
+            && ($env['APP_WWW_ROOT'] ?? null) === dirname($this->root) . '/www/staging.workbooks', 'environment_mismatch');
+        self::need(trim($this->git('symbolic-ref', '--short', 'HEAD')) === 'main'
+            && $this->git('status', '--porcelain', '--untracked-files=all') === '', 'checkout_not_clean_main');
+        self::need(trim($this->git('remote', 'get-url', 'origin')) === 'https://github.com/hitosh308/workbooks.git',
+            'repository_mismatch');
+    }
+
+    public function stage(): void
+    {
+        $this->validate();
+        $this->git('fetch', '--no-tags', 'origin', 'main');
+        self::need(trim($this->git('rev-parse', 'refs/remotes/origin/main')) === $this->target, 'target_not_latest_main');
+        $this->git('merge-base', '--is-ancestor', 'HEAD', $this->target);
+        if (!file_exists($this->tools)) {
+            self::need(mkdir($this->tools, 0700), 'tools_directory');
+        }
+        $this->path($this->tools, true);
+        foreach (self::FILES as $name) {
+            $source = in_array($name, ['DriveHttp.php', 'DriveSettings.php'], true) ? 'src/Service/Drive/' : 'bin/';
+            $bytes = $this->git('show', $this->target . ':' . $source . $name);
+            $path = $this->tools . '/' . $name;
+            if (!file_exists($path) && !is_link($path)) {
+                self::put($path, $bytes);
+            }
+            $this->path($path);
+            self::need(file_get_contents($path) === $bytes, 'tools_changed');
+        }
+    }
+
+    private function deploy(string $action, bool $backup = false): string
+    {
+        return $this->command([PHP_BINARY, $this->tools . '/deploy', $action,
+            ...($action === 'status' ? [] : [$this->target]),
+            ...($backup ? ['--window-confirmed', '--backup', $this->sql] : [])]);
+    }
+
+    private function archive(string $action, ?string $id = null): array
+    {
+        $result = json_decode($this->command([PHP_BINARY, $this->tools . '/backup', 'staging', $action,
+            '--method=archive', ...($id === null ? [] : [$id])], aut: $action === 'predeploy'), true, flags: JSON_THROW_ON_ERROR);
+        self::need(($result['result'] ?? '') === 'success' && ($result['environment'] ?? '') === 'staging', 'backup_failed');
+        if ($this->backup !== null) {
+            foreach (['backup_id', 'deployed_sha', 'created_at', 'archive_sha256', 'sql_sha256'] as $key) {
+                self::need(($result[$key] ?? null) === $this->backup[$key], 'backup_generation_mismatch');
+            }
+        }
+        return $result;
+    }
+
+    private function jobs(string $action): array
+    {
+        // This narrowly scoped site adapter controls Work/other writers that deploy.lock cannot stop.
+        // Never execute an unpinned or repository-supplied arbitrary command.
+        $script = $this->private . '/deploy-staging-jobs.php';
+        self::need(file_exists($script) && file_exists($this->private . '/deploy-staging-jobs.sha256'),
+            'job_stop_adapter_not_installed');
+        $this->path($script);
+        $this->path($this->private . '/deploy-staging-jobs.sha256');
+        self::need(trim(file_get_contents($this->private . '/deploy-staging-jobs.sha256')) === hash_file('sha256', $script),
+            'job_adapter_changed');
+        $response = json_decode($this->command([PHP_BINARY, $script, $action],
+            json_encode(['target' => $this->target, 'snapshot' => $this->jobs, 'previously_stopped' =>
+                array_map(static fn ($v) => $v === null, $this->markers)], JSON_THROW_ON_ERROR)), true, flags: JSON_THROW_ON_ERROR);
+        self::need(($response['ok'] ?? false) === true, 'jobs_' . $action . '_unconfirmed');
+        return $response;
+    }
+
+    private function fence(): void
+    {
+        foreach (['write-window', 'aut-queue.stop'] as $name) {
+            $path = $this->private . '/' . $name;
+            if (file_exists($path) || is_link($path)) {
+                $this->path($path);
+                $this->markers[$name] = null;
+            } else {
+                $bytes = bin2hex(random_bytes(16)) . "\n";
+                self::put($path, $bytes);
+                $this->markers[$name] = $bytes;
+            }
+        }
+        $this->record['previously_stopped'] = array_map(static fn ($v) => $v === null, $this->markers);
+    }
+
+    private function drain(): void
+    {
+        self::need(!file_exists($this->private . '/deployment.json'), 'unfinished_deployment');
+        foreach (['aut-queue-state.json', 'aut-batch-state.json'] as $name) {
+            $path = $this->private . '/' . $name;
+            if (!file_exists($path)) {
+                continue;
+            }
+            $this->path($path);
+            $state = self::json($path);
+            self::need(($state['environment'] ?? null) === 'staging'
+                && in_array($state['format'] ?? '', ['aut-production-queue-1', 'aut-production-queue-2'], true)
+                && is_array($state['entries'] ?? null) && is_string($state['generation'] ?? null)
+                && array_key_exists('active', $state)
+                && $state['active'] === null, 'aut_active_request_requires_drain');
+            foreach ($state['entries'] ?? [] as $entry) {
+                self::need(in_array($entry['state'] ?? '', ['DONE', 'HELD', 'REGISTERED', 'PARTIALLY_REGISTERED', 'REJECTED', 'WAITING'], true),
+                    'aut_nonterminal_request');
+                foreach (['db_resolution_required', 'results_pending', 'sheet_pending', 'archive_pending'] as $flag) {
+                    self::need(empty($entry[$flag]), 'aut_unconfirmed_result');
+                }
+            }
+            self::need(empty($state['outbox']) && empty($state['sheet_error']), 'aut_pending_sheet');
+        }
+        self::need(!file_exists($this->private . '/drive-work/pending-support.zip'), 'aut_support_unconfirmed');
+        foreach (['queue-publication.json', 'batch-publication.json'] as $name) {
+            $path = $this->private . '/drive-work/' . $name;
+            if (file_exists($path)) {
+                $this->path($path);
+                self::need(!isset(self::json($path)['pending']), 'aut_publication_unconfirmed');
+            }
+        }
+        $this->jobs('drained');
+    }
+
+    private function cleanup(): void
+    {
+        if ($this->backup === null) {
+            return;
+        }
+        $this->archive('verify', $this->backup['backup_id']);
+        if ($this->sql !== null && file_exists($this->sql)) {
+            $this->path($this->sql);
+            self::need(hash_file('sha256', $this->sql) === $this->backup['sql_sha256'], 'temporary_sql_changed');
+            self::need(unlink($this->sql), 'temporary_sql_cleanup');
+        }
+        $directory = $this->private . '/deploy-aut';
+        if (is_dir($directory)) {
+            $this->path($directory, true);
+            $files = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($directory, FilesystemIterator::SKIP_DOTS),
+                RecursiveIteratorIterator::CHILD_FIRST);
+            foreach ($files as $path => $file) {
+                $this->path($path, $file->isDir());
+                self::need($file->isDir() ? rmdir($path) : unlink($path), 'supplement_cleanup');
+            }
+            self::need(rmdir($directory), 'supplement_cleanup');
+        }
+    }
+
+    private function stopRestoredJobs(): void
+    {
+        if (!$this->restoreAttempted) {
+            return;
+        }
+        $this->record['external_stop'] = 'unconfirmed';
+        try {
+            // Preserve the original snapshot; re-stop must cover every job that restore could have started.
+            $this->jobs('stop');
+            $this->jobs('drained');
+            $this->record['external_stop'] = 'confirmed';
+        } catch (Throwable) {
+            $this->record['operation_state'] = 'external_stop_unconfirmed';
+        }
+    }
+
+    public function inspect(): int
+    {
+        self::need($this->root === self::ROOT && realpath($this->root) === self::ROOT, 'staging_only');
+        $report = ['php' => PHP_VERSION, 'environment' => 'staging', 'files' => [],
+            'unverifiable' => ['external_Work_stop', 'ungated_workers', 'inflight_Web_and_DB_writers'],
+            'gated' => ['backup_and_content_drive' => 'deploy.lock', 'HTTP_new_writes' => 'write-window',
+                'queue_new_work' => 'aut-queue.stop'], 'lock_state' => 'not_probed', 'Web_drain' => 'not_confirmed'];
+        foreach (['write-window', 'aut-queue.stop', 'deploy.lock', 'drive.json', 'aut-queue-profile.json',
+            'aut-queue-state.json', 'aut-batch-state.json', 'aut-official', 'drive-work',
+            'deploy-staging-jobs.php'] as $name) {
+            $path = $this->private . '/' . $name;
+            $stat = @lstat($path);
+            $report['files'][$name] = $stat === false ? ['exists' => false] : [
+                'exists' => true, 'mode' => decoct($stat['mode'] & 0777), 'uid' => $stat['uid'],
+                'regular' => ($stat['mode'] & 0170000) === 0100000, 'canonical' => realpath($path) === $path];
+        }
+        try {
+            $cron = $this->command(['crontab', '-l']);
+            $report['crontab_sha256'] = hash('sha256', $cron);
+            $report['cron'] = [];
+            foreach (explode("\n", $cron) as $index => $line) {
+                if (trim($line) === '' || str_starts_with(ltrim($line), '#')) {
+                    continue;
+                }
+                $report['cron'][] = ['line' => $index + 1, 'classification' =>
+                    str_contains($line, self::ROOT) && preg_match('~bin/(?:backup|content-drive)(?:\s|$)~', $line)
+                    ? 'review_deploy_lock_client' : 'requires_local_review', 'sha256' => hash('sha256', $line)];
+            }
+        } catch (Throwable) {
+            $report['cron'] = 'unavailable_or_empty_not_confirmed';
+        }
+        echo json_encode($report, JSON_THROW_ON_ERROR) . "\n";
+        return 0;
+    }
+
+    private function keepStopped(): void
+    {
+        foreach (array_keys($this->markers) as $name) {
+            $path = $this->private . '/' . $name;
+            if (!file_exists($path) && !is_link($path)) {
+                self::put($path, "failed\n");
+            }
+        }
+    }
+
+    public function execute(): int
+    {
+        $started = hrtime(true);
+        $ok = false;
+        $cleanup = false;
+        try {
+            $this->validate();
+            $lockPath = $this->private . '/deploy.lock';
+            if (!file_exists($lockPath) && !is_link($lockPath)) {
+                self::put($lockPath, '');
+            }
+            $this->path($lockPath);
+            require_once __DIR__ . '/deploy-lock.php';
+            self::need(getenv('WORKBOOKS_DEPLOY_LOCK_FD') === false, 'nested_runner');
+            $this->lock = workbooksDeployLock($lockPath);
+            $logPath = $this->private . '/deploy-run-' . gmdate('Ymd\THis\Z') . '-' . bin2hex(random_bytes(8)) . '.json';
+            $this->record['result'] = 'running';
+            $this->log = fopen($logPath, 'x+b');
+            self::need(is_resource($this->log), 'result_file');
+            $this->step('target-main-ci', function (): void {
+                $this->stage();
+                self::need(realpath(__DIR__) === $this->tools, 'run_staged_tools');
+                $this->deploy('ci');
+            });
+            $this->step('current-status', function (): void {
+                $this->command([PHP_BINARY, $this->tools . '/deploy', 'status']);
+                $this->record['previous_sha'] = trim($this->git('rev-parse', 'HEAD'));
+                self::need($this->record['previous_sha'] !== $this->target, 'already_deployed');
+            });
+            $this->step('stop', function (): void {
+                $this->fence();
+                $this->jobs = $this->jobs('stop');
+                self::need(isset($this->jobs['snapshot']) && is_array($this->jobs['snapshot']), 'job_snapshot_missing');
+                // Snapshot contents may contain private job IDs; keep them outside the public result record.
+                self::put($this->private . '/deploy-jobs-' . basename(stream_get_meta_data($this->log)['uri']),
+                    json_encode($this->jobs, JSON_THROW_ON_ERROR));
+            });
+            $this->step('drain', $this->drain(...));
+            $this->step('aut-preserve', function (): void {
+                $this->command([PHP_BINARY, $this->tools . '/deploy-staging-aut.php', 'capture']);
+            });
+            $this->step('backup-readback', function (): void {
+                $this->backup = $this->archive('predeploy');
+                self::need($this->backup['deployed_sha'] === $this->record['previous_sha']
+                    && $this->backup['backup_mode'] === 'predeploy', 'backup_wrong_source');
+                $this->record['backup'] = array_intersect_key($this->backup,
+                    array_flip(['backup_id', 'deployed_sha', 'created_at', 'archive_sha256', 'sql_sha256']));
+                $this->archive('verify', $this->backup['backup_id']);
+            });
+            $this->step('check-dry-run', function (): void {
+                $this->deploy('check');
+                $plan = $this->deploy('dry-run');
+                self::need(!preg_match('/^Control /m', $plan), 'public_controls_require_individual_review');
+            });
+            $this->step('prepare-sql', function (): void {
+                $sql = $this->private . '/backups/' . $this->backup['backup_id'] . '.sql';
+                self::need(!file_exists($sql) && !is_link($sql), 'sql_already_exists');
+                $this->sql = $sql;
+                $this->archive('prepare-deploy', $this->backup['backup_id']);
+                $this->path($this->sql);
+                self::need(hash_file('sha256', $this->sql) === $this->backup['sql_sha256'], 'sql_sha256_mismatch');
+            });
+            $this->step('apply-smoke', function (): void {
+                $this->drain();
+                $this->command([PHP_BINARY, $this->tools . '/deploy-staging-aut.php', 'verify']);
+                $this->git('fetch', '--no-tags', 'origin', 'main');
+                self::need(trim($this->git('rev-parse', 'origin/main')) === $this->target, 'main_moved');
+                self::need(hash_file('sha256', $this->sql) === $this->backup['sql_sha256'], 'sql_sha256_mismatch');
+                $this->deploy('apply', true);
+                $this->deploy('status');
+            });
+            $this->step('cleanup-readback', $this->cleanup(...));
+            $cleanup = true;
+            $this->step('resume', function (): void {
+                if (!$this->resume) {
+                    $this->record['operation_state'] = 'stopped';
+                    return;
+                }
+                // External jobs are restored while both admission markers and the shared lock remain held.
+                $this->restoreAttempted = true;
+                $this->record['operation_state'] = 'restore_attempting';
+                $this->save();
+                $this->jobs('restore');
+                foreach ($this->markers as $name => $bytes) {
+                    if ($bytes !== null) {
+                        $path = $this->private . '/' . $name;
+                        $this->path($path);
+                        self::need(file_get_contents($path) === $bytes, 'stop_marker_changed');
+                    }
+                }
+                foreach ($this->markers as $name => $bytes) {
+                    if ($bytes !== null) {
+                        self::need(unlink($this->private . '/' . $name), 'resume_marker');
+                    }
+                }
+                $this->record['operation_state'] = 'previous';
+            });
+            $ok = true;
+        } catch (Throwable $failure) {
+            $this->record['failed_step'] = $this->phase;
+            // Never log exception details or child output. Only our fixed reason codes are safe.
+            $reason = $failure->getMessage();
+            $this->record['reason'] = preg_match('/\A[a-z][a-z_]+\z/', $reason) ? $reason : 'file_tool_or_configuration';
+            if (!$cleanup && $this->backup !== null) {
+                try {
+                    $this->step('failure-cleanup-readback', $this->cleanup(...));
+                } catch (Throwable) {
+                    $this->record['cleanup'] = 'failed_keep_private_files';
+                }
+            }
+            // Do not rollback or resume after any failure. Re-establish any markers this run removed.
+            try {
+                $this->keepStopped();
+            } finally {
+                $this->stopRestoredJobs();
+            }
+        } finally {
+            $this->record['result'] = $ok ? 'success' : 'failure';
+            $this->record['finished_at'] = gmdate('c');
+            $this->record['duration_ms'] = (int)((hrtime(true) - $started) / 1000000);
+            try {
+                $this->save();
+            } catch (Throwable) {
+                $ok = false;
+                $this->record['result'] = 'failure';
+                $this->record['reason'] = 'result_write';
+                try {
+                    $this->keepStopped();
+                } finally {
+                    $this->stopRestoredJobs();
+                }
+            }
+        }
+        echo json_encode($this->record, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR) . "\n";
+        return $ok ? 0 : 1;
+    }
+
+    public function dispatch(string $action): int
+    {
+        $this->stage();
+        if ($action === 'install') {
+            $path = $this->private . '/deploy-staging.php';
+            $temp = $path . '.' . bin2hex(random_bytes(8));
+            self::put($temp, file_get_contents($this->tools . '/deploy-staging'));
+            if (file_exists($path) || is_link($path)) {
+                $this->path($path);
+            }
+            self::need(rename($temp, $path), 'install_launcher');
+            echo "OK staging runner installed\n";
+            return 0;
+        }
+        // Always execute the exact target runner, even when the installed bootstrap is older.
+        echo $this->command([PHP_BINARY, $this->tools . '/deploy-staging', 'execute', $this->target,
+            ...($this->resume ? ['--resume-previous'] : [])], allowFailure: true);
+        return $this->record['child_exit_code'];
+    }
+}
+
+umask(0077);
+ini_set('display_errors', '0');
+ini_set('log_errors', '0');
+ini_set('zend.exception_ignore_args', '1');
+set_error_handler(static function (int $severity): bool {
+    if (error_reporting() & $severity) {
+        throw new RuntimeException('file_tool_or_configuration');
+    }
+    return true;
+});
+try {
+    if (($argv[1] ?? '') === '--help' && $argc === 2) {
+        echo "Usage: php deploy-staging.php {install|run} FULL_SHA [--resume-previous]\n";
+        exit(0);
+    }
+    if (($argv[1] ?? '') === 'inspect' && $argc === 2) {
+        exit((new StagingDeploy(getcwd(), '', false))->inspect());
+    }
+    $action = $argv[1] ?? '';
+    $resume = ($argv[3] ?? '') === '--resume-previous';
+    if (!in_array($action, ['install', 'run', 'execute'], true) || !($argc === 3 || ($argc === 4 && $resume))) {
+        throw new RuntimeException('arguments');
+    }
+    $runner = new StagingDeploy(getcwd(), $argv[2], $resume);
+    exit($action === 'execute' ? $runner->execute() : $runner->dispatch($action));
+} catch (Throwable) {
+    fwrite(STDERR, "FAIL staging runner: arguments, environment, main, tools or child; keep stops and inspect private deploy-run record\n");
+    exit(1);
+}

@@ -112,8 +112,14 @@ final class DailyBackup
             }
         }
         $this->privatePath($path);
-        $this->lock = fopen($path, 'r+b');
-        self::need(is_resource($this->lock) && flock($this->lock, LOCK_EX | LOCK_NB));
+        if (getenv('WORKBOOKS_DEPLOY_LOCK_FD') !== false) {
+            self::need($this->staging && $this->archive);
+            require_once __DIR__ . '/deploy-lock.php';
+            $this->lock = workbooksDeployLock($path);
+        } else {
+            $this->lock = fopen($path, 'r+b');
+            self::need(is_resource($this->lock) && flock($this->lock, LOCK_EX | LOCK_NB));
+        }
         $this->locked = true;
     }
 
@@ -387,6 +393,13 @@ final class DailyBackup
 
                 return;
             }
+            if (getenv('WORKBOOKS_DEPLOY_AUT') === '1') {
+                self::need($this->archive && $this->mode === 'predeploy'
+                    && getenv('WORKBOOKS_DEPLOY_LOCK_FD') === '3');
+                $supplement = $this->private . '/deploy-aut';
+                $this->privatePath($supplement, directory: true);
+                $this->addFiles($list, $supplement, '/.*/', true);
+            }
             $image = '/\A[A-Za-z0-9_-]+\.(?:png|jpe?g|webp)\z/i';
             $this->addFiles($list, $this->public . '/img', $image, true);
             if (self::exists($media . '/images')) {
@@ -446,7 +459,7 @@ final class DailyBackup
         $directory = __DIR__;
         if ($directory !== $this->root . '/bin') {
             self::need(dirname($directory) === $this->private
-                && preg_match('/\Abackup-cli-[a-f0-9]{40}\z/', basename($directory)) === 1);
+                && preg_match('/\A(?:backup-cli|deploy-tools)-[a-f0-9]{40}\z/', basename($directory)) === 1);
             $this->privatePath($directory, directory: true);
             $this->privatePath(__FILE__);
             $this->privatePath($directory . '/backup-archive.php');

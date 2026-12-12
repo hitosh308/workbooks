@@ -84,7 +84,7 @@ final class Deploy
         try {
             self::need(fwrite($stdin, $input) === strlen($input) && rewind($stdin), 'command input');
             $fds = [$stdin, $stdout, ['file', '/dev/null', 'w']];
-            if ($migration || $this->guestGate !== null) {
+            if ($migration || $this->guestGate !== null || ($this->staging && $this->lock !== null)) {
                 $fds[3] = $this->lock;
             }
             if ($this->guestGate !== null) {
@@ -561,7 +561,7 @@ final class Deploy
             && ($run['event'] ?? null) === 'push' && ($run['head_branch'] ?? null) === 'main'
             && ($run['head_sha'] ?? null) === $target && ($run['path'] ?? null) === '.github/workflows/ci.yml'
             && ($run['head_repository']['full_name'] ?? null) === self::REPOSITORY, 'target main CI');
-        if ($this->bootstrap || $this->guest) {
+        if ($this->bootstrap || $this->guest || $this->staging) {
             $id = $run['id'] ?? null;
             $attempt = $run['run_attempt'] ?? null;
             self::need(is_int($id) && $id > 0 && is_int($attempt) && $attempt > 0, 'target main CI attempt');
@@ -979,8 +979,14 @@ final class Deploy
             }
         }
         $this->privatePath($path, 0600);
-        $this->lock = fopen($path, 'r+b');
-        self::need(flock($this->lock, LOCK_EX | LOCK_NB), 'deployment already in progress');
+        if (getenv('WORKBOOKS_DEPLOY_LOCK_FD') !== false) {
+            self::need($this->staging, 'inherited lock is staging only');
+            require_once __DIR__ . '/deploy-lock.php';
+            $this->lock = workbooksDeployLock($path);
+        } else {
+            $this->lock = fopen($path, 'r+b');
+            self::need(flock($this->lock, LOCK_EX | LOCK_NB), 'deployment already in progress');
+        }
     }
 
     private function records(): string
@@ -1059,6 +1065,12 @@ final class Deploy
         }
 
         $this->layout();
+        if ($action === 'ci') {
+            self::need($this->staging, 'CI preflight is staging only');
+            $this->revision($target);
+            $this->verifyCi($target);
+            return;
+        }
         if ($action === 'apply' || ($this->guest && in_array($action, ['check', 'dry-run'], true))) {
             $this->acquireLock();
         }
@@ -1175,7 +1187,7 @@ final class Deploy
                 case '--help':
                     echo "Usage: bin/deploy {init|check|dry-run|review|apply|status} [target]\n"
                         . "       [--window-confirmed] [--backup PATH] [--approve-public index.php .htaccess]\n"
-                        . "       Staging: {data-load|data-remove} --window-confirmed --backup PATH\n"
+                        . "       Staging: ci SHA | {data-load|data-remove} --window-confirmed --backup PATH\n"
                         . "       Production: init --prepare | {check|dry-run|review|apply} --bootstrap SHA | status\n"
                         . "       Production guest: {check|dry-run|review|apply} SHA [--backup SNAPSHOT_ID] | status\n";
                     return;
@@ -1210,7 +1222,7 @@ final class Deploy
         }
         $action = $positionals[0] ?? '';
         self::need(count($positionals) <= 2
-            && in_array($action, ['init', 'check', 'dry-run', 'review', 'apply', 'status', 'data-load', 'data-remove'], true),
+            && in_array($action, ['init', 'check', 'dry-run', 'review', 'apply', 'ci', 'status', 'data-load', 'data-remove'], true),
             'invalid command; see --help');
         umask(0077);
         (new self(getcwd()))->run($action, $positionals[1] ?? null, $options);

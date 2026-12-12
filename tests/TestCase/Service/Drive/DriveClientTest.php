@@ -27,8 +27,10 @@ use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\RequestInterface;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
+use ReflectionClass;
 use ReflectionMethod;
 use RuntimeException;
+use StagingAutPreservation;
 use ZipArchive;
 
 class DriveClientTest extends TestCase
@@ -961,6 +963,99 @@ class DriveClientTest extends TestCase
         self::assertTrue($zip->addFromString(SupportArchive::COVERAGE, $coverage));
         self::assertTrue($zip->close());
         self::assertTrue(chmod($pending, 0600));
+    }
+
+    public function testStagingDeploymentPreservesRemoteOriginalsWithoutRemoteWrites(): void
+    {
+        require_once ROOT . '/bin/deploy-staging-aut.php';
+        $this->profile([
+            'queue_enabled' => '1', 'queue_file_id' => 'fixed-queue', 'queue_sheet_id' => 'owner-sheet',
+            'queue_worker_email' => 'worker@example.invalid', 'queue_owner_email' => 'owner@example.invalid',
+            'request_folder_id' => 'requests', 'evidence_folder_id' => 'evidence', 'processed_folder_id' => 'processed',
+            'legacy_results_sheet_id' => 'old-results', 'results_sheet_id' => 'display', 'results_tab_id' => '42',
+        ]);
+        $version = '1';
+        $legacy = 'old Results';
+        $extra = false;
+        $corrupt = false;
+        $this->override = static function (RequestInterface $request) use (&$version, &$extra, &$corrupt, &$legacy): ?array {
+            if ($request->getMethod() === 'POST') {
+                self::assertSame(DriveSettings::TOKEN_URI, (string)$request->getUri());
+
+                return null;
+            }
+            self::assertSame('GET', $request->getMethod());
+            $uri = $request->getUri();
+            parse_str($uri->getQuery(), $query);
+            $id = basename($uri->getPath());
+            if ($uri->getHost() === 'sheets.googleapis.com') {
+                return [200, ['values' => [[str_contains((string)$uri, 'Results%21') ? $legacy : 'fixture sheet']]]];
+            }
+            if ($id === 'files') {
+                return [200, ['files' => $query['q'] === "'evidence' in parents and trashed = false"
+                    ? array_merge([['id' => 'original']], $extra ? [['id' => 'late']] : []) : []]];
+            }
+            if (($query['alt'] ?? '') === 'media') {
+                return [200, $corrupt ? 'changed' : 'original bytes'];
+            }
+            $folder = in_array($id, ['pending', 'processed', 'evidence'], true);
+            $sheet = in_array($id, ['owner-sheet', 'display', 'old-results'], true);
+
+            return [200, [
+                'id' => $id, 'name' => $id, 'trashed' => false, 'version' => $version,
+                'parents' => [match ($id) {
+                    'pending', 'processed', 'evidence' => 'exchange',
+                    'fixed-queue', 'owner-sheet', 'display', 'old-results' => 'requests',
+                    'support' => 'support-folder', 'results' => 'results-folder',
+                    default => 'evidence',
+                }],
+                'mimeType' => $folder ? DriveSettings::FOLDER
+                    : ($sheet ? 'application/vnd.google-apps.spreadsheet' : DriveSettings::ZIP),
+                'size' => (string)strlen('original bytes'), 'sha256Checksum' => hash('sha256', 'original bytes'),
+            ]];
+        };
+        $reflection = new ReflectionClass(StagingAutPreservation::class);
+        $preserver = $reflection->newInstanceWithoutConstructor();
+        $output = $this->private . '/deploy-aut';
+        self::assertTrue(mkdir($output, 0700));
+        foreach (
+            [
+            'root' => $this->private . '/staging.workbooks', 'private' => $this->private, 'output' => $output,
+            'admit' => static function (): void {
+            }, 'send' => $this->send(...),
+            ] as $key => $value
+        ) {
+            $reflection->getProperty($key)->setValue($preserver, $value);
+        }
+        $this->write($this->private . '/aut-queue-state.json', '{}');
+        $this->write($this->private . '/aut-backup.sql', 'excluded old backup');
+        $this->write($this->private . '/aut-helper.php', 'excluded script');
+        $this->write($this->work . '/arbitrary-backup.zip', 'excluded duplicate');
+        chmod($this->private . '/aut-queue-state.json', 0640);
+        $sources = (new ReflectionMethod($preserver, 'sources'))->invoke($preserver);
+        self::assertArrayHasKey($this->private . '/aut-queue-state.json', $sources);
+        foreach (['aut-backup.sql', 'aut-helper.php', 'drive-service-account.json', 'drive.json'] as $excluded) {
+            self::assertArrayNotHasKey($this->private . '/' . $excluded, $sources);
+        }
+        self::assertArrayNotHasKey($this->work . '/arbitrary-backup.zip', $sources);
+        self::assertSame(0640, fileperms($this->private . '/aut-queue-state.json') & 0777);
+        $remote = new ReflectionMethod($preserver, 'remote');
+        $record = $remote->invoke($preserver, true);
+        self::assertCount(7, $record['files']);
+        self::assertSame('original bytes', file_get_contents($output . '/blob-' . hash('sha256', 'original bytes')));
+        self::assertSame($record, $remote->invoke($preserver, false));
+        $legacy = 'changed legacy rows';
+        self::assertNotSame($record, $remote->invoke($preserver, false));
+        $legacy = 'old Results';
+        $version = '2';
+        self::assertNotSame($record, $remote->invoke($preserver, false));
+        $version = '1';
+        $extra = true;
+        self::assertNotSame($record, $remote->invoke($preserver, false));
+        $extra = false;
+        $corrupt = true;
+        $this->expectException(RuntimeException::class);
+        $remote->invoke($preserver, false);
     }
 
     protected function client(): DriveClient

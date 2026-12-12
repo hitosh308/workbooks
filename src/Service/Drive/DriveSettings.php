@@ -218,6 +218,19 @@ final class DriveSettings
                     . 'data(rowData(values(userEnteredValue))))');
     }
 
+    /** Read-only preservation of the explicitly configured legacy Results spreadsheet. */
+    public function legacyResultsSheetUrl(): string
+    {
+        $this->requireQueue();
+
+        if (!self::validId($this->id('legacy_results_sheet_id'))) {
+            throw new DriveFailure('configuration');
+        }
+
+        return 'https://sheets.googleapis.com/v4/spreadsheets/' . $this->id('legacy_results_sheet_id')
+            . '/values/Results%21A%3AP?valueRenderOption=FORMULA';
+    }
+
     /** Exact Google Sheets read endpoint. Formula rendering lets the receiver reject computed inputs. */
     public function queueSheetUrl(): string
     {
