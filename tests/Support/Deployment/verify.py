@@ -43,7 +43,8 @@ def run(*cmd, ok=True):
     p = subprocess.run(cmd, capture_output=True, text=True)
     if staging:
         assert probe_password not in p.stdout and probe_password not in p.stderr
-    launcher = Path(cmd[0]).name in ("deploy", "approved-deploy")
+    launcher = Path(cmd[0]).name in ("deploy", "approved-deploy") or (
+        len(cmd) > 1 and Path(cmd[1]).name == "auto-bootstrap.php")
     if (p.returncode == 0) != ok:
         # bin/deploy outputs only item names. Suppress all other programs' diagnostics.
         raise AssertionError((cmd[0], p.returncode, p.stdout + p.stderr if launcher else "failed"))
@@ -488,10 +489,15 @@ file.write_text(json.dumps(env))
 # Only CI metadata is synthetic. HTTPS smoke requests still go to the local Apache server.
 fake("curl", f'''case "$*" in
   *"api.github.com/repos/hitosh308/workbooks/actions/workflows/ci.yml/runs?"*) cat "{tools}/ci.json" ;;
+  *"api.github.com/repos/hitosh308/workbooks/actions/runs/123/attempts/1/jobs?"*) cat "{tools}/jobs.json" ;;
   *) exec {real_curl} "$@" ;;
 esac
 ''')
 ci_response()
+(tools / "jobs.json").write_text(json.dumps({"jobs": [
+    {"name": "checks", "status": "completed", "conclusion": "success"},
+    {"name": "Full regression", "status": "completed", "conclusion": "success"},
+]}))
 if shared_mysql:
     def admin_sql(sql):
         return run(str(mysql), f"--defaults-file={sandbox / 'admin.cnf'}", "-NBe", sql)
@@ -687,6 +693,16 @@ for conclusion, sha in [("failure", target), ("success", "a" * 40)]:
     deploy("apply", *args, ok=False)
     assert not (private / "deployment.json").exists()
 ci_response()
+if staging:
+    successful_jobs = (tools / "jobs.json").read_bytes()
+    for conclusion in ("failure", "skipped", "cancelled"):
+        (tools / "jobs.json").write_text(json.dumps({"jobs": [
+            {"name": "checks", "status": "completed", "conclusion": "success"},
+            {"name": "Full regression", "status": "completed", "conclusion": conclusion},
+        ]}))
+        assert "FAIL target main full regression" in deploy("apply", *args, ok=False)
+        assert not (private / "deployment.json").exists()
+    (tools / "jobs.json").write_bytes(successful_jobs)
 fake("rsync", f'''case "$*" in
   *--files-from=-*) exit 23 ;;
   *) exec {real_rsync} "$@" ;;
@@ -887,6 +903,41 @@ if staging:
         assert probe_password not in contents and probe_user not in contents
     window.touch()
 run("bin/deploy", "status")
+if staging:
+    # Exercise the coordinator with the real deploy, archive backup, MySQL and HTTPS engine.
+    auto_started = time.monotonic()
+    previous = target
+    auto_remote = sandbox / "auto-origin.git"
+    for name in ("deploy-staging", "deploy-staging-aut.php", "backup"):
+        script = root / "bin" / name
+        script.write_text(script.read_text().replace("/home/heibon-salaryman", str(sandbox))
+                          .replace("https://staging-shikakumo.heibon-salaryman.com", origin)
+                          .replace("https://github.com/hitosh308/workbooks.git", str(auto_remote)))
+    commit("Staging coordinator local identities")
+    run("git", "clone", "-q", "--bare", str(root), str(auto_remote))
+    run("git", "remote", "set-url", "origin", str(auto_remote))
+    bootstrap = private / "auto-bootstrap.php"
+    shutil.copyfile(root / "bin/deploy-staging", bootstrap)
+    run("git", "switch", "-q", "-C", "main", previous)
+    for directory in ("archive-backups", "archive-restores"):
+        (private / directory).mkdir(mode=0o700)
+    (private / "backup-archive.key").write_text(secrets.token_hex(32) + "\n")
+    controller = private / "deploy-staging-jobs.php"
+    controller.write_text('<?php echo json_encode(["ok"=>true,"snapshot"=>["external_running"=>false]]);')
+    (private / "deploy-staging-jobs.sha256").write_text(hashlib.sha256(controller.read_bytes()).hexdigest())
+    fake("mysqldump", f'exec {Path(os.environ["WORKBOOKS_MYSQL_ROOT"]) / "usr/bin/mysqldump"} "$@"\n')
+    stop = private / "aut-queue.stop"
+    stop.write_text("owner existing stop")
+    window.unlink()
+    record = json.loads(run("php", str(bootstrap), "run", target, "--resume-previous"))
+    assert record["result"] == "success", record
+    assert run("git", "rev-parse", "HEAD").strip() == target
+    assert stop.read_text() == "owner existing stop" and not window.exists()
+    assert not (private / "deploy-aut").exists()
+    assert not (private / "backups" / (record["backup"]["backup_id"] + ".sql")).exists()
+    run("bin/deploy", "status")
+    window.touch()
+    print(f"PASS real staging coordinator: archive, SQL, inherited lock, apply and HTTPS ({time.monotonic()-auto_started:.3f}s)")
 # Simulate termination while a child is in progress. Reconcile only in this disposable fixture.
 fake("rsync", f'''case "$*" in
   *--files-from=-*) touch "{sandbox}/entered"; sleep 1; touch "{sandbox}/child-finished"; exit 23 ;;

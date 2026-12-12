@@ -394,6 +394,81 @@ umask 077
 
 curl 7.80.0の `-q`、`--resolve`、`--noproxy`、`--max-time`、`--request`、`--output`、`--write-out`、`--fail`、`--silent`、`--show-error` を使う。リダイレクト追従、DNSへの自動フォールバック、証明書検証の無効化は行わない。共有サーバー内で制限を保った到達経路を提供できない場合は `apply` を保留し、ローカルTLS vhostを提供できる独立した検証環境で回帰試験を行う。
 
+## DEV-021-DEPLOY-AUTO01 検証の通常更新
+
+検証専用 `bin/deploy-staging` は、承認された完全SHAの既存 `bin/deploy`・`bin/backup staging --method=archive` を統括する。PHP 8.3以上の64ビットCLI、FreeBSDの `flock(2)` と既存のGit・Composer・tar・gzip・MySQLクライアントを使い、PythonやGNU専用コマンドを要求しない。本番パス・環境値・接続先を引数で変更できない。実機設置・配備、cron変更と本番操作は本タスクでは行っていない。
+
+### 初回設置と更新
+
+既存の検証用上位HTTP制御、Basic認証、`verification.json`、必要な共有MySQL承認、archive鍵・ディレクトリは先に受入済みであること。初回設置はオーナーが承認したmainの完全SHAを指定し、検証checkoutのHEAD・vendorを変更せずに行う。次のブロックを1回実行する。PHP・Composerが同じ承認版を解決するPATHを設定しておく。
+
+```sh
+(
+    set -eu
+    umask 077
+    cd /home/heibon-salaryman/staging.workbooks
+    TARGET='<承認したmainの完全40桁SHA>'
+    PRIVATE=/home/heibon-salaryman/.staging.workbooks-private
+    git fetch --no-tags origin main
+    test "$(git rev-parse origin/main)" = "$TARGET"
+    BOOTSTRAP="$PRIVATE/deploy-staging-bootstrap-$TARGET.php"
+    ( set -C; git show "$TARGET:bin/deploy-staging" > "$BOOTSTRAP" )
+    /usr/local/bin/php "$BOOTSTRAP" install "$TARGET"
+)
+```
+
+設置先は `$PRIVATE/deploy-staging.php`。通常の実行は毎回、対象SHAのランナー・deploy・backupと補助ファイルを `deploy-tools-<SHA>/` に取り出し、バイト一致を検査してその版へ移る。checkoutを先に更新しない。更新時も同じ1コマンドで対象版のランナーを使用できる。入口のファイル自体を更新する場合だけ、設置済み入口で `install <完全SHA>` を実行する。既存の同名ファイルが違う内容なら上書きせず停止する。
+
+### 外部ジョブの接続条件
+
+`deploy.lock` は配備、バックアップ、支援発行、キュー処理、受信・登録を相互排他にし、ランナーの取得成功がこれらの実行中処理の排出確認になる。ランナーはこのロックを全工程で保持し、子には同じopen-file descriptionをFD 3で渡す。子はinodeと独立FDの排他競合を照合して引継ぎを認める。通常のCLIは従来どおり自ら排他を取得する。
+
+外部Work、ロックを使用しないcron・ワーカー、手動DB作業、既に受付済みのWeb要求・接続は、このロックだけでは排出できない。これらに対する既存の現地停止コマンドを、私有 `$PRIVATE/deploy-staging-jobs.php`（0600）へ接続する。接続用プログラムはオーナーのレビュー後、その実バイトのSHA-256と改行を `$PRIVATE/deploy-staging-jobs.sha256`（0600）へ保存する。実際のジョブ構成とWork停止APIはリポジトリから確認できないため、架空の停止成功を返す既定実装は用意しない。未設定なら `stop` 工程で停止し、書込み停止とAUT停止を保持する。追加承認が必要な操作も同様に停止する。
+
+この接続は配備エンジンではなく、次の3動作だけを行う現地のジョブ制御である。PHPの位置引数に動作、標準入力にJSON `{target, snapshot, previously_stopped}` を受け、stdoutにJSONを1件返す。stderrは記録しない。任意のコマンド文字列は受け付けない。
+
+| 動作 | 必須動作と応答 |
+|---|---|
+| `stop` | 全対象の実状態を先に保存し、新規起動を止める。`{"ok":true,"snapshot":{...}}` を返す。snapshotは再開に必要な元の状態と対象・世代を含む。途中失敗時も停止を維持する。 |
+| `drained` | 同じ対象・世代の新規起動停止、実行中Work／ワーカー／Web要求・DB接続の排出を実測し、未完了なら `{"ok":false}` または非0で返す。タイムアウト・不明を成功扱いしない。 |
+| `restore` | 渡されたsnapshotで配備前に稼働していた対象だけを戻す。配備前から停止していた対象と `previously_stopped` の停止は維持する。成功時のみ `{"ok":true}`。ルール・登録許可・制作依頼・キュー世代は変更しない。 |
+
+接続用プログラムは本番を操作せず、実crontabの無条件書換えや全UIDプロセスのkillを使わない。既存の環境別停止ゲートとジョブ管理のAPIを利用し、対象を識別できない場合は具体的な理由を現地の私有記録に残して非0で終了する。実環境の停止・復帰の接続と受入は初回設置の必須条件。接続が整うまで通常配備の実機受入はBLOCKED。
+
+### 通常の1コマンド
+
+承認した配備SHAと作業窓で実行する。`--resume-previous` は、成功時にこの回が置いた停止だけを解除し、元の稼働状態へ戻す明示承認である。独立した再開判断を後に行う場合は省く。
+
+```sh
+cd /home/heibon-salaryman/staging.workbooks
+/usr/local/bin/php /home/heibon-salaryman/.staging.workbooks-private/deploy-staging.php run <完全40桁SHA> --resume-previous
+```
+
+1. fetchした最新mainと対象、cleanなmainとfast-forward、同一SHAのmain push CIの最新attemptの `checks`・`Full regression` 成功、既存配備statusを確認する。配備済みSHAの再指定はapplyせず拒否する。
+2. `write-window` と `aut-queue.stop` を置き、元の有無を記録する。ジョブ停止・排出を確認する。未終端依頼、DB結果不明、結果／シート／移動未反映があれば停止する。依頼の保留化や世代更新は行わない。
+3. AUTの私有状態・設定・原本・発行／送信記録・公式索引と実行／監査ログ、Drive固定3ファイル、03／05／06の全原本、入力・ResultsV2シートを読み取る。実ID・親・版・サイズ・SHA-256とローカルの取得元対応を `deploy-aut/inventory.json` に保全する。フォルダ一覧も再照合し、取得中の追加・移動・差替えを拒否する。参照は既存のDrive認証・固定接続先検査を再利用し、外部ファイルは更新しない。
+4. `predeploy` に限り、補完物をSQL・媒体と**同じ暗号化archive**へ収録する。archiveを読戻し、predeploy・現行配備SHA・ID・取得UTC・SHA-256を照合する。日次バックアップの対象と保持は変更しない。古い方式の結果シートなど必要な原本を現行読取り経路で取得できない場合は省略せず停止する。
+5. 既存check・dry-runで環境・reader/writer DB・署名・停止HTTPを検査する。公開設定差分があれば、個別reviewが必要な旨を記録して停止する。ランナーは `--approve-public` を付けない。
+6. `prepare-deploy` のSQLと記録のSHA-256を照合し、AUT原本・外部世代・排出・最新mainを再確認する。既存applyで反映し、そのスモークと配備後statusを確認する。
+7. 再度archiveを読戻してから、この回の一時SQL・補完用平文コピーを削除する。元の私有／外部原本は削除しない。成功し、再開承認がある場合だけ元の稼働状態へ戻す。元からあったAUT停止・書込み停止は削除しない。
+
+異常時は停止を保持し、自動rollback・無条件再実行を行わない。`deploy-run-<UTC>-<乱数>.json`（0600）にSHA、工程別結果・所要ms、終了コード、失敗理由、backup ID／ハッシュと全体時間を記録する。ジョブの元状態は別の私有 `deploy-jobs-*.json` に保全する。秘密値・子の任意stdout／stderrは結果に転記しない。archive再検証失敗時は一時平文を私有領域に保持し、`cleanup=failed_keep_private_files` を記録する。
+
+SIGKILL・停電等では子が継承したロックと停止マーカーを維持する。残存 `deploy-aut`、`deployment.json`、一時SQLを消して再実行する手順にはしない。実行中の子の終了、配備工程、archiveと原本の世代を照合し、既存の障害時手順で前進修正または承認済み復旧を行う。
+
+隔離受入は既存 `DEPLOY_TEST_MODE=staging-archive bin/codex-dev exec bash tests/Support/Deployment/run.sh` を再利用する。実MySQL、暗号化・SQL読戻し・復元と補完物収録を実処理し、配備エンジン／CI／HTTPと現地ジョブ制御はfixtureにする。既存の実HTTP・migrationの配備回帰は `DEPLOY_TEST_MODE=staging` のランナーで扱う。実機の停止接続・実Drive・さくらFreeBSDは別の受入対象とする。
+
+### AUTO01の隔離検証記録（2026年12月12日）
+
+開始時のmain `6e5b522a` を確認後、作業中にAUT-013-FIX01が統合されたmain `385c3cc3` へ追随した。基準mainの [CI #311](https://github.com/hitosh308/workbooks/actions/runs/48959001368) は成功、開始から最終更新まで7分47秒。本変更は専用ブランチ・別PRに分離し、mainへのmergeは行っていない。
+
+- 既存のstaging-archiveランナー：実MySQL 8.4.13、暗号化・復元・SQL・補完物、既存CLIとの互換性をPASS。最終実行20.516秒、その中のランナー受入部分6.251秒。成功、配備済みSHA、CI未成功、バックアップ失敗、途中失敗、元のAUT停止と再開承認なしの停止維持を確認。未知のジョブ接続、未終端依頼、支援／キュー送信不明、短縮SHA、環境不一致、公開設定差分を拒否する。
+- 既存staging HTTPランナー：ローカルApache 2.4.71・nginx・Basic認証・正規TLS・MySQL 8.4.13・Web/CLI PHP 8.4.27でPASS。全体255.096秒、実エンジンによる1コマンド配備部分17.803秒。暗号化archive→一時SQL→実apply→HTTPSスモーク・status→平文削除、元から停止中のAUT維持を通した。CI応答と外部ジョブ制御のみfixture。試験用mysqldumpのPATH不足を補って再実行した。失敗・skipped・cancelledの全回帰CIをapply前に拒否することも確認。
+- 既存PHPUnit DriveClientTest：61件・3992 assertions、4.528秒。補完用Drive／Sheets通信はOAuth取得とGETだけで、版変更、追加ファイル、バイト不一致を検出する。実Driveは未使用。
+- `composer cs-check`：315ファイル、違反なし、10.89秒。PHP構文と `git diff --check` も確認。
+
+実機配備、cron変更、実Work停止接続、実Drive、さくらFreeBSDは未実施。全回帰はPRのCIで確認する。ローカル試験の経過時間はそれぞれの区間であり、並行実行を含むため合算しない。
+
 ## 初回配備・日常更新
 
 検証vhostを外部から隔離し、**上位の設定**で全書込みメソッドに503を返す。全Host・静的資産も含めて閉鎖できることを確認し、cron・ワーカーを停止、実行中処理を排出する。STG-J04を反映した配備前条件を照合し、整合バックアップを取得して復元可能性を照合する。ゲートを閉じる主体と解除する主体は運用側。SSH越しの検証TLSには信頼済みの検証CAを用いる。[検証配備・運用の条件](#検証配備運用の条件)

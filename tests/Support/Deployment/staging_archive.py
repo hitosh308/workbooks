@@ -277,3 +277,188 @@ restic.chmod(0o700)
 legacy = backup("manual", method=False, script=root / "bin/backup")
 assert legacy["snapshot_id"] == "a" * 64 and "backup_id" not in legacy
 print("PASS staging archive: detached CLI, locking, MySQL readback, GCM, inventory, memory and restic dispatch")
+
+# Coordinator acceptance uses the same isolated MySQL and real archive CLI. Only the
+# deploy engine/CI/HTTPS and site-specific external job controller are fixtures;
+# the engine's real HTTPS and migration coverage remains in verify.py.
+import time
+started_auto = time.monotonic()
+remote = sandbox / 'auto-origin.git'
+runner = private / 'bootstrap-staging.php'
+for name in ('deploy-staging', 'deploy-staging-aut.php', 'deploy-lock.php'):
+    content = (source / 'bin' / name).read_text().replace('/home/heibon-salaryman/staging.workbooks', str(root))
+    content = content.replace('https://github.com/hitosh308/workbooks.git', str(remote))
+    (root / 'bin' / name).write_text(content)
+shutil.copyfile(source / 'bin/backup', root / 'bin/backup')
+# The private archive CLI uses the fixture's fixed HOME and staging paths.
+(root / 'bin/backup').write_text((root / 'bin/backup').read_text().replace('/home/heibon-salaryman', str(sandbox)))
+(root / 'logs').mkdir(exist_ok=True, mode=0o700)
+(root / 'logs').chmod(0o700)
+(root / 'bin/deploy').write_text(r'''<?php
+require __DIR__ . '/deploy-lock.php';
+$action = $argv[1]; $target = $argv[2] ?? '';
+$private = dirname(getcwd()) . '/.staging.workbooks-private';
+$case = getenv('AUTO_FIXTURE_CASE');
+if ($action === 'ci' && $case === 'ci') { exit(1); }
+if ($action === 'dry-run' && $case === 'controls') { echo "Control .htaccess: +1 -1 lines\n"; }
+if ($action === 'apply') {
+    $lock = workbooksDeployLock($private . '/deploy.lock');
+    if (!is_file($argv[6] ?? '') || !is_file($private . '/write-window')) { exit(2); }
+    file_put_contents($private . '/deployment.json', '{"step":"git"}');
+    if ($case === 'apply') { exit(1); }
+    passthru('git -c core.hooksPath=/dev/null merge --ff-only ' . escapeshellarg($target), $status);
+    if ($status !== 0) { exit(1); }
+    file_put_contents($private . '/success.json', json_encode(['commit' => $target]));
+    unlink($private . '/deployment.json');
+}
+echo "OK fixture engine\n";
+'''.replace("$argv[6]", "$argv[5]"))
+controller = private / 'deploy-staging-jobs.php'
+controller.write_text(r'''<?php
+$input = json_decode(stream_get_contents(STDIN), true);
+$action = $argv[1];
+if ($action === 'drained' && getenv('AUTO_FIXTURE_CASE') === 'drain') {
+    echo '{"ok":false}'; exit;
+}
+if ($action === 'restore') {
+    file_put_contents(__DIR__ . '/fixture-restored', json_encode($input['snapshot']));
+}
+echo json_encode(['ok' => true, 'snapshot' => ['aut_running' => false, 'cron_running' => false]]);
+''')
+(private / 'deploy-staging-jobs.sha256').write_text(hashlib.sha256(controller.read_bytes()).hexdigest())
+(root / 'bin/deploy-staging').chmod(0o700)
+git('add', 'bin')
+git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Coordinator fixture')
+git('switch', '-q', '-C', 'main')
+previous = git('rev-parse', 'HEAD')
+write_json(private / 'success.json', {'commit': previous})
+git('clone', '-q', '--bare', root, remote)
+git('remote', 'add', 'origin', str(remote))
+shutil.copyfile(root / 'bin/deploy-staging', runner)
+
+
+def next_target():
+    old = git('rev-parse', 'HEAD')
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+        'commit', '--allow-empty', '-qm', 'Next deployment')
+    new = git('rev-parse', 'HEAD')
+    git('push', '-q', 'origin', 'main')
+    git('reset', '-q', '--hard', old)
+    return new
+
+
+def automatic(target, case='', resume=True, ok=False):
+    env = os.environ | {'AUTO_FIXTURE_CASE': case}
+    p = subprocess.run(['php', runner, 'run', target] + (['--resume-previous'] if resume else []),
+                       cwd=root, env=env, capture_output=True)
+    assert (p.returncode == 0) == ok, (case, p.returncode)
+    assert password.encode() not in p.stdout + p.stderr and key not in p.stdout + p.stderr
+    logs = sorted(private.glob('deploy-run-*.json'), key=lambda p: p.stat().st_mtime_ns)
+    result = json.loads(logs[-1].read_bytes())
+    assert result['result'] == ('success' if ok else 'failure'), result
+    assert all(step['duration_ms'] >= 0 for step in result['steps'])
+    return result
+
+
+def clear_test_stops():
+    for name in ('write-window', 'aut-queue.stop', 'deployment.json', 'fixture-restored'):
+        (private / name).unlink(missing_ok=True)
+
+
+target = next_target()
+clear_test_stops()
+assert automatic(target, 'ci')['failed_step'] == 'target-main-ci'
+assert not (private / 'write-window').exists()
+clear_test_stops()
+# An unknown external controller cannot be treated as an empty job list.
+controller.rename(private / 'fixture-controller')
+assert automatic(target)['reason'] == 'job_stop_adapter_not_installed'
+assert (private / 'write-window').exists()
+(private / 'fixture-controller').rename(controller)
+clear_test_stops()
+write_json(private / 'aut-queue-state.json', {
+    'format': 'aut-production-queue-1', 'environment': 'staging', 'generation': 'fixture-generation',
+    'active': 'unfinished', 'entries': {'unfinished': {'state': 'READY'}},
+})
+assert automatic(target)['reason'] == 'aut_active_request_requires_drain'
+(private / 'aut-queue-state.json').unlink()
+clear_test_stops()
+(private / 'drive-work').mkdir(mode=0o700)
+(private / 'drive-work/pending-support.zip').write_bytes(b'uncertain support publication')
+assert automatic(target)['reason'] == 'aut_support_unconfirmed'
+(private / 'drive-work/pending-support.zip').unlink()
+(private / 'drive-work/queue-publication.json').write_text('{"pending":{}}')
+assert automatic(target)['reason'] == 'aut_publication_unconfirmed'
+(private / 'drive-work/queue-publication.json').unlink()
+(private / 'drive-work').rmdir()
+clear_test_stops()
+for bad_target, extra_env in ((target[:12], {}), ('a' * 40, {}), (target, {'APP_ENV': 'production'})):
+    rejected_runner = subprocess.run(['php', runner, 'run', bad_target], cwd=root,
+                                    env=os.environ | extra_env, capture_output=True)
+    assert rejected_runner.returncode != 0 and git('rev-parse', 'HEAD') == previous
+    assert not (private / 'write-window').exists()
+assert automatic(target, 'drain')['failed_step'] == 'drain'
+assert git('rev-parse', 'HEAD') == previous
+assert (private / 'write-window').exists() and (private / 'aut-queue.stop').exists()
+clear_test_stops()
+# Backup failure must never reach apply; preserve the captured originals for investigation.
+key_path.rename(private / 'fixture-key')
+assert automatic(target)['failed_step'] == 'backup-readback'
+assert not (private / 'deployment.json').exists()
+assert (private / 'deploy-aut/inventory.json').exists()
+shutil.rmtree(private / 'deploy-aut')  # disposable fixture, never a production recovery shortcut
+(private / 'fixture-key').rename(key_path)
+clear_test_stops()
+result = automatic(target, 'controls')
+assert result['reason'] == 'public_controls_require_individual_review', result
+assert not (private / 'deploy-aut').exists()
+assert (private / 'write-window').exists()
+clear_test_stops()
+result = automatic(target, 'apply')
+assert result['failed_step'] == 'apply-smoke'
+assert (private / 'deployment.json').exists() and not (private / 'fixture-restored').exists()
+assert not (private / 'deploy-aut').exists()
+assert not (private / 'backups' / (result['backup']['backup_id'] + '.sql')).exists()
+assert git('rev-parse', 'HEAD') == previous
+clear_test_stops()
+# A previously stopped AUT remains stopped, including with explicit resume approval.
+(private / 'aut-queue.stop').write_text('owner existing stop')
+result = automatic(target, ok=True)
+assert git('rev-parse', 'HEAD') == target
+assert (private / 'aut-queue.stop').read_text() == 'owner existing stop'
+assert not (private / 'write-window').exists()
+assert not (private / 'deploy-aut').exists()
+assert result['operation_state'] == 'previous'
+assert automatic(target)['reason'] == 'already_deployed'
+# With no resume approval both markers stay closed and jobs are never restored.
+clear_test_stops()
+result = automatic(next_target(), resume=False, ok=True)
+assert (private / 'write-window').exists() and (private / 'aut-queue.stop').exists()
+assert not (private / 'fixture-restored').exists()
+assert result['operation_state'] == 'stopped'
+# The preserved supplement is in the same authenticated archive as the real SQL.
+supplement_id = result['backup']['backup_id']
+supplement_cli = private / ('deploy-tools-' + result['target']) / 'backup'
+backup('restore', supplement_id, script=supplement_cli)
+preserved = private / 'archive-restores' / supplement_id / private.name / 'deploy-aut'
+assert (preserved / 'inventory.json').is_file()
+assert any(p.name.startswith('local-') for p in preserved.iterdir())
+# Inherited-lock spoofing fails; a genuine descriptor remains held across children.
+lock_test = r'''
+require $argv[1];
+$path = $argv[2];
+putenv('WORKBOOKS_DEPLOY_LOCK_FD');
+$held = workbooksDeployLock($path);
+$p = proc_open([PHP_BINARY, '-r', 'require $argv[1]; $l=workbooksDeployLock($argv[2]); echo "held";',
+    $argv[1], $path], [0=>['file','/dev/null','r'],1=>['pipe','w'],2=>['file','/dev/null','w'],3=>$held],
+    $pipes, null, array_replace(getenv(), ['WORKBOOKS_DEPLOY_LOCK_FD'=>'3']));
+if (stream_get_contents($pipes[1]) !== 'held' || proc_close($p) !== 0) { exit(1); }
+$probe = fopen($path, 'r+b'); if (flock($probe, LOCK_EX|LOCK_NB)) { exit(2); }
+'''
+run('php', '-r', lock_test, root / 'bin/deploy-lock.php', private / 'deploy.lock')
+spoof = subprocess.run(['php', '-r', 'require $argv[1]; workbooksDeployLock($argv[2]);',
+                        root / 'bin/deploy-lock.php', private / 'deploy.lock'], cwd=root,
+                       env=os.environ | {'WORKBOOKS_DEPLOY_LOCK_FD': '3'}, capture_output=True)
+assert spoof.returncode != 0
+print(f'PASS staging coordinator: one command, same SHA, CI, backup, drain, apply failure, '
+      f'previous stop, resume approval, encrypted supplement and inherited lock ({time.monotonic()-started_auto:.3f}s)')

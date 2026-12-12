@@ -1,6 +1,8 @@
 # Codex引継ぎ
 
 ## 現在の作業状況
+- DEV-021-DEPLOY-AUTO01は開始時main `6e5b522a` から最新main `385c3cc3`（AUT-013-FIX01統合後）へ追随し `feature/dev-021-deploy-auto01` で実装。検証専用の私有ランナーから対象SHAの既存deploy・archive backupを呼ぶ。共有ロック継承、main CI、停止・排出、AUT私有／Drive／Sheets原本の同世代暗号化保全、SQL照合、apply・status、再検証・一時平文削除、明示承認時のみ元状態へ復帰を実装。AUT-013-FIX01とは別。実機配備・cron変更・本番操作・mergeなし。[設置・通常操作・現地ジョブ接続条件](deployment.md#dev-021-deploy-auto01-検証の通常更新)
+- AUTO01は既存の実MySQL archive受入20.516秒、HTTP回帰255.096秒（実配備結合17.803秒）、Drive PHPUnit 61件・3992 assertions、CSに成功。基準main CI #311は成功（7分47秒）。現地Work／cron／ワーカー／Web排出コマンドは未確認。私有のレビュー済み停止接続がない場合は書込み停止・AUT停止を保持してBLOCKED。旧方式の結果シートを取得できない構成も保全省略せず停止する。隔離試験の現地制御・CIはfixtureであり実機受入を示さない。次回はPRのCI・実測時間、オーナーレビュー、現地停止接続・実Drive・FreeBSD受入を確認する。
 
 - AUT-013-FIX01（`fix/aut-013-fix01`、基準main `6e5b522a`）は `queue-tick --manual-issue` を追加。同日制限だけ除外し、active・ID再利用禁止・DB一回性・品質・停止・環境分離を維持。既存監査に手動指定を記録し、私有状態・DB・Drive形式は変更しない。初期化済み `staging-generation-02` の再初期化は不要。[手順・試験](aut-013.md) を参照。関連PHPUnit 211件、隔離MySQL 77件、PHPCS・PHPStan・構文・差分検査成功。実stagingへの配備・発行、定期有効化は未実施。
 - AUT-013／REV01は [PR #105](https://github.com/hitosh308/workbooks/pull/105) でmain統合済み。基準mainの [CI #309](https://github.com/hitosh308/workbooks/actions/runs/48952401553) は成功。次回はFIX01の最新PR HEADのCI結果・実測時間とオーナーレビューを確認する。mainへのマージは未実施。切替時は旧SHA承認期間・公開保留・部分提出の未確認範囲も照合する。[実装・受入・例外](aut-013.md)
@@ -8,9 +10,7 @@
 - 承認後の後続はAUT-014（50問量産の実機受入・性能測定）→AUT-011（新方式の定期自動実行受入）。30分・80%以上／40問以上・重大不備検出0（各候補への残存0は別の必須ゲート）・介入0・正常時SSH0はAUT-014で実測判定。並列能力と利用上限は未確認。50枠の採用計画は同受入の入力確定前にオーナーが確認。[実装・受入条件](aut-012.md#10-後続タスク受入条件) · [追加判断と未確認事項](aut-012.md#11-オーナー判断と設計上の未確認事項)
 - AUT-010関連修正は基準mainに統合済み。Driveの同一内容version増加と採用値／新観測の分離、登録直前の主体検証を新方式も継承。各修正時点の試験記録は既存文書に保全する。[D-FIX01・REV01](aut-010-d-fix01.md) · [A-FIX02](aut-010-a-fix02.md) · [A-FIX01の証跡方式](aut-008.md#証跡方式の切替) · [C-FIX01のバックアップ](aut-010-c-fix01.md)
 - AUT-009は旧方式の互換性・適用・保全・復元の基準。旧方式のAUT-010／011計画は履歴として保全し、新方式の実行手順には使用しない。新規発行・ルール・権限・切替の差分はAUT-012を優先する。[互換性・保全・受入記録](aut-009.md)
-
 - AUT-008-REV01（PR #93）はWork・さくら間をDrive非同期へ変更。固定 `queue.json`、`support.zip`、`results.json` と実行要求・証跡の読戻しを使用する。独立観測の署名必須とWorkのSSH・生OAuthを廃止し、取得主体・原本・時系列の検証を維持。非空公式例題の比較形式を是正。基準HEAD `deff200` のCI #282は全13ジョブ成功（7分34秒）。基本経路はAUT-010で受入完了、定期実行は新方式のAUT-011へ。[REV01の受入と復旧](aut-008.md) · [基準CI #282](https://github.com/hitosh308/workbooks/actions/runs/48728905626)
-
 - AUT-007-REV01（PR #92）は、CI #279の私有ZIP権限・候補ルール拒否文言と、同一バッチの最終改訂と重複照合の不一致を是正。AUT-008は保留・不合格を含めた `final_records` と重複のみの追記 `wip_recheck` を独立に確認する受信契約を引き継ぐ。当時のWork実測は未実施。基本経路の後日の結果はAUT-010完了記録を参照。[REV01の対応](aut-007.md#rev01-ciと同一バッチ内の最終改訂照合) · [PR #92](https://github.com/hitosh308/workbooks/pull/92)
 - AUT-007-C02（`feature/aut-007`）は、固定SHAの制作スキル、Pythonの完成ZIP生成、`CNT122-PRE-1.0` と登録・公開の正式判定、受信証跡の照合、制作中・保留台帳を追加。当時の自動登録は隔離経路のみ。本番適用は別承認。AUT-008は信頼済み依頼・Drive受信・証跡保管と公式例題索引の接続、手動Workの基本経路はAUT-010で受入完了。量産と定期実行はAUT-014・011へ。[実装・受入・次工程](aut-007.md) · [PR一覧](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Faut-007)
 - AUT-006 REV02統合後の基準 main `9819c51f` はCI #278で全13ジョブ成功（6分34秒）。
