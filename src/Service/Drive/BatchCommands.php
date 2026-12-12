@@ -52,6 +52,15 @@ final class BatchCommands
         $this->settings->resultsSheetUrl();
         $queue = $this->queue = new BatchQueue($this->private, $this->profile, $command === 'queue-initialize');
         $entry = $queue->active();
+        if (isset($entry['production_snapshot'])) {
+            $this->profile = $this->profile->withProduction(
+                $entry['production_snapshot'],
+                $this->settings->queueScope(),
+            );
+            QueueDocument::check($entry['profile'] === $this->profile->digest, 'queue_profile_changed');
+            $queue = $this->queue = new BatchQueue($this->private, $this->profile);
+        }
+
         if ($command === 'queue-initialize' || $command === 'queue-state') {
             return isset($input['request_id'])
                 ? $queue->state()['entries'][$input['request_id']] ?? throw new DriveFailure('queue_request')
@@ -95,6 +104,7 @@ final class BatchCommands
         $this->ledger();
         if (!$entry && $command === 'queue-tick') {
             $entry = $this->prepare($manualIssue);
+            $queue = $this->queue;
         }
         if (!$entry) {
             if ($queue->state()['waiting']) {
@@ -190,6 +200,12 @@ final class BatchCommands
         if ($input === null) {
             return null;
         }
+        $source = $this->profile->productionSource();
+        $snapshot = $source === 'sheets'
+            ? ProductionProfiles::snapshot($this->drive->productionRows())
+            : $this->profile->production();
+        $this->profile = $this->profile->withProduction($snapshot, $this->settings->queueScope());
+        $this->queue = new BatchQueue($this->private, $this->profile);
         $official = (new OfficialExampleIndex($this->private, $this->profile))->population();
         $projection = $this->files->projection($this->queue, $this->db);
         $update = SupportRefresh::run(

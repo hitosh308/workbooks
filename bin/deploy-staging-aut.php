@@ -223,6 +223,9 @@ final class StagingAutPreservation
                 if ($id === $this->settings->id($role)) {
                     self::need($meta['mimeType'] === 'application/vnd.google-apps.spreadsheet');
                     $sheets[$role] = json_decode($this->request($this->settings->$method()), true, flags: JSON_THROW_ON_ERROR);
+                    if ($role === 'queue_sheet_id') {
+                        $sheets['production_profiles'] = json_decode($this->request($this->settings->profilesSheetUrl()), true, flags: JSON_THROW_ON_ERROR);
+                    }
                 }
             }
             if ($sheets) {

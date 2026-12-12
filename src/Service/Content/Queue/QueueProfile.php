@@ -124,6 +124,37 @@ final readonly class QueueProfile
         return new self(QueueDocument::read($private . '/aut-queue-profile.json', 65536), $drive?->queueScope() ?? []);
     }
 
+    /** @return array<string,mixed> */
+    public function production(): array
+    {
+        return $this->data['production_snapshot'] ?? ['allocation' => $this->data['allocation']];
+    }
+
+    /** Explicit server selection; missing/unknown sources never fall back to JSON. */
+    public function productionSource(): string
+    {
+        $source = $this->data['production_source'] ?? null;
+        QueueDocument::check(in_array($source, ['json', 'sheets'], true), 'queue_configuration');
+
+        return $source;
+    }
+
+    /** Restore only production inputs. All trust settings still come from the private server file.
+     *
+     * @param array<string,mixed> $snapshot
+     * @param array<string,string> $scope
+     */
+    public function withProduction(array $snapshot, array $scope): self
+    {
+        QueueDocument::check(is_array($snapshot['allocation'] ?? null), 'queue_configuration');
+        $data = $this->data;
+        $data['allocation'] = $snapshot['allocation'];
+        $data['production_snapshot'] = $snapshot;
+        unset($data['production_source'], $data['profile_id']);
+
+        return new self($data, $scope);
+    }
+
     /** @return array<string,string> */
     public function identity(): array
     {

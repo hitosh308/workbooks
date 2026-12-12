@@ -14,11 +14,13 @@ use App\Service\Drive\BatchCommands;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveRun;
 use App\Service\Drive\DriveSettings;
+use App\Service\Drive\ProductionProfiles;
 use App\Service\Drive\QueueCommands;
 use App\Service\Drive\QueueSubmissions;
 use Closure;
 use DateTimeImmutable;
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
 
 final class ProductionQueueTest extends TestCase
 {
@@ -78,6 +80,68 @@ final class ProductionQueueTest extends TestCase
         parent::tearDown();
     }
 
+    public function testProductionSheetsValidateAndFreezeOnlyProductionInputs(): void
+    {
+        $raw = ['version' => '7', 'profiles' => [ProductionProfiles::PROFILES,
+            ['passport', AutQualityRule::CERTIFICATION, AutQualityRule::EXAM, 'SINGLE_CHOICE', 4, true, 50]],
+            'allocations' => [ProductionProfiles::ALLOCATIONS,
+                ['passport', 'FIRST', '["DOMAIN"]', 'STANDARD', 'Learning goal', '["S1"]', 3]]];
+        $snapshot = ProductionProfiles::snapshot($raw);
+        $invalid = $raw;
+        $invalid['profiles'][1][5] = false;
+        $this->failure('queue_configuration', fn() => ProductionProfiles::snapshot($invalid));
+        $invalid = $raw;
+        $invalid['profiles'][2] = array_replace($raw['profiles'][1], [0 => 'second']);
+        $invalid['allocations'][] = array_replace($raw['allocations'][1], [0 => 'second']);
+        $this->failure('queue_configuration', fn() => ProductionProfiles::snapshot($invalid));
+        $frozen = $this->profile->withProduction($snapshot, $this->settings->queueScope());
+        self::assertSame($raw, $frozen->production()['original']);
+        $path = $this->private . '/aut-queue-profile.json';
+        $data = QueueDocument::read($path);
+        $data['allocation'][0]['weight'] = 99;
+        $data['production_source'] = 'sheets';
+        $data['profile_id'] = 'changed';
+        QueueDocument::save($path, $data);
+        $current = QueueProfile::load($this->private, $this->settings);
+        self::assertSame($frozen->digest, $current->withProduction($snapshot, $this->settings->queueScope())->digest);
+        $data['skill_commit'] = str_repeat('c', 40);
+        QueueDocument::save($path, $data);
+        self::assertNotSame($frozen->digest, QueueProfile::load($this->private, $this->settings)
+            ->withProduction($snapshot, $this->settings->queueScope())->digest);
+        $this->failure('queue_configuration', fn() => $this->profile->productionSource());
+        $this->failure('queue_plan_scope', fn() => ProductionProfiles::snapshot($raw, 'missing'));
+        $this->failure('queue_plan_scope', fn() => $frozen->plan(50, []));
+        foreach ([0, '3', 101, -1, true] as $weight) {
+            $invalid = $raw;
+            $invalid['allocations'][1][6] = $weight;
+            $this->failure('queue_configuration', fn() => ProductionProfiles::snapshot($invalid, 'passport'));
+        }
+        foreach (
+            [['profiles', 5, 'TRUE', 'queue_configuration'], ['profiles', 5, false, 'queue_plan_scope'],
+            ['profiles', 1, 'OTHER', 'queue_plan_scope'], ['allocations', 4, '=computed()', 'queue_sheet'],
+            ['allocations', 2, '["DOMAIN","DOMAIN"]', 'queue_duplicate'],
+            ['allocations', 0, 'unknown', 'queue_configuration'],
+            ['allocations', 5, '[]', 'queue_configuration']] as [$tab, $column, $value, $reason]
+        ) {
+            $invalid = $raw;
+            $invalid[$tab][1][$column] = $value;
+            $this->failure($reason, fn() => ProductionProfiles::snapshot($invalid, 'passport'));
+        }
+        $invalid = $raw;
+        $invalid['allocations'][] = $invalid['allocations'][1];
+        $this->failure('queue_duplicate', fn() => ProductionProfiles::snapshot($invalid, 'passport'));
+        $invalid = $raw;
+        $invalid['profiles'][] = $invalid['profiles'][1];
+        $this->failure('queue_configuration', fn() => ProductionProfiles::snapshot($invalid, 'passport'));
+        $invalid = $raw;
+        $invalid['profiles'] = array_fill(0, 102, $raw['profiles'][1]);
+        $invalid['profiles'][0] = ProductionProfiles::PROFILES;
+        $this->failure('queue_sheet', fn() => ProductionProfiles::snapshot($invalid, 'passport'));
+        $invalid = $raw;
+        $invalid['extra'] = str_repeat('x', 1048576);
+        $this->failure('queue_capacity', fn() => ProductionProfiles::snapshot($invalid, 'passport'));
+    }
+
     public function testDrainedGenerationAndBatchAttemptSelection(): void
     {
         $file = $this->private . '/aut-queue-profile.json';
@@ -89,7 +153,13 @@ final class ProductionQueueTest extends TestCase
             'official_mode' => QueueProfile::RETAINED_ORIGINAL, 'rule_version' => AutQualityRule::BATCH,
             'approval_ref' => AutQualityRule::BATCH_APPROVAL,
         ] + $profile);
+        $driveData = QueueDocument::read($this->private . '/drive.json');
+        QueueDocument::save($this->private . '/drive.json', $driveData + [
+            'results_sheet_id' => 'display', 'results_tab_id' => '42',
+        ]);
+        $this->settings = DriveSettings::load($this->private, 'staging');
         $policy = QueueProfile::load($this->private);
+        $policy = $policy->withProduction($policy->production(), $this->settings->queueScope());
         $old = $this->store();
         $claimed = $old->claim([ProductionQueue::INPUTS, $this->row('used', 0)], 'server', $this->now);
         $path = $this->private . '/aut-queue-state.json';
@@ -123,6 +193,25 @@ final class ProductionQueueTest extends TestCase
             $input = $queue->next([ProductionQueue::INPUTS, array_replace($this->row('new', 1), [4 => 50])], $now);
             $entry = $queue->stage($input, [], $coverage, [], $this->settings);
             self::assertCount(50, $entry['request']['plan']);
+            self::assertSame($policy->production(), $entry['production_snapshot']);
+            self::assertSame($policy->digest, QueueProfile::load($this->private, $this->settings)
+                ->withProduction($entry['production_snapshot'], $this->settings->queueScope())->digest);
+            $live = QueueDocument::read($file = $this->private . '/aut-queue-profile.json');
+            $changed = $live;
+            $changed['allocation'][0]['weight'] = 99;
+            $changed['production_source'] = 'invalid';
+            QueueDocument::save($file, $changed);
+            $commands = new BatchCommands(
+                $this->private,
+                $this->private,
+                $this->settings,
+                new DriveRun($this->private, 'staging'),
+                static fn() => throw new RuntimeException('Must not fetch live settings'),
+                static fn() => throw new RuntimeException('Must not access DB for state'),
+                QueueProfile::load($this->private, $this->settings),
+            );
+            self::assertSame($entry + ['sheet_error' => null], $commands->execute('queue-state', []));
+            QueueDocument::save($file, $live);
             self::assertArrayNotHasKey('grant', $entry);
             self::assertArrayNotHasKey('package_id', $entry['request']);
             $file = ['id' => 'first', 'version' => '1', 'sha256Checksum' => str_repeat('a', 64),

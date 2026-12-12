@@ -151,6 +151,37 @@ final class DriveClient
         return $rows;
     }
 
+    /** @return array<string,mixed> */
+    public function productionRows(): array
+    {
+        $before = $this->sheetVersion(false);
+        $response = $this->json($this->http->request(new Request('GET', $this->settings->profilesSheetUrl(), [
+            'Authorization' => $this->tokens->authorization(false),
+        ]), 1048576));
+        if ($this->sheetVersion(false) !== $before) {
+            throw new DriveFailure('changed', retryable: true);
+        }
+        $ranges = $response['valueRanges'] ?? null;
+        if (!is_array($ranges) || !array_is_list($ranges) || count($ranges) !== 2) {
+            throw new DriveFailure('remote_response');
+        }
+
+        foreach (['Profiles', 'Allocations'] as $index => $title) {
+            if (
+                !is_array($ranges[$index] ?? null) || !is_string($ranges[$index]['range'] ?? null)
+                || preg_match(
+                    '/\\A\'?' . $title . '\'?![A-Z]+[0-9]+(?::[A-Z]+[0-9]+)?\\z/',
+                    $ranges[$index]['range'] ?? '',
+                ) !== 1
+            ) {
+                throw new DriveFailure('remote_response');
+            }
+        }
+
+        return ['version' => $before, 'profiles' => $ranges[0]['values'] ?? [],
+            'allocations' => $ranges[1]['values'] ?? []];
+    }
+
     /** Check the owner, parent and effective server permissions before and after a Sheets read. */
     private function sheetVersion(bool $results): string
     {

@@ -66,6 +66,7 @@ final class DriveHttp
                 || ($this->settings->id('queue_sheet_id') !== ''
                     && in_array($uri, [
                         $this->settings->queueSheetUrl(),
+                        $this->settings->profilesSheetUrl(),
                         ...($this->settings->id('legacy_results_sheet_id') === ''
                             ? [] : [$this->settings->legacyResultsSheetUrl()]),
                     ], true)),

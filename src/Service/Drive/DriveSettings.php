@@ -231,6 +231,16 @@ final class DriveSettings
             . '/values/Results%21A%3AP?valueRenderOption=FORMULA';
     }
 
+    /** Bounded, read-only configuration tabs on the existing input spreadsheet. */
+    public function profilesSheetUrl(): string
+    {
+        $this->requireQueue();
+
+        return 'https://sheets.googleapis.com/v4/spreadsheets/' . $this->id('queue_sheet_id')
+            . '/values:batchGet?ranges=Profiles&ranges=Allocations'
+            . '&valueRenderOption=FORMULA';
+    }
+
     /** Exact Google Sheets read endpoint. Formula rendering lets the receiver reject computed inputs. */
     public function queueSheetUrl(): string
     {
