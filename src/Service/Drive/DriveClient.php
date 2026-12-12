@@ -135,6 +135,12 @@ final class DriveClient
     /** @return list<list<mixed>> Owner input from the one configured spreadsheet and range. */
     public function queueRows(): array
     {
+        return $this->queueSnapshot()['rows'];
+    }
+
+    /** @return array{version:string,rows:list<list<mixed>>} */
+    public function queueSnapshot(): array
+    {
         $url = $this->settings->queueSheetUrl();
         $before = $this->sheetVersion(false);
         $response = $this->json($this->http->request(new Request('GET', $url, [
@@ -148,13 +154,16 @@ final class DriveClient
             throw new DriveFailure('remote_response');
         }
 
-        return $rows;
+        return ['version' => $before, 'rows' => $rows];
     }
 
     /** @return array<string,mixed> */
-    public function productionRows(): array
+    public function productionRows(?string $queueVersion = null): array
     {
         $before = $this->sheetVersion(false);
+        if ($queueVersion !== null && $before !== $queueVersion) {
+            throw new DriveFailure('changed', retryable: true);
+        }
         $response = $this->json($this->http->request(new Request('GET', $this->settings->profilesSheetUrl(), [
             'Authorization' => $this->tokens->authorization(false),
         ]), 1048576));

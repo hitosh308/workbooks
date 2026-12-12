@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Test\TestCase\Service\Drive;
 
 use App\Service\Content\Queue\BatchQueue;
+use App\Service\Content\Queue\ProductionSnapshot;
 use App\Service\Drive\DriveClient;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveFiles;
@@ -706,12 +707,21 @@ class DriveClientTest extends TestCase
             ['version' => '4', 'profiles' => [['profiles']], 'allocations' => [['allocations']]],
             $client->productionRows(),
         );
+        $input = $client->queueSnapshot();
+        self::assertSame(['version' => '4', 'rows' => [['request_id']]], $input);
+        self::assertSame('4', $client->productionRows($input['version'])['version']);
+        // Each individual read is stable, but a change between reads must reject issuance.
+        $version = '5';
+        self::assertTrue($this->failure('changed', fn() => $client->productionRows($input['version']))->retryable);
+        $version = '4';
         $canEdit = true;
         $this->failure('queue_permission', $client->queueRows(...));
         $canEdit = false;
         $mutateSheet = true;
         self::assertTrue($this->failure('changed', $client->queueRows(...))->retryable);
         self::assertTrue($this->failure('changed', $client->productionRows(...))->retryable);
+        $version = '4';
+        self::assertTrue($this->failure('changed', fn() => $client->productionRows('4'))->retryable);
         $mutateSheet = false;
         $transport = $this->override;
         $this->override = static fn(RequestInterface $request): ?array => str_ends_with($request->getUri()->getPath(), '/values:batchGet') ? [200, []] : $transport($request);
@@ -1052,12 +1062,16 @@ class DriveClientTest extends TestCase
             $reflection->getProperty($key)->setValue($preserver, $value);
         }
         $this->write($this->private . '/aut-queue-state.json', '{}');
+        $originalRef = ProductionSnapshot::preserve($this->private, ['allocation' => []]);
+        $originalPath = $this->private . '/aut-production-' . $originalRef['sha256'] . '.json';
         $this->write($this->private . '/aut-backup.sql', 'excluded old backup');
         $this->write($this->private . '/aut-helper.php', 'excluded script');
         $this->write($this->work . '/arbitrary-backup.zip', 'excluded duplicate');
         chmod($this->private . '/aut-queue-state.json', 0640);
         $sources = (new ReflectionMethod($preserver, 'sources'))->invoke($preserver);
         self::assertArrayHasKey($this->private . '/aut-queue-state.json', $sources);
+        self::assertArrayHasKey($originalPath, $sources);
+        self::assertSame($originalRef['sha256'], hash_file('sha256', $originalPath));
         foreach (['aut-backup.sql', 'aut-helper.php', 'drive-service-account.json', 'drive.json'] as $excluded) {
             self::assertArrayNotHasKey($this->private . '/' . $excluded, $sources);
         }

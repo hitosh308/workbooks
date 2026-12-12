@@ -157,7 +157,7 @@ final class BatchQueue
         $entry = ['request' => $request, 'input' => $input, 'profile' => $this->profile->digest,
             'attempts' => [], 'state' => null, 'published' => false, 'results_pending' => false,
             'sheet_pending' => true, 'db_resolution_required' => false,
-            'production_snapshot' => $this->profile->production()];
+            'production_ref' => ProductionSnapshot::preserve($this->private, $this->profile->production())];
         $this->state['active'] = $id;
         $this->state['last_day'] = (new DateTimeImmutable('now', new DateTimeZone('Asia/Tokyo')))->format('Y-m-d');
         $this->put($entry);

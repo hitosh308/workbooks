@@ -8,6 +8,7 @@ use App\Service\Content\AutQualityRule;
 use App\Service\Content\Cnt122QualityRule;
 use App\Service\Content\Queue\BatchQueue;
 use App\Service\Content\Queue\ProductionQueue;
+use App\Service\Content\Queue\ProductionSnapshot;
 use App\Service\Content\Queue\QueueDocument;
 use App\Service\Content\Queue\QueueProfile;
 use App\Service\Drive\BatchCommands;
@@ -142,6 +143,44 @@ final class ProductionQueueTest extends TestCase
         $this->failure('queue_capacity', fn() => ProductionProfiles::snapshot($invalid, 'passport'));
     }
 
+    public function testProductionOriginalsDeduplicateAcrossSheetVersionsAndRejectDamage(): void
+    {
+        $snapshot = ['allocation' => [], 'original' => ['version' => '7', 'profiles' => [['same settings']],
+            'allocations' => [['same allocation']]]];
+        $first = ProductionSnapshot::preserve($this->private, $snapshot);
+        $snapshot['original']['version'] = '8';
+        $second = ProductionSnapshot::preserve($this->private, $snapshot);
+        self::assertSame($first['sha256'], $second['sha256']);
+        self::assertSame('7', $first['sheet_version']);
+        self::assertSame('8', $second['sheet_version']);
+        self::assertSame($snapshot, ProductionSnapshot::restore($this->private, $second));
+        self::assertSame('7', ProductionSnapshot::restore($this->private, $first)['original']['version']);
+        $path = $this->private . '/aut-production-' . $first['sha256'] . '.json';
+        self::assertSame($first['sha256'], hash_file('sha256', $path));
+        self::assertArrayNotHasKey('version', QueueDocument::read($path)['original']);
+        self::assertCount(1, glob($this->private . '/aut-production-*.json'));
+        $original = file_get_contents($path);
+        $snapshot['original']['profiles'][0][0] = 'different settings';
+        $different = ProductionSnapshot::preserve($this->private, $snapshot);
+        self::assertNotSame($first['sha256'], $different['sha256']);
+        self::assertCount(2, glob($this->private . '/aut-production-*.json'));
+        $this->failure('queue_document', fn() => ProductionSnapshot::restore(
+            $this->private,
+            ['sha256' => '../invalid', 'sheet_version' => '7'],
+        ));
+        $this->failure('queue_capacity', fn() => ProductionSnapshot::preserve(
+            $this->private,
+            ['allocation' => [], 'too_large' => str_repeat('x', 8388608)],
+        ));
+        QueueDocument::save($path, ['modified' => true]);
+        $this->failure('queue_storage', fn() => ProductionSnapshot::restore($this->private, $first));
+        $snapshot['original']['profiles'][0][0] = 'same settings';
+        $this->failure('queue_storage', fn() => ProductionSnapshot::preserve($this->private, $snapshot));
+        self::assertNotSame($original, file_get_contents($path));
+        unlink($path);
+        $this->failure('queue_storage', fn() => ProductionSnapshot::restore($this->private, $first));
+    }
+
     public function testDrainedGenerationAndBatchAttemptSelection(): void
     {
         $file = $this->private . '/aut-queue-profile.json';
@@ -193,9 +232,11 @@ final class ProductionQueueTest extends TestCase
             $input = $queue->next([ProductionQueue::INPUTS, array_replace($this->row('new', 1), [4 => 50])], $now);
             $entry = $queue->stage($input, [], $coverage, [], $this->settings);
             self::assertCount(50, $entry['request']['plan']);
-            self::assertSame($policy->production(), $entry['production_snapshot']);
+            self::assertArrayNotHasKey('production_snapshot', $entry);
+            $snapshot = ProductionSnapshot::restore($this->private, $entry['production_ref']);
+            self::assertSame($policy->production(), $snapshot);
             self::assertSame($policy->digest, QueueProfile::load($this->private, $this->settings)
-                ->withProduction($entry['production_snapshot'], $this->settings->queueScope())->digest);
+                ->withProduction($snapshot, $this->settings->queueScope())->digest);
             $live = QueueDocument::read($file = $this->private . '/aut-queue-profile.json');
             $changed = $live;
             $changed['allocation'][0]['weight'] = 99;
@@ -211,6 +252,18 @@ final class ProductionQueueTest extends TestCase
                 QueueProfile::load($this->private, $this->settings),
             );
             self::assertSame($entry + ['sheet_error' => null], $commands->execute('queue-state', []));
+            // Existing inline entries remain readable without migrating their saved records.
+            $journalPath = $this->private . '/aut-batch-state.json';
+            $journal = QueueDocument::read($journalPath);
+            $legacy = $entry;
+            unset($legacy['production_ref']);
+            $legacy['production_snapshot'] = $snapshot;
+            $oldJournal = $journal;
+            $oldJournal['entries']['new'] = $legacy;
+            QueueDocument::save($journalPath, $oldJournal);
+            self::assertSame($legacy + ['sheet_error' => null], $commands->execute('queue-state', []));
+            QueueDocument::save($journalPath, $journal);
+
             QueueDocument::save($file, $live);
             self::assertArrayNotHasKey('grant', $entry);
             self::assertArrayNotHasKey('package_id', $entry['request']);
@@ -258,6 +311,8 @@ final class ProductionQueueTest extends TestCase
             $input = $queue->next($rows, $now, true);
             self::assertSame('additional', $input['request_id']);
             $additional = $queue->stage($input, [], $coverage, [], $this->settings);
+            self::assertSame($entry['production_ref'], $additional['production_ref']);
+            self::assertCount(1, glob($this->private . '/aut-production-*.json'));
             self::assertNotSame($entry['request']['run_id'], $additional['request']['run_id']);
             self::assertSame($previous['last_day'], $queue->state()['last_day']);
             self::assertSame($previous['entries'], array_diff_key($queue->state()['entries'], ['additional' => true]));
