@@ -1,0 +1,24 @@
+{
+  "enabled": false,
+  "version": "AUT012-PRE-1.0",
+  "approval_ref": "AUT010-J18",
+  "environment": "staging",
+  "certification": "GENAI-PASSPORT",
+  "exam": "2027-02",
+  "media": "NONE",
+  "masters": "EXISTING_ONLY",
+  "starts_at": null,
+  "required_checks": [
+    "REQUIRED_ANSWER_ACCURACY",
+    "REQUIRED_ANSWER_UNIQUENESS",
+    "REQUIRED_EXPLANATION_ACCURACY",
+    "REQUIRED_CLARITY",
+    "REQUIRED_SOURCE_VALIDITY",
+    "REQUIRED_SYLLABUS_ALIGNMENT",
+    "REQUIRED_DUPLICATION_COPYRIGHT",
+    "REQUIRED_DATA_REGISTRATION"
+  ],
+  "skill_commit": null,
+  "previous_skills": [],
+  "publication_holds": []
+}

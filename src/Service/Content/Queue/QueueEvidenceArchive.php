@@ -29,6 +29,20 @@ final class QueueEvidenceArchive
         }
     }
 
+    /** @param array<string,mixed> $reference Opaque content address from the external index.
+     * @return array<string,mixed>
+     */
+    public function original(array $reference): array
+    {
+        $sha = $reference['sha256'] ?? null;
+        QueueDocument::check(QueueDocument::digest($sha) && ($reference['reference'] ?? null) === 'sha-' . $sha
+            && ($reference['version'] ?? '1') === '1', 'evidence_reference');
+        $bytes = $this->member('objects/sha-' . $sha);
+        QueueDocument::check(strlen($bytes) === $reference['size'] && hash('sha256', $bytes) === $sha, 'evidence_hash');
+
+        return QueueDocument::decode($bytes);
+    }
+
     /** Close the private archive. */
     public function close(): void
     {

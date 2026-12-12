@@ -62,6 +62,10 @@ $jst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTi
     <?php if ($package['package_id']) : ?>
         <p>パッケージ <code class="text-break"><?= h($package['package_id']) ?></code></p>
     <?php endif; ?>
+    <?php if (isset($receipt['quality_summary'])) : ?>
+        <p>重大不備の検出 <?= (int)$receipt['quality_summary']['detected_major_defects'] ?>件
+            · 合格・登録候補への残存 0件 · 公開候補は承認時に再確認</p>
+    <?php endif; ?>
     <p>登録 <?= $receipt === null ? array_sum($counts) : count($receipt['reviews']) ?>件 · 公開済み <?= $counts['published'] ?>件
         · 公開承認待ち <?= $counts['pending'] ?>件 · 保留 <?= $counts['held'] ?>件</p>
     <?php if ($aut['issue']) : ?><p class="alert alert-warning"><?= h($aut['issue']) ?></p><?php endif; ?>
@@ -101,7 +105,7 @@ $jst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTi
                 <?= $this->element('admin_status', ['status' => $row['inclusion_status']]) ?> ·
                 <?= h(['published' => '公開済み', 'pending' => '公開承認待ち', 'held' => '保留'][$row['state']]) ?>
                 <?php if ($review) : ?>
-                    · <?= (int)$review['score'] ?>点 · <?= h($review['decision']) ?>
+                    <?= isset($review['score']) ? '· ' . (int)$review['score'] . '点' : '· 必須8項目' ?> · <?= h($review['decision']) ?>
                     · レビュー <?= h($jst($review['reviewed_at'])) ?>
                 <?php endif; ?>
             </p>
@@ -158,6 +162,14 @@ $jst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTi
                         · 自動登録 <?= h($package['actor']) ?></p>
                     <p>収録適合性 <?= h($review['suitability_evidence']) ?></p>
                     <details>
+                    <?php if (isset($review['recommendations'])) : ?>
+                        <summary>必須8項目・推奨事項・改訂証跡</summary>
+                        <pre class="text-wrap"><?= h(json_encode([
+                            'checks' => $review['checks'], 'recommendations' => $review['recommendations'],
+                            'history' => $item['history'], 'comparison_sha256' => $item['comparison_sha256'],
+                            'sources' => $item['sources'],
+                        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)) ?></pre>
+                    <?php else : ?>
                         <summary>7項目の評価・正式14チェック・NG-01〜10・改訂証跡</summary>
                         <pre class="text-wrap"><?= h(json_encode([
                             'ratings' => $review['ratings'], 'checks' => $review['checks'],
@@ -165,6 +177,7 @@ $jst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTi
                             'history' => $item['history'], 'duplicate_checks' => $item['duplicate_checks'],
                             'sources' => $item['sources'],
                         ], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)) ?></pre>
+                    <?php endif; ?>
                     </details>
                 <?php endif; ?>
             </details>

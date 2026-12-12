@@ -19,6 +19,7 @@ CONTENT_FIELDS = ("knowledge", "question_type", "difficulty", "required_selectio
                   "body", "explanation", "choices", "sources", "media")
 IDENTITY = ("package_id", "request_id", "run_id", "environment", "certification", "exam", "rule_version",
             "approval_ref", "skill_commit")
+BATCH_IDENTITY = IDENTITY + ("attempt_id", "generation", "request_sha256")
 RULE = {"environment": "staging", "certification": "GENAI-PASSPORT", "exam": "2027-02",
         "rule_version": "CNT122-PRE-1.0", "approval_ref": "AUT007-J01"}
 CHECKS = ("ANSWER_ACCURACY", "ANSWER_UNIQUENESS", "EXPLANATION_ACCURACY", "SOURCE_VALIDITY",
@@ -147,7 +148,7 @@ def scope_digest(question, inclusion, manifest):
                                      "change_reason"))
     master = digest({section: [] for section in MASTER_SECTIONS})
     return digest({"inclusion": inclusion | {"domains": sorted(inclusion["domains"])}, "registration": registration,
-                   "master_sha256": master, "support": manifest["support"], "identity": fields(manifest, IDENTITY)})
+                   "master_sha256": master, "support": manifest["support"], "identity": fields(manifest, BATCH_IDENTITY if manifest["rule_version"] == "AUT012-PRE-1.0" else IDENTITY)})
 
 
 def answer_digest(review, item, revision):
@@ -183,11 +184,14 @@ def comparison_digest(authoring, coverage):
     return sha(f"support-1\n{AUTHORING}:{authoring}\n{COVERAGE}:{coverage}\n".encode())
 
 
-def read_support(raw, environment, limit=32 * MIB):
+def read_support(raw, environment, limit=32 * MIB, *, batch=False):
+    names = {AUTHORING, COVERAGE}
+    if batch:
+        names.add("comparison-content.json")
     require(0 < len(raw) <= limit <= 100 * MIB and raw.startswith(b"PK\x03\x04"), "support ZIP bounds")
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         entries = archive.infolist()
-        require(len(entries) == 3 and {item.filename for item in entries} == {"manifest.json", AUTHORING, COVERAGE},
+        require(len(entries) == len(names) + 1 and {item.filename for item in entries} == names | {"manifest.json"},
                 "support member list")
         require(sum(item.file_size for item in entries) <= limit, "support expanded size")
         for item in entries:
@@ -196,15 +200,15 @@ def read_support(raw, environment, limit=32 * MIB):
                     and kind in (0, stat.S_IFREG) and not item.flag_bits & 1
                     and item.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED), "support member format")
         manifest = parse(archive.read("manifest.json"))
-        require(manifest["format"] == "support-1" and environment in {"staging", "production"}
+        require(manifest["format"] == ("support-2" if batch else "support-1") and environment in {"staging", "production"}
                 and manifest["environment"] == environment and re.fullmatch(r"[a-f0-9]{32}", manifest["snapshot_id"]),
                 "support identity")
         acquired, generated = (manifest[name] for name in ("acquired_at", "generated_at"))
         require(len(acquired) == len(generated) == 27 and instant(acquired) <= instant(generated),
                 "support timestamps")
-        require(manifest["files"].keys() == {AUTHORING, COVERAGE}, "support manifest members")
+        require(manifest["files"].keys() == names, "support manifest members")
         payloads = {}
-        for name in (AUTHORING, COVERAGE):
+        for name in names:
             content = archive.read(name)
             require(manifest["files"][name] == file_record(content), "support member digest")
             payloads[name] = parse(content, bounded=False)
@@ -221,6 +225,24 @@ def read_support(raw, environment, limit=32 * MIB):
     for name, rows in authoring.items():
         if name != "format":
             require(isinstance(rows, list) and counts[name] == len(rows), "support authoring counts")
+    if batch:
+        from collections import Counter
+        data = payloads["comparison-content.json"]
+        require(data["format"] == "aut-comparison-2" and instant(data["cutoff"]) <= instant(generated)
+                and data["registered"] == {"count": counts["questions"], "sha256": hashes[0]}
+                and fields(data, ("format", "cutoff", "counts", "mapped_count")) == manifest["projection"]
+                and (data["counts"] or {}) == dict(Counter(row["state"] for row in data["rows"])),
+                "comparison projection mismatch")
+        registered = {(row["code"], row["version_no"], content_digest(row)) for row in authoring["questions"]}
+        require(data["mapped_count"] == len(data["registered_originals"])
+                and all((row["code"], row["version_no"], row["sha256"]) in registered
+                        for row in data["registered_originals"]), "registered original mismatch")
+        for row in data["rows"] + data["registered_originals"]:
+            require(row["environment"] == environment and row["production_id"] and row["request_id"]
+                    and all(re.fullmatch("[a-f0-9]{64}", v) for v in
+                            (row["sha256"], row["original"]["sha256"], row["original"]["object"])),
+                    "missing comparison originals")
+        return manifest, authoring, coverage, data
     return manifest, authoring, coverage
 
 

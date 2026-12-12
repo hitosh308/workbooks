@@ -27,9 +27,9 @@ final class DriveTokens
     }
 
     /** Fetch or reuse a short-lived token for the requested scope. */
-    public function authorization(bool $write): string
+    public function authorization(bool $write, bool $sheet = false): string
     {
-        $scope = $write ? self::WRITE : self::READ;
+        $scope = $sheet ? 'https://www.googleapis.com/auth/spreadsheets' : ($write ? self::WRITE : self::READ);
         $cached = $this->tokens[$scope] ?? null;
         if ($cached !== null && $cached['expires'] > time() + 30) {
             return 'Bearer ' . $cached['value'];

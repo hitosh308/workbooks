@@ -85,7 +85,10 @@ final class AutRegistration
             }
             $trusted = null;
         }
-        if ($staging !== null && ($trusted?->rule !== AutQualityRule::VERSION || $environment !== 'staging')) {
+        if (
+            $staging !== null && (!in_array($trusted?->rule, [AutQualityRule::VERSION, AutQualityRule::BATCH], true)
+            || $environment !== 'staging')
+        ) {
             throw new DriveFailure('request_unavailable', retryable: true);
         }
         try {
@@ -182,7 +185,7 @@ final class AutRegistration
         ) {
             throw new DriveFailure('request_mismatch');
         }
-        $formal = $request->rule === AutQualityRule::VERSION;
+        $formal = in_array($request->rule, [AutQualityRule::VERSION, AutQualityRule::BATCH], true);
         if (!$formal && $request->rule !== AutContentPackage::RULE_VERSION) {
             throw new DriveFailure('rule_unapproved');
         }
@@ -249,7 +252,7 @@ final class AutRegistration
         $reviews = [];
         if ($pkg !== null) {
             try {
-                if ($pkg->manifest['rule_version'] === AutQualityRule::VERSION) {
+                if ($pkg->manifest['rule_version'] !== AutContentPackage::RULE_VERSION) {
                     $manifest = $pkg->manifest;
                     try {
                         AutQualityRule::requireActive(

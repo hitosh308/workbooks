@@ -54,6 +54,17 @@ final readonly class QueueCommands
         } elseif ($command !== 'queue-state') {
             QueueDocument::check(!$stopped, 'queue_stopped');
         }
+        if ($profile->batch) {
+            return (new BatchCommands(
+                $this->private,
+                $this->work,
+                $this->settings,
+                $this->run,
+                $this->drive,
+                $this->database,
+                $profile,
+            ))->execute($command, $input);
+        }
         $queue = new ProductionQueue(
             $this->private . '/aut-queue-state.json',
             $profile,
@@ -183,28 +194,14 @@ final readonly class QueueCommands
             $issued->setTimezone($jst)->format('Y-m-d') === $now->setTimezone($jst)->format('Y-m-d'),
             'support_not_refreshed',
         );
-        $file = $client->metadata($this->settings->id('support_file_id'));
-        ProductionQueue::matchFile([
-            'id' => $receipt['drive_file_id'], 'sha256Checksum' => $receipt['zip_sha256'],
-            'size' => $receipt['zip_size'], 'version' => $receipt['drive_version'],
-        ], $file);
-        QueueDocument::check(
-            $receipt['drive_parent_id'] === $this->settings->id('support_folder_id'),
-            'support_integrity',
-        );
-
-        foreach (glob($this->work . '/support-observation-' . $local['snapshot_id'] . '-*.json') ?: [] as $path) {
-            $prior = QueueDocument::read($path);
-            ProductionQueue::matchFile($prior['after'], $file);
-        }
         $name = 'queue-plan-support.zip';
-        $observed = $client->inspectFixed('support', fn(StreamInterface $body) => $this->saveBody($name, $body), $file);
-        // Preserve issuance values; record this later, byte-verified observation separately.
-        $audit = $this->work . '/support-observation-' . $local['snapshot_id'] . '-'
-            . $observed['version'] . '.json';
-        if (!DriveSettings::exists($audit)) {
-            QueueDocument::save($audit, ['issuance' => $receipt, 'before' => $file, 'after' => $observed]);
-        }
+        SupportReceipts::observe(
+            $this->work,
+            $this->settings,
+            $client,
+            $receipt,
+            fn(StreamInterface $body) => $this->saveBody($name, $body),
+        );
         $path = $this->work . '/in-' . $name;
         $limit = $this->settings->maxBytes();
         QueueDocument::check(SupportArchive::verify($path, $this->settings->environment, $limit)

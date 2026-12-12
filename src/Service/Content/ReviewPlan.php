@@ -36,7 +36,7 @@ final class ReviewPlan
         foreach ($package->data['reviews'] as $i => $r) {
             $path = "reviews/$i";
             try {
-                if ($version === AutQualityRule::VERSION) {
+                if (in_array($version, [AutQualityRule::VERSION, AutQualityRule::BATCH], true)) {
                     throw new AdminDenied('正式登録前ルールは手動レビュー経路では登録できません。', 422);
                 }
                 if (in_array($version, AutQualityRule::NON_MANUAL_VERSIONS, true)) {

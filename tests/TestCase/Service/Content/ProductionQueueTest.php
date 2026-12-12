@@ -5,9 +5,11 @@ namespace App\Test\TestCase\Service\Content;
 
 use App\Service\Content\AutQualityRule;
 use App\Service\Content\Cnt122QualityRule;
+use App\Service\Content\Queue\BatchQueue;
 use App\Service\Content\Queue\ProductionQueue;
 use App\Service\Content\Queue\QueueDocument;
 use App\Service\Content\Queue\QueueProfile;
+use App\Service\Drive\BatchCommands;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveRun;
 use App\Service\Drive\DriveSettings;
@@ -72,6 +74,80 @@ final class ProductionQueueTest extends TestCase
         rmdir($this->private);
         putenv($this->rule === false ? 'AUT_QUALITY_APPROVED_RULE' : 'AUT_QUALITY_APPROVED_RULE=' . $this->rule);
         parent::tearDown();
+    }
+
+    public function testDrainedGenerationAndBatchAttemptSelection(): void
+    {
+        $file = $this->private . '/aut-queue-profile.json';
+        $profile = QueueDocument::read($file);
+        unset($profile['observer'], $profile['observer_email']);
+        QueueDocument::save($file, [
+            'format' => 'aut-queue-profile-3', 'method' => 'WORK_PROCESS', 'generation' => 'second',
+            'max_requested' => 50, 'evidence_rule' => QueueProfile::EVIDENCE_RULE,
+            'official_mode' => QueueProfile::RETAINED_ORIGINAL, 'rule_version' => AutQualityRule::BATCH,
+            'approval_ref' => AutQualityRule::BATCH_APPROVAL,
+        ] + $profile);
+        $policy = QueueProfile::load($this->private);
+        $old = $this->store();
+        $claimed = $old->claim([ProductionQueue::INPUTS, $this->row('used', 0)], 'server', $this->now);
+        $path = $this->private . '/aut-queue-state.json';
+        copy($this->private . '/state.json', $path);
+        chmod($path, 0600);
+        $this->failure('queue_generation', fn() => new BatchQueue($this->private, $policy, true));
+        $old->hold($claimed, 'cancelled', $this->now);
+        copy($this->private . '/state.json', $path);
+        $queue = new BatchQueue($this->private, $policy, true);
+        $now = new DateTimeImmutable();
+        self::assertNull($queue->next([ProductionQueue::INPUTS, $this->row('used', 1)], $now));
+        $this->failure('queue_counts', fn() => $queue->next([ProductionQueue::INPUTS, $this->row('new', 1)], $now));
+        $this->failure('queue_counts', fn() => $policy->plan(51, []));
+        $scope = ['certification' => AutQualityRule::CERTIFICATION, 'exam' => AutQualityRule::EXAM];
+        $active = $scope + ['status' => 'DRAFT'];
+        $coverage = ['certifications' => [$active], 'exam_versions' => [$active],
+            'exam_domains' => [$active + ['domain' => 'DOMAIN']]];
+        foreach (['FIRST', 'SECOND'] as $code) {
+            $coverage['knowledge_items'][] = ['status' => 'DRAFT', 'knowledge' => $code];
+            $coverage['exam_knowledge'][] = $scope + ['knowledge' => $code, 'active_inclusions' => 0];
+            $coverage['domain_knowledge'][] = $scope + ['knowledge' => $code, 'domain' => 'DOMAIN'];
+        }
+        $setting = getenv('AUT_QUALITY_APPROVED_RULE_V2');
+        try {
+            putenv('AUT_QUALITY_APPROVED_RULE_V2=' . json_encode([
+                'enabled' => true, 'version' => AutQualityRule::BATCH, 'approval_ref' => AutQualityRule::BATCH_APPROVAL,
+                'publication_holds' => [], 'media' => 'NONE', 'masters' => 'EXISTING_ONLY',
+                'required_checks' => AutQualityRule::REQUIRED, 'starts_at' => '2020-01-01T00:00:00Z',
+            ] + $policy->identity(), JSON_THROW_ON_ERROR));
+            $input = $queue->next([ProductionQueue::INPUTS, array_replace($this->row('new', 1), [4 => 50])], $now);
+            $entry = $queue->stage($input, [], $coverage, [], $this->settings);
+            self::assertCount(50, $entry['request']['plan']);
+            self::assertArrayNotHasKey('grant', $entry);
+            self::assertArrayNotHasKey('package_id', $entry['request']);
+            $file = ['id' => 'first', 'version' => '1', 'sha256Checksum' => str_repeat('a', 64),
+                'size' => 10, 'mimeType' => DriveSettings::ZIP];
+            $observed = ['c' => ['completion' => ['first' => $file]],
+                'b' => ['evidence' => ['other' => ['id' => 'other', 'sha256Checksum' => str_repeat('b', 64)] + $file]]];
+            BatchCommands::observe($entry, $observed);
+            $observed['a'] = ['evidence' => ['late' => ['id' => 'late'] + $file]];
+            BatchCommands::observe($entry, $observed);
+            self::assertSame(['b', 'c', 'a'], array_keys($entry['attempts']));
+            $observed['c']['completion']['first']['version'] = '2';
+            BatchCommands::observe($entry, $observed);
+            $observed['c']['completion']['first']['version'] = '1';
+            $this->failure('queue_artifact_changed', fn() => BatchCommands::observe($entry, $observed));
+            self::assertNull($entry['state']);
+            $entry['state'] = 'HELD';
+            $queue->put($entry);
+            $issue = ['id' => 'receipt-1', 'stage' => 'RECEIPT', 'production_id' => 'P0001',
+                'revision' => 1, 'at' => BatchQueue::now(), 'reason' => 'fixture'];
+            $held = $queue->finding('new', $issue);
+            self::assertSame(1, $held['quality_summary']['detected_major_defects']);
+            self::assertSame($held, $queue->finding('new', $issue));
+            $entry['db_resolution_required'] = true;
+            $entry['state'] = 'HELD';
+            $this->failure('database_unconfirmed', fn() => $queue->put($entry));
+        } finally {
+            putenv($setting === false ? 'AUT_QUALITY_APPROVED_RULE_V2' : 'AUT_QUALITY_APPROVED_RULE_V2=' . $setting);
+        }
     }
 
     public function testDailyPriorityTieStableAcrossSortingAndNoReuse(): void

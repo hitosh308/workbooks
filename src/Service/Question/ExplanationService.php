@@ -3,7 +3,10 @@ declare(strict_types=1);
 
 namespace App\Service\Question;
 
+use App\Service\Content\AutContentPackage;
 use App\Service\Content\AutPublication;
+use App\Service\Content\AutQualityRule;
+use App\Service\Content\Cnt122QualityRule;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Http\Exception\ServiceUnavailableException;
@@ -87,7 +90,7 @@ final class ExplanationService
         $marks = implode(',', array_fill(0, count($versions), '?'));
         $readLock = $this->sharedLock($lock);
         $reviews = $this->db->execute(
-            "SELECT v.id AS version_id, r.id AS review_id, r.reviewed_at
+            "SELECT v.id AS version_id, r.id AS review_id, r.reviewed_at,r.review_type,r.rule_version
              FROM question_versions v JOIN quality_reviews r ON r.id = v.approved_quality_review_id
              WHERE v.id IN ($marks) AND r.question_version_id = v.id AND r.content_hash = v.content_hash
                  AND ((r.review_type = 'INDEPENDENT_AI' AND r.result IN ('PASS', 'WARN'))
@@ -100,9 +103,47 @@ final class ExplanationService
         }
         $sources = $this->sources(array_map('intval', array_column($reviews, 'version_id')), $lock);
         $items = $this->items(array_map('intval', array_column($reviews, 'review_id')), $lock);
+        $automatic = array_filter($reviews, static fn($r) => $r['review_type'] === AutPublication::TYPE);
+        $contracts = [];
+        if ($automatic) {
+            $ids = array_map('intval', array_column($automatic, 'version_id'));
+            $places = implode(',', array_fill(0, count($ids), '?'));
+            $events = $this->db->execute(
+                "SELECT target_id,reason FROM publication_events WHERE target_type='question_versions'
+                    AND action='adopt-preregistration' AND target_id IN ($places)" . $readLock,
+                $ids,
+            )->fetchAll('assoc');
+            foreach ($events as $event) {
+                $data = json_decode($event['reason'], true);
+                if (isset($data['review'], $data['record']['contract'])) {
+                    $contracts[$event['target_id']][$data['review']] = $data['record'];
+                }
+            }
+        }
         $ready = [];
         foreach ($reviews as $review) {
             $version = (int)$review['version_id'];
+            if ($review['review_type'] === AutPublication::TYPE) {
+                $required = match ($review['rule_version']) {
+                    AutQualityRule::BATCH => AutQualityRule::REQUIRED,
+                    AutContentPackage::RULE_VERSION, AutQualityRule::VERSION => Cnt122QualityRule::CHECKS,
+                    default => [],
+                };
+                $rows = $items[(int)$review['review_id']] ?? [];
+                $record = $contracts[$version][$review['review_id']] ?? [];
+                $batch = $review['rule_version'] === AutQualityRule::BATCH;
+                if (
+                    ($record['contract'] ?? null) !== ($batch ? AutPublication::BATCH : AutPublication::CONTRACT)
+                    || ($record['rule_version'] ?? null) !== $review['rule_version']
+                    || ($batch && (($record['required_checks'] ?? null) !== $required || isset($record['score'])))
+                    || !$required || count($rows) !== count($required)
+                    || array_diff($required, array_column($rows, 'check_code'))
+                    || ($review['rule_version'] === AutQualityRule::BATCH
+                        && array_diff(array_column($rows, 'result'), ['PASS']))
+                ) {
+                    continue;
+                }
+            }
             $verifiedAt = self::verifiedAt((string)$review['reviewed_at']);
             if (
                 $verifiedAt !== null && self::hasEvidence($sources[$version] ?? [])

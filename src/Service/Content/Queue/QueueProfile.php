@@ -14,6 +14,7 @@ final readonly class QueueProfile
     public const RETAINED_ORIGINAL = 'RETAINED_ORIGINAL';
     public const EVIDENCE_RULE = 'AUT010-EVIDENCE-1';
 
+    public bool $batch;
     public string $environment;
     public string $generation;
     public string $worker;
@@ -33,13 +34,17 @@ final readonly class QueueProfile
     {
         $format = $data['format'] ?? null;
         $method = $data['method'] ?? null;
-        $versioned = $format === 'aut-queue-profile-2'
+        $this->batch = $format === 'aut-queue-profile-3';
+        $versioned = ($format === 'aut-queue-profile-2' || $this->batch)
             && ($data['evidence_rule'] ?? null) === self::EVIDENCE_RULE
             && in_array($data['official_mode'] ?? null, [self::RETAINED_ORIGINAL, self::PUBLIC_REFERENCE], true);
         $legacy = $format === 'aut-queue-profile-1'
             && !array_key_exists('evidence_rule', $data) && !array_key_exists('official_mode', $data);
         $work = $versioned && $method === self::WORK_PROCESS;
         QueueDocument::check(($legacy || $versioned)
+            && (!$this->batch || ($work && ($data['max_requested'] ?? null) === 50
+                && ($data['rule_version'] ?? null) === AutQualityRule::BATCH
+                && ($data['approval_ref'] ?? null) === AutQualityRule::BATCH_APPROVAL))
             && ($work
                 ? !array_key_exists('observer', $data) && !array_key_exists('observer_email', $data)
                 : self::independentObserver($data, $driveScope))
@@ -67,6 +72,7 @@ final readonly class QueueProfile
                     $slot['syllabus_ids'],
                     static fn($v) => !is_string($v) || trim($v) === '',
                 )
+                && (!$this->batch || $slot['choice_count'] === 4)
                 && is_int($slot['weight'] ?? null) && $slot['weight'] >= 1 && $slot['weight'] <= 100,
                 'queue_configuration',
             );
@@ -104,7 +110,7 @@ final readonly class QueueProfile
     /** @return array<string,string> */
     public function evidencePolicy(): array
     {
-        return $this->data['format'] === 'aut-queue-profile-2' ? [
+        return $this->data['format'] !== 'aut-queue-profile-1' ? [
             'rule' => self::EVIDENCE_RULE,
             'method' => $this->method,
             'official_mode' => $this->officialMode,
@@ -123,8 +129,10 @@ final readonly class QueueProfile
     {
         return [
             'environment' => $this->environment, 'certification' => AutQualityRule::CERTIFICATION,
-            'exam' => AutQualityRule::EXAM, 'rule_version' => AutQualityRule::VERSION,
-            'approval_ref' => AutQualityRule::APPROVAL, 'skill_commit' => $this->data['skill_commit'],
+            'exam' => AutQualityRule::EXAM,
+            'rule_version' => $this->batch ? AutQualityRule::BATCH : AutQualityRule::VERSION,
+            'approval_ref' => $this->batch ? AutQualityRule::BATCH_APPROVAL : AutQualityRule::APPROVAL,
+            'skill_commit' => $this->data['skill_commit'],
         ];
     }
 
@@ -136,6 +144,7 @@ final readonly class QueueProfile
      */
     public function plan(int $requested, array $coverage): array
     {
+        QueueDocument::check(!$this->batch || $requested === 50, 'queue_counts');
         $allocation = $this->data['allocation'];
         $byKnowledge = [];
         foreach ($coverage['exam_knowledge'] ?? [] as $row) {
@@ -152,6 +161,19 @@ final readonly class QueueProfile
         foreach ($allocation as $slot) {
             QueueDocument::check(isset($byKnowledge[$slot['knowledge']])
                 && !array_diff($slot['domains'], array_keys($links[$slot['knowledge']] ?? [])), 'queue_plan_scope');
+        }
+        if ($this->batch) {
+            $active = static fn(array $row): bool => in_array($row['status'], ['DRAFT', 'PUBLISHED'], true)
+                && ($row['certification'] ?? AutQualityRule::CERTIFICATION) === AutQualityRule::CERTIFICATION
+                && ($row['exam'] ?? AutQualityRule::EXAM) === AutQualityRule::EXAM;
+            QueueDocument::check(array_filter($coverage['certifications'] ?? [], $active)
+                && array_filter($coverage['exam_versions'] ?? [], $active), 'queue_plan_scope');
+            $domains = array_column(array_filter($coverage['exam_domains'] ?? [], $active), 'domain');
+            $knowledge = array_column(array_filter($coverage['knowledge_items'] ?? [], $active), 'knowledge');
+            foreach ($allocation as $slot) {
+                QueueDocument::check(in_array($slot['knowledge'], $knowledge, true)
+                    && !array_diff($slot['domains'], $domains), 'queue_plan_scope');
+            }
         }
         $weights = array_column($allocation, 'weight');
         $total = array_sum($weights);

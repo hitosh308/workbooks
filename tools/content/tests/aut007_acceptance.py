@@ -16,6 +16,7 @@ HERE = Path(__file__).resolve().parent
 SKILL = HERE.parent / "skills" / "shikakumo-preregistration"
 sys.path.insert(0, str(SKILL))
 
+import batch
 import contract as c
 import produce as p
 import work_queue as exchange
@@ -705,8 +706,123 @@ class Work(unittest.TestCase):
             c.read_support(self.support.read_bytes(), "staging", 100)
 
 
+def batch_fixture(directory, raw, common=False, original=None):
+    manifest, authoring, _, _ = c.read_support(raw, "staging", batch=True)
+    master = next(row for row in authoring["domain_knowledge"] if row["certification"] == batch.RULE["certification"])
+    source = next(row for row in authoring["sources"] if row["code"] == "FIXTURE-SOURCE")
+    official = {"format": "aut-comparison-population-1", "rows": []}
+    request = batch.RULE | {"format": "aut-production-request-2", "generation": "fixture", "requested": 50,
+        "request_id": "batch-one", "run_id": "run-"+"a"*32, "created_by": "work", "skill_commit": "f"*40,
+        "plan": {f"P{i:04}": {"sort_order": i, "choice_count": 4, "practice_only": False, "difficulty": "BASIC",
+                 "knowledge": master["knowledge"], "domains": [master["domain"]], "learning_goal": f"goal-{i}",
+                 "syllabus_ids": ["synthetic"]} for i in range(1, 51)},
+        "support": {"drive_file_id": "support", "drive_parent_id": "parent", "drive_version": "1",
+                    "manifest": manifest, "zip_sha256": c.sha(raw), "zip_size": len(raw)},
+        "official_sha256": c.digest(official), "prepared_at": c.now(), "evidence_policy": {"method": c.WORK_PROCESS,
+                    "rule": c.EVIDENCE_RULE, "official_mode": "RETAINED_ORIGINAL"}}
+    request["request_sha256"] = c.digest(request)
+    if original:
+        request = original["request"]
+    queue = {"environment": "staging", "request": request, "generation": "fixture", "format": "aut-drive-queue-2",
+             "state": "READY", "official_examples": official}
+    p.save(directory / "queue.json", queue)
+    observed = {"generation": "fixture", "file_id": "support", "parent_id": "parent",
+                "worker": "work", "started_at": c.now(), "downloaded_at": c.now()}
+    if original:
+        observed.update(version="2", after_version="3")
+    batch.start(directory, queue, raw, observed, "f"*40)
+    saved = p.load(directory / "run.json")["observation"]
+    assert saved["version"] == observed.get("version") and saved["after_version"] == observed.get("after_version")
+    assert saved["zip_sha256"] == c.sha(raw) and saved["zip_size"] == len(raw)
+    agent = {"id": "author", "context_id": "author-context", "model_name": None}
+    ref = {"code": source["code"], "reference_location": "fictional section", "purpose": "ANSWER"}
+    drafts = {key: {"author": agent, "question": {"local_id": key, "version_no": 1, "question_type": "SINGLE",
+              "required_selection_count": None, "knowledge": slot["knowledge"], "difficulty": "BASIC",
+              "shuffle_enabled": False, "body": "架空標本" + c.sha(key.encode())[:18], "explanation": "架空解説" + key,
+              "media": [], "sources": [ref], "choices": [{"code": f"CH-{i}", "is_correct": i == 1,
+              "body": key + str(i), "explanation": "理由" + str(i)} for i in range(4)]}} for key, slot in request["plan"].items()}
+    if common:
+        drafts = dict(list(drafts.items())[:3])
+    groups = batch.freeze(directory, 1, drafts)
+    rights = {"status": "PERMITTED", "terms": "fixture terms", "basis": "synthetic"}
+    contexts = {}
+    for group, bundle in groups.items():
+        context = f"context-{group}"
+        event = {"reviewer": agent | {"id": "reviewer", "context_id": context},
+                 "work_launch": {"inherited_context": "NONE", "reviewer_context_id": context, "launched_at": c.now()},
+                 "distributed_at": c.now(), "received_at": c.now(), "distribution": bundle,
+                 "responses": [{"question_id": q["question_id"], "ids": [q["choices"][1]["id"]]} for q in bundle]}
+        if common:
+            event["responses"].pop()
+        sent = batch.seal(directory, 1, group, event)
+        reports = {}
+        for key, value in sent.items():
+            contexts[key] = context
+            out = {"suitability_evidence": "fixture scope", "recommendations": ["more detail"],
+                   "checks": [{"check_code": k, "result": "PASS", "findings": "fixture", "evidence": ["fixture §1"]}
+                              for k in sorted(batch.CHECKS)],
+                   "major_defects": [], "rights": {"rights_checked_at": c.now(), "authorship_rights": rights,
+                   "sources": [ref | {"url": source["url"], "rights": rights, "basis": "fixture", "checked_at": c.now()}]}}
+            if key == "P0004":
+                out["checks"][0]["result"] = "NOT_CHECKED"
+            if key == "P0001" or key == "P0002" and not common:
+                out["checks"][0]["result"] = "FAIL"
+                out["major_defects"].append({"scope": "BATCH" if common else "ITEM", "id": "defect-" + key, "reason": "fictional error",
+                                             "stage": "B", "at": c.now()})
+            reports[key] = {"reviewer_context_id": context, "output": out, "sent": value["release"],
+                            "sent_at": c.now(), "received_at": c.now()}
+        batch.review(directory, 1, reports)
+        if "P0004" in reports:
+            ident = "P0004"
+            draft = drafts[ident]
+            fixed = draft | {"reason": "synthetic clarification",
+                             "question": draft["question"] | {"explanation": "clarification"}}
+            revised = batch.freeze(directory, 2, {ident: fixed})[group]
+            event.update(distribution=revised, distributed_at=c.now(), received_at=c.now(),
+                         responses=[{"question_id": revised[0]["question_id"], "ids": [revised[0]["choices"][1]["id"]]}])
+            try:
+                batch.seal(directory, 2, group, event)
+                raise AssertionError("already disclosed context")
+            except ValueError as error:
+                assert "reused" in str(error)
+            contexts[ident] = context = "second-context"
+            event.update(reviewer=event["reviewer"] | {"context_id": context},
+                         work_launch={"inherited_context": "NONE", "reviewer_context_id": context, "launched_at": c.now()},
+                         distributed_at=c.now(), received_at=c.now())
+            sent = batch.seal(directory, 2, group, event)
+            output = reports[ident]["output"]
+            output["checks"][0]["result"] = "PASS"
+            output["rights"]["rights_checked_at"] = output["rights"]["sources"][0]["checked_at"] = c.now()
+            report = {"reviewer_context_id": context, "output": output, "sent": sent[ident]["release"],
+                      "sent_at": c.now(), "received_at": c.now()}
+            assert batch.review(directory, 2, {ident: report}) == {ident: "PASS"}
+    machine, _ = batch.candidates(directory)
+    checks = {ident: {key: {"result": "CLEAR", "context_id": contexts[ident], "goal": "synthetic",
+              "conditions": "fixture", "basis": "fixture", "distractors": "fixture"} for key in pairs}
+              for ident, pairs in machine["pairs"].items() if ident in contexts}
+    reasons = {key: "fixture exception" for key in request["plan"] if key not in contexts or key == "P0001"
+               or key == "P0002" and not common}
+    result = batch.finish(directory, {"machine": machine, "checked_at": c.now(), "semantic": checks, "reasons": reasons})
+    if common:
+        assert result["counts"] == {"requested": 50, "passed": 0, "produced": 3, "held": 2, "failed": 1}
+        assert result["unproduced"] == 47 and result["batch_hold"]
+        assert not (directory / "completion.zip").exists()
+        batch.evidence(directory)
+        return
+    assert result["counts"]["passed"] == 48
+    batch.evidence(directory, "alternate" if original else "completion", (directory / "completion.zip").read_bytes())
+
+
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "--mysql-fixture":
+    if len(sys.argv) == 4 and sys.argv[1] == "--batch-fixture":
+        raw = Path(sys.argv[2]).read_bytes()
+        directory = Path(sys.argv[3])
+        batch_fixture(directory, raw)
+        (directory / "alternate").mkdir()
+        batch_fixture(directory / "alternate", raw, original=p.load(directory / "queue.json"))
+        (directory / "common").mkdir()
+        batch_fixture(directory / "common", raw, common=True)
+    elif len(sys.argv) == 4 and sys.argv[1] == "--mysql-fixture":
         work = Work()
         work.prepare(Path(sys.argv[3]), Path(sys.argv[2]))
         blind = work.freeze()

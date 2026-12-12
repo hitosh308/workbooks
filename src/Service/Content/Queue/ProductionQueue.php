@@ -65,7 +65,7 @@ final class ProductionQueue
             if (!$row || $row === ['']) {
                 continue;
             }
-            $input = $this->input($row);
+            $input = self::parseInput($row, $this->profile->maxRequested);
             $id = $input['request_id'];
             QueueDocument::check(!isset($incoming[$id]), 'queue_duplicate');
             $incoming[$id] = $input;
@@ -140,7 +140,7 @@ final class ProductionQueue
         $matches = array_values(array_filter($rows, static fn($row) => is_array($row)
             && ($row[0] ?? null) === $entry['input']['request_id']));
         QueueDocument::check(
-            count($matches) === 1 && $this->input($matches[0]) === $entry['input'],
+            count($matches) === 1 && self::parseInput($matches[0], $this->profile->maxRequested) === $entry['input'],
             'queue_request_changed',
         );
         QueueDocument::check($entry['approval_sha256'] === $this->profile->digest, 'queue_profile_changed');
@@ -489,12 +489,12 @@ final class ProductionQueue
      * @param list<mixed> $row
      * @return array{request_id:string,priority:int,certification:string,exam:string,requested:int,conditions:string,enabled:bool}
      */
-    private function input(array $row): array
+    public static function parseInput(array $row, int $maximum): array
     {
         QueueDocument::check(array_is_list($row) && count($row) === 7
             && QueueDocument::code($row[0]) && is_int($row[1]) && $row[1] >= 0 && $row[1] <= 999999
             && $row[2] === AutQualityRule::CERTIFICATION && $row[3] === AutQualityRule::EXAM
-            && is_int($row[4]) && $row[4] >= 1 && $row[4] <= $this->profile->maxRequested
+            && is_int($row[4]) && $row[4] >= 1 && $row[4] <= $maximum
             && is_string($row[5]) && strlen($row[5]) <= 4096 && !str_starts_with(ltrim($row[5]), '=')
             && is_bool($row[6]), 'queue_sheet');
 

@@ -4,7 +4,10 @@
     {"$ref": "#/$defs/manifest"},
     {"$ref": "#/$defs/reviews"},
     {"$ref": "#/$defs/evidence"},
-    {"$ref": "#/$defs/dispositions"}
+    {"$ref": "#/$defs/dispositions"},
+    {"$ref": "#/$defs/manifest2"},
+    {"$ref": "#/$defs/reviews2"},
+    {"$ref": "#/$defs/evidence2"}
   ],
   "$defs": {
     "manifest": {
@@ -604,6 +607,247 @@
         "history"
       ],
       "additionalProperties": false
-    }
+    },
+    "manifest2": {
+      "type": "object",
+      "properties": {
+        "format": {"const": "aut-content-2"},
+        "package_id": {"$ref": "#/$defs/uuid"},
+        "request_id": {"$ref": "#/$defs/code"},
+        "run_id": {"$ref": "#/$defs/code"},
+        "environment": {"enum": ["staging", "production"]},
+        "certification": {"$ref": "#/$defs/code"},
+        "exam": {"$ref": "#/$defs/code"},
+        "rule_version": {"const": "AUT012-PRE-1.0"},
+        "approval_ref": {"const": "AUT010-J18"},
+        "skill_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "created_at": {"$ref": "#/$defs/instant"},
+        "support": {"$ref": "#/$defs/support2"},
+        "counts": {
+          "type": "object",
+          "properties": {
+            "requested": {"const": 50},
+            "produced": {"type": "integer", "minimum": 1, "maximum": 50},
+            "passed": {"type": "integer", "minimum": 1, "maximum": 50},
+            "held": {"$ref": "#/$defs/count"},
+            "failed": {"$ref": "#/$defs/count"}
+          },
+          "required": ["requested", "produced", "passed", "held", "failed"],
+          "additionalProperties": false
+        },
+        "files": {
+          "type": "object",
+          "properties": {
+            "content.json": {"$ref": "#/$defs/file"},
+            "reviews.json": {"$ref": "#/$defs/file"},
+            "evidence.json": {"$ref": "#/$defs/file"}
+          },
+          "required": ["content.json", "reviews.json", "evidence.json"],
+          "additionalProperties": false
+        },
+        "attempt_id": {"$ref": "#/$defs/uuid"},
+        "request_sha256": {"$ref": "#/$defs/sha256"},
+        "generation": {"$ref": "#/$defs/code"}
+      },
+      "required": ["format", "package_id", "request_id", "run_id", "environment", "certification", "exam", "rule_version", "approval_ref", "skill_commit", "created_at", "support", "counts", "files", "attempt_id", "request_sha256", "generation"],
+      "additionalProperties": false
+    },
+    "reviews2": {
+      "type": "object",
+      "properties": {
+        "format": {"const": "aut-reviews-2"},
+        "package_id": {"$ref": "#/$defs/uuid"},
+        "request_id": {"$ref": "#/$defs/code"},
+        "run_id": {"$ref": "#/$defs/code"},
+        "environment": {"enum": ["staging", "production"]},
+        "certification": {"$ref": "#/$defs/code"},
+        "exam": {"$ref": "#/$defs/code"},
+        "rule_version": {"const": "AUT012-PRE-1.0"},
+        "approval_ref": {"const": "AUT010-J18"},
+        "created_at": {"$ref": "#/$defs/instant"},
+        "skill_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "reviews": {"type": "array", "items": {"$ref": "#/$defs/review2"}, "minItems": 1, "maxItems": 50},
+        "attempt_id": {"$ref": "#/$defs/uuid"},
+        "request_sha256": {"$ref": "#/$defs/sha256"},
+        "generation": {"$ref": "#/$defs/code"}
+      },
+      "required": ["format", "package_id", "request_id", "run_id", "environment", "certification", "exam", "rule_version", "approval_ref", "created_at", "skill_commit", "reviews", "attempt_id", "request_sha256", "generation"],
+      "additionalProperties": false
+    },
+    "evidence2": {
+      "type": "object",
+      "properties": {
+        "format": {"const": "aut-evidence-2"},
+        "quality_summary": {
+          "type": "object",
+          "required": ["detected_major_defects", "residual_major_defects"],
+          "properties": {
+            "detected_major_defects": {"$ref": "#/$defs/count"},
+            "residual_major_defects": {"const": {"passed": 0, "registration": null, "publication": null}}
+          },
+          "additionalProperties": false
+        },
+        "package_id": {"$ref": "#/$defs/uuid"},
+        "request_id": {"$ref": "#/$defs/code"},
+        "run_id": {"$ref": "#/$defs/code"},
+        "environment": {"enum": ["staging", "production"]},
+        "certification": {"$ref": "#/$defs/code"},
+        "exam": {"$ref": "#/$defs/code"},
+        "rule_version": {"const": "AUT012-PRE-1.0"},
+        "approval_ref": {"const": "AUT010-J18"},
+        "created_at": {"$ref": "#/$defs/instant"},
+        "skill_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "support": {"$ref": "#/$defs/support_proof2"},
+        "items": {"type": "array", "items": {"$ref": "#/$defs/evidence_item2"}, "minItems": 1, "maxItems": 50},
+        "attempt_id": {"$ref": "#/$defs/uuid"},
+        "request_sha256": {"$ref": "#/$defs/sha256"},
+        "generation": {"$ref": "#/$defs/code"}
+      },
+      "required": ["quality_summary", "format", "package_id", "request_id", "run_id", "environment", "certification", "exam", "rule_version", "approval_ref", "created_at", "skill_commit", "support", "items", "attempt_id", "request_sha256", "generation"],
+      "additionalProperties": false
+    },
+    "support2": {
+      "type": "object",
+      "properties": {
+        "snapshot_id": {"type": "string", "pattern": "^[0-9a-f]{32}$", "maxLength": 32},
+        "acquired_at": {"$ref": "#/$defs/instant"},
+        "generated_at": {"$ref": "#/$defs/instant"},
+        "verified_at": {"$ref": "#/$defs/instant"},
+        "use_started_at": {"$ref": "#/$defs/instant"},
+        "comparison_digest": {"$ref": "#/$defs/sha256"},
+        "projection_sha256": {"$ref": "#/$defs/sha256"},
+        "format": {"const": "support-2"}
+      },
+      "required": ["snapshot_id", "acquired_at", "generated_at", "verified_at", "use_started_at", "comparison_digest", "projection_sha256", "format"],
+      "additionalProperties": false
+    },
+    "support_proof2": {
+      "type": "object",
+      "properties": {
+        "identity": {"$ref": "#/$defs/support2"},
+        "environment": {"enum": ["staging", "production"]},
+        "authoring_sha256": {"$ref": "#/$defs/sha256"},
+        "coverage_sha256": {"$ref": "#/$defs/sha256"},
+        "registered_versions": {"$ref": "#/$defs/count"}
+      },
+      "required": ["identity", "environment", "authoring_sha256", "coverage_sha256", "registered_versions"],
+      "additionalProperties": false
+    },
+    "review2": {
+      "type": "object",
+      "properties": {
+        "target": {"$ref": "#/$defs/target2"},
+        "independent_answer_ids": {"type": "array", "items": {"$ref": "#/$defs/code"}, "minItems": 1, "maxItems": 20, "uniqueItems": true},
+        "answered_at": {"$ref": "#/$defs/instant"},
+        "answer_sha256": {"$ref": "#/$defs/sha256"},
+        "disclosed_at": {"$ref": "#/$defs/instant"},
+        "reviewed_at": {"$ref": "#/$defs/instant"},
+        "author": {"$ref": "#/$defs/agent"},
+        "reviewer": {"$ref": "#/$defs/agent"},
+        "suitability_evidence": {"$ref": "#/$defs/text"},
+        "checks": {"type": "array", "items": {"$ref": "#/$defs/check2"}, "minItems": 8, "maxItems": 8},
+        "major_defects": {"type": "array", "items": {"$ref": "#/$defs/text"}, "minItems": 0, "maxItems": 0},
+        "decision": {"enum": ["PASS", "HELD", "FAIL"]},
+        "recommendations": {"type": "array", "items": {"$ref": "#/$defs/text"}, "maxItems": 100}
+      },
+      "required": ["target", "independent_answer_ids", "answered_at", "answer_sha256", "disclosed_at", "reviewed_at", "author", "reviewer", "suitability_evidence", "checks", "major_defects", "decision", "recommendations"],
+      "additionalProperties": false
+    },
+    "target2": {
+      "type": "object",
+      "properties": {
+        "production_id": {"$ref": "#/$defs/code"},
+        "production_revision": {"$ref": "#/$defs/revision2"},
+        "environment": {"enum": ["staging", "production"]},
+        "certification": {"$ref": "#/$defs/code"},
+        "exam": {"$ref": "#/$defs/code"},
+        "import_id": {"$ref": "#/$defs/code"},
+        "import_version_no": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+        "knowledge": {"$ref": "#/$defs/code"},
+        "domains": {"type": "array", "items": {"$ref": "#/$defs/code"}, "minItems": 0, "maxItems": 500, "uniqueItems": true},
+        "content_hash": {"$ref": "#/$defs/sha256"},
+        "scope_hash": {"$ref": "#/$defs/sha256"}
+      },
+      "required": ["production_id", "production_revision", "environment", "certification", "exam", "import_id", "import_version_no", "knowledge", "domains", "content_hash", "scope_hash"],
+      "additionalProperties": false
+    },
+    "check2": {
+      "type": "object",
+      "properties": {
+        "check_code": {
+          "enum": ["REQUIRED_ANSWER_ACCURACY", "REQUIRED_ANSWER_UNIQUENESS", "REQUIRED_EXPLANATION_ACCURACY", "REQUIRED_CLARITY", "REQUIRED_SOURCE_VALIDITY", "REQUIRED_SYLLABUS_ALIGNMENT", "REQUIRED_DUPLICATION_COPYRIGHT", "REQUIRED_DATA_REGISTRATION"]
+        },
+        "result": {"enum": ["PASS", "FAIL", "NOT_CHECKED"]},
+        "findings": {"$ref": "#/$defs/text"},
+        "evidence": {"type": "array", "items": {"$ref": "#/$defs/text"}, "minItems": 1, "maxItems": 100}
+      },
+      "required": ["check_code", "result", "findings", "evidence"],
+      "additionalProperties": false
+    },
+    "evidence_item2": {
+      "type": "object",
+      "properties": {
+        "target": {"$ref": "#/$defs/target2"},
+        "blind": {"$ref": "#/$defs/blind"},
+        "neutral_mapping": {"$ref": "#/$defs/neutral_mapping"},
+        "fixed_answer": {
+          "type": "object",
+          "properties": {
+            "ids": {"type": "array", "items": {"$ref": "#/$defs/code"}, "minItems": 1, "maxItems": 20, "uniqueItems": true},
+            "reviewer_id": {"$ref": "#/$defs/code"},
+            "reviewer_context_id": {"$ref": "#/$defs/code"}
+          },
+          "required": ["ids", "reviewer_id", "reviewer_context_id"],
+          "additionalProperties": false
+        },
+        "sources": {"type": "array", "items": {"$ref": "#/$defs/source"}, "minItems": 1, "maxItems": 500},
+        "authorship_rights": {"$ref": "#/$defs/rights"},
+        "rights_checked_at": {"$ref": "#/$defs/instant"},
+        "attestation": {
+          "type": "object",
+          "properties": {
+            "reporter_id": {"$ref": "#/$defs/code"},
+            "separate_conversations": {"type": "boolean"},
+            "answer_hidden_until_fixed": {"type": "boolean"},
+            "statement": {"$ref": "#/$defs/text"}
+          },
+          "required": ["reporter_id", "separate_conversations", "answer_hidden_until_fixed", "statement"],
+          "additionalProperties": false
+        },
+        "history": {"type": "array", "items": {"$ref": "#/$defs/history2"}, "minItems": 1, "maxItems": 2},
+        "comparison_sha256": {"$ref": "#/$defs/sha256"}
+      },
+      "required": ["target", "blind", "neutral_mapping", "fixed_answer", "sources", "authorship_rights", "rights_checked_at", "attestation", "history", "comparison_sha256"],
+      "additionalProperties": false
+    },
+    "history2": {
+      "type": "object",
+      "properties": {
+        "revision": {"$ref": "#/$defs/revision2"},
+        "content_hash": {"$ref": "#/$defs/sha256"},
+        "scope_hash": {"$ref": "#/$defs/sha256"},
+        "support_sha256": {"$ref": "#/$defs/sha256"},
+        "reason": {"$ref": "#/$defs/text"},
+        "author_id": {"$ref": "#/$defs/code"},
+        "author_context_id": {"$ref": "#/$defs/code"},
+        "reviewer_id": {"$ref": "#/$defs/code"},
+        "reviewer_context_id": {"$ref": "#/$defs/code"},
+        "fixed_at": {"$ref": "#/$defs/instant"},
+        "distributed_at": {"$ref": "#/$defs/instant"},
+        "received_at": {"$ref": "#/$defs/instant"},
+        "answered_at": {"$ref": "#/$defs/instant"},
+        "disclosed_at": {"$ref": "#/$defs/instant"},
+        "reviewed_at": {"$ref": "#/$defs/instant"},
+        "blind_sha256": {"$ref": "#/$defs/sha256"},
+        "answer_sha256": {"$ref": "#/$defs/sha256"},
+        "disclosure_sha256": {"$ref": "#/$defs/sha256"},
+        "review_sha256": {"$ref": "#/$defs/sha256"},
+        "decision": {"enum": ["PASS", "HELD", "FAIL"]},
+        "archive": {"$ref": "#/$defs/artifact"}
+      },
+      "required": ["revision", "content_hash", "scope_hash", "support_sha256", "author_id", "author_context_id", "reviewer_id", "reviewer_context_id", "fixed_at", "distributed_at", "received_at", "answered_at", "disclosed_at", "reviewed_at", "blind_sha256", "answer_sha256", "disclosure_sha256", "review_sha256", "decision"],
+      "additionalProperties": false
+    },
+    "revision2": {"type": "integer", "minimum": 1, "maximum": 2}
   }
 }

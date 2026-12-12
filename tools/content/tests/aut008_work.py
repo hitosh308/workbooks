@@ -11,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "shikakumo-preregistration"))
 
+import batch
 import contract as c
 import official_examples as official
 import produce as p
@@ -32,6 +33,53 @@ def snapshot(number, granted):
 
 
 class WorkFaults(unittest.TestCase):
+    def test_batch_support_observations(self):
+        raw = b"actual zip bytes"
+        request = {"created_by": "work", "support": {"drive_version": "8", "drive_file_id": "zip",
+                   "drive_parent_id": "parent", "zip_size": len(raw), "zip_sha256": c.sha(raw)}}
+        obs = {"worker": "work", "file_id": "zip", "parent_id": "parent"}
+        for before, after in ((None, None), ("9", None), (None, "10"), ("9", "10")):
+            result = batch.support_observation(request, raw, obs | {"version": before, "after_version": after})
+            self.assertEqual((before, after), (result["version"], result["after_version"]))
+        for change in ({"version": "7"}, {"after_version": "7"}, {"version": "10", "after_version": "9"},
+                       {"version": 8}, {"version": "08"}, {"worker": None}, {"file_id": "other"},
+                       {"parent_id": "other"}):
+            with self.assertRaises(ValueError):
+                batch.support_observation(request, raw, obs | change)
+        with self.assertRaises(ValueError):
+            batch.support_observation(request, raw.upper(), obs)
+
+
+    def test_batch_candidates_without_top_n_truncation(self):
+        def row(text, choices, knowledge):
+            return {"body": text, "choices": [{"body": x} for x in choices],
+                    "knowledge": knowledge, "learning_goal": knowledge}
+
+        sample = row("ＡＢＣ の適用条件を説明する", ["壱", "弐"], "first")
+        rows = {"target": sample, "exact": row("abc の適用条件を説明する", ["弐", "壱"], "x"),
+                "near": row("ABC の適用条件を説明せよ", ["朝", "夕"], "other"),
+                "unrelated": row("全く別の設問", ["赤", "緑"], "color")}
+        rows.update({str(i): row("同じ論点を言い換える", ["海", "空"], "first") for i in range(60)})
+        result = batch.compare_rows(rows, {"target": {"target": {"production_revision": 2}}})
+        pairs = result["pairs"]["target"]
+        self.assertEqual(len(pairs), 62)
+        self.assertEqual(pairs["exact"], "EXACT")
+        self.assertEqual(pairs["near"], "SIMILAR")
+        self.assertNotIn("unrelated", pairs)
+        self.assertEqual({}, batch.compare_rows({"target": sample}, {"target": {"target": {}}})["pairs"])
+
+    def test_batch_requires_local_fixed_answers_and_at_most_one_correction(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            p.save(root / "run.json", {"request": {"plan": {"P0001": {}}}})
+            with self.assertRaises(ValueError):
+                batch.freeze(root, 3, {"P0001": {}})
+            with self.assertRaises((FileNotFoundError, ValueError)):
+                batch.review(root, 1, {"P0001": {}})
+            p.save(root / "blind-1-0.json", [{"question_id": "Q-one"}])
+            with self.assertRaises(ValueError):
+                batch.seal(root, 1, 0, {"distribution": [], "responses": []})
+
     def test_claim_and_grant_use_fresh_matching_queue_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

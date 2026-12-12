@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Test\TestCase\Service\Drive;
 
+use App\Service\Content\Queue\BatchQueue;
 use App\Service\Drive\DriveClient;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveFiles;
@@ -209,6 +210,15 @@ class DriveClientTest extends TestCase
             . $manifest['snapshot_id'] . '-9.json'), true);
         self::assertSame('8', $audit['issuance']['drive_version']);
         self::assertSame('9', $audit['after']['version']);
+        $this->failure('queue_artifact_changed', fn() => SupportReceipts::observe(
+            $this->work,
+            $settings,
+            $this->client(),
+            $receipt,
+            static function (): void {
+            },
+            '10',
+        ));
         self::assertSame(0, $this->patches);
         $this->version = 8;
         $this->failure('queue_artifact_changed', fn() => $method->invoke(
@@ -560,6 +570,70 @@ class DriveClientTest extends TestCase
         self::assertSame(0, $this->patches);
     }
 
+    public function testResultsV2UsesTypedCellsAndReconcilesUnknownWrite(): void
+    {
+        $this->profile([
+            'queue_enabled' => '1', 'queue_file_id' => 'fixed-queue', 'queue_sheet_id' => 'owner-sheet',
+            'queue_worker_email' => 'worker@example.invalid', 'queue_owner_email' => 'owner@example.invalid',
+            'request_folder_id' => 'requests', 'evidence_folder_id' => 'evidence', 'processed_folder_id' => 'processed',
+            'results_sheet_id' => 'display', 'results_tab_id' => '42',
+        ]);
+        $rows = [['values' => array_map(static fn($v) => [
+            'userEnteredValue' => ['stringValue' => $v],
+        ], BatchQueue::HEADER)]];
+        $writes = 0;
+        $tab = 42;
+        $this->override = static function (RequestInterface $request) use (&$rows, &$writes, &$tab): ?array {
+            $uri = $request->getUri();
+            $id = basename($uri->getPath());
+            if ($uri->getHost() === 'sheets.googleapis.com') {
+                self::assertSame('Bearer fixture-write', $request->getHeaderLine('Authorization'));
+                if ($request->getMethod() === 'POST') {
+                    self::assertSame('display:batchUpdate', $id);
+                    $payload = json_decode((string)$request->getBody(), true, flags: JSON_THROW_ON_ERROR);
+                    $write = $payload['requests'][0]['updateCells'];
+                    self::assertSame(42, $write['start']['sheetId']);
+                    $rows = $write['rows'];
+                    self::assertSame(['stringValue' => '=literal'], $rows[1]['values'][17]['userEnteredValue']);
+                    self::assertSame(['numberValue' => 48], $rows[1]['values'][13]['userEnteredValue']);
+                    self::assertSame(['boolValue' => false], $rows[1]['values'][19]['userEnteredValue']);
+                    $writes++;
+
+                    return [503, 'lost response'];
+                }
+                self::assertSame('display', $id);
+                self::assertStringContainsString('ResultsV2%21A%3AT', $uri->getQuery());
+
+                return [200, ['sheets' => [['properties' => ['sheetId' => $tab, 'title' => 'ResultsV2'],
+                    'data' => [['rowData' => $rows]]]]]];
+            }
+
+            return match ($id) {
+                'requests' => [200, ['id' => $id, 'trashed' => false, 'parents' => ['exchange'],
+                    'mimeType' => DriveSettings::FOLDER]],
+                'display' => [200, ['id' => $id, 'trashed' => false, 'parents' => ['requests'],
+                    'mimeType' => 'application/vnd.google-apps.spreadsheet', 'version' => '4',
+                    'owners' => [['emailAddress' => 'owner@example.invalid']], 'capabilities' => ['canEdit' => true]]],
+                default => null,
+            };
+        };
+        $client = $this->client();
+        $next = [BatchQueue::HEADER, array_replace(array_fill(0, 20, ''), [
+            0 => 'request-A', 1 => 'DONE', 13 => 48, 17 => '=literal', 18 => false, 19 => false,
+        ])];
+        $sync = static fn() => $client->syncResults([BatchQueue::HEADER], $next);
+        $this->failure('transport', $sync);
+        $sync();
+        $tab = 0;
+        $this->failure('sheet_identity', $sync);
+        $tab = 42;
+        $rows[1]['values'][0]['userEnteredValue'] = ['stringValue' => 'another'];
+        $this->failure('sheet_conflict', $sync);
+        $rows[1]['values'][0]['userEnteredValue'] = ['formulaValue' => '=1'];
+        $this->failure('sheet_value', $sync);
+        self::assertSame(1, $writes);
+    }
+
     public function testQueueReadsOnlyTheApprovedSheetAndVersionedPrivateEvidence(): void
     {
         $this->profile([
@@ -815,10 +889,20 @@ class DriveClientTest extends TestCase
         self::assertSame(2, $resumed->sync($next)['number']);
         self::assertSame(2, $updates);
         $this->failure('queue_generation', fn() => $queue->sync(['generation' => 'different'] + $projection));
+        $old = file_get_contents($this->work . '/queue-publication.json');
+        $batch = ['format' => 'aut-drive-queue-2', 'generation' => 'second', 'previous_generation' => 'fixture',
+            'environment' => 'staging', 'state' => 'READY'];
+        $this->failure('queue_generation', fn() => $queue->sync(['previous_generation' => 'other'] + $batch));
+        $published = $queue->sync($batch);
+        self::assertSame($published, $queue->sync($batch));
+        self::assertSame('aut-drive-queue-2', json_decode($media, true)['format']);
+        self::assertSame($old, file_get_contents($this->work . '/queue-publication.json'));
+        self::assertSame($media, file_get_contents($this->work . '/batch-queue-1.json'));
         $version++;
         $media = $original;
         $this->failure('queue_publication', fn() => $queue->sync($projection));
-        self::assertSame(2, $updates);
+        $this->failure('queue_publication', fn() => $queue->sync($batch));
+        self::assertSame(3, $updates);
     }
 
     /** Exercise a freshly generated MySQL archive using the same fixture transport as the isolated Drive cases. */
@@ -927,7 +1011,9 @@ class DriveClientTest extends TestCase
             $jwt = JWT::decode($credentials['assertion'], new Key($this->publicKey, 'RS256'));
             self::assertSame(DriveSettings::TOKEN_URI, $jwt->aud);
             self::assertSame(self::EMAIL, $jwt->iss);
-            self::assertContains($jwt->scope, [DriveTokens::READ, DriveTokens::WRITE]);
+            self::assertContains($jwt->scope, [
+                DriveTokens::READ, DriveTokens::WRITE, 'https://www.googleapis.com/auth/spreadsheets',
+            ]);
             $this->history[] = $jwt->scope;
             $write(json_encode([
                 'token_type' => 'Bearer', 'expires_in' => 3600,
