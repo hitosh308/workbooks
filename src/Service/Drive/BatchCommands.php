@@ -47,7 +47,7 @@ final class BatchCommands
      * @param array<string,mixed> $input
      * @return array<string,mixed>
      */
-    public function execute(string $command, array $input): array
+    public function execute(string $command, array $input, bool $manualIssue = false): array
     {
         $this->settings->resultsSheetUrl();
         $queue = $this->queue = new BatchQueue($this->private, $this->profile, $command === 'queue-initialize');
@@ -94,7 +94,7 @@ final class BatchCommands
         }
         $this->ledger();
         if (!$entry && $command === 'queue-tick') {
-            $entry = $this->prepare();
+            $entry = $this->prepare($manualIssue);
         }
         if (!$entry) {
             if ($queue->state()['waiting']) {
@@ -184,9 +184,9 @@ final class BatchCommands
     }
 
     /** @return array<string,mixed>|null */
-    private function prepare(): ?array
+    private function prepare(bool $manualIssue): ?array
     {
-        $input = $this->queue->next($this->drive->queueRows(), new DateTimeImmutable());
+        $input = $this->queue->next($this->drive->queueRows(), new DateTimeImmutable(), $manualIssue);
         if ($input === null) {
             return null;
         }

@@ -51,12 +51,12 @@ final class ProductionQueue
     }
 
     /**
-     * Import owner inputs, then claim at most one run per JST calendar date.
+     * Import owner inputs, then claim once per JST date unless the owner explicitly issues another run.
      *
      * @param list<list<mixed>> $rows
      * @return array<string,mixed>
      */
-    public function claim(array $rows, string $execution, DateTimeImmutable $now): array
+    public function claim(array $rows, string $execution, DateTimeImmutable $now, bool $manualIssue = false): array
     {
         QueueDocument::check(QueueDocument::code($execution), 'queue_executor');
         QueueDocument::check(array_shift($rows) === self::INPUTS && count($rows) <= 500, 'queue_sheet');
@@ -98,7 +98,7 @@ final class ProductionQueue
 
             return $active;
         }
-        if (!$pending || $this->state['last_day'] === $day) {
+        if (!$pending || ($this->state['last_day'] === $day && !$manualIssue)) {
             $this->save();
 
             return ['state' => 'IDLE'];

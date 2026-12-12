@@ -34,6 +34,7 @@ if ($command === '--help' && $argc === 2) {
     echo "Fixed file roles: support, results (queue.json is managed by queue commands)\n";
     echo "Staging queue commands: queue-initialize, queue-state, queue-tick, queue-register,\n";
     echo "  queue-hold, queue-resume, queue-official\n";
+    echo "Owner issuance: queue-tick --manual-issue (bypass only the JST daily limit)\n";
     exit(0);
 }
 $expected = [
@@ -42,7 +43,8 @@ $expected = [
     'queue-initialize' => 2, 'queue-state' => 2, 'queue-tick' => 2, 'queue-register' => 2,
     'queue-hold' => 2, 'queue-resume' => 2, 'queue-official' => 2,
 ];
-if (!isset($expected[$command]) || $argc !== $expected[$command]) {
+$manualIssue = $command === 'queue-tick' && $argc === 3 && $id === '--manual-issue';
+if (!isset($expected[$command]) || ($argc !== $expected[$command] && !$manualIssue)) {
     fwrite(STDERR, "Invalid arguments. Use --help.\n");
     exit(2);
 }
@@ -76,6 +78,7 @@ $audit = static function (
     $started,
     $command,
     $target,
+    $manualIssue,
 ): void {
     $record = [
         'time' => gmdate('Y-m-d\TH:i:s\Z'), 'environment' => $environment, 'operation' => $command,
@@ -83,6 +86,9 @@ $audit = static function (
     ];
     if ($automation) {
         $record['duration_ms'] = (int)((hrtime(true) - $started) / 1000000);
+    }
+    if ($command === 'queue-tick') {
+        $record['manual_issue'] = $manualIssue;
     }
     if ($command === 'register-package' && $registrationResult !== null) {
         $record += $registrationResult;
@@ -129,6 +135,7 @@ try {
         $run,
         $command,
         $queueOperation,
+        $manualIssue,
         $id,
         $argv,
         $root,
@@ -178,7 +185,8 @@ try {
                 $input = trim($bytes) === '{}' ? [] : QueueDocument::decode($bytes);
             }
 
-            return (new QueueCommands($private, $work, $settings, $run, $drive, $db))->execute($command, $input);
+            return (new QueueCommands($private, $work, $settings, $run, $drive, $db))
+                ->execute($command, $input, $manualIssue);
         }
         if ($command === 'register-package') {
             $recorded = static function (array $result) use (&$registrationResult, $audit): void {

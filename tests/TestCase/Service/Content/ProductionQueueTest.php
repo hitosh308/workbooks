@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Test\TestCase\Service\Content;
 
+use App\Service\Admin\AdminDenied;
 use App\Service\Content\AutQualityRule;
 use App\Service\Content\Cnt122QualityRule;
 use App\Service\Content\Queue\BatchQueue;
@@ -13,6 +14,7 @@ use App\Service\Drive\BatchCommands;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveRun;
 use App\Service\Drive\DriveSettings;
+use App\Service\Drive\QueueCommands;
 use App\Service\Drive\QueueSubmissions;
 use Closure;
 use DateTimeImmutable;
@@ -82,7 +84,7 @@ final class ProductionQueueTest extends TestCase
         $profile = QueueDocument::read($file);
         unset($profile['observer'], $profile['observer_email']);
         QueueDocument::save($file, [
-            'format' => 'aut-queue-profile-3', 'method' => 'WORK_PROCESS', 'generation' => 'second',
+            'format' => 'aut-queue-profile-3', 'method' => 'WORK_PROCESS', 'generation' => 'staging-generation-02',
             'max_requested' => 50, 'evidence_rule' => QueueProfile::EVIDENCE_RULE,
             'official_mode' => QueueProfile::RETAINED_ORIGINAL, 'rule_version' => AutQualityRule::BATCH,
             'approval_ref' => AutQualityRule::BATCH_APPROVAL,
@@ -112,11 +114,12 @@ final class ProductionQueueTest extends TestCase
         }
         $setting = getenv('AUT_QUALITY_APPROVED_RULE_V2');
         try {
-            putenv('AUT_QUALITY_APPROVED_RULE_V2=' . json_encode([
+            $approved = json_encode([
                 'enabled' => true, 'version' => AutQualityRule::BATCH, 'approval_ref' => AutQualityRule::BATCH_APPROVAL,
                 'publication_holds' => [], 'media' => 'NONE', 'masters' => 'EXISTING_ONLY',
                 'required_checks' => AutQualityRule::REQUIRED, 'starts_at' => '2020-01-01T00:00:00Z',
-            ] + $policy->identity(), JSON_THROW_ON_ERROR));
+            ] + $policy->identity(), JSON_THROW_ON_ERROR);
+            putenv('AUT_QUALITY_APPROVED_RULE_V2=' . $approved);
             $input = $queue->next([ProductionQueue::INPUTS, array_replace($this->row('new', 1), [4 => 50])], $now);
             $entry = $queue->stage($input, [], $coverage, [], $this->settings);
             self::assertCount(50, $entry['request']['plan']);
@@ -145,6 +148,42 @@ final class ProductionQueueTest extends TestCase
             $entry['db_resolution_required'] = true;
             $entry['state'] = 'HELD';
             $this->failure('database_unconfirmed', fn() => $queue->put($entry));
+
+            // Reopen an already initialized generation without altering its journal format or old records.
+            $queue = new BatchQueue($this->private, $policy);
+            $entry = $queue->active();
+            $entry['sheet_pending'] = false;
+            $queue->put($entry);
+            $queue->delivered($entry);
+            $previous = $queue->state();
+            $legacy = file_get_contents($path);
+            $rows = [ProductionQueue::INPUTS, array_replace($this->row('used', 0), [4 => 50]),
+                array_replace($this->row('new', 0), [4 => 50]),
+                array_replace($this->row('additional', 1), [4 => 50]),
+                array_replace($this->row('disabled', 0, false), [4 => 50])];
+            self::assertNull($queue->next($rows, $now));
+            $this->failure('queue_clock', fn() => $queue->next($rows, $now->modify('-1 day'), true));
+            putenv('AUT_QUALITY_APPROVED_RULE_V2');
+            $this->qualityDenied(fn() => $queue->next($rows, $now, true));
+            putenv('AUT_QUALITY_APPROVED_RULE_V2=' . $approved);
+            $input = $queue->next($rows, $now, true);
+            self::assertSame('additional', $input['request_id']);
+            $additional = $queue->stage($input, [], $coverage, [], $this->settings);
+            self::assertNotSame($entry['request']['run_id'], $additional['request']['run_id']);
+            self::assertSame($previous['last_day'], $queue->state()['last_day']);
+            self::assertSame($previous['entries'], array_diff_key($queue->state()['entries'], ['additional' => true]));
+            self::assertSame($legacy, file_get_contents($path));
+            foreach (['READY', 'RECEIVED', 'DONE', 'HELD'] as $state) {
+                $additional['state'] = $state;
+                $additional['db_resolution_required'] = $state === 'RECEIVED';
+                $queue->put($additional);
+                self::assertNull($queue->next($rows, $now, true));
+            }
+            $additional['sheet_pending'] = false;
+            $queue->put($additional);
+            $queue->delivered($additional);
+            self::assertNull($queue->next($rows, $now, true));
+            self::assertNull($queue->next($rows, $now));
         } finally {
             putenv($setting === false ? 'AUT_QUALITY_APPROVED_RULE_V2' : 'AUT_QUALITY_APPROVED_RULE_V2=' . $setting);
         }
@@ -181,6 +220,75 @@ final class ProductionQueueTest extends TestCase
 
         $lock = new DriveRun($this->private, 'staging');
         $lock->exclusive(fn() => $this->failure('busy', fn() => $lock->exclusive(static fn() => null)));
+    }
+
+    public function testManualIssuanceBypassesOnlyDailyLimitOnLegacyQueue(): void
+    {
+        $rows = [ProductionQueue::INPUTS, $this->row('first', 0), $this->row('second', 1), $this->row('third', 2)];
+        $store = $this->store();
+        $first = $store->claim($rows, 'server', $this->now);
+        self::assertSame($first, $store->claim($rows, 'server', $this->now, true));
+        $held = $store->hold($first, 'fixture_hold', $this->now);
+        self::assertSame('IDLE', $store->claim($rows, 'server', $this->now)['state']);
+        $second = $store->claim($rows, 'server', $this->now, true);
+        self::assertSame('second', $second['input']['request_id']);
+        self::assertNotSame($first['request']['run_id'], $second['request']['run_id']);
+        self::assertNotSame($first['request']['package_id'], $second['request']['package_id']);
+        self::assertSame($held, $store->entry('first'));
+        $store->hold($second, 'fixture_hold', $this->now);
+        self::assertTrue($store->dispatchSpent($this->now));
+        self::assertSame('IDLE', $store->claim($rows, 'server', $this->now)['state']);
+        $this->failure('queue_clock', fn() => $store->claim($rows, 'server', $this->now->modify('-1 day'), true));
+        putenv('AUT_QUALITY_APPROVED_RULE');
+        $this->qualityDenied(fn() => $store->claim($rows, 'server', $this->now, true));
+    }
+
+    public function testManualIssuanceCannotBypassStopOrSelectAnotherCommand(): void
+    {
+        $commands = new QueueCommands(
+            $this->private,
+            $this->private,
+            $this->settings,
+            new DriveRun($this->private, 'staging'),
+            static fn() => self::fail('Stopped queue must not access Drive'),
+            static fn() => self::fail('Stopped queue must not access DB'),
+        );
+        touch($this->private . '/aut-queue.stop');
+        $this->failure('queue_stopped', fn() => $commands->execute('queue-tick', [], true));
+        $this->failure('queue_command', fn() => $commands->execute('queue-register', [], true));
+    }
+
+    public function testCliManualOptionIsExplicitAndAuditedEvenWhenEnvironmentIsRejected(): void
+    {
+        foreach (
+            [
+                ['queue-tick'], ['queue-tick', '--manual-issue'], ['queue-register', '--manual-issue'],
+                ['queue-tick', '--manual'], ['queue-tick', '--manual-issue', 'extra'],
+            ] as $arguments
+        ) {
+            $process = proc_open(
+                [PHP_BINARY, ROOT . '/bin/content-drive', ...$arguments],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes,
+                $this->private,
+            );
+            self::assertIsResource($process);
+            fclose($pipes[0]);
+            self::assertSame('', stream_get_contents($pipes[1]));
+            $error = stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $valid = $arguments === ['queue-tick'] || $arguments === ['queue-tick', '--manual-issue'];
+            self::assertSame($valid ? 1 : 2, proc_close($process));
+            if ($valid) {
+                $audit = json_decode($error, true, flags: JSON_THROW_ON_ERROR);
+                self::assertSame('failed', $audit['result']);
+                self::assertSame('environment', $audit['error']);
+                self::assertSame(count($arguments) === 2, $audit['manual_issue']);
+            } else {
+                self::assertSame("Invalid arguments. Use --help.\n", $error);
+            }
+        }
     }
 
     public function testOneGrantAndExactSubmissionBeforeUnknownCommit(): void
@@ -383,6 +491,16 @@ final class ProductionQueueTest extends TestCase
             self::fail('Expected queue failure');
         } catch (DriveFailure $failure) {
             self::assertSame($category, $failure->category);
+        }
+    }
+
+    private function qualityDenied(Closure $work): void
+    {
+        try {
+            $work();
+            self::fail('Manual issuance must still enforce the approved quality rule');
+        } catch (AdminDenied $failure) {
+            self::assertContains($failure->getCode(), [409, 422]);
         }
     }
 }
