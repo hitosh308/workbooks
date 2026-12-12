@@ -11,12 +11,12 @@ use Psr\Http\Message\StreamInterface;
 use Throwable;
 
 /**
- * @phpstan-type DriveRecord array{id:string,mimeType:string,size:int,sha256Checksum:string,version:string}
+ * @phpstan-type DriveRecord array{id:string,mimeType:string,size:int,sha256Checksum:string,version:string,attempt?:string,submitted_at?:string,run?:string}
  */
 final class DriveClient
 {
     private const IDENTITY = 'id,name,mimeType,parents,trashed,properties';
-    private const FIELDS = self::IDENTITY . ',size,sha256Checksum,version';
+    private const FIELDS = self::IDENTITY . ',size,sha256Checksum,version,createdTime';
     private const JSON_LIMIT = 262144;
 
     /** @param \Closure():void $admit Check for a stop before publishing a local result. */
@@ -70,6 +70,12 @@ final class DriveClient
                 }
                 if ($this->settings->isFolderId($id) || $this->fixed($id) !== null) {
                     throw new DriveFailure('target');
+                }
+                if (
+                    str_starts_with($target['pattern'] ?? '', '~^run-')
+                    && !preg_match($target['pattern'], $metadata['name'] ?? '')
+                ) {
+                    continue;
                 }
                 $files[$id] = $target === null ? $this->record($metadata, $id)
                     : $this->queueRecord($metadata, $id, $target);
@@ -130,35 +136,12 @@ final class DriveClient
     public function queueRows(): array
     {
         $url = $this->settings->queueSheetUrl();
-        $id = $this->settings->id('queue_sheet_id');
-        $parent = $this->settings->id('request_folder_id');
-        $this->folder($this->settings->id('exchange_folder_id'));
-        $this->folder($parent, $this->settings->id('exchange_folder_id'));
-        $version = function () use ($id, $parent): string {
-            $meta = $this->json($this->get(
-                DriveHttp::API . '/' . $id,
-                ['fields' => self::IDENTITY . ',version,owners(emailAddress),capabilities(canEdit)'],
-                self::JSON_LIMIT,
-            ));
-            $this->identity($meta, $id, 'application/vnd.google-apps.spreadsheet', $parent);
-            if (
-                ($meta['owners'] ?? null) !== [['emailAddress' => $this->settings->id('queue_owner_email')]]
-                || ($meta['capabilities']['canEdit'] ?? null) !== false
-            ) {
-                throw new DriveFailure('queue_permission');
-            }
-            if (!is_string($meta['version'] ?? null) || !ctype_digit($meta['version'])) {
-                throw new DriveFailure('remote_response');
-            }
-
-            return $meta['version'];
-        };
-        $before = $version();
+        $before = $this->sheetVersion(false);
         $response = $this->json($this->http->request(new Request('GET', $url, [
             'Authorization' => $this->tokens->authorization(false),
         ]), self::JSON_LIMIT));
         $rows = $response['values'] ?? null;
-        if ($version() !== $before) {
+        if ($this->sheetVersion(false) !== $before) {
             throw new DriveFailure('changed', retryable: true);
         }
         if (!is_array($rows) || !array_is_list($rows)) {
@@ -166,6 +149,106 @@ final class DriveClient
         }
 
         return $rows;
+    }
+
+    /** Check the owner, parent and effective server permissions before and after a Sheets read. */
+    private function sheetVersion(bool $results): string
+    {
+        $id = $this->settings->id($results ? 'results_sheet_id' : 'queue_sheet_id');
+        $parent = $this->settings->id('request_folder_id');
+        $this->folder($this->settings->id('exchange_folder_id'));
+        $this->folder($parent, $this->settings->id('exchange_folder_id'));
+        $meta = $this->json($this->get(
+            DriveHttp::API . '/' . $id,
+            ['fields' => self::IDENTITY . ',version,owners(emailAddress),capabilities(canEdit)'],
+            self::JSON_LIMIT,
+        ));
+        $this->identity($meta, $id, 'application/vnd.google-apps.spreadsheet', $parent);
+        if (
+            ($meta['owners'] ?? null) !== [['emailAddress' => $this->settings->id('queue_owner_email')]]
+            || ($meta['capabilities']['canEdit'] ?? null) !== $results
+        ) {
+            throw new DriveFailure('queue_permission');
+        }
+        if (!is_string($meta['version'] ?? null) || !ctype_digit($meta['version'])) {
+            throw new DriveFailure('remote_response');
+        }
+
+        return $meta['version'];
+    }
+
+    /**
+     * Verify row identity and the whole previous projection before writing typed cells.
+     * An uncertain response is reconciled against both immutable projections on retry.
+     *
+     * @param list<list<mixed>> $previous
+     * @param list<list<mixed>> $next
+     */
+    public function syncResults(array $previous, array $next): void
+    {
+        $this->settings->resultsSheetUrl();
+        $tab = (int)$this->settings->id('results_tab_id');
+        $headers = ['Authorization' => $this->tokens->authorization(true, true), 'Content-Type' => 'application/json'];
+        $limit = 8388608;
+        $read = function () use ($headers, $tab, $limit): array {
+            $before = $this->sheetVersion(true);
+            $url = $this->settings->resultsSheetUrl();
+            $response = $this->json($this->http->request(new Request('GET', $url, $headers), $limit));
+            $sheet = $response['sheets'][0] ?? [];
+            $data = $sheet['data'][0]['rowData'] ?? [];
+            if (
+                $before !== $this->sheetVersion(true) || ($sheet['properties']['sheetId'] ?? null) !== $tab
+                || ($sheet['properties']['title'] ?? null) !== 'ResultsV2' || count($data) > 5001
+            ) {
+                throw new DriveFailure('sheet_identity');
+            }
+            $rows = [];
+            foreach ($data as $row) {
+                $cells = [];
+                foreach ($row['values'] ?? [] as $cell) {
+                    $value = $cell['userEnteredValue'] ?? [];
+                    if (array_diff_key($value, array_flip(['boolValue', 'stringValue', 'numberValue']))) {
+                        throw new DriveFailure('sheet_value');
+                    }
+                    $number = $value['numberValue'] ?? null;
+                    if ($number !== null && $number != (int)$number) {
+                        throw new DriveFailure('sheet_value');
+                    }
+                    $cells[] = $value['boolValue'] ?? $value['stringValue'] ?? ($number === null ? '' : (int)$number);
+                }
+                $rows[] = array_pad($cells, 20, '');
+            }
+
+            return $rows;
+        };
+        $actual = $read();
+        if ($actual === $next) {
+            return;
+        }
+        if ($actual !== $previous || count($next) > 5001) {
+            throw new DriveFailure('sheet_conflict');
+        }
+        $rows = [];
+        foreach ($next as $row) {
+            $cells = [];
+            foreach ($row as $value) {
+                $type = is_bool($value) ? 'boolValue' : (is_int($value) ? 'numberValue' : 'stringValue');
+                $cells[] = ['userEnteredValue' => [$type => $value]];
+            }
+            $rows[] = ['values' => $cells];
+        }
+        $body = json_encode(['requests' => [['updateCells' => [
+            'start' => ['sheetId' => $tab, 'rowIndex' => 0, 'columnIndex' => 0],
+            'rows' => $rows, 'fields' => 'userEnteredValue',
+        ]]]], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+        if (strlen($body) > $limit) {
+            throw new DriveFailure('capacity');
+        }
+        $this->http->requireVerificationTime();
+        $this->http->request(new Request('POST', $this->settings->resultsSheetUrl(true), $headers, $body), $limit);
+        if ($read() !== $next) {
+            throw new DriveFailure('sheet_readback');
+        }
     }
 
     /** @return list<DriveRecord> */
@@ -179,6 +262,7 @@ final class DriveClient
     /**
      * @param DriveRecord $expected
      * @param \Closure(\Psr\Http\Message\StreamInterface):void $inspect
+     * @return DriveRecord
      */
     public function inspectQueueArtifact(
         array $expected,
@@ -186,16 +270,18 @@ final class DriveClient
         string $role,
         Closure $inspect,
         ?string $principal = null,
-    ): void {
+    ): array {
         $fetch = $this->queueFetcher($expected['id'], $runId, $role, $principal);
         $current = $fetch();
         if (!self::matches($expected, $current)) {
             throw new DriveFailure('changed');
         }
-        [, $file] = $this->verified($current, $fetch);
+        [$observed, $file] = $this->verified($current, $fetch);
         $body = Utils::streamFor($file);
         try {
             $inspect($body);
+
+            return $observed;
         } finally {
             $body->close();
         }
@@ -229,8 +315,28 @@ final class DriveClient
     private function queueTarget(string $run, string $role, ?string $principal): array
     {
         $this->settings->requireQueue();
-        if (preg_match('/\Arun-[0-9a-f]{32}\z/', $run) !== 1) {
+        $uuid = '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}';
+        if ($role === 'history' && $run === 'run') {
+            return [
+                'parent' => $this->settings->id('evidence_folder_id'),
+                'name' => 'run-', 'mime' => DriveSettings::ZIP,
+                'pattern' => '~^run-([a-f0-9]{32})-(' . $uuid . ')-evidence\.zip\z~',
+                'principal' => $this->settings->id('queue_worker_email'),
+            ];
+        }
+        if (!preg_match('~\Arun-[0-9a-f]{32}\z~', $run)) {
             throw new DriveFailure('target');
+        }
+        if (in_array($role, ['batch-evidence', 'batch-completion'], true)) {
+            $evidence = $role === 'batch-evidence';
+            $suffix = $evidence ? '-evidence' : '-completion';
+
+            return [
+                'parent' => $this->settings->id($evidence ? 'evidence_folder_id' : 'pending_folder_id'),
+                'name' => $run . '-', 'mime' => DriveSettings::ZIP,
+                'pattern' => '~^' . $run . '-(' . $uuid . ')' . $suffix . '\.zip\z~',
+                'principal' => $this->settings->id('queue_worker_email'),
+            ];
         }
         [$folder, $suffix, $mime] = match ($role) {
             'evidence' => ['evidence_folder_id', '-evidence.zip', DriveSettings::ZIP],
@@ -271,10 +377,19 @@ final class DriveClient
             throw new DriveFailure('target');
         }
 
-        return $this->record($meta, $id, [
+        $file = $this->record($meta, $id, [
             'id' => $id, 'parent' => $target['parent'], 'mime' => $target['mime'],
             'name' => $target['pattern'] === '' ? $target['name'] : $name,
         ]);
+        if (str_starts_with($target['pattern'], '~^run-') && preg_match($target['pattern'], $name, $matches)) {
+            if (isset($matches[2])) {
+                $file['run'] = 'run-' . $matches[1];
+            }
+            $file['attempt'] = $matches[2] ?? $matches[1];
+            $file['submitted_at'] = $meta['createdTime'] ?? null;
+        }
+
+        return $file;
     }
 
     /**

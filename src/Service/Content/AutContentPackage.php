@@ -17,6 +17,7 @@ final readonly class AutContentPackage
     public const RULE_VERSION = 'CNT122-PRE-1-CANDIDATE';
 
     private const SUPPORT_FRESHNESS = 'PT36H';
+    public const BATCH_FIELDS = ['attempt_id', 'generation', 'request_sha256'];
     public const IDENTITY = [
         'package_id', 'request_id', 'run_id', 'environment', 'certification', 'exam', 'rule_version',
         'approval_ref', 'skill_commit',
@@ -60,9 +61,10 @@ final readonly class AutContentPackage
         ?DateTimeImmutable $now = null,
         string $rule = self::RULE_VERSION,
     ): self {
+        $v = $rule === AutQualityRule::BATCH ? 2 : 1;
         $archive = AutContentArchive::read($path);
         $files = $archive['files'];
-        $manifest = AutContentArchive::document($files['manifest.json'], 'aut-content-1');
+        $manifest = AutContentArchive::document($files['manifest.json'], "aut-content-$v");
         self::require(
             $manifest['environment'] === $environment && $manifest['certification'] === $certification
                 && $manifest['exam'] === $exam && $manifest['rule_version'] === $rule,
@@ -80,16 +82,16 @@ final readonly class AutContentPackage
         }
         AutContentArchive::decode($files['content.json']);
         $content = ImportPackage::readJson($files['content.json']);
-        $reviews = AutContentArchive::document($files['reviews.json'], 'aut-reviews-1');
-        $evidence = AutContentArchive::document($files['evidence.json'], 'aut-evidence-1');
-        foreach (self::IDENTITY as $key) {
+        $reviews = AutContentArchive::document($files['reviews.json'], "aut-reviews-$v");
+        $evidence = AutContentArchive::document($files['evidence.json'], "aut-evidence-$v");
+        foreach (self::identityKeys($rule) as $key) {
             self::require(
                 ($reviews[$key] ?? null) === ($manifest[$key] ?? null)
                     && ($evidence[$key] ?? null) === ($manifest[$key] ?? null),
                 "$key が同梱ファイル間で一致しません。",
             );
         }
-        if ($rule === AutQualityRule::VERSION) {
+        if ($rule !== self::RULE_VERSION) {
             self::require(
                 $reviews['created_at'] === $manifest['created_at']
                     && $evidence['created_at'] === $manifest['created_at'],
@@ -150,7 +152,7 @@ final readonly class AutContentPackage
         return ImportPackage::digest([
             'inclusion' => $inclusion, 'registration' => $registration,
             'master_sha256' => $masterDigest, 'support' => $manifest['support'],
-            'identity' => array_intersect_key($manifest, array_flip(self::IDENTITY)),
+            'identity' => array_intersect_key($manifest, array_flip(self::identityKeys($manifest['rule_version']))),
         ]);
     }
 
@@ -169,6 +171,12 @@ final readonly class AutContentPackage
         }
 
         return $time;
+    }
+
+    /** @return list<string> */
+    public static function identityKeys(string $rule): array
+    {
+        return $rule === AutQualityRule::BATCH ? [...self::IDENTITY, ...self::BATCH_FIELDS] : self::IDENTITY;
     }
 
     /** @internal */
@@ -209,8 +217,11 @@ final readonly class AutContentPackage
             '制作支援データの取得から利用開始までが36時間を超えています。',
         );
         if ($trusted !== null) {
+            $batch = $manifest['rule_version'] === AutQualityRule::BATCH;
             self::require(
-                ($trusted['format'] ?? null) === SupportArchive::FORMAT
+                ($trusted['format'] ?? null) === ($batch ? SupportArchive::BATCH : SupportArchive::FORMAT)
+                    && (!$batch || ($trusted['files'][SupportArchive::COMPARISON]['sha256'] ?? null)
+                        === $support['projection_sha256'])
                     && ($trusted['environment'] ?? null) === $proof['environment']
                     && ($trusted['snapshot_id'] ?? null) === $support['snapshot_id']
                     && ($trusted['acquired_at'] ?? null) === $support['acquired_at']
@@ -254,7 +265,7 @@ final readonly class AutContentPackage
         self::index($reviews, static fn($r) => $r['target']['import_id']);
         self::index($evidence['items'], static fn($i) => $i['blind']['question_id']);
         self::validateMasters($manifest, $content);
-        if ($manifest['rule_version'] === AutQualityRule::VERSION) {
+        if ($manifest['rule_version'] !== self::RULE_VERSION) {
             foreach (self::MASTER_SECTIONS as $section) {
                 self::require(empty($content[$section]), '正式版では既存マスターのコードだけを参照してください。');
             }
@@ -287,6 +298,7 @@ final readonly class AutContentPackage
                 $evidence['support'],
                 $created,
                 $manifest['rule_version'] === AutQualityRule::VERSION,
+                $manifest['rule_version'] === AutQualityRule::BATCH,
             );
         }
     }
@@ -365,10 +377,13 @@ final readonly class AutContentPackage
                 && isset($question['change_type'], $question['change_reason']),
             '新規用local_idまたは既存問題の新版指定を確認してください。',
         );
-        if ($manifest['rule_version'] === AutQualityRule::VERSION) {
+        if ($manifest['rule_version'] !== self::RULE_VERSION) {
             self::require(AutQualityRule::allowsQuestion($question), '初期の自動制作は媒体なしの単一選択が対象です。');
         }
         $choices = $question['choices'];
+        if ($manifest['rule_version'] === AutQualityRule::BATCH) {
+            self::require(count($choices) === 4, '新方式は4択限定です。');
+        }
         self::index($choices, static fn($c) => $c['code']);
         $selection = $question['required_selection_count'];
         self::require(

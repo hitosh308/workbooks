@@ -40,6 +40,7 @@ final readonly class AutEvidenceVerification
     ): self {
         $manifest = $package->manifest;
         AutQualityRule::requireScope($manifest);
+        self::require($manifest['rule_version'] === AutQualityRule::VERSION);
         $binding = array_intersect_key($manifest, array_flip(AutContentPackage::IDENTITY)) + [
             'requested' => $manifest['counts']['requested'],
             'snapshot_id' => $manifest['support']['snapshot_id'],
@@ -272,7 +273,7 @@ final readonly class AutEvidenceVerification
      * @param array<string,mixed> $plan
      * @param array{authoring:array<string,mixed>,coverage:array<string,mixed>} $support
      */
-    private static function masters(array $item, array $question, array $inclusion, array $plan, array $support): void
+    public static function masters(array $item, array $question, array $inclusion, array $plan, array $support): void
     {
         $target = $item['target'];
         $cert = $target['certification'];
@@ -675,7 +676,7 @@ final readonly class AutEvidenceVerification
      *
      * @param list<array<string,mixed>> $sources
      */
-    private static function completePublicReview(mixed $reviews, array $sources): bool
+    public static function completePublicReview(mixed $reviews, array $sources): bool
     {
         if (!is_array($reviews) || !array_is_list($reviews) || count($reviews) !== count($sources)) {
             return false;

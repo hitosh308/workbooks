@@ -22,7 +22,7 @@ final readonly class AutRegistrationRequest
         public string $zipSha256,
         public string $snapshotId,
         public bool $externalEvidenceVerified = false,
-        public ?AutEvidenceVerification $evidenceVerification = null,
+        public AutEvidenceVerification|Queue\BatchEvidence|null $evidenceVerification = null,
     ) {
     }
 }

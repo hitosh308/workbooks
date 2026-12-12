@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace App\Service\Drive;
 
+use App\Service\Content\QuestionContent;
+use App\Service\Content\Queue\QueueDocument;
 use App\Service\Content\SupportSnapshot;
 use Cake\Database\Connection;
 use DateTimeImmutable;
@@ -17,6 +19,8 @@ use ZipArchive;
 // phpcs:disable Generic.PHP.NoSilencedErrors
 final class SupportArchive
 {
+    public const BATCH = 'support-2';
+    public const COMPARISON = 'comparison-content.json';
     public const FORMAT = 'support-1';
     public const AUTHORING = 'authoring-content.json';
     public const COVERAGE = 'coverage.json';
@@ -25,12 +29,16 @@ final class SupportArchive
     private const PAYLOADS = [self::AUTHORING, self::COVERAGE];
 
     /**
-     * Create and verify a new archive in the caller's private staging directory.
-     *
+     * @param array<string,mixed>|null $projection Verified unregistered originals at the cutoff.
      * @return array<string,mixed>
      */
-    public static function create(Connection $db, string $directory, string $environment, int $limit): array
-    {
+    public static function create(
+        Connection $db,
+        string $directory,
+        string $environment,
+        int $limit,
+        ?array $projection = null,
+    ): array {
         WorkbooksPrivateJson::directory($directory);
         $mask = umask(0077);
         try {
@@ -66,8 +74,20 @@ final class SupportArchive
             ],
             'comparison_digest' => self::comparisonDigest($hash, hash('sha256', $coverage)),
         ];
+        $extra = '';
+        if ($projection !== null) {
+            $projection += ['registered_originals' => [], 'mapped_count' => 0];
+            $manifest['format'] = self::BATCH;
+            $projection['registered'] = ['count' => $manifest['counts']['questions'], 'sha256' => $hash];
+            $manifest['projection'] = array_intersect_key(
+                $projection,
+                array_flip(['format', 'cutoff', 'counts', 'mapped_count']),
+            );
+            $extra = json_encode($projection, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+            $manifest['files'][self::COMPARISON] = ['size' => strlen($extra), 'sha256' => hash('sha256', $extra)];
+        }
         $manifestBytes = json_encode($manifest, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
-        if ($size + strlen($coverage) + strlen($manifestBytes) > $limit) {
+        if (strlen($extra) + $size + strlen($coverage) + strlen($manifestBytes) > $limit) {
             throw new DriveFailure('capacity');
         }
 
@@ -81,6 +101,7 @@ final class SupportArchive
                 !$zip->addFromString(self::MANIFEST, $manifestBytes)
                 || !$zip->addFile($directory . '/' . self::AUTHORING, self::AUTHORING)
                 || !$zip->addFromString(self::COVERAGE, $coverage)
+                || ($extra !== '' && !$zip->addFromString(self::COMPARISON, $extra))
             ) {
                 throw new DriveFailure('local_io');
             }
@@ -143,7 +164,9 @@ final class SupportArchive
             }
             $manifest = self::manifest($body, $environment);
             $hashes = [];
-            foreach (self::PAYLOADS as $name) {
+            $batch = $manifest['format'] === self::BATCH;
+            QueueDocument::check($batch === isset($stats[self::COMPARISON]), 'support_integrity');
+            foreach ($batch ? [...self::PAYLOADS, self::COMPARISON] : self::PAYLOADS as $name) {
                 $record = $manifest['files'][$name] ?? null;
                 if (!is_array($record) || ($record['size'] ?? null) !== $stats[$name]) {
                     throw new DriveFailure('support_integrity');
@@ -170,6 +193,44 @@ final class SupportArchive
                 throw new DriveFailure('support_integrity');
             }
 
+            if ($batch) {
+                $data = QueueDocument::decode((string)$zip->getFromName(self::COMPARISON));
+                QueueDocument::check(is_array($data['rows'] ?? null) && array_is_list($data['rows'])
+                    && is_array($data['registered_originals'] ?? null)
+                    && count($data['registered_originals']) === ($data['mapped_count'] ?? null), 'support_integrity');
+                foreach ([$data['rows'], $data['registered_originals']] as $set) {
+                    foreach ($set as $row) {
+                        QueueDocument::check(($row['environment'] ?? null) === $environment
+                            && QueueDocument::code($row['request_id'] ?? null)
+                            && QueueDocument::code($row['production_id'] ?? null)
+                            && QueueDocument::digest($row['original']['sha256'] ?? null)
+                            && QueueDocument::digest($row['original']['object'] ?? null)
+                            && QueueDocument::digest($row['sha256'] ?? null), 'support_integrity');
+                    }
+                }
+                if ($data['registered_originals']) {
+                    $catalog = QueueDocument::decode((string)$zip->getFromName(self::AUTHORING));
+                    $registered = [];
+                    foreach ($catalog['questions'] as $row) {
+                        $registered[$row['code']][$row['version_no']] = QuestionContent::registrationDigest($row);
+                    }
+                    foreach ($data['registered_originals'] as $mapping) {
+                        QueueDocument::check(
+                            ($registered[$mapping['code']][$mapping['version_no']] ?? null) === $mapping['sha256'],
+                            'comparison_hash',
+                        );
+                    }
+                }
+                $counts = array_count_values(array_column($data['rows'], 'state'));
+                QueueDocument::check(($data['format'] ?? null) === 'aut-comparison-2'
+                    && self::validTime($data['cutoff'] ?? null) && $data['cutoff'] <= $manifest['generated_at']
+                    && ($data['registered']['sha256'] ?? null) === $hashes[self::AUTHORING]
+                    && ($data['registered']['count'] ?? null) === $manifest['counts']['questions']
+                    && $counts === ($data['counts'] ?? null) && array_sum($counts) === count($data['rows'])
+                    && array_intersect_key($data, array_flip(['format', 'cutoff', 'counts', 'mapped_count']))
+                        === ($manifest['projection'] ?? null), 'support_integrity');
+            }
+
             return $manifest;
         } finally {
             $zip->close();
@@ -179,14 +240,15 @@ final class SupportArchive
     /** @return array<string,int> Uncompressed sizes keyed by exact member name. */
     private static function entries(ZipArchive $zip, int $limit): array
     {
-        if ($zip->numFiles !== 3) {
+        if (!in_array($zip->numFiles, [3, 4], true)) {
             throw new DriveFailure('support_integrity');
         }
         $stats = [];
         for ($i = 0; $i < $zip->numFiles; $i++) {
             $entry = $zip->statIndex($i);
             if (
-                $entry === false || !in_array($entry['name'], [...self::PAYLOADS, self::MANIFEST], true)
+                $entry === false
+                    || !in_array($entry['name'], [...self::PAYLOADS, self::MANIFEST, self::COMPARISON], true)
                 || isset($stats[$entry['name']]) || $entry['size'] < 1
                 || $entry['encryption_method'] !== ZipArchive::EM_NONE
             ) {
@@ -207,8 +269,8 @@ final class SupportArchive
     /** @return array<string,mixed> */
     private static function manifest(string $body, string $environment): array
     {
-        $manifest = json_decode($body, true);
-        if (!is_array($manifest) || ($manifest['format'] ?? null) !== self::FORMAT) {
+        $manifest = QueueDocument::decode($body);
+        if (!in_array($manifest['format'] ?? null, [self::FORMAT, self::BATCH], true)) {
             throw new DriveFailure('support_integrity');
         }
         if (
@@ -222,7 +284,7 @@ final class SupportArchive
             || !self::validTime($manifest['acquired_at'] ?? null) || !self::validTime($manifest['generated_at'] ?? null)
             || $manifest['acquired_at'] > $manifest['generated_at']
             || !is_array($manifest['counts'] ?? null) || !is_array($manifest['files'] ?? null)
-            || count($manifest['files']) !== count(self::PAYLOADS)
+            || count($manifest['files']) !== ($manifest['format'] === self::BATCH ? 3 : 2)
         ) {
             throw new DriveFailure('support_integrity');
         }

@@ -18,10 +18,14 @@ use App\Service\Content\ImportPlan;
 use App\Service\Content\PreregistrationReview;
 use App\Service\Content\Publication;
 use App\Service\Content\QuestionContent;
+use App\Service\Content\Queue\BatchEvidence;
+use App\Service\Content\Queue\BatchQueue;
 use App\Service\Content\Queue\ProductionQueue;
 use App\Service\Content\Queue\QueueDocument;
 use App\Service\Content\Queue\QueueEvidence;
+use App\Service\Content\Queue\QueueEvidenceArchive;
 use App\Service\Content\Queue\QueueProfile;
+use App\Service\Drive\BatchFiles;
 use App\Service\Drive\DriveRun;
 use App\Service\Drive\DriveSettings;
 use App\Service\Drive\QueueCommands;
@@ -107,6 +111,309 @@ final class AutRegistrationMysqlTest extends DriveClientTest
             OR (target_type='admin' AND target_id IN $admin)");
         $db->execute("DELETE FROM admin_sessions WHERE admin_id IN $admin");
         $db->execute("DELETE FROM admins WHERE login_id='aut006-owner'");
+    }
+
+    public function testBatchRegistersOnlyFortyEightAndPreservesTwoDetections(): void
+    {
+        $this->fixture(seed: false);
+        $this->fixtureCertification = AutQualityRule::CERTIFICATION;
+        $replacements = ['FIXTURE-CERT' => AutQualityRule::CERTIFICATION, 'FIXTURE-EXAM' => AutQualityRule::EXAM];
+        $this->documents['content.json'] = json_decode(
+            strtr(self::encode($this->documents['content.json']), $replacements),
+            true,
+            flags: JSON_THROW_ON_ERROR,
+        );
+        $this->seedMasters();
+        $sandbox = $this->work . '/formal';
+        self::assertTrue(mkdir($sandbox, 0700));
+        $db = $this->db;
+        $projection = ['format' => 'aut-comparison-2', 'cutoff' => BatchQueue::now(), 'counts' => [], 'rows' => []];
+        $support = SupportArchive::create($db, $sandbox, 'staging', self::LIMIT, $projection);
+        SupportReceipts::confirm($this->work, $support);
+        $fixture = $sandbox . '/fixture';
+        self::assertTrue(mkdir($fixture, 0700));
+        $script = ROOT . '/tools/content/tests/aut007_acceptance.py';
+        exec('python3 -B ' . escapeshellarg($script) . ' --batch-fixture ' . escapeshellarg($sandbox . '/support.zip')
+            . ' ' . escapeshellarg($fixture) . ' 2>&1', $output, $status);
+        self::assertSame(0, $status, implode("\n", $output));
+        $queue = QueueDocument::decode(file_get_contents($fixture . '/queue.json'));
+        $request = $queue['request'];
+        $path = $fixture . '/completion.zip';
+        $pkg = AutContentPackage::verify(
+            $path,
+            'staging',
+            AutQualityRule::CERTIFICATION,
+            AutQualityRule::EXAM,
+            $support,
+            rule: AutQualityRule::BATCH,
+        );
+        $zip = new ZipArchive();
+        self::assertTrue($zip->open($sandbox . '/support.zip'));
+        $data = ['authoring' => QueueDocument::decode($zip->getFromName(SupportArchive::AUTHORING)),
+            'coverage' => QueueDocument::decode($zip->getFromName(SupportArchive::COVERAGE)), 'projection' => $projection];
+        $zip->close();
+        $archive = new QueueEvidenceArchive($fixture . '/evidence.zip', self::LIMIT);
+        $proof = BatchEvidence::verify($archive, $request, $data, $queue['official_examples'], $pkg);
+        $archive->close();
+        $common = QueueDocument::decode(file_get_contents($fixture . '/common/queue.json'));
+        $archive = new QueueEvidenceArchive($fixture . '/common/evidence.zip', self::LIMIT);
+        $held = BatchEvidence::verify($archive, $common['request'], $data, $common['official_examples'], null);
+        self::assertTrue($held->report['batch_hold']);
+        self::assertNull($held->submission['completion']);
+        self::assertSame(47, $held->report['unproduced']);
+        $archive->close();
+        $this->checkBatchMutations($fixture, $queue, $data, $pkg);
+        self::assertSame(2, $proof->report['quality_summary']['detected_major_defects']);
+        self::assertSame(
+            ['passed' => 0, 'registration' => null, 'publication' => null],
+            $proof->report['quality_summary']['residual_major_defects'],
+        );
+        $rule = getenv('AUT_QUALITY_APPROVED_RULE_V2');
+        $config = ['version' => AutQualityRule::BATCH, 'enabled' => true, 'approval_ref' => AutQualityRule::BATCH_APPROVAL,
+            'environment' => 'staging', 'certification' => AutQualityRule::CERTIFICATION, 'exam' => AutQualityRule::EXAM,
+            'media' => 'NONE', 'masters' => 'EXISTING_ONLY', 'starts_at' => $support['acquired_at'],
+            'skill_commit' => $request['skill_commit'], 'publication_holds' => [], 'required_checks' => AutQualityRule::REQUIRED];
+        try {
+            putenv('AUT_QUALITY_APPROVED_RULE_V2=' . self::encode($config));
+            $process = function (string $path, AutContentPackage $pkg, BatchEvidence $proof) use ($request, $support, $db) {
+                $file = ['id' => $proof->submission['completion']['id'], 'version' => '1', 'size' => $pkg->zipSize,
+                    'sha256Checksum' => $pkg->zipSha256, 'mimeType' => DriveSettings::ZIP];
+                $trusted = new AutRegistrationRequest(
+                    'staging',
+                    $request['request_id'],
+                    $request['run_id'],
+                    $request['certification'],
+                    $request['exam'],
+                    50,
+                    AutQualityRule::BATCH,
+                    $proof->submission['completion']['id'],
+                    '1',
+                    $pkg->zipSha256,
+                    $support['snapshot_id'],
+                    evidenceVerification: $proof,
+                );
+
+                return AutRegistration::process(
+                    $db,
+                    $this->work,
+                    $path,
+                    'staging',
+                    $file,
+                    self::LIMIT,
+                    static fn() => $trusted,
+                    static function (): void {
+                    },
+                );
+            };
+            $run = new DriveRun($this->private, 'staging');
+            $registered = $run->exclusive(function () use ($run, $process, $path, $pkg, $proof) {
+                $this->failure('busy', fn() => $run->exclusive(static fn() => $process($path, $pkg, $proof)));
+
+                return $process($path, $pkg, $proof);
+            });
+            self::assertSame('REGISTERED', $registered['status'], self::encode($registered));
+            self::assertSame(48, $registered['counts']['registered']);
+            self::assertSame($registered, $process($path, $pkg, $proof));
+            $otherPath = $fixture . '/alternate/completion.zip';
+            $other = AutContentPackage::verify(
+                $otherPath,
+                'staging',
+                AutQualityRule::CERTIFICATION,
+                AutQualityRule::EXAM,
+                $support,
+                rule: AutQualityRule::BATCH,
+            );
+            $archive = new QueueEvidenceArchive($fixture . '/alternate/evidence.zip', self::LIMIT);
+            $alternate = BatchEvidence::verify($archive, $request, $data, $queue['official_examples'], $other);
+            $archive->close();
+            self::assertNotSame($proof->submission['attempt_id'], $alternate->submission['attempt_id']);
+            self::assertSame('request_registered', $process($otherPath, $other, $alternate)['error']);
+            self::assertSame(1, (int)$db->execute(
+                'SELECT COUNT(*) FROM aut_registration_results WHERE registered_request_id=?',
+                [$request['request_id']],
+            )->fetchColumn(0));
+            self::assertSame(48, $this->reviewCount());
+            $this->checkBatchProjection($fixture, $request, $registered, $db);
+            $auth = new AdminAuth($db);
+            $this->ownsApprovalAdmin = true;
+            $temporary = $auth->provision('init', 'aut006-owner');
+            $password = bin2hex(random_bytes(24));
+            $auth->change($auth->login('aut006-owner', $temporary), $temporary, $password);
+            $token = $auth->login('aut006-owner', $password);
+            putenv('APP_ENV=staging');
+            $page = (new AutPublication($db))->dashboard((int)$registered['result_id'], PHP_INT_MAX, 1, true);
+            self::assertSame(48, $page['counts']['pending'], self::encode(array_column($page['rows'], 'blocked')));
+            $payload = ['result' => $registered['result_id']];
+            foreach ($page['rows'] as $row) {
+                $id = $row['question_version_id'];
+                self::assertArrayNotHasKey('score', $row['basis']);
+                self::assertSame(AutPublication::BATCH, $row['basis']['contract']);
+                $payload['selected'][] = $id . ':' . $row['basis']['revision'];
+                $payload['parents'][$id] = '1';
+            }
+            $config['enabled'] = false;
+            $config['publication_holds'] = [$registered['package_id']];
+            putenv('AUT_QUALITY_APPROVED_RULE_V2=' . self::encode($config));
+            $blocked = (new AutPublication($db))->dashboard((int)$registered['result_id'], PHP_INT_MAX, 1, true);
+            self::assertSame(48, $blocked['counts']['held']);
+            $config['publication_holds'] = [];
+            putenv('AUT_QUALITY_APPROVED_RULE_V2=' . self::encode($config));
+            $approved = $auth->importOperation(
+                $token,
+                'quality-aut-publish',
+                static fn(int $admin) => (new Publication($db))->approveAut($payload, $admin),
+                password: $password,
+                targetType: 'publication_event',
+                ownerOnly: true,
+            );
+            self::assertNotEmpty($approved['group']);
+            self::assertCount(48, (new ExplanationService($db))->ready(array_keys($payload['parents'])));
+        } finally {
+            putenv('APP_ENV=dev004-isolated');
+            putenv($rule === false ? 'AUT_QUALITY_APPROVED_RULE_V2' : 'AUT_QUALITY_APPROVED_RULE_V2=' . $rule);
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $queue
+     * @param array<string,mixed> $data
+     */
+    private function checkBatchMutations(string $fixture, array $queue, array $data, AutContentPackage $pkg): void
+    {
+        foreach (['score', 'ratings', 'unrounded'] as $field) {
+            $reviews = $pkg->reviews;
+            $reviews['reviews'][0][$field] = 100;
+            try {
+                AutContentArchive::document(self::encode($reviews), 'aut-reviews-2');
+                self::fail('An old scoring field passed the new schema');
+            } catch (AdminDenied $error) {
+                self::assertStringContainsString('Schema', $error->getMessage());
+            }
+        }
+        foreach (['batch_independence', 'batch_process', 'evidence_hash', 'batch_quality'] as $category) {
+            $path = $fixture . '/' . $category . '.zip';
+            copy($fixture . '/evidence.zip', $path);
+            $zip = new ZipArchive();
+            self::assertTrue($zip->open($path));
+            $index = QueueDocument::decode($zip->getFromName('external-evidence.json'));
+            $ref = $index['deliveries']['delivery-1-0'];
+            if ($category === 'batch_independence') {
+                $index['deliveries']['delivery-1-1'] = $ref;
+                $category = 'batch_process';
+            } elseif ($category === 'batch_process') {
+                $object = QueueDocument::decode($zip->getFromName('objects/' . $ref['reference']));
+                $object['work_launch']['inherited_context'] = 'AUTHOR';
+                $raw = self::encode($object);
+                $sha = hash('sha256', $raw);
+                $index['deliveries']['delivery-1-0'] = [
+                    'sha256' => $sha, 'reference' => 'sha-' . $sha, 'size' => strlen($raw),
+                ] + $ref;
+                $zip->addFromString('objects/sha-' . $sha, $raw);
+            } elseif ($category === 'evidence_hash') {
+                $zip->addFromString('objects/' . $ref['reference'], '{}');
+            } else {
+                $report = QueueDocument::decode($zip->getFromName('result.json'));
+                $report['quality_summary']['detected_major_defects'] = 0;
+                $zip->addFromString('result.json', self::encode($report));
+            }
+            $zip->addFromString('external-evidence.json', self::encode($index));
+            $zip->close();
+            $archive = new QueueEvidenceArchive($path, self::LIMIT);
+            $this->failure($category, static fn() => BatchEvidence::verify(
+                $archive,
+                $queue['request'],
+                $data,
+                $queue['official_examples'],
+                $pkg,
+            ));
+            $archive->close();
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $request
+     * @param array<string,mixed> $result
+     */
+    private function checkBatchProjection(string $fixture, array $request, array $result, Connection $db): void
+    {
+        $this->profile([
+            'queue_enabled' => '1', 'queue_file_id' => 'fixed-queue', 'queue_sheet_id' => 'owner-sheet',
+            'queue_worker_email' => 'worker@example.invalid', 'queue_owner_email' => 'owner@example.invalid',
+            'request_folder_id' => 'requests', 'evidence_folder_id' => 'evidence', 'processed_folder_id' => 'processed',
+        ]);
+        $bytes = file_get_contents($fixture . '/evidence.zip');
+        $sha = hash('sha256', $bytes);
+        $file = ['id' => 'evidence-one', 'mimeType' => DriveSettings::ZIP, 'sha256Checksum' => $sha,
+            'size' => strlen($bytes), 'version' => '3', 'attempt' => $this->batchAttempt($fixture),
+            'submitted_at' => BatchQueue::now()];
+        $this->write($this->work . '/in-batch-' . $sha . '.zip', $bytes);
+        $this->override = static function (RequestInterface $http) use ($file, $request): ?array {
+            $id = basename($http->getUri()->getPath());
+            if ($id === 'evidence') {
+                return [200, ['id' => $id, 'trashed' => false, 'parents' => ['exchange'], 'mimeType' => DriveSettings::FOLDER]];
+            }
+            if ($id === 'files') {
+                return [200, ['files' => [[
+                    'parents' => ['evidence'], 'name' => $request['run_id'] . '-' . $file['attempt'] . '-evidence.zip',
+                    'createdTime' => $file['submitted_at'], 'size' => (string)$file['size'], 'trashed' => false,
+                    'owners' => [['emailAddress' => 'worker@example.invalid']],
+                    'lastModifyingUser' => ['emailAddress' => 'worker@example.invalid'],
+                ] + $file]]];
+            }
+
+            return null;
+        };
+        QueueDocument::save($this->private . '/aut-queue-profile.json', [
+            'format' => 'aut-queue-profile-3', 'environment' => 'staging', 'generation' => 'fixture',
+            'worker' => 'work', 'method' => 'WORK_PROCESS', 'evidence_rule' => QueueProfile::EVIDENCE_RULE,
+            'official_mode' => 'RETAINED_ORIGINAL', 'official_index_sha256' => str_repeat('b', 64),
+            'rule_version' => AutQualityRule::BATCH, 'approval_ref' => AutQualityRule::BATCH_APPROVAL,
+            'skill_commit' => $request['skill_commit'], 'max_requested' => 50,
+            'allocation' => [['weight' => 1] + $request['plan']['P0001']],
+        ]);
+        QueueDocument::save($this->private . '/aut-queue-state.json', [
+            'format' => 'aut-production-queue-1', 'generation' => 'prior', 'environment' => 'staging',
+            'active' => null, 'last_day' => null, 'entries' => [],
+        ]);
+        $policy = QueueProfile::load($this->private);
+        $batch = new BatchQueue($this->private, $policy, true);
+        QueueDocument::save($this->private . '/aut-batch-state.json', ['entries' => [
+            $request['request_id'] => [
+                'state' => 'DONE', 'request' => $request, 'result' => $result, 'counts' => $result['counts'],
+                'evidence' => $file, 'attempt_id' => $file['attempt'],
+                'attempts' => [$file['attempt'] => ['evidence' => [$file['id'] => $file]]],
+            ],
+        ]] + $batch->state());
+        $batch = new BatchQueue($this->private, $policy);
+        $files = new BatchFiles($this->work, $this->client(), self::LIMIT);
+        $projection = $files->projection($batch, $db);
+        self::assertSame(48, $projection['mapped_count']);
+        self::assertSame(['FAIL' => 2], $projection['counts']);
+        self::assertSame($sha, $projection['rows'][0]['original']['sha256']);
+        $next = $fixture . '/next';
+        mkdir($next, 0700);
+        $manifest = SupportArchive::create($db, $next, 'staging', self::LIMIT, $projection);
+        self::assertSame(48, $manifest['projection']['mapped_count']);
+        self::assertGreaterThanOrEqual(48, $manifest['counts']['questions']);
+        $reader = 'import sys,contract; contract.read_support(open(sys.argv[1],"rb").read(),"staging",batch=True)';
+        exec('cd ' . escapeshellarg(ROOT . '/tools/content/skills/shikakumo-preregistration')
+            . ' && python3 -B -c ' . escapeshellarg($reader) . ' ' . escapeshellarg($next . '/support.zip')
+            . ' 2>&1', $output, $status);
+        self::assertSame(0, $status, implode("\n", $output));
+        $this->failure('capacity', static fn() => SupportArchive::verify($next . '/support.zip', 'staging', 100));
+        $this->write($this->work . '/in-batch-' . $sha . '.zip', 'changed');
+        $this->failure('evidence_hash', static fn() => $files->projection($batch, $db));
+        $this->override = null;
+    }
+
+    /** Read the actual attempt UUID from the Work fixture. */
+    private function batchAttempt(string $fixture): string
+    {
+        $zip = new QueueEvidenceArchive($fixture . '/evidence.zip', self::LIMIT);
+        $submission = QueueDocument::decode($zip->member('submission.json', 16384));
+        $zip->close();
+
+        return $submission['attempt_id'];
     }
 
     public function testFormalRegistrationNeedsVerifiedEvidenceAndOwnerPublication(): void

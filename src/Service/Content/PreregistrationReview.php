@@ -25,8 +25,20 @@ final class PreregistrationReview
         array $support,
         DateTimeImmutable $created,
         bool $formal = false,
+        bool $batch = false,
     ): void {
-        self::verifyQuality($review, $formal);
+        if ($batch) {
+            $checks = array_column($review['checks'], 'result', 'check_code');
+            AutContentPackage::require(
+                count($checks) === 8 && !array_diff(AutQualityRule::REQUIRED, array_keys($checks))
+                    && !array_diff($checks, ['PASS']) && $review['decision'] === 'PASS'
+                    && $review['major_defects'] === [] && count($item['history']) <= 2
+                    && !array_intersect(['ratings', 'score', 'unrounded'], array_keys($review)),
+                '必須8項目・改訂・重大不備を確認してください。',
+            );
+        } else {
+            self::verifyQuality($review, $formal);
+        }
         AutContentPackage::require(
             strcasecmp($review['author']['id'], $review['reviewer']['id']) !== 0
                 && strcasecmp($review['author']['context_id'], $review['reviewer']['context_id']) !== 0
@@ -38,7 +50,9 @@ final class PreregistrationReview
         $reviewed = AutContentPackage::instant($review['reviewed_at']);
         self::verifyAnswer($review, $item, $question, $current);
         self::verifySources($item, $question, $catalog, $fixed, $reviewed);
-        self::verifyDuplicateChecks($item['duplicate_checks'], $support, $reviewed);
+        if (!$batch) {
+            self::verifyDuplicateChecks($item['duplicate_checks'], $support, $reviewed);
+        }
     }
 
     /**

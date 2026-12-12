@@ -17,6 +17,7 @@ final class SupportRefresh
     /**
      * Run under DriveRun::exclusive. The connection and HTTP budget start only when needed.
      *
+     * @param array<string,mixed>|null $projection Comparison cutoff.
      * @param \Closure():\Cake\Database\Connection $database Validated environment database.
      * @param \Closure():\App\Service\Drive\DriveClient $drive Existing Drive client factory.
      * @param \Closure(array<string,mixed>):void $prepared Record snapshot evidence before the transfer.
@@ -29,6 +30,7 @@ final class SupportRefresh
         Closure $database,
         Closure $drive,
         Closure $prepared,
+        ?array $projection = null,
     ): array {
         $settings->requireSupportEnabled();
         WorkbooksPrivateJson::directory($work);
@@ -36,7 +38,10 @@ final class SupportRefresh
         $recovering = DriveSettings::exists($pending);
         $manifest = $recovering
             ? SupportArchive::verify($pending, $settings->environment, $settings->maxBytes())
-            : self::prepare($settings, $run, $work, $pending, $database);
+            : self::prepare($settings, $run, $work, $pending, $database, $projection);
+        if (($manifest['format'] === SupportArchive::BATCH) !== ($projection !== null)) {
+            throw new DriveFailure('support_integrity');
+        }
         $prepared($manifest);
 
         // An interrupted run can have sent its PATCH. Recover by read-back before any new attempt.
@@ -69,6 +74,7 @@ final class SupportRefresh
     /**
      * Stage privately and preserve the previously confirmed local archive until Drive confirms the new bytes.
      *
+     * @param array<string,mixed>|null $projection Comparison cutoff.
      * @param \Closure():\Cake\Database\Connection $database Validated environment database.
      * @return array<string,mixed>
      */
@@ -78,6 +84,7 @@ final class SupportRefresh
         string $work,
         string $pending,
         Closure $database,
+        ?array $projection,
     ): array {
         $directory = $work . '/.support-build-' . bin2hex(random_bytes(16));
         if (!@mkdir($directory, 0700)) {
@@ -85,7 +92,13 @@ final class SupportRefresh
         }
         $archive = $directory . '/support.zip';
         try {
-            $manifest = SupportArchive::create($database(), $directory, $settings->environment, $settings->maxBytes());
+            $manifest = SupportArchive::create(
+                $database(),
+                $directory,
+                $settings->environment,
+                $settings->maxBytes(),
+                $projection,
+            );
             $file = @fopen($archive, 'r+b');
             if ($file === false) {
                 throw new DriveFailure('local_io');

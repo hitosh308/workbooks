@@ -199,6 +199,12 @@ try {
 
             return RegistrationDrive::resend($settings, $db(), $drive(), $work);
         }
+        if (
+            ($command === 'refresh-support' || ($command === 'update' && $id === 'support'))
+            && DriveSettings::exists($private . '/aut-batch-state.json')
+        ) {
+            throw new DriveFailure('queue_active');
+        }
         if ($command === 'refresh-support') {
             $prepared = static function (array $manifest) use (&$counts, &$snapshotId, &$acquiredAt, $audit): void {
                 $counts = $manifest['counts'];

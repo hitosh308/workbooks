@@ -12,6 +12,7 @@ use Closure;
 final class AutPublication
 {
     public const TYPE = 'AUT_PREREGISTRATION';
+    public const BATCH = 'aut-preregistration-publication-2';
     public const CONTRACT = 'aut-preregistration-publication-1';
     public const REASON = '自動制作問題の公開承認';
     public const PAGE_SIZE = 100;
@@ -295,10 +296,12 @@ final class AutPublication
      */
     private function documents(array $row): array
     {
-        $r = AutContentArchive::document($row['reviews'], 'aut-reviews-1');
-        $e = AutContentArchive::document($row['evidence'], 'aut-evidence-1');
+        $format = AutContentArchive::decode($row['reviews'])->format ?? null;
+        $v = $format === 'aut-reviews-2' ? 2 : 1;
+        $r = AutContentArchive::document($row['reviews'], "aut-reviews-$v");
+        $e = AutContentArchive::document($row['evidence'], "aut-evidence-$v");
         $result = json_decode($row['result'], true, flags: JSON_THROW_ON_ERROR);
-        foreach (AutContentPackage::IDENTITY as $key) {
+        foreach (AutContentPackage::identityKeys($r['rule_version']) as $key) {
             AutContentPackage::require(
                 ($r[$key] ?? null) === ($e[$key] ?? null),
                 '登録前レビューと証跡の識別情報が一致しません。',
@@ -316,7 +319,7 @@ final class AutPublication
                 && $row['actor'] === AutRegistrationResults::ACTOR,
             '登録結果と登録前レビューの識別情報が一致しません。',
         );
-        if ($r['rule_version'] === AutQualityRule::VERSION) {
+        if ($r['rule_version'] !== AutContentPackage::RULE_VERSION) {
             AutContentPackage::require(
                 $r['created_at'] === $e['created_at']
                     && AutContentPackage::instant($r['created_at'])
@@ -357,6 +360,7 @@ final class AutPublication
         return array_diff_key($r, ['reviews' => true]) + [
             'id' => (int)$row['id'], 'registered_at' => $row['processed_at'], 'registered' => $registered,
             'reviews' => $reviews, 'items' => $items, 'support' => $e['support'],
+            'quality_summary' => $e['quality_summary'] ?? null,
             'documents' => [hash('sha256', $row['reviews']), hash('sha256', $row['evidence'])],
         ];
     }
@@ -435,6 +439,7 @@ final class AutPublication
                 && in_array($claim['knowledge'], array_column($target['domains'], 'knowledge'), true),
             '出題分野と知識項目が登録前レビューの対象に一致しません。',
         );
+        $batch = $receipt['rule_version'] === AutQualityRule::BATCH;
         PreregistrationReview::verify(
             $review,
             $item,
@@ -443,19 +448,26 @@ final class AutPublication
             $receipt['support'],
             $registered,
             $receipt['rule_version'] === AutQualityRule::VERSION,
+            $batch,
         );
         $this->requireCurrentReview($target, $adopted, $resuming, $lock);
         $this->requireRule($receipt);
 
         $basis = $identity + [
-            'contract' => self::CONTRACT, 'scope_only' => false, 'environment' => $receipt['environment'],
+            'contract' => $batch ? self::BATCH : self::CONTRACT, 'scope_only' => false,
+            'environment' => $receipt['environment'],
             'rule_version' => $receipt['rule_version'], 'scope_hash' => $target['scope_hash'],
             'content_hash' => $target['digest'], 'version_id' => $version,
             'inclusion_id' => (int)$target['inclusion'],
             'registration_result_id' => $receipt['id'], 'registration_package_id' => $receipt['package_id'],
             'registration_actor' => AutRegistrationResults::ACTOR, 'production_id' => $production,
             'production_revision' => $claim['production_revision'], 'documents' => $receipt['documents'],
-            'score' => $review['score'], 'major_defects' => $review['major_defects'],
+            ...($batch ? [
+                'required_checks' => AutQualityRule::REQUIRED,
+                'detected_major_defects' => $receipt['quality_summary']['detected_major_defects'],
+                'residual_major_defects' => ['passed' => 0, 'registration' => 0, 'publication' => 0],
+            ] : ['score' => $review['score']]),
+            'major_defects' => $review['major_defects'],
         ];
         $basis['revision'] = ImportPackage::digest([$basis, $target]);
 
@@ -515,8 +527,12 @@ final class AutPublication
     /** @param array<string,mixed> $receipt Validated identity from the original documents. */
     private function requireRule(array $receipt): void
     {
-        if ($receipt['rule_version'] === AutQualityRule::VERSION) {
-            AutQualityRule::requireActive($receipt, AutContentPackage::instant($receipt['created_at']));
+        if (in_array($receipt['rule_version'], [AutQualityRule::VERSION, AutQualityRule::BATCH], true)) {
+            AutQualityRule::requireActive(
+                $receipt,
+                AutContentPackage::instant($receipt['created_at']),
+                stored: true,
+            );
 
             return;
         }

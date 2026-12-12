@@ -197,7 +197,7 @@ def revision_path(root, ident, revision):
     return root / "questions" / c.code(ident) / str(revision)
 
 
-def freeze(root, ident, revision, data):
+def freeze(root, ident, revision, data, *, catalogs=None):
     run = load(root / "run.json")
     request = run["request"]
     home = revision_path(root, ident, revision)
@@ -205,7 +205,7 @@ def freeze(root, ident, revision, data):
         existing = load(home / "fixed.json")
         c.require(existing["input"] == data, "fixed input differs")
         return existing["blind"]
-    _, authoring, coverage = support_data(root, run)
+    authoring, coverage = catalogs or support_data(root, run)[1:]
     question, inclusion = project(request, ident, data["question"], authoring, coverage)
     author = data["author"]
     fixed_at = c.now()

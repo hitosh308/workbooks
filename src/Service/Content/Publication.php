@@ -95,6 +95,11 @@ final class Publication
             throw new AdminDenied('レビューが見つかりません。', 404);
         }
         $row['record'] = json_decode($row['assessment'], true, flags: JSON_THROW_ON_ERROR);
+        if ($aut) {
+            $expected = $row['rule_version'] === AutQualityRule::BATCH
+                ? AutPublication::BATCH : AutPublication::CONTRACT;
+            AutContentPackage::require(($row['record']['contract'] ?? null) === $expected, '採用契約が一致しません。');
+        }
         unset($row['assessment']);
         $row['items'] = $this->db->execute('SELECT
             id,check_code,result,findings,evidence,resolution,resolved_by,resolved_at
@@ -620,16 +625,17 @@ final class Publication
     private function eligible(array $r, bool $resuming = false): array
     {
         $record = $r['record'];
-        $aut = ($record['contract'] ?? null) === AutPublication::CONTRACT;
+        $batch = ($record['contract'] ?? null) === AutPublication::BATCH;
+        $aut = $batch || ($record['contract'] ?? null) === AutPublication::CONTRACT;
         $t = $aut
             ? ($this->aut ?? new AutPublication($this->db))->recheck($r, $resuming)
             : ReviewTarget::inspect($this->db, $record);
-        $required = $aut ? Cnt122QualityRule::CHECKS : self::requiredChecks($r);
+        $required = $aut ? ($batch ? AutQualityRule::REQUIRED : Cnt122QualityRule::CHECKS) : self::requiredChecks($r);
         if (!$required) {
             throw new AdminDenied('承認済みの評価基準・必須項目が未設定です。', 409);
         }
         if (
-            $record['scope_hash'] !== $t['scope_hash'] || $record['score'] < 90 || $record['major_defects']
+            $record['scope_hash'] !== $t['scope_hash'] || (!$batch && $record['score'] < 90) || $record['major_defects']
             || !in_array($t['exam_status'], ['DRAFT', 'PUBLISHED'], true)
             || !in_array($t['cert_status'], ['DRAFT', 'PUBLISHED'], true)
             || !in_array($t['question_status'], ['DRAFT', 'PUBLISHED'], true)
@@ -684,7 +690,7 @@ final class Publication
         }
 
         $t['rules_hash'] = ImportPackage::digest($aut
-            ? [AutPublication::CONTRACT, $record['environment'], $r['rule_version'], $required]
+            ? [$record['contract'], $record['environment'], $r['rule_version'], $required]
             : $required);
 
         return $t;

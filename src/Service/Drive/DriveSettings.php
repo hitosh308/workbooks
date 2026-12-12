@@ -71,6 +71,10 @@ final class DriveSettings
         if (array_intersect_key($this->values, array_flip(self::QUEUE_IDS))) {
             $fields = [...$fields, ...self::QUEUE_IDS];
         }
+        if (isset($this->values['results_sheet_id']) || isset($this->values['results_tab_id'])) {
+            $fields[] = 'results_sheet_id';
+            $this->resultsSheetUrl();
+        }
         foreach ($fields as $field) {
             $id = $this->id($field);
             if (!self::validId($id) || isset($ids[$id])) {
@@ -92,8 +96,8 @@ final class DriveSettings
         if (($other['environment'] ?? '') !== $expected || ($other['service_account_email'] ?? '') === $this->email()) {
             throw new DriveFailure('environment');
         }
-        foreach ([...self::ID_FIELDS, ...self::QUEUE_IDS] as $field) {
-            foreach ([...self::ID_FIELDS, ...self::QUEUE_IDS] as $otherField) {
+        foreach ([...self::ID_FIELDS, ...self::QUEUE_IDS, 'results_sheet_id'] as $field) {
+            foreach ([...self::ID_FIELDS, ...self::QUEUE_IDS, 'results_sheet_id'] as $otherField) {
                 if ($this->id($field) !== '' && ($other[$otherField] ?? '') === $this->id($field)) {
                     throw new DriveFailure('environment');
                 }
@@ -191,8 +195,27 @@ final class DriveSettings
     public function queueScope(): array
     {
         return array_intersect_key($this->values, array_flip([
-            ...self::ID_FIELDS, ...self::QUEUE_IDS, 'queue_owner_email', 'queue_worker_email', 'service_account_email',
+            ...self::ID_FIELDS, ...self::QUEUE_IDS, 'results_sheet_id', 'results_tab_id', 'queue_owner_email',
+            'queue_worker_email', 'service_account_email',
         ]));
+    }
+
+    /** Only the configured ResultsV2 range and explicit numeric tab can be addressed. */
+    public function resultsSheetUrl(bool $write = false): string
+    {
+        $this->requireQueue();
+        $tab = $this->id('results_tab_id');
+        if (
+            !self::validId($this->id('results_sheet_id')) || !preg_match('/\A(?:0|[1-9]\d{0,9})\z/', $tab)
+            || (int)$tab > 2147483647
+        ) {
+            throw new DriveFailure('configuration');
+        }
+
+        return 'https://sheets.googleapis.com/v4/spreadsheets/' . $this->id('results_sheet_id')
+            . ($write ? ':batchUpdate'
+                : '?ranges=ResultsV2%21A%3AT&fields=sheets(properties(sheetId,title),'
+                    . 'data(rowData(values(userEnteredValue))))');
     }
 
     /** Exact Google Sheets read endpoint. Formula rendering lets the receiver reject computed inputs. */

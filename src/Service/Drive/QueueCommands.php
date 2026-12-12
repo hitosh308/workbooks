@@ -54,6 +54,17 @@ final readonly class QueueCommands
         } elseif ($command !== 'queue-state') {
             QueueDocument::check(!$stopped, 'queue_stopped');
         }
+        if ($profile->batch) {
+            return (new BatchCommands(
+                $this->private,
+                $this->work,
+                $this->settings,
+                $this->run,
+                $this->drive,
+                $this->database,
+                $profile,
+            ))->execute($command, $input);
+        }
         $queue = new ProductionQueue(
             $this->private . '/aut-queue-state.json',
             $profile,

@@ -58,9 +58,11 @@ final class DriveHttp
         }
         $uri = (string)$request->getUri();
         $method = $request->getMethod();
+        $sheet = $this->settings->id('results_sheet_id') !== '';
         $allowed = match ($method) {
-            'POST' => $uri === DriveSettings::TOKEN_URI,
+            'POST' => $uri === DriveSettings::TOKEN_URI || ($sheet && $uri === $this->settings->resultsSheetUrl(true)),
             'GET' => preg_match('~\A' . preg_quote(self::API, '~') . '(?:/[A-Za-z0-9_-]+)?(?:\?[^#]*)?\z~', $uri) === 1
+                || ($sheet && $uri === $this->settings->resultsSheetUrl())
                 || ($this->settings->id('queue_sheet_id') !== '' && $uri === $this->settings->queueSheetUrl()),
             'PATCH' => in_array($uri, array_map(
                 fn(string $role): string => self::uploadUrl($this->settings->writable($role)['id']),
@@ -72,7 +74,8 @@ final class DriveHttp
             throw new DriveFailure('endpoint');
         }
 
-        $attempts = $method === 'PATCH' ? 1 : $this->settings->attempts();
+        $attempts = $method === 'PATCH' || ($method === 'POST'
+            && $uri !== DriveSettings::TOKEN_URI) ? 1 : $this->settings->attempts();
         for ($attempt = 1;; $attempt++) {
             ($this->admit)();
             $remaining = intdiv($this->deadline - hrtime(true), 1000000);

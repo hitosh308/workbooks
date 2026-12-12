@@ -29,7 +29,8 @@ final readonly class QueuePublication
      */
     public function sync(array $projection): array
     {
-        $path = $this->work . '/queue-publication.json';
+        $batch = ($projection['format'] ?? null) === 'aut-drive-queue-2';
+        $path = $this->work . ($batch ? '/batch-publication.json' : '/queue-publication.json');
         $saved = DriveSettings::exists($path) ? QueueDocument::read($path, self::LIMIT) : null;
         $bytes = '';
         $observed = $this->drive->inspectFixed('queue', static function (StreamInterface $stream) use (&$bytes): void {
@@ -37,7 +38,15 @@ final readonly class QueuePublication
             QueueDocument::check(strlen($bytes) <= self::LIMIT, 'queue_capacity');
         });
         if ($saved === null) {
-            QueueDocument::check(trim($bytes) === '{}', 'queue_publication');
+            if ($batch) {
+                $old = QueueDocument::read($this->work . '/queue-publication.json', self::LIMIT);
+                QueueDocument::check(!isset($old['pending'])
+                    && $old['generation'] === $projection['previous_generation']
+                    && $old['environment'] === $projection['environment']
+                    && DriveClient::matches($old['last_observed'] ?? $old['confirmed'], $observed), 'queue_generation');
+            } else {
+                QueueDocument::check(trim($bytes) === '{}', 'queue_publication');
+            }
             $saved = [
                 'generation' => $projection['generation'], 'environment' => $projection['environment'],
                 'number' => 0, 'confirmed' => $observed, 'projection_sha256' => null,
@@ -54,6 +63,10 @@ final readonly class QueuePublication
             'id' => $last['id'], 'version' => $last['version'],
         ], $observed), 'queue_publication');
         if (isset($saved['pending'])) {
+            if ($batch) {
+                $original = $this->work . '/batch-queue-' . $saved['pending']['number'] . '.json';
+                AtomicFile::replace($original, $saved['pending']['body']);
+            }
             $saved = $this->deliver($saved, $observed);
             QueueDocument::save($path, $saved, self::LIMIT);
             $observed = $saved['confirmed'];
@@ -63,7 +76,7 @@ final readonly class QueuePublication
         if ($digest !== $saved['projection_sha256']) {
             $number = $saved['number'] + 1;
             $document = [
-                'format' => 'aut-drive-queue-1', 'number' => $number,
+                'format' => $batch ? 'aut-drive-queue-2' : 'aut-drive-queue-1', 'number' => $number,
                 'published_at' => (new DateTimeImmutable())->format(DATE_ATOM),
             ] + $projection;
             $saved['pending'] = [
@@ -71,6 +84,10 @@ final readonly class QueuePublication
                 'body' => json_encode($document, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE) . "\n",
             ];
             QueueDocument::save($path, $saved, self::LIMIT);
+            if ($batch) {
+                $original = $this->work . '/batch-queue-' . $saved['pending']['number'] . '.json';
+                AtomicFile::replace($original, $saved['pending']['body']);
+            }
             $saved = $this->deliver($saved, $observed);
             QueueDocument::save($path, $saved, self::LIMIT);
         }
