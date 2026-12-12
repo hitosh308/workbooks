@@ -87,7 +87,7 @@ final class BatchQueue
      * @param list<list<mixed>> $rows
      * @return array<string,mixed>|null
      */
-    public function next(array $rows, DateTimeImmutable $now): ?array
+    public function next(array $rows, DateTimeImmutable $now, bool $manualIssue = false): ?array
     {
         QueueDocument::check(array_shift($rows) === ProductionQueue::INPUTS && count($rows) <= 500, 'queue_sheet');
         $day = $now->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d');
@@ -118,7 +118,7 @@ final class BatchQueue
             return null;
         }
         $this->save();
-        if (!$pending || $day === $this->state['last_day']) {
+        if (!$pending || ($day === $this->state['last_day'] && !$manualIssue)) {
             return null;
         }
         sort($pending);

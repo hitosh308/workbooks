@@ -36,13 +36,14 @@ final readonly class QueueCommands
     }
 
     /**
-     * All commands run inside DriveRun::exclusive and take JSON input only on stdin.
+     * All commands run inside DriveRun::exclusive; owner issuance is an explicit CLI option.
      *
      * @param array<string,mixed> $input
      * @return array<string,mixed>
      */
-    public function execute(string $command, array $input): array
+    public function execute(string $command, array $input, bool $manualIssue = false): array
     {
+        QueueDocument::check(!$manualIssue || $command === 'queue-tick', 'queue_command');
         $this->settings->requireQueue();
         $profile = QueueProfile::load($this->private, $this->settings);
         $stopped = DriveSettings::exists($this->private . '/aut-queue.stop');
@@ -63,7 +64,7 @@ final readonly class QueueCommands
                 $this->drive,
                 $this->database,
                 $profile,
-            ))->execute($command, $input);
+            ))->execute($command, $input, $manualIssue);
         }
         $queue = new ProductionQueue(
             $this->private . '/aut-queue-state.json',
@@ -101,7 +102,7 @@ final readonly class QueueCommands
         try {
             $result = $command === 'queue-register'
                 ? $this->register($queue, $profile, $now, $db, $client)
-                : $this->tick($queue, $profile, $client, $now, $published);
+                : $this->tick($queue, $profile, $client, $now, $published, $manualIssue);
         } catch (DriveFailure $failure) {
             $entry = $queue->active();
             if ($entry !== null) {
@@ -126,16 +127,17 @@ final readonly class QueueCommands
         DriveClient $client,
         DateTimeImmutable $now,
         array $published,
+        bool $manualIssue,
     ): array {
         $this->confirmArchives($queue, $client);
         $entry = $queue->active();
         if ($entry === null) {
-            if ($queue->dispatchSpent($now)) {
+            if ($queue->dispatchSpent($now) && !$manualIssue) {
                 return ['state' => 'IDLE'];
             }
-            // Check today's support before spending the day's single dispatch slot.
+            // Manual issuance still requires today's support and all normal admission checks.
             [$receipt, $coverage] = $this->support($client, $now);
-            $entry = $queue->claim($client->queueRows(), 'server', $now);
+            $entry = $queue->claim($client->queueRows(), 'server', $now, $manualIssue);
             if ($entry['state'] === 'IDLE') {
                 return $entry;
             }
