@@ -13,6 +13,7 @@
             'labels' => ['question_count' => '出題', 'denominator' => '有効出題', 'excluded_count' => '停止除外',
                 'correct_count' => '正解', 'incorrect_count' => '不正解', 'unanswered_count' => '未回答'],
         ]) ?>
+        <?= $this->element('material/result', ['screenId' => 'S014'] + compact('materials', 'materialImageBase')) ?>
         <section class="dashboard-panel">
             <h2>分野別成績</h2>
             <p>複数の分野に属する問題は各分野に含まれます。</p>
@@ -61,5 +62,4 @@
             'certification_code' => $session['certification_code'], 'exam_version_code' => $session['exam_code'],
         ]), ['class' => 'btn btn-outline-primary']) ?>
     </div>
-    <?= $this->element('materials', ['placement' => 'S014']) ?>
 </div>

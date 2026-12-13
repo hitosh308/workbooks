@@ -83,13 +83,22 @@ final class Materials
     }
 
     /**
-     * Preserve the existing result-screen listing.
+     * Choose the first eligible book, course and video in placement order.
      *
      * @return array<int,array<string,mixed>>
      */
-    public function forExam(int $exam, string $screen): array
+    public function forResult(int $exam, string $screen): array
     {
-        return Configure::read('Materials.campaigns') ? $this->published($exam, $screen, false) : [];
+        $selected = ['BOOK' => null, 'UDEMY' => null, 'YOUTUBE' => null];
+        foreach ($this->forPlacement($exam, $screen) as $material) {
+            $type = match ($material['material_type']) {
+                'REFERENCE', 'WORKBOOK' => 'BOOK',
+                default => $material['material_type'],
+            };
+            $selected[$type] ??= $material;
+        }
+
+        return array_column(array_filter($selected), null, 'id');
     }
 
     /**
@@ -104,16 +113,15 @@ final class Materials
             return [];
         }
 
-        return $this->published($exam, $screen, true, $material);
+        return $this->published($exam, $screen, $material);
     }
 
     /**
      * @return array<int,array<string,mixed>>
      */
-    private function published(int $exam, string $screen, bool $expanded, ?int $material = null): array
+    private function published(int $exam, string $screen, ?int $material): array
     {
-        $types = $expanded ? "'REFERENCE','WORKBOOK','UDEMY','YOUTUBE'" : "'REFERENCE','WORKBOOK'";
-        $standard = $expanded && $screen === 'S005' ? 'AND e.id=c.default_exam_version_id' : '';
+        $standard = $screen === 'S005' ? 'AND e.id=c.default_exam_version_id' : '';
         $onlyMaterial = $material === null ? '' : 'AND m.id=?';
         $rows = $this->db->execute("SELECT m.id,m.code,m.title,m.material_type,m.publisher,m.edition,m.isbn,
             m.description,m.presenter_name,m.duration_seconds,m.provider_item_key,m.canonical_url,m.source_url,
@@ -130,7 +138,8 @@ final class Materials
                 AND TRIM(a.rights_notes)<>'' AND TRIM(a.alt_text)<>'' AND m.material_type IN ('REFERENCE','WORKBOOK')
             LEFT JOIN material_images i ON i.id=m.material_image_id
             WHERE e.id=? AND c.status='PUBLISHED' AND e.status='PUBLISHED' AND m.status='PUBLISHED'
-                AND m.material_type IN ($types) AND (l.id IS NOT NULL OR m.material_type='YOUTUBE')
+                AND m.material_type IN ('REFERENCE','WORKBOOK','UDEMY','YOUTUBE')
+                AND (l.id IS NOT NULL OR m.material_type='YOUTUBE')
                 $standard $onlyMaterial
             ORDER BY map.sort_order,m.id,l.sort_order,l.id", $material === null ? [$exam] : [$exam, $material])
             ->fetchAll('assoc');
@@ -154,7 +163,7 @@ final class Materials
                     $row['image_id'] = $row['image_path'] !== null ? $row['material_image_id'] : null;
                     $row['alt_text'] = $row['image_path'] !== null ? $row['approved_alt_text'] : null;
                     $row['mime_type'] = $row['approved_mime_type'];
-                } elseif ($expanded && $row['image_id'] !== null) {
+                } elseif ($row['image_id'] !== null) {
                     $row['image_path'] = QuestionMedia::imagePath(
                         $row['storage_path'],
                         $row['mime_type'],

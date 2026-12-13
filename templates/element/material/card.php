@@ -15,13 +15,24 @@ if ($seconds > 0 && $material['checked_on'] !== null && $material['checked_on'] 
         $duration .= ($seconds % 60) . '秒';
     }
 }
-$image = $material['image_id'] === null
-    ? '/img/material-placeholder.png'
-    : '/materials/' . (int)$material['exam'] . '/' . (int)$material['id'] . '/image?surface=' . $screenId;
+$placeholder = '/img/material-placeholder.png';
+$image = $placeholder;
+$resultCard = isset($materialImageBase);
+if ($material['image_id'] !== null) {
+    $image = $resultCard
+        ? $materialImageBase . (int)$material['id'] . '/image'
+        : '/materials/' . (int)$material['exam'] . '/' . (int)$material['id'] . '/image?surface=' . $screenId;
+}
 ?>
 <article class="card catalog-material">
-    <img class="catalog-material-image" src="<?= h($image) ?>" alt="<?= h($material['alt_text'] ?? '') ?>" loading="lazy">
+    <img class="catalog-material-image" src="<?= h($image) ?>" alt="<?= h($material['alt_text'] ?? '') ?>" loading="lazy"
+        <?php if ($resultCard && $image !== $placeholder) : ?>
+            data-image-fallback="<?= h($placeholder) ?>"
+        <?php endif; ?>>
     <div class="catalog-material-body">
+        <?php if ($resultCard) : ?>
+            <p class="small fw-semibold mb-1"><?= $book ? '書籍' : ($video ? 'YouTube学習動画' : 'Udemy講座') ?></p>
+        <?php endif; ?>
         <?php if (!$video) : ?>
             <p class="small fw-semibold text-body-secondary mb-1">広告・アフィリエイトリンク</p>
         <?php endif; ?>

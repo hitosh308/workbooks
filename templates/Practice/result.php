@@ -14,6 +14,7 @@ $certUrl = '/certifications/' . rawurlencode($session['certification_code']);
         'labels' => ['question_count' => '出題', 'answered_count' => '有効回答', 'correct_count' => '正解',
             'incorrect_count' => '不正解', 'unanswered_count' => '未回答', 'excluded_count' => '除外'],
     ]) ?>
+    <?= $this->element('material/result', ['screenId' => 'S011'] + compact('materials', 'materialImageBase')) ?>
     <section class="dashboard-panel">
         <h2>次の学習</h2>
         <div class="dashboard-actions">
@@ -49,5 +50,4 @@ $certUrl = '/certifications/' . rawurlencode($session['certification_code']);
             ])) ?>
         </div>
     </section>
-    <?= $this->element('materials', ['placement' => 'S011']) ?>
 </div>
