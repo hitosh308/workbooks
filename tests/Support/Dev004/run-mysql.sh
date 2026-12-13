@@ -7,6 +7,10 @@ if ! php -r 'exit(extension_loaded("pdo_mysql") ? 0 : 1);'; then
     echo 'DEV-004 tests require the pdo_mysql extension.' >&2
     exit 1
 fi
+# Foundation advances to the forward-only catalog schema. Both test groups
+# start on an empty server so the other suites can still exercise old versions.
+database_suites=(--group=dev004-foundation --exclude-group=dev004-foundation)
+
 # OPT-001 runs the physical database suite with a fresh native MySQL. The
 # default runner also exercises backup media and separate Docker restore targets.
 if [[ "${DEV004_DB_ONLY:-0}" == 1 ]]; then
@@ -16,16 +20,23 @@ if [[ "${DEV004_DB_ONLY:-0}" == 1 ]]; then
         exit 1
     fi
     source tests/Support/native-mysql.sh
-    run_dir=$(mktemp -d /tmp/dev004-ci.XXXXXXXX)
-    mkdir "$run_dir/socket"
-    trap 'stop_native_mysql; rm -rf -- "$run_dir"' EXIT
+    run_dir=
+    trap 'stop_native_mysql; if [[ -n "$run_dir" ]]; then rm -rf -- "$run_dir"; fi' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
-    export APP_ENV=dev004-isolated DEV004_MYSQL_SOCKET="$run_dir/socket/mysql.sock"
-    export DEV004_MYSQL_PASSWORD
+    export APP_ENV=dev004-isolated DEV004_MYSQL_SOCKET DEV004_MYSQL_PASSWORD
     DEV004_MYSQL_PASSWORD=$(php -r 'echo bin2hex(random_bytes(20));')
-    start_native_mysql "$run_dir"
-    php vendor/bin/phpunit tests/TestCase/Database --fail-on-skipped "$@"
+    for suite in "${database_suites[@]}"; do
+        run_dir=$(mktemp -d /tmp/dev004-ci.XXXXXXXX)
+        mkdir "$run_dir/socket"
+        DEV004_MYSQL_SOCKET="$run_dir/socket/mysql.sock"
+        start_native_mysql "$run_dir"
+        php vendor/bin/phpunit tests/TestCase/Database --fail-on-skipped "$suite" "$@"
+        stop_native_mysql
+        native_mysql_pid=
+        rm -rf -- "$run_dir"
+        run_dir=
+    done
     exit
 fi
 
@@ -76,21 +87,21 @@ wait_source_mysql() {
     docker exec "$container" chmod 0777 /dev004
 }
 
-container=$(start_source_mysql)
-wait_source_mysql
 export APP_ENV=dev004-isolated DEV004_MYSQL_SOCKET="$run_dir/socket/mysql.sock"
 if [[ "${STEP5_MEDIA_ONLY:-0}" != 1 ]]; then
-    php vendor/bin/phpunit tests/TestCase/Database --fail-on-skipped
-    # The completed DB tests leave legacy TB26 fixtures. Reuse the image with a fresh
-    # disposable server for media, so their data is never treated as restore evidence.
-    docker rm -f "$container" >/dev/null
-    container=
-    rm -f -- "$run_dir/socket/mysql.sock" "$run_dir/socket/mysql.sock.lock"
-    container=$(start_source_mysql)
-    wait_source_mysql
+    for suite in "${database_suites[@]}"; do
+        container=$(start_source_mysql)
+        wait_source_mysql
+        php vendor/bin/phpunit tests/TestCase/Database --fail-on-skipped "$suite"
+        docker rm -f "$container" >/dev/null
+        container=
+        rm -f -- "$run_dir/socket/mysql.sock" "$run_dir/socket/mysql.sock.lock"
+    done
 fi
 
-# Reuse the disposable server and its matching MySQL client for STEP5-A.
+# Use a fresh server so the database test fixtures never become restore evidence.
+container=$(start_source_mysql)
+wait_source_mysql
 backup_ram=$(mktemp -d /dev/shm/dev004-step5.XXXXXXXX)
 mkdir "$run_dir/backup-bin" "$run_dir/backup-fixtures"
 cat >"$run_dir/backup-bin/mysqldump" <<DUMP
