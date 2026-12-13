@@ -151,7 +151,7 @@ final class ImportPackage
     }
 
     /** Reject decoder warnings as well as unreadable or oversized images. */
-    private static function checkImage(string $name, string $bytes): void
+    public static function checkImage(string $name, string $bytes): void
     {
         $type = match (pathinfo($name, PATHINFO_EXTENSION)) {
             'png' => IMAGETYPE_PNG,

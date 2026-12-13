@@ -516,3 +516,63 @@ spoof = subprocess.run(['php', '-r', 'require $argv[1]; workbooksDeployLock($arg
 assert spoof.returncode != 0
 print(f'PASS staging coordinator: one command, same SHA, CI, backup, drain, apply failure, '
       f'previous stop, resume approval, encrypted supplement and inherited lock ({time.monotonic()-started_auto:.3f}s)')
+
+# Upgrade the disposable staging identity and verify the generation 19 private image readback.
+sql(b"DROP TABLE content, admin_sessions, member_sessions;")
+sql(b"DROP TABLE content, admin_sessions, member_sessions;", name=restore_db, client="restore")
+shutil.copytree(source / "src", root / "src", dirs_exist_ok=True)
+shutil.copytree(source / "config/Migrations", root / "config/Migrations", dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns("*.lock"))
+for folder in ("logs", "tmp/sessions", "tmp/cache/models", "tmp/cache/persistent"):
+    (root / folder).mkdir(mode=0o700, parents=True, exist_ok=True)
+    (root / folder).chmod(0o700)
+environment_path = private / "environment.json"
+environment = json.loads(environment_path.read_text())
+environment["QUESTION_MEDIA_ROOT"] = str(private / "media")
+write_json(environment_path, environment)
+git("add", "src", "config/Migrations")
+fixture_commit()
+catalog_setup = subprocess.run(["php", "-d", "display_errors=stderr", "-r", r"""
+try {
+    require 'config/environment.php';
+    require 'vendor/autoload.php';
+    require 'config/bootstrap.php';
+    if (!(new Migrations\Migrations())->migrate()) {
+        throw new RuntimeException('Catalog fixture migration failed');
+    }
+    $db = Cake\Datasource\ConnectionManager::get('default');
+    $image = imagecreatetruecolor(1, 1);
+    ob_start();
+    imagepng($image);
+    $id = (new App\Service\MaterialImages($db))->store('archive-cover', ob_get_clean(), 'Cover', 'Fixture', true);
+    $db->execute("INSERT INTO materials (code,material_type,title,material_image_id,status,created,modified)
+        VALUES ('archive-book','WORKBOOK','Fixture',?,'DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))", [$id]);
+} catch (Throwable $failure) {
+    fwrite(STDERR, $failure::class . ': ' . $failure->getMessage());
+    exit(1);
+}
+"""], cwd=root, capture_output=True)
+diagnostic = catalog_setup.stdout + catalog_setup.stderr
+assert catalog_setup.returncode == 0, diagnostic.replace(password.encode(), b"[redacted]")[-1200:]
+image_name = sql(b"SELECT storage_path FROM material_images;").decode().strip()
+image = private / "media" / image_name
+image_bytes = image.read_bytes()
+image.write_bytes(b"bad")
+backup("manual", expected="media-inventory")
+image.unlink()
+backup("manual", expected="media-inventory")
+image.write_bytes(image_bytes)
+catalog_record = backup("manual")
+catalog_id = catalog_record["backup_id"]
+backup("restore", catalog_id)
+restored_catalog = private / "archive-restores" / catalog_id
+assert (restored_catalog / image.relative_to(sandbox)).read_bytes() == image_bytes
+catalog_manifest = json.loads((restored_catalog / private.name / "backup-archive-work/manifest.json").read_text())
+assert catalog_manifest["migration"].split(",")[-1] == "20261213000001"
+assert len(catalog_manifest["migration"].split(",")) == 19
+sql((restored_catalog / private.name / "backup-archive-work/database.sql").read_bytes(),
+    name=restore_db, client="restore")
+assert sql(b"SELECT COUNT(*) FROM cake_migrations;"
+           b"SELECT m.code,i.status FROM materials m JOIN material_images i ON i.id=m.material_image_id;",
+           name=restore_db, client="restore") == b"19\narchive-book\tDRAFT\n"
+print("PASS staging generation 19 archive: draft and image, missing and altered image rejection")

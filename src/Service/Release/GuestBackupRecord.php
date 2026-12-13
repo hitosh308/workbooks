@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Release;
 
 use App\Poc07\AtomicFile;
+use App\Service\MaterialImages;
 use Cake\Database\Driver\Mysql;
 use FilesystemIterator;
 use RecursiveCallbackFilterIterator;
@@ -28,6 +29,9 @@ final class GuestBackupRecord
         $tables = self::ROW_COUNTS;
         if ($db->execute('SELECT 1 FROM cake_migrations WHERE version=20261211000001')->fetchColumn(0) !== false) {
             $tables = [...$tables, ...GuestDataInventory::REGISTRATION_TABLES];
+        }
+        if (GuestDataInventory::catalogInstalled($db)) {
+            $tables = [...$tables, ...array_keys(GuestDataInventory::CATALOG_COLUMNS)];
         }
         $selects = array_map(static fn(string $table): string => "(SELECT COUNT(*) FROM `$table`)", $tables);
         $row = $db->execute('SELECT /*+ MAX_EXECUTION_TIME(10000) */ ' . implode(',', $selects))->fetch('num');
@@ -135,6 +139,7 @@ final class GuestBackupRecord
         bool $restored = false,
     ): array {
         $result = [];
+        $catalogImages = MaterialImages::inventory($db, $media, GuestDataInventory::catalogInstalled($db));
         foreach (
             [
             'public' => [$public, '~\A[a-zA-Z0-9_/-]+\.(?:png|jpe?g|webp)\z~'],
@@ -148,8 +153,9 @@ final class GuestBackupRecord
             $directory = new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS);
             $selected = new RecursiveCallbackFilterIterator(
                 $directory,
-                static fn(SplFileInfo $file): bool => !(!$restored && $kind === 'media'
-                    && $file->getPathname() === "$root/imports" && $file->isDir() && !$file->isLink()),
+                static fn(SplFileInfo $file): bool => !($kind === 'media' && $file->isDir() && !$file->isLink()
+                    && ($file->getPathname() === "$root/" . MaterialImages::DIRECTORY
+                        || (!$restored && $file->getPathname() === "$root/imports"))),
             );
             $entries = new RecursiveIteratorIterator($selected, RecursiveIteratorIterator::SELF_FIRST);
             foreach ($entries as $file) {
@@ -188,6 +194,9 @@ final class GuestBackupRecord
             if (!is_string($hash) || ($result["media/$path"] ?? '') !== $hash) {
                 throw new RuntimeException('Production backup image reference mismatch.');
             }
+        }
+        foreach ($catalogImages as $path => $hash) {
+            $result["media/$path"] = $hash;
         }
         $documents = $db->execute('SELECT LOWER(HEX(content_hash)) FROM policy_versions')->fetchAll('num');
         foreach ($documents as [$hash]) {

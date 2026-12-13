@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 use App\Service\Admin\AdminAuth;
 use App\Service\Deletion\MemberAdmission;
+use App\Service\MaterialImages;
 use App\Service\Practice\GuestStore;
 use App\Service\Practice\OperationContext;
 // Run only against the fixture-owned socket prepared by the isolated MySQL runner.
@@ -54,7 +55,17 @@ $deny = static function (Closure $operation, string $case): void {
 umask(0077);
 try {
     $version = $writer->execute('SELECT VERSION()')->fetchColumn(0);
-    if ($argv[1] === 'capture') {
+    $mode = $argv[1];
+    $targets = [16 => 20261206000006, 17 => 20261208000001, 18 => 20261211000001];
+    if ($mode === 'migrate-source') {
+        $generation = (int)($argv[2] ?? 0);
+        $require(isset($targets[$generation]), 'known source generation');
+        $require((new Migrations())->migrate(['target' => $targets[$generation]]), 'fixture legacy migration');
+        GuestSchema::verify($writer, $version, expectedGeneration: $generation);
+
+        return;
+    }
+    if ($mode === 'capture') {
         $grants = file("$work/shared-grants.txt", FILE_IGNORE_NEW_LINES);
         $require($grants !== false, 'shared grant fixture unavailable');
         sort($grants, SORT_STRING);
@@ -71,10 +82,8 @@ try {
         );
         echo "MySQL $version. Shared restore GRANT and live/staging access refusal PASS.\n";
         $migrate = new Migrations();
-        foreach ([16 => 20261206000006, 17 => 20261208000001, 18 => 20261211000001] as $count => $target) {
-            $require($migrate->migrate(['target' => $target]), 'fixture migrations');
-            $require(count(GuestSchema::verify($writer, $version, baseline: true)) === $count, 'approved schema generation');
-        }
+        $require($migrate->migrate(['target' => $targets[18]]), 'fixture AUT migration');
+        GuestSchema::verify($writer, $version, expectedGeneration: 18);
         $seen = [];
         foreach ([0, 10000, 50000] as $size) {
             if ($size > 0) {
@@ -90,7 +99,7 @@ try {
             $timings = [];
             for ($n = 0; $n < 21; $n++) {
                 $start = hrtime(true);
-                GuestDataInventory::check($writer);
+                GuestDataInventory::check($writer, history: false);
                 $timings[] = (hrtime(true) - $start) / 1e6;
             }
             sort($timings);
@@ -130,6 +139,14 @@ try {
         $writer->execute("INSERT INTO admin_sessions(admin_id,token_hash,authenticated_at,last_accessed_at,expires_at,created,modified)
             VALUES (1,UNHEX(REPEAT('A1',32)),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)+INTERVAL 1 HOUR,
                 UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
+        $writer->execute("INSERT INTO materials(id,code,material_type,title,status,created,modified)
+            VALUES (1,'legacy-book','WORKBOOK','Fixture', 'PUBLISHED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
+        $writer->execute('INSERT INTO material_exam_versions(material_id,exam_version_id,sort_order) VALUES (1,1,42)');
+        $writer->execute(
+            "INSERT INTO material_links(material_id,provider,affiliate_url,affiliate_html,status,created,modified)
+            VALUES (1,'rakuten','https://example.invalid/book',?,'PUBLISHED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
+            ['<a href="https://example.invalid/book">fixture</a>'],
+        );
         mkdir("$work/public");
         mkdir("$work/media");
         mkdir("$work/policies");
@@ -149,7 +166,41 @@ try {
             $version,
             json_encode($seen, JSON_THROW_ON_ERROR),
         );
-    } elseif ($argv[1] === 'restore') {
+    } elseif ($mode === 'prepare-current') {
+        $require((new Migrations())->migrate(), 'upgrade existing generation 18 rows');
+        GuestSchema::verify($writer, $version);
+        $require(
+            (int)$writer->execute('SELECT sort_order FROM material_exam_versions')->fetchColumn(0) === 42,
+            'legacy sort order',
+        );
+        $require($writer->execute('SELECT checked_on FROM materials')->fetch('num') === [null], 'new fields are empty');
+        putenv("QUESTION_MEDIA_ROOT=$work/media");
+        $png = imagecreatetruecolor(1, 1);
+        $require($png !== false, 'synthetic image');
+        ob_start();
+        imagepng($png);
+        $image = (new MaterialImages($source))->store('backup-cover', (string)ob_get_clean(), 'Cover', 'Fixture license', true);
+        $writer->execute('UPDATE materials SET material_image_id=? WHERE id=1', [$image]);
+        $writer->execute("INSERT INTO certification_profiles (certification_id,status,created,modified)
+            VALUES (1,'PUBLISHED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
+        $writer->execute("INSERT INTO catalog_import_batches
+            (id,request_uuid,certification_id,format,payload_hash,plan_hash,created_by,created)
+            VALUES (1,'06bda981-cbbd-445c-9986-ab7abeb083d2',1,'certification-materials-1',
+                UNHEX(REPEAT('a1',32)),UNHEX(REPEAT('b1',32)),1,UTC_TIMESTAMP(6))");
+        $writer->execute("INSERT INTO catalog_import_items
+            (batch_id,item_key,kind,draft_payload,base_hash,status,modified)
+            VALUES (1,'draft','MATERIAL',JSON_OBJECT('code','draft-item'),UNHEX(REPEAT('a1',32)),'DRAFT',UTC_TIMESTAMP(6))");
+        $writer->execute("INSERT INTO catalog_import_items
+            (batch_id,item_key,kind,draft_payload,base_hash,status,modified,decision_uuid,decided_by,decided_at,result)
+            VALUES (1,'applied','PROFILE',JSON_OBJECT(),UNHEX(REPEAT('a1',32)),'APPLIED',UTC_TIMESTAMP(6),
+                'c33586d1-ae91-4f9b-84c5-4482ac0669bb',1,UTC_TIMESTAMP(6),JSON_OBJECT('applied',TRUE))");
+        file_put_contents("$work/media.json", json_encode(GuestBackupRecord::media(
+            "$work/public",
+            "$work/media",
+            "$work/policies",
+            $writer,
+        ), JSON_THROW_ON_ERROR));
+    } elseif ($mode === 'restore' || $mode === 'verify-legacy') {
         $db = new Connection([
             'driver' => Mysql::class, 'unix_socket' => $socket, 'host' => 'localhost', 'database' => GuestDatabase::RESTORE,
             'username' => GuestDatabase::RESTORE, 'password' => getenv('GUEST03_RESTORE_PASSWORD'),
@@ -157,15 +208,34 @@ try {
         ]);
         $restore = $db->getWriteDriver();
         $require($restore instanceof Mysql, 'fixture restore connection');
+        if ($mode === 'verify-legacy') {
+            $generation = (int)($argv[2] ?? 0);
+            $require(isset($targets[$generation]), 'known legacy snapshot generation');
+            $dump = "$work/database-$generation.sql";
+            $deny(static fn() => GuestRestoreSql::inspect($dump, 19), 'legacy dump was accepted as current');
+            GuestRestoreSql::import($restore, $dump, $generation);
+            GuestSchema::verify($restore, $version, expectedGeneration: $generation);
+            GuestDataInventory::check($restore, history: false);
+            ConnectionManager::setConfig('guest03_legacy_restore', ['className' => Connection::class] + $db->config());
+            $require((new Migrations())->migrate(['connection' => 'guest03_legacy_restore']), 'legacy forward migration');
+            GuestSchema::verify($restore, $version);
+            if ($generation === 18) {
+                $require($restore->execute('SELECT affiliate_html FROM material_links')->fetchColumn(0)
+                    === '<a href="https://example.invalid/book">fixture</a>', 'legacy official HTML preserved');
+            }
+            echo "MySQL $version. Generation $generation restored exactly, then migrated to generation 19 PASS.\n";
+
+            return;
+        }
         $root = (string)getenv('GUEST03_READBACK');
         $dump = "$root/database.sql";
         $altered = "$work/altered.sql";
         file_put_contents($altered, file_get_contents($dump) . "USE dev004_sandbox;\n");
-        $deny(static fn() => GuestRestoreSql::import($restore, $altered, 18), 'cross-database SQL accepted');
+        $deny(static fn() => GuestRestoreSql::import($restore, $altered, 19), 'cross-database SQL accepted');
         file_put_contents($altered, file_get_contents($dump) . "INSERT INTO `members` VALUES (1);\n");
-        $deny(static fn() => GuestRestoreSql::import($restore, $altered, 18), 'member SQL accepted');
-        GuestRestoreSql::import($restore, $dump, 18);
-        $require(count(GuestSchema::verify($restore, $version)) === 18, 'restore schema');
+        $deny(static fn() => GuestRestoreSql::import($restore, $altered, 19), 'member SQL accepted');
+        GuestRestoreSql::import($restore, $dump, 19);
+        $require(count(GuestSchema::verify($restore, $version)) === 19, 'restore schema');
         $require((int)$restore->execute('SELECT COUNT(*) FROM admins')->fetchColumn(0) === 1, 'restore owners');
         $require((int)$restore->execute('SELECT COUNT(*) FROM admin_audit_logs')->fetchColumn(0) === 1, 'restore audit');
         $require((int)$restore->execute('SELECT COUNT(*) FROM admin_sessions')->fetchColumn(0) === 0, 'restore sessions');
@@ -177,7 +247,25 @@ try {
         GuestDataInventory::check($restore);
         $require(GuestBackupRecord::media("$root/public", "$root/media", "$root/policies", $restore, true) ===
             json_decode(file_get_contents("$root/media.json"), true, flags: JSON_THROW_ON_ERROR), 'restore media');
-        $deny(static fn() => GuestRestoreSql::import($restore, $dump, 18), 'nonempty DB overwritten');
+        $require(GuestBackupRecord::counts($restore)['catalog_import_items'] === '2', 'draft and approval counts');
+        $actualItems = $restore->execute('SELECT item_key,status,decided_by FROM catalog_import_items
+            ORDER BY id')->fetchAll('num');
+        $require($actualItems === [['draft', 'DRAFT', null], ['applied', 'APPLIED', 1]], 'draft and approval rows');
+        $relative = $restore->execute('SELECT storage_path FROM material_images')->fetchColumn(0);
+        $file = "$root/media/$relative";
+        $bytes = file_get_contents($file);
+        file_put_contents($file, 'tampered');
+        $deny(
+            static fn() => GuestBackupRecord::media("$root/public", "$root/media", "$root/policies", $restore, true),
+            'corrupt material image was accepted',
+        );
+        unlink($file);
+        $deny(
+            static fn() => GuestBackupRecord::media("$root/public", "$root/media", "$root/policies", $restore, true),
+            'missing material image was accepted',
+        );
+        file_put_contents($file, $bytes);
+        $deny(static fn() => GuestRestoreSql::import($restore, $dump, 19), 'nonempty DB overwritten');
         mkdir("$work/guest-release");
         mkdir("$work/tmp");
         mkdir("$work/tmp/sessions");

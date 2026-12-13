@@ -61,13 +61,28 @@ for database in heibon-salaryman_workbooks heibon-salaryman_workbooks_stg; do
     exit 1
   fi
 done
-php tests/Support/Deployment/guest-restore.php capture
-docker exec "$container" sh -ec '
+dump_guest() {
+  docker exec "$container" sh -ec '
   export MYSQL_PWD="$MYSQL_PASSWORD"
   dump() { mysqldump -S /guest03/mysql.sock -u dev004_sandbox --single-transaction --no-tablespaces --set-gtid-purged=OFF --skip-lock-tables --compact --skip-triggers --hex-blob --skip-add-drop-table --skip-extended-insert --skip-disable-keys --skip-add-locks "$@"; }
   dump --no-data dev004_sandbox admin_sessions member_sessions
   dump --ignore-table=dev004_sandbox.admin_sessions --ignore-table=dev004_sandbox.member_sessions dev004_sandbox
-' > "$GUEST03_WORK/database.sql"
+'
+}
+for generation in 16 17 18; do
+  if [[ "$generation" == 18 ]]; then
+    php tests/Support/Deployment/guest-restore.php capture
+  else
+    php tests/Support/Deployment/guest-restore.php migrate-source "$generation"
+  fi
+  dump_guest > "$GUEST03_WORK/database-$generation.sql"
+  php tests/Support/Deployment/guest-restore.php verify-legacy "$generation"
+  printf 'DROP DATABASE `%s`; CREATE DATABASE `%s`;
+' "$restore_db" "$restore_db" |
+    docker exec -i "$container" sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -S /guest03/mysql.sock -uroot'
+done
+php tests/Support/Deployment/guest-restore.php prepare-current
+dump_guest > "$GUEST03_WORK/database.sql"
 export RESTIC_PASSWORD_FILE="$sandbox/restic-password"
 openssl rand -hex 32 > "$RESTIC_PASSWORD_FILE"
 "$restic" --no-cache -r "$sandbox/repo" init >/dev/null
@@ -75,8 +90,8 @@ export GUEST03_READBACK="$sandbox/readback"
 (
   cd "$GUEST03_WORK"
   printf 'database.sql\000media.json\000public/fixture.png\000policies/%s\000' "$(basename policies/*.txt)" > paths
+  printf '%s\000' media/material-images/* >> paths
   time "$restic" --no-cache -r "$sandbox/repo" backup --files-from-raw paths >/dev/null
   time "$restic" --no-cache -r "$sandbox/repo" restore latest --verify --target "$GUEST03_READBACK"
 )
-mkdir "$GUEST03_READBACK/media"
 time php tests/Support/Deployment/guest-restore.php restore

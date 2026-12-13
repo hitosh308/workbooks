@@ -7,6 +7,7 @@ use App\Service\Operations\ContactIntake;
 use App\Service\Operations\ReportNotifications;
 use App\Service\Practice\MemberStore;
 use App\Service\Practice\OperationContext;
+use App\Service\Release\GuestSchema;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Datasource\ConnectionManager;
@@ -217,19 +218,7 @@ final class PracticePhysicalDesignTest extends TestCase
             $this->assertTotals($db, [44, 386]);
             self::assertTrue($migrations->migrate($connection + ['target' => 20261206000006]));
             $this->assertTotals($db, [47, 411]);
-            $db->execute("INSERT INTO materials (code,material_type,title,status,created,modified)
-                VALUES ('migration-book','WORKBOOK','Migration fixture','PUBLISHED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
-            $db->execute("INSERT INTO material_links (material_id,provider,affiliate_url,status,created,modified)
-                SELECT id,'fixture','https://shop.invalid/book','PUBLISHED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)
-                FROM materials WHERE code='migration-book'");
-            self::assertTrue($migrations->migrate($connection));
-            $this->assertTotals($db, [49, 432]);
-            self::assertSame(
-                ['https://shop.invalid/book', null],
-                $db->execute("SELECT affiliate_url,affiliate_html FROM material_links WHERE provider='fixture'")->fetch('num'),
-            );
-            $db->execute("DELETE FROM material_links WHERE provider='fixture'");
-            $db->execute("DELETE FROM materials WHERE code='migration-book'");
+            $this->verifyPresentationMigration($db, $migrations, $connection);
             $this->verifyContactIntake($db);
             self::assertSame([
                 'certification_requests' => 7, 'notification_outbox' => 9,
@@ -308,6 +297,7 @@ final class PracticePhysicalDesignTest extends TestCase
     private function verifyWithdrawalReceiptConstraints(Connection $db, Migrations $migrations, array $connection): void
     {
         $table = 'withdrawal_deletion_receipts';
+        $ddl = $db->execute("SHOW CREATE TABLE $table")->fetch('num')[1];
         $record = [
             'operation_uuid' => Text::uuid(), 'incarnation_uuid' => Text::uuid(),
             'verified_at' => self::NOW, 'verification_version' => 1,
@@ -348,8 +338,11 @@ final class PracticePhysicalDesignTest extends TestCase
         } catch (RuntimeException $exception) {
             self::assertStringContainsString('requires forward recovery', $exception->getMessage());
         }
-        // The media suite reuses this disposable database with a separately provisioned key and ledger.
         $db->delete($table, ['operation_uuid' => $record['operation_uuid']]);
+        // ALTER CHECK can rewrite MySQL's literal introducers. Restore the original empty fixture definition.
+        self::assertSame(0, (int)$db->execute("SELECT COUNT(*) FROM $table")->fetchColumn(0));
+        $db->execute("DROP TABLE $table");
+        $db->execute($ddl);
     }
 
     private function verifyConstraints(
@@ -780,6 +773,116 @@ final class PracticePhysicalDesignTest extends TestCase
             VALUES (?, ?, ?, 'PREFERENCE', UNHEX(SHA2('fixture',256)), JSON_QUOTE('bookmark'), NOW(6), ?, ?)",
             [$op, $member, $admin, self::NOW, self::NOW],
         );
+    }
+
+    /** Verify the additive migration with old rows and a failed retry on partial or unknown schema. */
+    private function verifyPresentationMigration(Connection $db, Migrations $migrations, array $connection): void
+    {
+        $db->execute("INSERT INTO media_assets (code,media_type,rights_notes,status,created,modified)
+            VALUES ('old-cover','IMAGE','Fixture rights','PUBLISHED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
+        $db->execute("INSERT INTO materials (code,material_type,title,status,image_asset_id,created,modified)
+            SELECT 'migration-book','WORKBOOK','Migration fixture','PUBLISHED',id,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)
+            FROM media_assets WHERE code='old-cover'");
+        $db->execute("INSERT INTO material_links (material_id,provider,affiliate_url,status,created,modified)
+            SELECT id,'rakuten','https://shop.invalid/book','PUBLISHED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)
+            FROM materials WHERE code='migration-book'");
+        $db->execute("INSERT INTO material_exam_versions (material_id,exam_version_id,sort_order)
+            SELECT m.id, v.id, 42 FROM materials m CROSS JOIN exam_versions v WHERE m.code='migration-book'
+            ORDER BY v.id LIMIT 1");
+        self::assertTrue($migrations->migrate($connection + ['target' => 20261211000001]));
+        $this->assertTotals($db, [49, 432]);
+        $db->execute(
+            "UPDATE material_links SET affiliate_html=? WHERE provider='rakuten'",
+            ['<a href="https://shop.invalid/book">元のHTML</a>'],
+        );
+        $preserved = ['materials', 'material_links', 'material_exam_versions', 'media_assets', 'certifications',
+            'exam_versions', 'questions', 'question_versions', 'quality_reviews', 'learning_sessions', 'answers'];
+        $old = [];
+        foreach ($preserved as $table) {
+            $old[$table] = $db->execute("SELECT * FROM $table")->fetchAll('assoc');
+        }
+        $db->execute('ALTER TABLE materials ADD checked_on DATE');
+        $this->stops($migrations, $connection, 'Guest column inventory mismatch');
+        $db->execute('ALTER TABLE materials DROP checked_on');
+        $db->execute("INSERT INTO cake_migrations(version,migration_name,breakpoint)
+            VALUES (20261212000000,'Unknown',0)");
+        $this->stops($migrations, $connection, 'Guest migration inventory mismatch');
+        $db->execute('DELETE FROM cake_migrations WHERE version=20261212000000');
+
+        self::assertTrue($migrations->migrate($connection));
+        $this->assertTotals($db, [55, 523]);
+        $driver = $db->getWriteDriver();
+        self::assertInstanceOf(Mysql::class, $driver);
+        self::assertCount(19, GuestSchema::verify($driver, GuestSchema::mysqlVersion($driver), allowSeedLedger: true));
+        foreach ($old as $table => $rows) {
+            $actual = $db->execute("SELECT * FROM $table")->fetchAll('assoc');
+            if ($table === 'materials') {
+                self::assertSame([null, null, null, null, null, null, null], array_slice(array_values($actual[0]), 12));
+                $actual = array_map(static fn(array $row): array => array_slice($row, 0, 12), $actual);
+            }
+            self::assertSame($rows, $actual, $table);
+        }
+        foreach (
+            ['certification_profiles', 'exam_version_profiles', 'exam_occurrences',
+            'material_images', 'catalog_import_batches', 'catalog_import_items'] as $table
+        ) {
+            self::assertSame(0, (int)$db->execute("SELECT COUNT(*) FROM $table")->fetchColumn(0));
+        }
+        $exam = $db->execute('SELECT MIN(id) FROM exam_versions')->fetchColumn(0);
+        $db->execute("INSERT INTO exam_version_profiles (exam_version_id,status,pass_rate_pct,pass_exam_year,
+            pass_source_url,pass_checked_on,pass_conditions,fee_jpy,fee_source_url,fee_checked_on,created,modified)
+            VALUES (?,'PUBLISHED',0,2025,'https://example.invalid/passes','2026-01-01','年度集計',
+                0,'https://example.invalid/fees','2026-01-01',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))", [$exam]);
+        self::assertSame(['0.00', null, '年度集計', 0], $db->execute(
+            'SELECT pass_rate_pct, pass_exam_session, pass_conditions, fee_jpy FROM exam_version_profiles',
+        )->fetch('num'));
+        $this->rejectSql(
+            fn() => $db->execute('UPDATE exam_version_profiles SET pass_conditions=NULL'),
+            3819,
+            'ck_exam_version_profiles_pass',
+        );
+        $this->rejectSql(
+            fn() => $db->execute('UPDATE exam_version_profiles SET study_hours_min=5'),
+            3819,
+            'ck_exam_version_profiles_study',
+        );
+        $this->rejectSql(fn() => $db->execute("UPDATE exam_version_profiles SET difficulty_level=1,
+            difficulty_basis='ESTIMATE', difficulty_checked_on='2026-01-01'"), 3819, 'ck_exam_version_profiles_difficulty');
+        $this->rejectSql(
+            fn() => $db->execute("UPDATE exam_version_profiles SET status='PUBLISHED '"),
+            3819,
+            'ck_exam_version_profiles_status',
+        );
+        $occurrence = "INSERT INTO exam_occurrences (exam_version_id,code,kind,status,official_url,checked_on,created,modified)
+            VALUES (?,'test','CBT','PUBLISHED','https://example.invalid/exam','2026-01-01',
+                UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))";
+        $this->rejectSql(fn() => $db->execute($occurrence, [4294967295]), 1452, 'fk_exam_occurrences_version');
+        $db->execute($occurrence, [$exam]);
+        $this->rejectSql(fn() => $db->execute($occurrence, [$exam]), 1062, 'uq_exam_occurrences_version_code');
+        $this->rejectSql(
+            fn() => $db->execute("UPDATE exam_occurrences SET kind='FIXED'"),
+            3819,
+            'ck_exam_occurrences_kind',
+        );
+        $this->rejectSql(
+            fn() => $db->execute("UPDATE exam_occurrences SET apply_starts_precision='TIME'"),
+            3819,
+            'ck_exam_occurrences_apply_precision',
+        );
+        $this->rejectSql(
+            fn() => $db->execute("UPDATE materials SET duration_seconds=0 WHERE code='migration-book'"),
+            3819,
+            'ck_materials_duration',
+        );
+        $this->rejectSql(
+            fn() => $db->execute("UPDATE materials SET material_image_id=1 WHERE code='migration-book'"),
+            3819,
+            'ck_materials_image_reference',
+        );
+        $db->execute("DELETE FROM material_links WHERE provider='rakuten'");
+        $db->execute("DELETE x FROM material_exam_versions x JOIN materials m ON m.id=x.material_id
+            WHERE m.code='migration-book'");
+        $db->execute("DELETE FROM materials WHERE code='migration-book'");
     }
 
     /** Check MySQL's error number and the constraint named in the rejection. */

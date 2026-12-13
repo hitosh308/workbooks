@@ -6,7 +6,9 @@ namespace App\Service\Release;
 use App\Poc07\AtomicFile;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
+use Cake\Datasource\ConnectionManager;
 use FilesystemIterator;
+use Migrations\Migrations;
 use PDO;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
@@ -88,9 +90,10 @@ final class GuestRestore
             }
             self::verifyFiles($archive, $media);
             $history = explode(',', $record['migration']);
-            GuestRestoreSql::import($writer, $sql, count($history));
+            $generation = count($history);
+            GuestRestoreSql::import($writer, $sql, $generation);
             if (
-                GuestSchema::verify($writer, $version, baseline: true) !== $history
+                GuestSchema::verify($writer, $version, expectedGeneration: $generation) !== $history
                 || GuestBackupRecord::counts($writer)
                     !== json_decode($record['counts'], true, flags: JSON_THROW_ON_ERROR)
                 || $writer->execute('SELECT 1 FROM admin_sessions LIMIT 1')->fetchColumn(0) !== false
@@ -114,6 +117,20 @@ final class GuestRestore
             if ($actualMedia !== $media) {
                 throw new RuntimeException('Production restored media inventory mismatch.');
             }
+            if (
+                $binding['sha'] !== ProductionGuest::FIRST_SHA && $generation < GuestDataInventory::CATALOG_GENERATION
+            ) {
+                if (
+                    self::command(
+                        [...$git, 'status', '--porcelain', '--untracked-files=all', '--', 'config/Migrations'],
+                        $deploy,
+                        $gate,
+                    ) !== ''
+                ) {
+                    throw new RuntimeException('Production restore migration files are unapproved.');
+                }
+                self::migrateVerifiedDatabase($db, $version);
+            }
             self::cleanVerifiedWork($archive);
             $proof = $binding + [
                 'snapshot' => $snapshot, 'catalogue' => $digest, 'destination' => $approval['destination'],
@@ -124,6 +141,30 @@ final class GuestRestore
                 json_encode($proof, JSON_THROW_ON_ERROR),
             );
         });
+    }
+
+    /** Advance only the verified dedicated destination, after matching the source snapshot. */
+    private static function migrateVerifiedDatabase(Connection $db, string $version): void
+    {
+        $name = 'guest_restore_migration';
+        ConnectionManager::setConfig($name, ['className' => Connection::class] + $db->config());
+        try {
+            if (
+                !(new Migrations())->migrate([
+                'connection' => $name, 'target' => (int)GuestDataInventory::CATALOG_MIGRATION,
+                ])
+            ) {
+                throw new RuntimeException('Production isolated restore migration failed.');
+            }
+            $writer = $db->getWriteDriver();
+            if (!$writer instanceof Mysql) {
+                throw new RuntimeException('Dedicated restore database is unavailable.');
+            }
+            GuestSchema::verify($writer, $version);
+            GuestDataInventory::check($writer, history: false);
+        } finally {
+            ConnectionManager::drop($name);
+        }
     }
 
     /**

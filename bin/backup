@@ -3,10 +3,12 @@
 declare(strict_types=1);
 
 use App\Service\Deletion\MemberAdmission;
+use App\Service\MaterialImages;
 use App\Service\Release\GuestAdmission;
 use App\Service\Release\GuestBackupRecord;
 use App\Service\Release\GuestDatabase;
 use App\Service\Release\GuestMaintenance;
+use App\Service\Release\GuestSchema;
 use App\Service\Release\ProductionGuest;
 use App\Service\Release\ReleaseMode;
 use Cake\Core\Configure;
@@ -43,6 +45,8 @@ final class DailyBackup
     private $mediaGate = null;
     private array $manifest = [];
     private array $mediaFiles = [];
+    private array $stagingCatalogImages = [];
+    private array $stagingMigration = [];
     private array $archiveRecord = [];
     private ?BackupArchive $archiveTool = null;
 
@@ -376,6 +380,9 @@ final class DailyBackup
             'environment' => $this->environment, 'deployed_sha' => $sha,
             'started_at' => $this->started, 'session_tables_schema_only' => self::SESSION_TABLES,
         ] : $this->manifest;
+        if ($this->stagingMigration) {
+            $manifest['migration'] = implode(',', $this->stagingMigration);
+        }
         $this->write($this->work . '/manifest.json', self::json($manifest));
         $list = fopen($this->work . '/paths', 'xb');
         try {
@@ -404,6 +411,10 @@ final class DailyBackup
             $this->addFiles($list, $this->public . '/img', $image, true);
             if (self::exists($media . '/images')) {
                 $this->addFiles($list, $media . '/images', $image, false);
+            }
+            foreach (array_keys($this->stagingCatalogImages) as $entry) {
+                $relative = substr($media . '/' . $entry, strlen(self::HOME) + 1) . "\0";
+                self::need(fwrite($list, $relative) === strlen($relative));
             }
             $this->addFiles($list, $policies, '/\A(?:[a-f0-9]{64}|terms-draft|privacy-draft)\.txt\z/', false);
         } finally {
@@ -499,7 +510,12 @@ final class DailyBackup
         $this->phase = 'sources';
         $this->sources($sha);
         $this->phase = 'archive-tar';
-        $this->archiveTool->inventory();
+        $media = getenv('QUESTION_MEDIA_ROOT') ?: $this->root . '/storage/question-media';
+        $expected = [];
+        foreach ($this->stagingCatalogImages as $entry => $digest) {
+            $expected[substr($media . '/' . $entry, strlen(self::HOME) + 1)] = $digest;
+        }
+        $this->archiveTool->inventory($expected);
         $tar = $this->work . '/bundle.tar.gz';
         $this->command([
             'tar', '--format=ustar', '--no-recursion', '-czf', $tar, '--null', '-T', $this->work . '/tar-paths',
@@ -796,14 +812,48 @@ final class DailyBackup
         MemberAdmission::drainBoundary($db, function () use ($db, $sha): void {
             $this->phase = 'database-identity';
             $profile = $this->verifyDatabase($db);
+            $this->phase = 'media-inventory';
+            [$this->stagingMigration, $this->stagingCatalogImages] = $this->stagingCatalog($db);
             $this->phase = 'mysqldump';
             $this->dump($db, $profile);
+            $this->phase = 'media-inventory';
+            self::need([$this->stagingMigration, $this->stagingCatalogImages] === $this->stagingCatalog($db));
             if ($this->archive) {
                 $this->archiveBackup($sha);
             } else {
                 $this->snapshot($sha);
             }
         });
+    }
+
+    private function stagingCatalog(Connection $db): array
+    {
+        $writer = $db->getWriteDriver();
+        self::need($writer instanceof Mysql);
+        $root = getenv('QUESTION_MEDIA_ROOT') ?: $this->root . '/storage/question-media';
+        $tables = array_column($writer->execute('SELECT TABLE_NAME FROM information_schema.TABLES
+            WHERE TABLE_SCHEMA=DATABASE()')->fetchAll('num'), 0);
+        $history = [];
+        if (in_array('cake_migrations', $tables, true)
+            && $writer->execute('SELECT 1 FROM cake_migrations WHERE version=20261206000006')->fetchColumn(0) !== false
+        ) {
+            // The first predeploy launcher may load the still-deployed generation 18 application.
+            $version = (string)$writer->execute('SELECT VERSION()')->fetchColumn(0);
+            self::need(preg_match('/\A(8\.0\.46|8\.4\.13)(?:[-+][A-Za-z0-9.+-]+)?\z/', $version, $match) === 1);
+            $history = class_exists(MaterialImages::class)
+                ? GuestSchema::verify($writer, $match[1], baseline: true, allowSeedLedger: true)
+                : GuestSchema::verify($writer, $match[1], baseline: true);
+        } else {
+            self::need(!array_intersect($tables, ['certification_profiles', 'exam_version_profiles', 'exam_occurrences',
+                'material_images', 'catalog_import_batches', 'catalog_import_items']));
+        }
+        if (count($history) < 19) {
+            self::need(!self::exists($root . '/material-images'));
+
+            return [$history, []];
+        }
+
+        return [$history, MaterialImages::inventory($writer, $root, true)];
     }
 }
 

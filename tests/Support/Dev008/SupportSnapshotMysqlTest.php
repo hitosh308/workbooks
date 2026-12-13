@@ -7,12 +7,14 @@ use App\Service\Content\ContentExport;
 use App\Service\Content\SupportSnapshot;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\SupportArchive;
+use App\Service\MaterialImages;
 use App\Test\TestCase\Service\Drive\DriveClientTest;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Database\Exception\QueryException;
 use Closure;
 use Laminas\Diactoros\Stream;
+use RuntimeException;
 use ZipArchive;
 
 final class SupportSnapshotMysqlTest extends DriveClientTest
@@ -247,6 +249,149 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
             unlink($archive);
             unlink($authoring);
             rmdir($directory);
+        }
+    }
+
+    /** Both archive formats compare the same bytes while presentation data changes independently. */
+    public function testPresentationCatalogAndMaterialImagesDoNotChangeSupportArchives(): void
+    {
+        $root = sys_get_temp_dir() . '/presentation-mysql-' . bin2hex(random_bytes(16));
+        self::assertTrue(mkdir($root, 0700));
+        $oldRoot = getenv('QUESTION_MEDIA_ROOT');
+        putenv("QUESTION_MEDIA_ROOT=$root");
+        $db = $this->writer;
+        $driver = $db->getWriteDriver();
+        self::assertInstanceOf(Mysql::class, $driver);
+        $images = new MaterialImages($db);
+        [$exam, $cert] = $db->execute("SELECT e.id,e.certification_id FROM exam_versions e
+            LEFT JOIN exam_version_profiles p ON p.exam_version_id=e.id
+            ORDER BY e.id LIMIT 1")->fetch('num');
+        $png = imagecreatetruecolor(1, 1);
+        self::assertNotFalse($png);
+        ob_start();
+        imagepng($png);
+        $bytes = (string)ob_get_clean();
+        $directory = "$root/material-images";
+        try {
+            $before = $this->presentationArchives($root);
+            $this->rejectMaterialImage(fn() => $images->store('denied', $bytes, 'Image', 'Unverified', false));
+            $this->rejectMaterialImage(fn() => $images->store('wrong-type', 'text', 'Image', 'Fixture license', true));
+            self::assertDirectoryDoesNotExist($directory);
+            $id = $images->store('presentation-cover', $bytes, 'Cover', 'Fixture license', true);
+            $db->execute("INSERT INTO certification_profiles (certification_id,status,created,modified)
+                VALUES (?,'PUBLISHED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))", [$cert]);
+            $db->execute("INSERT INTO exam_version_profiles (exam_version_id,status,created,modified)
+                VALUES (?,'PUBLISHED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))", [$exam]);
+            $db->execute("INSERT INTO exam_occurrences (exam_version_id,code,kind,status,checked_on,official_url,created,modified)
+                VALUES (?,'presentation-fixture','CBT','PUBLISHED','2026-01-01','https://example.invalid/exam',
+                    UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))", [$exam]);
+            $db->execute("INSERT INTO materials (code,material_type,title,status,material_image_id,created,modified)
+                VALUES ('presentation-book','WORKBOOK','Catalog fixture','PUBLISHED',?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))", [$id]);
+            $material = (int)$db->execute("SELECT id FROM materials WHERE code='presentation-book'")->fetchColumn(0);
+            $db->insert('material_exam_versions', ['material_id' => $material, 'exam_version_id' => $exam]);
+            self::assertNull($images->publishedPath($material));
+            self::assertSame($before, $this->presentationArchives($root));
+
+            $db->execute("UPDATE certification_profiles SET category='OTHER', category_checked_on='2026-01-01',
+                category_source_url='https://example.invalid/profile' WHERE certification_id=?", [$cert]);
+            $db->execute("UPDATE exam_version_profiles SET pass_rate_pct=0,pass_exam_year=2025,
+                pass_source_url='https://example.invalid/rate',pass_checked_on='2026-01-01',pass_conditions='年度集計'
+                WHERE exam_version_id=?", [$exam]);
+            $db->execute("UPDATE exam_occurrences SET rolling=1 WHERE code='presentation-fixture'");
+            $replacement = $images->store('presentation-cover-v2', $bytes, 'Second cover', 'Fixture license', true);
+            $db->update('materials', ['title' => 'Updated', 'material_image_id' => $replacement], ['id' => $material]);
+            $db->update('material_images', ['status' => 'PUBLISHED'], ['id' => $replacement]);
+            $file = $images->publishedPath($material);
+            self::assertIsString($file);
+            $inventory = MaterialImages::inventory($driver, $root, true);
+            self::assertCount(2, $inventory);
+            self::assertSame(array_fill(0, 2, hash('sha256', $bytes)), array_values($inventory));
+            self::assertSame($before, $this->presentationArchives($root));
+
+            file_put_contents($file, str_repeat('x', strlen($bytes)));
+            $this->rejectMaterialImage(fn() => MaterialImages::inventory($driver, $root, true));
+            self::assertNull($images->publishedPath($material));
+            unlink($file);
+            $this->rejectMaterialImage(fn() => MaterialImages::inventory($driver, $root, true));
+            $outside = "$root/other.png";
+            file_put_contents($outside, $bytes);
+            symlink($outside, $file);
+            self::assertNull($images->publishedPath($material));
+            $this->rejectMaterialImage(fn() => MaterialImages::inventory($driver, $root, true));
+            unlink($file);
+            unlink($outside);
+            file_put_contents($file, $bytes);
+            self::assertSame($inventory, MaterialImages::inventory($driver, $root, true));
+
+            $db->update('certification_profiles', ['status' => 'SUSPENDED'], ['certification_id' => $cert]);
+            $db->update('exam_version_profiles', ['status' => 'SUSPENDED'], ['exam_version_id' => $exam]);
+            $db->update('exam_occurrences', ['status' => 'SUSPENDED'], ['code' => 'presentation-fixture']);
+            $db->update('material_images', ['status' => 'SUSPENDED'], ['id' => $replacement]);
+            self::assertNull($images->publishedPath($material));
+            $db->update('materials', ['status' => 'SUSPENDED'], ['id' => $material]);
+            self::assertSame($before, $this->presentationArchives($root));
+
+            $db->execute("UPDATE exam_questions r JOIN questions q ON q.id=r.question_id
+                SET r.status='SUSPENDED' WHERE q.code='sample-5'");
+            try {
+                $changed = $this->presentationArchives($root);
+                self::assertNotSame($before[0][0], $changed[0][0]);
+                self::assertNotSame($before[1][0], $changed[1][0]);
+            } finally {
+                $db->execute("UPDATE exam_questions r JOIN questions q ON q.id=r.question_id
+                    SET r.status='ACTIVE' WHERE q.code='sample-5'");
+            }
+        } finally {
+            $db->execute("DELETE x FROM material_exam_versions x JOIN materials m ON m.id=x.material_id
+                WHERE m.code='presentation-book'");
+            $db->delete('materials', ['code' => 'presentation-book']);
+            $db->delete('material_images', ['code IN' => ['presentation-cover', 'presentation-cover-v2']]);
+            $db->delete('certification_profiles', ['certification_id' => $cert]);
+            $db->delete('exam_version_profiles', ['exam_version_id' => $exam]);
+            $db->delete('exam_occurrences', ['code' => 'presentation-fixture']);
+            foreach (glob("$directory/*") ?: [] as $path) {
+                unlink($path);
+            }
+            if (is_dir($directory)) {
+                rmdir($directory);
+            }
+            rmdir($root);
+            putenv($oldRoot === false ? 'QUESTION_MEDIA_ROOT' : "QUESTION_MEDIA_ROOT=$oldRoot");
+        }
+    }
+
+    /** @return list<array{mixed,list<string|false>}> Digests and raw ZIP members in matching acquisition conditions. */
+    private function presentationArchives(string $directory): array
+    {
+        $output = [];
+        $projection = [
+            'format' => 'aut-comparison-2', 'cutoff' => '2026-01-01T00:00:00.000000Z', 'counts' => [], 'rows' => [],
+        ];
+        foreach ([null, $projection] as $candidate) {
+            $manifest = SupportArchive::create($this->reader, $directory, 'staging', self::LIMIT, $candidate);
+            $zip = new ZipArchive();
+            self::assertTrue($zip->open("$directory/support.zip"));
+            $names = [SupportArchive::AUTHORING, SupportArchive::COVERAGE];
+            if ($candidate !== null) {
+                $names[] = SupportArchive::COMPARISON;
+            }
+            $output[] = [$manifest['comparison_digest'], array_map($zip->getFromName(...), $names)];
+            $zip->close();
+            unlink("$directory/support.zip");
+            unlink($directory . '/' . SupportArchive::AUTHORING);
+        }
+
+        return $output;
+    }
+
+    /** Refuse writes and use of inconsistent media without silently accepting an empty result. */
+    private function rejectMaterialImage(Closure $operation): void
+    {
+        try {
+            $operation();
+            self::fail('An invalid material image was accepted.');
+        } catch (RuntimeException $error) {
+            self::assertStringContainsString('Material image', $error->getMessage());
         }
     }
 

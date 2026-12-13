@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 use App\Service\Deletion\MemberAdmission;
 use App\Service\Practice\OperationContext;
+use App\Service\Release\GuestSchema;
 use Cake\Cache\Cache;
 use Cake\Cache\Engine\FileEngine;
 use Cake\Core\Configure;
@@ -218,6 +219,12 @@ try {
         $query = 'SELECT version FROM phinxlog';
     } elseif (in_array('cake_migrations', $names, true)) {
         $query = 'SELECT version FROM cake_migrations WHERE plugin IS NULL';
+        $writer = $db->getWriteDriver();
+        if ($staging && $writer instanceof Mysql
+            && $writer->execute('SELECT 1 FROM cake_migrations WHERE version=20261206000006')->fetchColumn(0) !== false
+        ) {
+            GuestSchema::verify($writer, GuestSchema::mysqlVersion($writer), baseline: true, allowSeedLedger: true);
+        }
     } else {
         $require(!$tables);
     }
