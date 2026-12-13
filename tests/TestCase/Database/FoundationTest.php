@@ -18,8 +18,10 @@ use Cake\TestSuite\TestCase;
 use DomainException;
 use Migrations\Migrations;
 use PDOException;
+use PHPUnit\Framework\Attributes\Group;
 use Throwable;
 
+#[Group('dev004-foundation')]
 final class FoundationTest extends TestCase
 {
     use IntegrationTestTrait;
@@ -90,8 +92,6 @@ final class FoundationTest extends TestCase
             $this->verifyDatabaseConstraints($db);
             $this->verifyOrm($db);
             $this->verifyCatalog($db);
-            $this->verifyQuestionReader($db);
-            $this->verifyQualityApproval($db);
         } finally {
             ConnectionManager::drop(self::CONNECTION);
         }
@@ -259,6 +259,18 @@ final class FoundationTest extends TestCase
             SELECT c.id, cat.id FROM certifications c CROSS JOIN categories cat
             WHERE c.code = 'sample-empty' AND cat.code = 'sample-grandchild'",
         );
+        // Verify the legacy reader and approval fixtures before upgrading. Roll back
+        // their data changes so the HTTP checks receive the original catalog fixtures.
+        $db->begin();
+        try {
+            $this->verifyQuestionReader($db);
+            $this->verifyQualityApproval($db);
+        } finally {
+            $db->rollback();
+        }
+
+        self::assertTrue($migrations->migrate($options));
+        self::assertSame(array_fill(0, 19, 'up'), array_column($migrations->status($options), 'status'));
         ConnectionManager::alias(self::CONNECTION, 'default');
         try {
             $this->get('/');
@@ -309,12 +321,14 @@ final class FoundationTest extends TestCase
             $this->assertResponseContains('基礎 1問');
             $this->assertResponseContains('入門 1問');
             $this->assertResponseContains('公開 1問');
+            $this->assertResponseContains('/mock-test/setup?certification_code=sample-ai&amp;exam_version_code=2026');
             $this->assertResponseNotContains('INTERNAL_');
             $this->assertCookieNotSet(session_name());
             $this->get('/certifications/sample-ai/2025');
             $this->assertResponseOk();
             $this->assertResponseContains('旧公開版');
-            $this->assertResponseNotContains('実力テスト');
+            $this->assertResponseContains('この試験版では実力テストを提供していません。');
+            $this->assertResponseNotContains('/mock-test/setup?');
             $this->get('/certifications/sample-ai/stopped');
             $this->assertResponseOk();
             $this->assertResponseContains('利用停止中');
@@ -406,6 +420,7 @@ final class FoundationTest extends TestCase
         self::assertTrue($migrations->migrate($options + ['target' => 20261130000003]));
         self::assertSame([...array_fill(0, 3, 'up'), ...array_fill(0, 16, 'down')], array_column($migrations->status($options), 'status'));
         self::assertSame('preserve me', $db->execute('SELECT label FROM existing_data')->fetchColumn(0));
+        $db->execute('DROP TABLE existing_data');
 
         self::assertTrue($migrations->seed($options + ['seed' => 'DevelopmentMastersSeed']));
         self::assertTrue($migrations->migrate($options + ['target' => 20261130000003]));

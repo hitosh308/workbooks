@@ -5,19 +5,20 @@ namespace App\Controller;
 
 use App\Service\Account\MemberSessions;
 use App\Service\CertificationCatalog;
-use App\Service\MaterialImages;
+use App\Service\CertificationPresentation;
+use App\Service\ExamSchedule;
 use App\Service\Materials;
 use App\Service\Practice\GuestStore;
 use App\Service\Practice\PracticeActor;
 use App\Service\Practice\PracticeCatalog;
 use App\Service\PublicQuestions;
-use App\Service\Question\QuestionMedia;
 use App\Service\SearchText;
 use Cake\Http\Exception\BadRequestException;
 use Cake\Http\Exception\GoneException;
 use Cake\Http\Exception\NotFoundException;
 use Cake\Http\Response;
 use Cake\Routing\Router;
+use DateTimeImmutable;
 use SimpleXMLElement;
 
 final class CatalogController extends AppController
@@ -53,32 +54,23 @@ final class CatalogController extends AppController
         return $this->response->withType('xml')->withStringBody((string)$xml->asXML());
     }
 
-    /** Recheck book visibility and rights before serving a private image file. */
+    /** Recheck the public placement and image rights before serving the private file. */
     public function materialImage(string $exam, string $material): Response
     {
-        $db = $this->fetchTable('Categories')->getConnection();
-        $materials = new Materials($db);
-        $book = $materials->forExam((int)$exam, 'S005')[(int)$material]
-            ?? $materials->forExam((int)$exam, 'S006')[(int)$material] ?? null;
-        if (!$book || !$book['image_id']) {
+        $surface = $this->request->getQuery('surface');
+        if ($surface !== null && !in_array($surface, Materials::DETAIL_SCREENS, true)) {
             throw new NotFoundException();
         }
-        if ($book['material_image_id'] !== null) {
-            $path = (new MaterialImages($db))->publishedPath((int)$material);
-            if ($path === null) {
-                throw new NotFoundException();
+        $materials = new Materials($this->fetchTable('Categories')->getConnection());
+        foreach ($surface === null ? Materials::DETAIL_SCREENS : [$surface] as $screen) {
+            $row = $materials->forPlacement((int)$exam, $screen, (int)$material)[(int)$material] ?? [];
+            if (isset($row['image_path'], $row['mime_type'])) {
+                return $this->response->withFile($row['image_path'])->withType($row['mime_type'])
+                    ->withHeader('Cache-Control', 'no-store')->withHeader('X-Content-Type-Options', 'nosniff');
             }
-
-            return $this->response->withFile($path)->withHeader('Cache-Control', 'no-store')
-                ->withHeader('X-Content-Type-Options', 'nosniff');
-        }
-        $asset = $db->execute("SELECT * FROM media_assets WHERE id=? AND status='PUBLISHED'
-            AND media_type='IMAGE' AND TRIM(rights_notes)<>''", [$book['image_id']])->fetch('assoc');
-        if (!$asset) {
-            throw new NotFoundException();
         }
 
-        return (new QuestionMedia($db))->respond($this->response->withHeader('Cache-Control', 'no-store'), $asset);
+        throw new NotFoundException();
     }
 
     /**
@@ -317,12 +309,22 @@ final class CatalogController extends AppController
         ));
         $this->setResponse($this->response->withHeader('Cache-Control', 'private, no-store'));
         $selected = $version ?? $standard;
+        $db = $this->fetchTable('Categories')->getConnection();
+        $presentation = new CertificationPresentation($db);
+        if ($certification['status'] === 'PUBLISHED' && ($selected['status'] ?? null) !== 'SUSPENDED') {
+            $this->set('profile', $presentation->profile($id));
+        }
         if ($certification['status'] === 'PUBLISHED' && ($selected['status'] ?? null) === 'PUBLISHED') {
             $practiceActor = new PracticeActor($this->request, new PracticeCatalog($this->getTableLocator()));
             $examId = (int)$selected['id'];
             $learning = $practiceActor->practice()->overview(bounded: true, exam: $examId);
-            $db = $this->fetchTable('Categories')->getConnection();
-            $this->set('materials', (new Materials($db))->forExam($examId, $version ? 'S006' : 'S005'));
+            $scheduleAsOf = new DateTimeImmutable();
+            $this->set([
+                'metrics' => $presentation->metrics($examId),
+                'schedule' => $presentation->schedule($examId, $scheduleAsOf),
+                'scheduleAsOf' => ExamSchedule::milliseconds($scheduleAsOf),
+                'materials' => (new Materials($db))->forPlacement($examId, $version ? 'S006' : 'S005'),
+            ]);
             $statistics = $learning['statistics'][$examId];
             $this->set([
                 'examLearning' => $learning,

@@ -66,4 +66,28 @@ final class PresentationInputTest extends TestCase
             Configure::write('Materials.campaigns', $configuration);
         }
     }
+
+    /** Apply the Rakuten environment restriction even when the campaign approves the exact HTML. */
+    public function testRakutenStillRequiresGeneralPublicDetail(): void
+    {
+        $configuration = Configure::read('Materials.campaigns');
+        $environment = getenv('APP_ENV');
+        $url = 'https://hb.afl.rakuten.co.jp/ichiba/isolated-fixture/?pc=https%3A%2F%2Fshop.invalid%2Fbook&link_type=text';
+        $html = '<a href="' . str_replace('&', '&amp;', $url) . '" target="_blank"'
+            . ' rel="nofollow sponsored noopener" style="word-wrap:break-word;">隔離教材</a>';
+        try {
+            Configure::write('Materials.campaigns', [
+                'rakuten' => ['hosts' => ['hb.afl.rakuten.co.jp'], 'placements' => [
+                    ['url' => $url, 'material_code' => 'book-a', 'screens' => Materials::SCREENS],
+                ]],
+            ]);
+            self::assertSame(Materials::DETAIL_SCREENS, Materials::approvedScreens('rakuten', $url, 'book-a', $html));
+            putenv('APP_ENV=staging');
+            self::assertFalse(Materials::approved('rakuten', $url, 'book-a', 'S005', $html));
+            self::assertFalse(Materials::approved('rakuten', $url, 'book-a', 'S006', $html));
+        } finally {
+            Configure::write('Materials.campaigns', $configuration);
+            putenv($environment === false ? 'APP_ENV' : 'APP_ENV=' . $environment);
+        }
+    }
 }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service;
 
 use App\Service\Question\QuestionMarkdown;
+use App\Service\Question\QuestionMedia;
 use Cake\Core\Configure;
 use Cake\Database\Connection;
 
@@ -14,6 +15,7 @@ final class Materials
     {
     }
 
+    public const DETAIL_SCREENS = ['S005', 'S006'];
     public const SCREENS = ['S005', 'S006', 'S011', 'S014'];
 
     /**
@@ -46,7 +48,7 @@ final class Materials
         ) {
             return [];
         }
-        $allowed = $rakuten ? ['S005', 'S006'] : self::SCREENS;
+        $allowed = $rakuten ? self::DETAIL_SCREENS : self::SCREENS;
         $screens = [];
         foreach ($campaign['placements'] as $placement) {
             if (
@@ -81,50 +83,116 @@ final class Materials
     }
 
     /**
-     * Look up only the selected published edition and never expose a book without an approved offer.
+     * Preserve the existing result-screen listing.
      *
      * @return array<int,array<string,mixed>>
      */
     public function forExam(int $exam, string $screen): array
     {
-        if (!Configure::read('Materials.campaigns')) {
+        return Configure::read('Materials.campaigns') ? $this->published($exam, $screen, false) : [];
+    }
+
+    /**
+     * Read eligible materials for the requested placement before presentation limits.
+     * When serving an image, repeat the same checks for that material only.
+     *
+     * @return array<int,array<string,mixed>>
+     */
+    public function forPlacement(int $exam, string $screen, ?int $material = null): array
+    {
+        if (!in_array($screen, self::SCREENS, true)) {
             return [];
         }
+
+        return $this->published($exam, $screen, true, $material);
+    }
+
+    /**
+     * @return array<int,array<string,mixed>>
+     */
+    private function published(int $exam, string $screen, bool $expanded, ?int $material = null): array
+    {
+        $types = $expanded ? "'REFERENCE','WORKBOOK','UDEMY','YOUTUBE'" : "'REFERENCE','WORKBOOK'";
+        $standard = $expanded && $screen === 'S005' ? 'AND e.id=c.default_exam_version_id' : '';
+        $onlyMaterial = $material === null ? '' : 'AND m.id=?';
         $rows = $this->db->execute("SELECT m.id,m.code,m.title,m.material_type,m.publisher,m.edition,m.isbn,
-            m.description,map.learning_purpose,l.provider,l.affiliate_url,l.affiliate_html,
+            m.description,m.presenter_name,m.duration_seconds,m.provider_item_key,m.canonical_url,m.source_url,
+            m.checked_on,DATE(UTC_TIMESTAMP() + INTERVAL 9 HOUR) AS today,
+            map.learning_purpose,l.provider,l.affiliate_url,l.affiliate_html,
             c.code AS certification_code,c.name AS certification,e.code AS exam_code,e.name AS version,
-            a.alt_text,a.id AS image_id,m.material_image_id,i.alt_text AS approved_alt_text
+            a.alt_text,a.id AS image_id,a.storage_path,a.mime_type,a.content_hash,
+            m.material_image_id,i.alt_text AS approved_alt_text,i.mime_type AS approved_mime_type
             FROM material_exam_versions map JOIN exam_versions e ON e.id=map.exam_version_id
             JOIN certifications c ON c.id=e.certification_id JOIN materials m ON m.id=map.material_id
-            JOIN material_links l ON l.material_id=m.id
+            LEFT JOIN material_links l ON l.material_id=m.id AND m.material_type<>'YOUTUBE'
+                AND l.status='PUBLISHED' AND l.checked_at<=UTC_TIMESTAMP(6)
             LEFT JOIN media_assets a ON a.id=m.image_asset_id AND a.status='PUBLISHED' AND a.media_type='IMAGE'
-                AND TRIM(a.rights_notes)<>'' AND TRIM(a.alt_text)<>''
+                AND TRIM(a.rights_notes)<>'' AND TRIM(a.alt_text)<>'' AND m.material_type IN ('REFERENCE','WORKBOOK')
             LEFT JOIN material_images i ON i.id=m.material_image_id
             WHERE e.id=? AND c.status='PUBLISHED' AND e.status='PUBLISHED' AND m.status='PUBLISHED'
-                AND m.material_type IN ('REFERENCE','WORKBOOK')
-                AND l.status='PUBLISHED' AND l.checked_at<=UTC_TIMESTAMP(6)
-            ORDER BY map.sort_order,m.id,l.sort_order,l.id", [$exam])->fetchAll('assoc');
-        $books = [];
+                AND m.material_type IN ($types) AND (l.id IS NOT NULL OR m.material_type='YOUTUBE')
+                $standard $onlyMaterial
+            ORDER BY map.sort_order,m.id,l.sort_order,l.id", $material === null ? [$exam] : [$exam, $material])
+            ->fetchAll('assoc');
+        $materials = [];
         $images = new MaterialImages($this->db);
         foreach ($rows as $row) {
+            $youtube = $row['material_type'] === 'YOUTUBE';
+            if (in_array($row['material_type'], ['UDEMY', 'YOUTUBE'], true) && !self::confirmedVideo($row)) {
+                continue;
+            }
             $provider = $row['provider'];
             $url = $row['affiliate_url'];
             $html = $row['affiliate_html'];
-            if (!self::approved($provider, $url, $row['code'], $screen, $html)) {
+            if (!$youtube && !self::approved($provider, $url, $row['code'], $screen, $html)) {
                 continue;
             }
             $id = (int)$row['id'];
-            if (!isset($books[$id])) {
+            if (!isset($materials[$id])) {
                 if ($row['material_image_id'] !== null) {
-                    $valid = $images->publishedPath($id) !== null;
-                    $row['image_id'] = $valid ? $row['material_image_id'] : null;
-                    $row['alt_text'] = $valid ? $row['approved_alt_text'] : null;
+                    $row['image_path'] = $images->publishedPath($id);
+                    $row['image_id'] = $row['image_path'] !== null ? $row['material_image_id'] : null;
+                    $row['alt_text'] = $row['image_path'] !== null ? $row['approved_alt_text'] : null;
+                    $row['mime_type'] = $row['approved_mime_type'];
+                } elseif ($expanded && $row['image_id'] !== null) {
+                    $row['image_path'] = QuestionMedia::imagePath(
+                        $row['storage_path'],
+                        $row['mime_type'],
+                        $row['content_hash'],
+                    );
+                    if ($row['image_path'] === null) {
+                        $row['image_id'] = $row['alt_text'] = null;
+                    }
                 }
-                $books[$id] = $row + ['links' => [], 'exam' => $exam];
+                $materials[$id] = $row + ['links' => [], 'exam' => $exam];
             }
-            $books[$id]['links'][] = ['label' => $provider, 'url' => $url, 'html' => $html];
+            if (!$youtube) {
+                $materials[$id]['links'][] = ['label' => $provider, 'url' => $url, 'html' => $html];
+            }
         }
 
-        return $books;
+        return $materials;
+    }
+
+    /**
+     * @param array<string,mixed> $row Material whose publication was approved.
+     */
+    private static function confirmedVideo(array $row): bool
+    {
+        $key = $row['provider_item_key'];
+        $canonical = $row['canonical_url'];
+        if (
+            $row['checked_on'] === null || $row['checked_on'] > $row['today']
+            || !is_string($row['source_url']) || !QuestionMarkdown::isAllowedLink($row['source_url'])
+            || !is_string($key) || !is_string($canonical)
+        ) {
+            return false;
+        }
+
+        return $row['material_type'] === 'YOUTUBE'
+            ? preg_match('/\A[A-Za-z0-9_-]{11}\z/', $key) === 1
+                && $canonical === 'https://www.youtube.com/watch?v=' . $key
+            : preg_match('/\A[A-Za-z0-9_-]{1,128}\z/', $key) === 1
+                && preg_match('~\Ahttps://(?:www\.)?udemy\.com/course/[A-Za-z0-9_-]+/?\z~', $canonical) === 1;
     }
 }
