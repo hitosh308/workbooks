@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Admin;
 
+use App\Service\MaterialCanonicalUrl;
 use App\Service\Question\QuestionMarkdown;
 use App\Service\RakutenTextLink;
 use DateTimeImmutable;
@@ -180,11 +181,8 @@ final class PresentationInput
                 $canonical = $expected;
             }
         }
-        if (
-            $type === 'UDEMY' && $canonical !== null
-            && !preg_match('~\Ahttps://(?:www\.)?udemy\.com/course/[a-zA-Z0-9_-]+/?\z~', $canonical)
-        ) {
-            self::invalid('Udemyの正規講座URL');
+        if ($type !== 'YOUTUBE' && $canonical !== null && !MaterialCanonicalUrl::isAllowed($type, $canonical)) {
+            self::invalid($type === 'UDEMY' ? 'Udemyの正規講座URL' : '書籍の正規商品URL');
         }
         $result = ['material_type' => $type,
             'title' => self::text($v['title'] ?? null, 255, '教材名') ?? self::invalid('教材名'),

@@ -139,45 +139,55 @@ final class Materials
             LEFT JOIN material_images i ON i.id=m.material_image_id
             WHERE e.id=? AND c.status='PUBLISHED' AND e.status='PUBLISHED' AND m.status='PUBLISHED'
                 AND m.material_type IN ('REFERENCE','WORKBOOK','UDEMY','YOUTUBE')
-                AND (l.id IS NOT NULL OR m.material_type='YOUTUBE')
+                AND (l.id IS NOT NULL OR m.canonical_url IS NOT NULL)
                 $standard $onlyMaterial
             ORDER BY map.sort_order,m.id,l.sort_order,l.id", $material === null ? [$exam] : [$exam, $material])
             ->fetchAll('assoc');
         $materials = [];
-        $images = new MaterialImages($this->db);
         foreach ($rows as $row) {
-            $youtube = $row['material_type'] === 'YOUTUBE';
-            if (in_array($row['material_type'], ['UDEMY', 'YOUTUBE'], true) && !self::confirmedVideo($row)) {
-                continue;
-            }
+            $id = (int)$row['id'];
+            $materials[$id] ??= $row + ['links' => [], 'exam' => $exam];
             $provider = $row['provider'];
             $url = $row['affiliate_url'];
             $html = $row['affiliate_html'];
-            if (!$youtube && !self::approved($provider, $url, $row['code'], $screen, $html)) {
-                continue;
-            }
-            $id = (int)$row['id'];
-            if (!isset($materials[$id])) {
-                if ($row['material_image_id'] !== null) {
-                    $row['image_path'] = $images->publishedPath($id);
-                    $row['image_id'] = $row['image_path'] !== null ? $row['material_image_id'] : null;
-                    $row['alt_text'] = $row['image_path'] !== null ? $row['approved_alt_text'] : null;
-                    $row['mime_type'] = $row['approved_mime_type'];
-                } elseif ($row['image_id'] !== null) {
-                    $row['image_path'] = QuestionMedia::imagePath(
-                        $row['storage_path'],
-                        $row['mime_type'],
-                        $row['content_hash'],
-                    );
-                    if ($row['image_path'] === null) {
-                        $row['image_id'] = $row['alt_text'] = null;
-                    }
-                }
-                $materials[$id] = $row + ['links' => [], 'exam' => $exam];
-            }
-            if (!$youtube) {
+            if (
+                is_string($provider) && is_string($url) && self::approved($provider, $url, $row['code'], $screen, $html)
+            ) {
                 $materials[$id]['links'][] = ['label' => $provider, 'url' => $url, 'html' => $html];
             }
+        }
+        $products = [];
+        foreach ($materials as $id => $row) {
+            $type = $row['material_type'];
+            if (in_array($type, ['UDEMY', 'YOUTUBE'], true) && !self::confirmedVideo($row)) {
+                unset($materials[$id]);
+            } elseif ($type !== 'YOUTUBE' && !$row['links']) {
+                if (self::confirmedProduct($row)) {
+                    $products[$id] = $row['canonical_url'];
+                } else {
+                    unset($materials[$id]);
+                }
+            }
+        }
+        $materials = array_diff_key($materials, MaterialCanonicalUrl::registeredOffers($this->db, $products));
+        $images = new MaterialImages($this->db);
+        foreach ($materials as $id => $row) {
+            if ($row['material_image_id'] !== null) {
+                $row['image_path'] = $images->publishedPath($id);
+                $row['image_id'] = $row['image_path'] !== null ? $row['material_image_id'] : null;
+                $row['alt_text'] = $row['image_path'] !== null ? $row['approved_alt_text'] : null;
+                $row['mime_type'] = $row['approved_mime_type'];
+            } elseif ($row['image_id'] !== null) {
+                $row['image_path'] = QuestionMedia::imagePath(
+                    $row['storage_path'],
+                    $row['mime_type'],
+                    $row['content_hash'],
+                );
+                if ($row['image_path'] === null) {
+                    $row['image_id'] = $row['alt_text'] = null;
+                }
+            }
+            $materials[$id] = $row;
         }
 
         return $materials;
@@ -190,11 +200,7 @@ final class Materials
     {
         $key = $row['provider_item_key'];
         $canonical = $row['canonical_url'];
-        if (
-            $row['checked_on'] === null || $row['checked_on'] > $row['today']
-            || !is_string($row['source_url']) || !QuestionMarkdown::isAllowedLink($row['source_url'])
-            || !is_string($key) || !is_string($canonical)
-        ) {
+        if (!self::confirmedSource($row) || !is_string($key)) {
             return false;
         }
 
@@ -202,6 +208,20 @@ final class Materials
             ? preg_match('/\A[A-Za-z0-9_-]{11}\z/', $key) === 1
                 && $canonical === 'https://www.youtube.com/watch?v=' . $key
             : preg_match('/\A[A-Za-z0-9_-]{1,128}\z/', $key) === 1
-                && preg_match('~\Ahttps://(?:www\.)?udemy\.com/course/[A-Za-z0-9_-]+/?\z~', $canonical) === 1;
+                && ($canonical === null || MaterialCanonicalUrl::isUdemyCourse($canonical));
+    }
+
+    /** @param array<string,mixed> $row Material whose publication was approved. */
+    private static function confirmedProduct(array $row): bool
+    {
+        return is_string($row['canonical_url']) && self::confirmedSource($row)
+            && MaterialCanonicalUrl::isAllowed($row['material_type'], $row['canonical_url']);
+    }
+
+    /** @param array<string,mixed> $row Material whose publication was approved. */
+    private static function confirmedSource(array $row): bool
+    {
+        return $row['checked_on'] !== null && $row['checked_on'] <= $row['today']
+            && is_string($row['source_url']) && QuestionMarkdown::isAllowedLink($row['source_url']);
     }
 }

@@ -95,7 +95,7 @@ $number = fn(string $key, string $caption, int $min, int $max) =>
 </fieldset>
 <details class="admin-action" data-material-types="REFERENCE WORKBOOK UDEMY" <?= $offer ? 'open' : '' ?>>
     <summary>アフィリエイト販売先を追加・変更</summary>
-    <p>YouTubeの無料動画は正規視聴URLを使用します。</p>
+    <p>販売先の登録は任意です。広告の掲載には案件承認とリンク確認日が必要です。</p>
     <label class="d-block mb-2"><input class="form-check-input" type="checkbox" name="offer_enabled" value="1"
         <?= $offer ? 'checked' : '' ?>> 販売先の変更を下書きに含める</label>
     <?= $this->element('catalog_offer_fields', ['prefix' => 'offer', 'offer' => $offer]) ?>

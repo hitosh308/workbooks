@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Admin;
 
+use App\Service\MaterialCanonicalUrl;
 use App\Service\MaterialImages;
 use App\Service\Materials;
 use Cake\Database\Connection;
@@ -280,6 +281,13 @@ final class PresentationCatalog
         };
         $missing = $this->missing($kind, $data);
         $offerData = $offers[0] ?? null;
+        $adScreens = $eligibleOffers;
+        foreach ($offers as $candidate) {
+            if ($candidate['checked_at'] !== null) {
+                $adScreens[] = $candidate['approved_screens'];
+            }
+        }
+        $adScreens = array_intersect(Materials::SCREENS, array_merge([], ...array_values($adScreens)));
 
         $planHash = self::digest([$key, $baseHash, $payload, $offers, $eligibleOffers, $image, $holds, $warnings]);
 
@@ -296,6 +304,7 @@ final class PresentationCatalog
             'draft',
             'editions',
             'offers',
+            'adScreens',
             'offerChanges',
             'impact',
             'scope',
@@ -678,7 +687,8 @@ final class PresentationCatalog
     private function materialPlan(string $code, array $data, array $offerInputs, array $state, bool $lock): array
     {
         $holds = [];
-        if ($data['canonical_url'] === null || $data['source_url'] === null || $data['checked_on'] === null) {
+        $canonical = $data['canonical_url'];
+        if ($canonical === null || $data['source_url'] === null || $data['checked_on'] === null) {
             $holds[] = '公開には正規URL・情報出典・確認日が必要です。';
         }
         $video = in_array($data['material_type'], ['UDEMY', 'YOUTUBE'], true);
@@ -709,6 +719,9 @@ final class PresentationCatalog
 
             return [$holds, [], $image, [], []];
         }
+        if ($canonical !== null && MaterialCanonicalUrl::registeredOffers($this->db, [$canonical])) {
+            throw new AdminDenied('正規URLには登録済みのアフィリエイトURLを使用できません。', 422);
+        }
         if (count($offerInputs) > 20) {
             throw new AdminDenied('一つの教材に指定できる販売先は20件までです。', 422);
         }
@@ -729,7 +742,7 @@ final class PresentationCatalog
             }
             $candidate = PresentationInput::offer($input);
             $url = $candidate['affiliate_url'];
-            if ($url === $data['canonical_url']) {
+            if ($canonical !== null && MaterialCanonicalUrl::matchesOffer($canonical, $url)) {
                 throw new AdminDenied('正規URLとアフィリエイトURLを区別してください。', 422);
             }
             $id = $candidate['id'];
@@ -792,13 +805,6 @@ final class PresentationCatalog
                     $link['affiliate_html'],
                 );
             }
-        }
-        $eligibleCandidates = array_filter(
-            $offers,
-            static fn(array $offer): bool => (bool)$offer['approved_screens'] && $offer['checked_at'] !== null,
-        );
-        if (!array_filter($eligibleOffers) && !$eligibleCandidates) {
-            $holds[] = '公開には掲載条件を満たす販売先が必要です。';
         }
 
         return [array_values(array_unique($holds)), $offers, $image, $changes, $eligibleOffers];

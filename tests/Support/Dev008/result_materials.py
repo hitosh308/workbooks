@@ -16,6 +16,10 @@ PLACEHOLDER = "/img/material-placeholder.png"
 RESULT_SCREENS = ["S011", "S014"]
 SECOND_SELLER = "https://seller.example.invalid/book-1"
 VIDEO = "https://www.youtube.com/watch?v=FixtureAd01"
+BOOK_URL = "https://publisher.example.invalid/books/book-1"
+COURSE_URL = "https://www.udemy.com/course/course-1/"
+BOOK_LINK = "出版社・商品ページで詳細を見る"
+COURSE_LINK = "Udemyで講座の詳細を見る"
 
 
 def campaigns():
@@ -104,6 +108,16 @@ def assert_result(page, origin, path, titles=(), status=200):
         expect(page.locator(SECTION + " details")).to_have_count(0)
 
 
+def plain_link(page, label, url):
+    link = page.get_by_role("link", name=label, exact=True).first
+    expect(link).to_have_attribute("href", url)
+    expect(link).not_to_have_attribute("rel", "sponsored")
+    card = link.locator("xpath=ancestor::article")
+    expect(card.locator("[data-material], a[rel~=sponsored]")).to_have_count(0)
+    expect(card.get_by_text("広告・アフィリエイトリンク")).to_have_count(0)
+    return link
+
+
 def check_cards(page, width):
     assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
     for card in page.locator(SECTION + " article").all():
@@ -167,6 +181,11 @@ def check_tracking(page, origin, practice_url, mock_url):
         assert not requests
     consent(1)
     for path, surface in ((practice_url, "S011"), (mock_url, "S014")):
+        page.set_extra_http_headers({"X-Result-Fixture-Revoke": "all"})
+        assert page.goto(origin + path).ok
+        popup(plain_link(page, BOOK_LINK, BOOK_URL), BOOK_URL)
+        popup(plain_link(page, COURSE_LINK, COURSE_URL), COURSE_URL)
+        page.set_extra_http_headers({})
         assert page.goto(origin + path).ok
         metric = page.frame_locator('iframe[src="/analytics/frame"]')
         expect(metric.locator("script[src^='https://www.googletagmanager.com/']")).to_have_count(1)
@@ -174,6 +193,8 @@ def check_tracking(page, origin, practice_url, mock_url):
         expect(book).to_have_attribute("rel", "sponsored noopener noreferrer")
         popup(book, "https://books.example.invalid/book-1")
         popup(page.get_by_role("link", name="YouTubeで視聴（無料）"), VIDEO)
+        if surface == "S014":
+            popup(plain_link(page, COURSE_LINK, COURSE_URL), COURSE_URL)
         # A later affiliate event sent through the same frame confirms preceding clicks have been processed.
         popup(page.locator(f'li[data-placement="{surface}"][data-provider="fixture-seller"] a'), SECOND_SELLER)
         expect(metric.locator("script[src^='https://www.googletagmanager.com/']")).to_have_count(1)
@@ -186,6 +207,7 @@ def check_tracking(page, origin, practice_url, mock_url):
     ], clicks
     assert all(click["material"] == "detail-book-1" and click["edition"] == "2026" for click in clicks)
     assert requests.count(VIDEO) == 2
+    assert requests.count(BOOK_URL) == 2 and requests.count(COURSE_URL) == 3
     consent(0)
     requests.clear()
     assert page.goto(origin + practice_url).ok
@@ -210,6 +232,7 @@ def verify(origin, container, executable, member_fixture, output):
         cert, standard, old, today = seed(container, browser)
         book, alternate = query("SELECT id FROM materials WHERE code IN ('detail-book-1','detail-book-2') ORDER BY code").split()
         query(f"""
+            UPDATE materials SET canonical_url='{BOOK_URL}' WHERE id={book};
             INSERT INTO material_links (material_id,provider,affiliate_url,affiliate_html,status,checked_at,created,modified)
             VALUES ({book},'rakuten','{RAKUTEN_URL}',UNHEX('{RAKUTEN_HTML.encode().hex()}'),'PUBLISHED',
                 UTC_DATE(),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
@@ -241,7 +264,7 @@ def verify(origin, container, executable, member_fixture, output):
         assert query(f"SELECT COUNT(*) FROM test_results WHERE learning_session_id='{mock['session_id']}'") == "1"
         book_title, video_title = BOOKS[0][2], VIDEOS[0][2]
         practice_titles = (book_title, COURSES[0][2], video_title)
-        mock_titles = (book_title, COURSES[1][2], video_title)
+        mock_titles = practice_titles
         for owner, url, titles, surface, after in (
             (page, practice_url, practice_titles, "S011", "次の学習"),
             (member_page, mock_url, mock_titles, "S014", "分野別成績"),
@@ -252,7 +275,9 @@ def verify(origin, container, executable, member_fixture, output):
             next_heading = owner.get_by_role("heading", name=after).bounding_box()
             assert summary["y"] < section["y"] < next_heading["y"]
             expect(owner.locator(f'li[data-placement="{surface}"][data-material="detail-book-1"]')).to_have_count(2)
-            expect(owner.locator(f'li[data-placement="{surface}"]')).to_have_count(3)
+            expect(owner.locator(f'li[data-placement="{surface}"]')).to_have_count(3 if surface == "S011" else 2)
+            if surface == "S014":
+                plain_link(owner, COURSE_LINK, COURSE_URL)
             expect(owner.locator('li[data-provider="rakuten"]')).to_have_count(0)
             video = owner.locator(SECTION + " article").last
             expect(video).not_to_contain_text("広告・アフィリエイトリンク")
@@ -292,6 +317,25 @@ def verify(origin, container, executable, member_fixture, output):
             assert_result(page, origin, result_path(case), titles)
             expect(page.locator(".dashboard-score dd")).to_have_text("0%")
         check_tracking(page, origin, practice_url, result_path(zero_mock))
+
+        no_campaigns = {"X-Result-Fixture-Revoke": "all"}
+        for width, height, device in ((1440, 1000, "pc"), (390, 844, "mobile")):
+            page.set_viewport_size({"width": width, "height": height})
+            page.set_extra_http_headers(no_campaigns)
+            for route, name in (("/certifications/sample-ai", "s005"),
+                                ("/certifications/sample-ai/2026", "s006"), (practice_url, "s011")):
+                assert page.goto(origin + route).ok
+                plain_link(page, BOOK_LINK, BOOK_URL)
+                plain_link(page, COURSE_LINK, COURSE_URL)
+                expect(page.locator("a[rel~=sponsored], li[data-material]")).to_have_count(0)
+                assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+                page.evaluate("Promise.all([...document.images].map(image => { "
+                              "image.loading = 'eager'; return image.decode().catch(() => {}); }))")
+                capture(page, output, f"{name}-canonical-{device}")
+        page.set_viewport_size({"width": 1440, "height": 1000})
+        page.set_extra_http_headers({})
+        assert other_guest[0].request.get(f"{origin}{practice_url}/materials/{book}/image",
+                                         headers=no_campaigns).status == 404
 
         for mode in ("PRACTICE", "MOCK_TEST"):
             case = start(guest, origin, mode)
@@ -356,17 +400,33 @@ def verify(origin, container, executable, member_fixture, output):
         page.unroute(origin + book_image)
 
         query(f"UPDATE material_links SET status='SUSPENDED' WHERE material_id={book}")
+        assert_result(page, origin, practice_url, practice_titles)
+        plain_link(page, BOOK_LINK, BOOK_URL)
+        assert page.request.get(origin + book_image).ok
+        # Encoding and a trailing slash do not bypass a suspended seller's URL.
+        encoded_seller = SECOND_SELLER.replace("/book-1", "/%62ook-1")
+        query(f"UPDATE material_links SET affiliate_url='{encoded_seller}' WHERE affiliate_url='{SECOND_SELLER}'")
+        query(f"UPDATE materials SET canonical_url='{SECOND_SELLER}/' WHERE id={book}")
         assert_result(page, origin, practice_url, (BOOKS[1][2], *practice_titles[1:]))
         assert page.request.get(origin + book_image).status == 404
+        assert other_guest[0].request.get(origin + public_image).status == 404
+        query(f"UPDATE materials SET canonical_url='{BOOK_URL}' WHERE id={book}")
+        query(f"UPDATE material_links SET affiliate_url='{SECOND_SELLER}' WHERE affiliate_url='{encoded_seller}'")
         query(f"UPDATE material_links SET status='PUBLISHED' WHERE material_id={book}")
         revoked = {"X-Result-Fixture-Revoke": "fixture-courses"}
         course = query("SELECT id FROM materials WHERE code='detail-course-1'")
         assert page.request.get(f"{origin}{practice_url}/materials/{course}/image").ok
-        assert page.request.get(f"{origin}{practice_url}/materials/{course}/image", headers=revoked).status == 404
+        assert page.request.get(f"{origin}{practice_url}/materials/{course}/image", headers=revoked).ok
         for owner, url in ((page, practice_url), (member_page, mock_url)):
             owner.set_extra_http_headers(revoked)
-            assert_result(owner, origin, url, (book_title, video_title))
+            assert_result(owner, origin, url, practice_titles)
+            plain_link(owner, COURSE_LINK, COURSE_URL)
             owner.set_extra_http_headers({})
+        query(f"UPDATE materials SET canonical_url=NULL WHERE id={course}")
+        assert_result(page, origin, practice_url, practice_titles)
+        expect(page.locator('li[data-provider="fixture-courses"]')).to_have_count(1)
+        assert_result(member_page, origin, mock_url, (book_title, COURSES[1][2], video_title))
+        query(f"UPDATE materials SET canonical_url='{COURSE_URL}' WHERE id={course}")
         query(f"UPDATE materials SET checked_on=DATE_ADD('{today}', INTERVAL 1 DAY) WHERE code='detail-video-1'")
         assert_result(page, origin, practice_url, (*practice_titles[:2], VIDEOS[1][2]))
         query(f"UPDATE materials SET checked_on='{today}' WHERE code='detail-video-1'")

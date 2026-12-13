@@ -11,10 +11,13 @@ use Cake\Event\EventManager;
 if (
     PHP_SAPI === 'cli-server' && getenv('APP_ENV') === 'dev004-isolated' && getenv('IMP_AD005_RESULTS') === '1'
     && ($_SERVER['HTTP_HOST'] ?? '') === '127.0.0.1:' . (getenv('DEV008_HTTP_PORT') ?: '8769')
-    && ($_SERVER['HTTP_X_RESULT_FIXTURE_REVOKE'] ?? '') === 'fixture-courses'
+    && in_array($_SERVER['HTTP_X_RESULT_FIXTURE_REVOKE'] ?? '', ['fixture-courses', 'all'], true)
 ) {
     $campaigns = json_decode((string)getenv('MATERIAL_CAMPAIGNS'), true, flags: JSON_THROW_ON_ERROR);
     unset($campaigns['fixture-courses']);
+    if ($_SERVER['HTTP_X_RESULT_FIXTURE_REVOKE'] === 'all') {
+        $campaigns = [];
+    }
     putenv('MATERIAL_CAMPAIGNS=' . json_encode($campaigns, JSON_THROW_ON_ERROR));
 }
 
@@ -49,6 +52,11 @@ if (
         header("Content-Security-Policy: style-src 'self'");
     }
     putenv('GA4_MEASUREMENT_ID=G-FIXTURE20');
+    if (($_SERVER['HTTP_X_CATALOG_FIXTURE_REVOKED'] ?? '') === 'all') {
+        putenv('MATERIAL_CAMPAIGNS=[]');
+
+        return;
+    }
     $code = 'fixture-book';
     $screens = ['S005', 'S006', 'S011', 'S014'];
     $rakuten = 'https://hb.afl.rakuten.co.jp/ichiba/dev-021-aff01.fixture/'
