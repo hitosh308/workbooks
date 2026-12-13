@@ -389,10 +389,16 @@ final class PracticeController extends AppController
     {
         $this->request->allowMethod(['get', 'head']);
         [$session] = $this->practice->read($id);
-        $this->set(['session' => $session, 'result' => $this->resultData($session)]);
-        $db = $this->practice->catalog->connection();
-        $screen = $session['mode'] === Practice::MOCK_TEST ? 'S014' : 'S011';
-        $this->set('materials', (new Materials($db))->forExam((int)$session['exam_id'], $screen));
+        $result = $this->resultData($session);
+        $this->set([
+            'session' => $session, 'result' => $result,
+            'materials' => $this->resultMaterials($session, $result),
+            'materialImageBase' => $this->exerciseUrl($session) . '/result/materials/',
+        ]);
+        $this->setResponse($this->response->withHeader(
+            'Content-Security-Policy',
+            "default-src 'self'; object-src 'none'; base-uri 'none'",
+        ));
         if ($session['mode'] === Practice::MOCK_TEST) {
             $domains = $this->practice->catalog->domains($session['exam_id']);
             $this->set('domainNames', array_column($domains, 'name', 'code'));
@@ -401,6 +407,46 @@ final class PracticeController extends AppController
         }
 
         return $this->memberView($this->render('result'));
+    }
+
+    /** Serve a result card image only while the owning learner can see that recommendation. */
+    public function resultMaterialImage(string $id, string $material): Response
+    {
+        $this->request->allowMethod(['get', 'head']);
+        [$session] = $this->practice->read($id, clearExpiredCookie: false);
+        if (($session['mode'] === Practice::MOCK_TEST) !== (bool)$this->request->getParam('mockScreen')) {
+            throw new NotFoundException();
+        }
+        $row = $this->resultMaterials($session, $this->resultData($session))[$material] ?? [];
+        if (!isset($row['image_path'], $row['mime_type'])) {
+            throw new NotFoundException();
+        }
+
+        return $this->response->withFile($row['image_path'])->withType($row['mime_type']);
+    }
+
+    /**
+     * @param array<string,mixed> $session Authorized exercise with current publication restrictions.
+     * @param array<string,mixed> $result Existing result projection.
+     * @return array<int,array<string,mixed>>
+     */
+    private function resultMaterials(array $session, array $result): array
+    {
+        $mock = $session['mode'] === Practice::MOCK_TEST;
+        if (
+            $session['status'] !== 'COMPLETED' || $session['reason'] === 'PUBLICATION_STOPPED'
+            || $result['denominator'] <= 0 || $result['accuracy'] === null
+            // The submitted score stays fixed even after all of its questions are withdrawn.
+            || ($mock && (!isset($session['test_result'])
+                || !in_array(false, array_column($session['slots'], 'excluded'), true)))
+        ) {
+            return [];
+        }
+
+        return (new Materials($this->practice->catalog->connection()))->forResult(
+            (int)$session['exam_id'],
+            $mock ? 'S014' : 'S011',
+        );
     }
 
     /**

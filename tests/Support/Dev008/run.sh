@@ -179,7 +179,8 @@ port=${DEV008_HTTP_PORT:-8769}
 origin="http://127.0.0.1:$port"
 if [[ "${REV02_MEMBER:-0}" == 1 || "${DEV009_AUTH:-0}" == 1 || "${DEV012_REVIEW:-0}" == 1 ||
     "${DEV013_MYPAGE:-0}" == 1 || "${DEV014_SETTINGS:-0}" == 1 || "${GAP007_OPERATIONS:-0}" == 1 ||
-    "${GAP002_MOCK:-0}" == 1 || "${GAP003_REVIEW:-0}" == 1 || "${GAP004_STATISTICS:-0}" == 1 || "${GAP011_ADMISSION:-0}" == 1 ]]; then
+    "${GAP002_MOCK:-0}" == 1 || "${GAP003_REVIEW:-0}" == 1 || "${GAP004_STATISTICS:-0}" == 1 ||
+    "${GAP011_ADMISSION:-0}" == 1 || "${IMP_AD005_RESULTS:-0}" == 1 ]]; then
     export MEMBER_GOOGLE_CLIENT_ID=rev02-fixture.apps.googleusercontent.com
     export MEMBER_GOOGLE_CLIENT_SECRET=fixture-only
     export MEMBER_GOOGLE_CALLBACK_URL="$origin/account/login/callback"
@@ -251,6 +252,12 @@ if [[ "${IMP_AD004_DETAILS:-0}" == 1 ]]; then
     export MATERIAL_CAMPAIGNS
     MATERIAL_CAMPAIGNS=$(PYTHONDONTWRITEBYTECODE=1 python3 tests/Support/Dev008/catalog_details.py --campaigns)
 fi
+if [[ "${IMP_AD005_RESULTS:-0}" == 1 ]]; then
+    export QUESTION_MEDIA_ROOT="$sandbox/material-fixtures" GA4_MEASUREMENT_ID=G-FIXTURE20
+    export MATERIAL_CAMPAIGNS
+    MATERIAL_CAMPAIGNS=$(PYTHONDONTWRITEBYTECODE=1 python3 tests/Support/Dev008/result_materials.py --campaigns)
+    server_options=(-d "auto_prepend_file=$PWD/tests/Support/Dev008/admin-https.php")
+fi
 PHP_CLI_SERVER_WORKERS=4 setsid php "${server_options[@]}" -S "127.0.0.1:$port" -t webroot "${router[@]}" > >(sed -u -E 's#(/account/login/callback)\?[^ ]*#\1?[redacted]#g' >"$sandbox/server.log") 2>&1 &
 server=$!
 for ((attempt = 0; attempt < 60; attempt++)); do
@@ -269,6 +276,11 @@ fi
 if [[ "${IMP_AD004_DETAILS:-0}" == 1 ]]; then
     PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/catalog_details.py "$origin" "$container" \
         "${DEV008_CHROMIUM:-/usr/bin/chromium}" "${DEV008_SCREENSHOTS:-}"
+    exit
+fi
+if [[ "${IMP_AD005_RESULTS:-0}" == 1 ]]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/result_materials.py "$origin" "$container" \
+        "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox/members.json" "${DEV008_SCREENSHOTS:-}"
     exit
 fi
 if [[ "${GAP011_DELETE:-0}" == 1 ]]; then

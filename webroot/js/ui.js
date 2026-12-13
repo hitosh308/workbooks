@@ -1,5 +1,17 @@
 'use strict';
 
+document.querySelectorAll('img[data-image-fallback]').forEach((image) => {
+    const fallback = () => {
+        image.alt = '';
+        image.src = image.dataset.imageFallback;
+    };
+    if (image.complete && image.naturalWidth === 0) {
+        fallback();
+    } else {
+        image.addEventListener('error', fallback, {once: true});
+    }
+});
+
 document.querySelectorAll('button[data-dialog]').forEach((trigger) => {
     const dialog = document.getElementById(trigger.dataset.dialog);
     if (!(dialog instanceof HTMLDialogElement) || typeof dialog.showModal !== 'function') {

@@ -551,6 +551,25 @@ dialog::backdrop { background: rgb(14 27 49 / 58%); }
     padding-inline-start: .65rem;
 }
 .learning-dashboard .dashboard-context { font-weight: 650; color: var(--ui-navy); }
+.result-material-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: .75rem;
+    overflow-wrap: anywhere;
+}
+.result-material-grid .catalog-material {
+    grid-template-columns: minmax(0, 4.75rem) minmax(0, 1fr);
+    grid-template-rows: auto;
+    align-items: start;
+    padding: .75rem;
+    gap: .75rem;
+    font-size: .875rem;
+}
+.result-material-grid .catalog-material-image { aspect-ratio: 4 / 3; }
+.result-material-grid h3 { font-size: 1rem; }
+@media (min-width: 992px) {
+    .result-material-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
 .learning-dashboard .dashboard-state {
     display: inline-block;
     padding: .15rem .75rem;

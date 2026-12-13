@@ -7,6 +7,17 @@ use Cake\Database\Connection;
 use Cake\Datasource\ConnectionManager;
 use Cake\Event\EventManager;
 
+// Simulate revocation of a synthetic campaign on an individual result or image request.
+if (
+    PHP_SAPI === 'cli-server' && getenv('APP_ENV') === 'dev004-isolated' && getenv('IMP_AD005_RESULTS') === '1'
+    && ($_SERVER['HTTP_HOST'] ?? '') === '127.0.0.1:' . (getenv('DEV008_HTTP_PORT') ?: '8769')
+    && ($_SERVER['HTTP_X_RESULT_FIXTURE_REVOKE'] ?? '') === 'fixture-courses'
+) {
+    $campaigns = json_decode((string)getenv('MATERIAL_CAMPAIGNS'), true, flags: JSON_THROW_ON_ERROR);
+    unset($campaigns['fixture-courses']);
+    putenv('MATERIAL_CAMPAIGNS=' . json_encode($campaigns, JSON_THROW_ON_ERROR));
+}
+
 // Only this loopback TLS test backend is started with the fixture as auto_prepend_file.
 if (
     PHP_SAPI === 'cli-server' && getenv('APP_ENV') === 'dev004-isolated' && (getenv('DEV014_SETTINGS') === '1' || getenv('DEV021_GUEST_RELEASE') === '1' || getenv('AUT006_PUBLICATION') === '1')

@@ -186,6 +186,11 @@ return function (RouteBuilder $routes): void {
         $builder->get('/practice/{id}/media/{position}/{code}', 'Practice::media')
             ->setPass(['id', 'position', 'code']);
         $builder->get('/practice/{id}/result', 'Practice::result')->setPass(['id']);
+        foreach (['practice' => false, 'mock-test' => true] as $prefix => $mock) {
+            $builder->connect('/' . $prefix . '/{id}/result/materials/{material}/image', [
+                'controller' => 'Practice', 'action' => 'resultMaterialImage', 'mockScreen' => $mock,
+            ])->setMethods(['GET', 'HEAD'])->setPatterns(['material' => '[1-9][0-9]*'])->setPass(['id', 'material']);
+        }
         $builder->get('/questions/{code}', 'Practice::individual')->setPass(['code']);
         $builder->post('/learning', 'Practice::start');
         $builder->post('/learning/{id}/{operation}', 'Practice::action')
