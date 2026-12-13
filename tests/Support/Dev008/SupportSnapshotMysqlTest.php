@@ -13,6 +13,7 @@ use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Database\Exception\QueryException;
 use Closure;
+use FilesystemIterator;
 use Laminas\Diactoros\Stream;
 use RuntimeException;
 use ZipArchive;
@@ -355,8 +356,130 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
             if (is_dir($directory)) {
                 rmdir($directory);
             }
+            unlink("$root/imports/.material-images.lock");
+            rmdir("$root/imports");
             rmdir($root);
             putenv($oldRoot === false ? 'QUESTION_MEDIA_ROOT' : "QUESTION_MEDIA_ROOT=$oldRoot");
+        }
+    }
+
+    /** Inject genuine rollback and lost acknowledgement on an isolated MySQL writer. */
+    public function testMaterialImageCommitRecovery(): void
+    {
+        $root = sys_get_temp_dir() . '/material-retry-' . bin2hex(random_bytes(16));
+        $previousRoot = getenv('QUESTION_MEDIA_ROOT');
+        putenv("QUESTION_MEDIA_ROOT=$root");
+        $driver = $this->writer->getWriteDriver();
+        self::assertInstanceOf(Mysql::class, $driver);
+        $fault = new class ($driver->config()) extends Mysql {
+            public string $case = 'rollback';
+
+            public function commitTransaction(): bool
+            {
+                if ($this->case === 'rollback') {
+                    // Leave the original transaction active for the caller to roll back.
+                    return false;
+                }
+                if (!parent::commitTransaction()) {
+                    throw new RuntimeException('Fixture could not commit.');
+                }
+
+                throw new RuntimeException('Fixture lost the commit acknowledgement.');
+            }
+        };
+        $failing = new MaterialImages(new Connection(['driver' => $fault]));
+        $images = new MaterialImages($this->writer);
+        $codes = ['retry-rollback', 'retry-confirm', 'retry-crash'];
+        $png = imagecreatetruecolor(1, 1);
+        self::assertNotFalse($png);
+        ob_start();
+        imagepng($png);
+        $bytes = (string)ob_get_clean();
+        try {
+            $this->rejectMaterialImage(fn() => $failing->store($codes[0], $bytes, 'Cover', 'Fixture license', true));
+            self::assertFalse($fault->inTransaction());
+            self::assertSame([], MaterialImages::inventory($driver, $root, true));
+
+            $fault->case = 'acknowledgement';
+            $this->rejectMaterialImage(fn() => $failing->store($codes[1], $bytes, 'Cover', 'Fixture license', true));
+            $id = (int)$driver->execute('SELECT id FROM material_images WHERE code=?', [$codes[1]])->fetchColumn(0);
+            self::assertGreaterThan(0, $id);
+            $committed = MaterialImages::inventory($driver, $root, true);
+            self::assertCount(1, $committed);
+            self::assertSame($id, $images->store($codes[1], $bytes, 'Cover', 'Fixture license', true));
+            $this->rejectMaterialImage(fn() => $images->store($codes[1], $bytes, 'Changed', 'Fixture license', true));
+            $fault->case = 'rollback';
+            $this->rejectMaterialImage(fn() => $failing->store($codes[1], $bytes, 'Cover', 'Fixture license', true));
+            self::assertSame($committed, MaterialImages::inventory($driver, $root, true));
+
+            $this->interruptMaterialImageStore($codes[2], $bytes);
+            self::assertFalse($driver->execute('SELECT id FROM material_images WHERE code=?', [$codes[2]])->fetchColumn(0));
+            $this->rejectMaterialImage(fn() => MaterialImages::inventory($driver, $root, true));
+            $files = glob("$root/material-images/*") ?: [];
+            self::assertCount(2, $files);
+            $inodes = array_map('fileinode', $files);
+            $recovered = $images->store($codes[2], $bytes, 'Cover', 'Fixture license', true);
+            self::assertGreaterThan(0, $recovered);
+            self::assertSame($inodes, array_map('fileinode', $files));
+            self::assertCount(2, MaterialImages::inventory($driver, $root, true));
+            self::assertSame($recovered, $images->store($codes[2], $bytes, 'Cover', 'Fixture license', true));
+
+            $pending = "$root/material-images/.pending-interrupted";
+            file_put_contents($pending, 'partial');
+            $this->rejectMaterialImage(fn() => MaterialImages::inventory($driver, $root, true));
+            self::assertSame($id, $images->store($codes[1], $bytes, 'Cover', 'Fixture license', true));
+            self::assertFileExists($pending);
+        } finally {
+            $this->writer->delete('material_images', ['code IN' => $codes]);
+            if (is_dir($root)) {
+                foreach (['material-images', 'imports'] as $subdirectory) {
+                    foreach (new FilesystemIterator("$root/$subdirectory") as $entry) {
+                        unlink($entry->getPathname());
+                    }
+                    rmdir("$root/$subdirectory");
+                }
+                rmdir($root);
+            }
+            putenv($previousRoot === false ? 'QUESTION_MEDIA_ROOT' : "QUESTION_MEDIA_ROOT=$previousRoot");
+        }
+    }
+
+    /** Kill the receipt-less writer once it has written the file but before it can send COMMIT. */
+    private function interruptMaterialImageStore(string $code, string $bytes): void
+    {
+        $script = <<<'PHP'
+            require 'vendor/autoload.php';
+            require 'config/bootstrap.php';
+            $config = Cake\Datasource\ConnectionManager::get('default')->getWriteDriver()->config();
+            $driver = new class ($config) extends Cake\Database\Driver\Mysql {
+                public function commitTransaction(): bool
+                {
+                    fwrite(STDOUT, "ready\n");
+                    fgets(STDIN);
+                    return false;
+                }
+            };
+            $connection = new Cake\Database\Connection(['driver' => $driver]);
+            (new App\Service\MaterialImages($connection))->store(
+                $argv[1], base64_decode($argv[2], true), 'Cover', 'Fixture license', true,
+            );
+            PHP;
+        $process = proc_open(
+            [PHP_BINARY, '-r', $script, $code, base64_encode($bytes)],
+            [['pipe', 'r'], ['pipe', 'w'], ['file', '/dev/null', 'w']],
+            $pipes,
+        );
+        self::assertIsResource($process);
+        try {
+            stream_set_timeout($pipes[1], 10);
+            self::assertSame("ready\n", fgets($pipes[1]));
+            $this->rejectMaterialImage(fn() => (new MaterialImages($this->writer))
+                ->store($code, $bytes, 'Cover', 'Fixture license', true));
+            self::assertTrue(proc_terminate($process, 9));
+        } finally {
+            fclose($pipes[0]);
+            fclose($pipes[1]);
+            proc_close($process);
         }
     }
 

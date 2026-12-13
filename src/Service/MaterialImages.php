@@ -10,6 +10,7 @@ use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use finfo;
 use RuntimeException;
+use Throwable;
 use function Cake\Core\env;
 
 // Missing paths are normal on generations that have no teaching material images.
@@ -64,37 +65,154 @@ final class MaterialImages
             throw new RuntimeException('Material image directory is unavailable.');
         }
 
-        return $this->db->transactional(function (Connection $db) use (
-            $code,
-            $relative,
-            $mime,
-            $hash,
-            $size,
-            $alt,
-            $rights,
-            $root,
-            $bytes,
-        ): int {
-            // Reserve the unique names before publishing any bytes. Never alter an existing asset.
-            $statement = $db->execute(
-                "INSERT INTO material_images
-                (code, storage_path, mime_type, content_hash, file_size, alt_text, rights_notes, status,
-                    created, modified)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'DRAFT', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))",
-                [$code, $relative, $mime, $hash, $size, $alt, $rights],
-                [3 => 'binary'],
-            );
-            $id = (int)$statement->lastInsertId();
-            $file = "$root/$relative";
-            if (@lstat($file) === false) {
-                AtomicFile::replace($file, $bytes);
+        $driver = $this->standaloneWriter();
+        $lock = self::lock($root);
+        $file = "$root/$relative";
+        $newFile = false;
+        $committing = false;
+        try {
+            $this->db->begin();
+            if (!$driver->inTransaction()) {
+                throw new RuntimeException('Material image transaction is unavailable.');
+            }
+            // A locking read on the writer resolves any still-running commit for this code.
+            $stored = $driver->execute(
+                'SELECT id, storage_path, mime_type, content_hash, file_size, alt_text, rights_notes
+                FROM material_images WHERE code=? FOR UPDATE',
+                [$code],
+            )->fetch('num');
+            if ($stored === false) {
+                $statement = $this->db->execute(
+                    "INSERT INTO material_images
+                    (code, storage_path, mime_type, content_hash, file_size, alt_text, rights_notes, status,
+                        created, modified)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'DRAFT', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))",
+                    [$code, $relative, $mime, $hash, $size, $alt, $rights],
+                    [3 => 'binary'],
+                );
+                $id = (int)$statement->lastInsertId();
+                clearstatcache(true, $file);
+                $newFile = @lstat($file) === false;
+                if ($newFile) {
+                    AtomicFile::replace($file, $bytes);
+                }
+            } else {
+                [$id, $storedPath, $storedMime, $storedHash, $storedSize, $storedAlt, $storedRights] = $stored;
+                if (
+                    [$storedPath, $storedMime, $storedHash, (int)$storedSize, $storedAlt, $storedRights]
+                    !== [$relative, $mime, $hash, $size, $alt, $rights]
+                ) {
+                    throw new RuntimeException('Material image code already has different content or metadata.');
+                }
             }
             if (self::verifiedPath($root, $code, $relative, $mime, $hash, $size) === null) {
                 throw new RuntimeException('Material image bytes do not match.');
             }
+            if (!$newFile && $stored === false) {
+                // Confirm durability before adopting a file from an interrupted writer.
+                AtomicFile::syncDirectory($directory);
+            }
+            $committing = true;
+            if (!$this->db->commit()) {
+                throw new RuntimeException('Material image commit was not acknowledged.');
+            }
 
-            return $id;
-        });
+            return (int)$id;
+        } catch (Throwable $error) {
+            try {
+                if (
+                    $this->rollback($driver) && !$driver->inTransaction() && $newFile
+                    && self::verifiedPath($root, $code, $relative, $mime, $hash, $size) !== null
+                    && $driver->execute('SELECT 1 FROM material_images WHERE storage_path=?', [$relative])
+                        ->fetchColumn(0) === false
+                ) {
+                    if (!@unlink($file)) {
+                        throw new RuntimeException('Material image cleanup failed.');
+                    }
+                    AtomicFile::syncDirectory($directory);
+                }
+            } catch (Throwable) {
+                throw new RuntimeException(
+                    'Material image recovery is unconfirmed. Retry with the same input.',
+                    0,
+                    $error,
+                );
+            }
+            if ($committing) {
+                throw new RuntimeException('Material image commit failed. Retry with the same input.', 0, $error);
+            }
+
+            throw $error;
+        } finally {
+            fclose($lock);
+        }
+    }
+
+    /** Use the catalog writer and preserve any caller-owned transaction. */
+    private function standaloneWriter(): Mysql
+    {
+        $writer = $this->db->getWriteDriver();
+        if (!$writer instanceof Mysql || $writer->inTransaction()) {
+            throw new RuntimeException('Material image requires a standalone MySQL writer.');
+        }
+
+        return $writer;
+    }
+
+    /** A closed transaction alone cannot tell us whether COMMIT succeeded. */
+    private function rollback(Mysql $writer): bool
+    {
+        $active = $writer->inTransaction();
+        if ($this->db->inTransaction()) {
+            return $this->db->rollback(false) && $active;
+        }
+
+        // Cake clears its flag before it sends COMMIT to PDO.
+        return $active && $writer->rollbackTransaction();
+    }
+
+    /**
+     * Serialize registration and compensation independently of the database connection.
+     *
+     * @return resource
+     */
+    private static function lock(string $root)
+    {
+        // The existing backup rules exclude transient files in imports.
+        $directory = "$root/imports";
+        if (
+            (!is_dir($directory) && !@mkdir($directory, 0700) && !is_dir($directory))
+            || !self::privateDirectory($directory)
+        ) {
+            throw new RuntimeException('Material image lock directory is unavailable.');
+        }
+        $path = "$directory/.material-images.lock";
+        $mask = umask(0077);
+        try {
+            $lock = @fopen($path, 'c+b');
+        } finally {
+            umask($mask);
+        }
+        if ($lock === false) {
+            throw new RuntimeException('Material image lock is unavailable.');
+        }
+        if (!flock($lock, LOCK_EX | LOCK_NB)) {
+            fclose($lock);
+            throw new RuntimeException('Material image registration is busy. Retry with the same input.');
+        }
+        clearstatcache(true, $path);
+        $named = @lstat($path);
+        $opened = fstat($lock);
+        if (
+            $named === false || $opened === false || realpath($path) !== $path
+            || ($named['mode'] & 0177777) !== 0100600 || $named['nlink'] !== 1
+            || [$named['dev'], $named['ino']] !== [$opened['dev'], $opened['ino']]
+        ) {
+            fclose($lock);
+            throw new RuntimeException('Material image lock is unsafe.');
+        }
+
+        return $lock;
     }
 
     /** Resolve a candidate file only for the attached, published material and image. */

@@ -265,11 +265,21 @@ try {
             'missing material image was accepted',
         );
         file_put_contents($file, $bytes);
+        $orphan = dirname($file) . '/material-' . str_repeat('f', 64) . '.png';
+        file_put_contents($orphan, $bytes);
+        $deny(
+            static fn() => GuestBackupRecord::media("$root/public", "$root/media", "$root/policies", $restore, true),
+            'unclassified material image was accepted',
+        );
+        $require(is_file($orphan) && is_file($file), 'media inventory preserved both files');
+        unlink($orphan);
         $deny(static fn() => GuestRestoreSql::import($restore, $dump, 19), 'nonempty DB overwritten');
         mkdir("$work/guest-release");
         mkdir("$work/tmp");
         mkdir("$work/tmp/sessions");
-        mkdir("$work/media/imports");
+        if (!is_dir("$work/media/imports")) {
+            mkdir("$work/media/imports");
+        }
         file_put_contents("$work/tmp/sessions/sess_fixture", 'obsolete');
         file_put_contents("$work/media/imports/fixture.upload", 'obsolete');
         file_put_contents("$work/environment.json", '{"LEARNING_SESSION_EPOCH":"old","OPERATION_CONTEXT_EPOCH":"old",'

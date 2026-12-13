@@ -576,3 +576,17 @@ assert sql(b"SELECT COUNT(*) FROM cake_migrations;"
            b"SELECT m.code,i.status FROM materials m JOIN material_images i ON i.id=m.material_image_id;",
            name=restore_db, client="restore") == b"19\narchive-book\tDRAFT\n"
 print("PASS staging generation 19 archive: draft and image, missing and altered image rejection")
+
+# An orphan from an interrupted registration must stop both backup and the coordinator.
+orphan = image.parent / ("material-" + "f" * 64 + ".png")
+orphan.write_bytes(image_bytes)
+backup("daily", expected="media-inventory")
+clear_test_stops()
+catalog_head = git("rev-parse", "HEAD")
+catalog_target = next_target()
+result = automatic(catalog_target)
+assert result["failed_step"] == "backup-readback" and result["child_phase"] == "media-inventory", result
+assert git("rev-parse", "HEAD") == catalog_head and not (private / "deployment.json").exists()
+assert (private / "write-window").exists() and (private / "aut-queue.stop").exists()
+assert orphan.read_bytes() == image_bytes and image.read_bytes() == image_bytes
+print("PASS orphaned material image stops daily and automatic predeploy without deleting media")
