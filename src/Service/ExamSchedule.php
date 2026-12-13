@@ -102,7 +102,7 @@ final class ExamSchedule
     }
 
     /** Convert UTC boundaries and the comparison clock to the same unit used by JavaScript. */
-    private static function milliseconds(DateTimeImmutable $date): float
+    public static function milliseconds(DateTimeImmutable $date): float
     {
         return (float)$date->format('U') * 1000 + (int)$date->format('u') / 1000;
     }

@@ -3,11 +3,14 @@
 
     const day = 86400000;
     const jstOffset = 32400000;
+    // Anchor elapsed time to the HTML response so loading this script does not delay the clock.
+    const receivedAt = performance.getEntriesByType('navigation')[0]?.responseStart || performance.now();
     for (const panel of document.querySelectorAll('[data-exam-schedule]')) {
         const lead = panel.querySelector('[data-schedule-lead]');
         const empty = panel.querySelector('[data-schedule-empty]');
         const more = panel.querySelector('[data-schedule-more]');
-        if (!more) continue;
+        const asOf = Number(panel.dataset.scheduleAsOf);
+        if (!more || !Number.isFinite(asOf)) continue;
 
         const list = more.querySelector('.catalog-occurrences');
         const rounds = Array.from(panel.querySelectorAll('[data-occurrence]'), element => ({
@@ -34,7 +37,7 @@
         };
         function refresh() {
             clearTimeout(timer);
-            const now = Date.now();
+            const now = asOf + (performance.now() - receivedAt);
             const upcoming = rounds.filter(round => round.end === null || now < round.end);
             upcoming.sort((a, b) => rank(a, now) - rank(b, now));
             const primary = upcoming.length && rank(upcoming[0], now) < 4 ? upcoming.shift() : null;

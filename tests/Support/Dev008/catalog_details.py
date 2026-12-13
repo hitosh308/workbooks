@@ -1,6 +1,7 @@
 """IMP-AD-004 public detail acceptance using the isolated Dev008 MySQL and Chromium."""
 from datetime import datetime, time, timedelta, timezone
 import json
+from math import ceil
 import os
 from pathlib import Path
 import subprocess
@@ -202,6 +203,15 @@ def verify_layout(page, width):
         bottom.to_be_hidden()
 
 
+def advance_schedule_to(page, target):
+    """Advance the monotonic clock from this response's server timestamp."""
+    server_time = float(page.locator("[data-exam-schedule]").get_attribute("data-schedule-as-of"))
+    elapsed = page.evaluate("performance.now() - (performance.getEntriesByType('navigation')[0]?.responseStart ?? 0)")
+    delay = ceil(target.timestamp() * 1000 - server_time - elapsed)
+    assert delay > 0, (target, server_time, elapsed)
+    page.clock.fast_forward(delay)
+
+
 def verify(origin, container, executable, output):
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=executable, args=["--no-sandbox"])
@@ -302,22 +312,64 @@ def verify(origin, container, executable, output):
         expect(group(no_script, "youtube").get_by_role("heading", name=VIDEOS[2][2])).to_be_visible()
         context.close()
 
+        device_time = datetime.now(JST)
+        for offset in (30, -30):
+            skewed = browser.new_page()
+            device_timestamp = int((device_time + timedelta(days=offset)).timestamp() * 1000)
+            skewed.add_init_script(f"Date.now = () => {device_timestamp}")
+            assert skewed.goto(origin + BASE).ok
+            assert skewed.evaluate("performance.getEntriesByType('navigation')[0].responseStart") > 0
+            skewed_lead = skewed.locator("[data-schedule-lead]")
+            expect(skewed_lead.get_by_role("heading", name="第1回 情報活用検定")).to_be_visible()
+            expect(skewed_lead.get_by_text("受付中")).to_be_visible()
+            expect(skewed_lead.get_by_text("あと6日")).to_be_visible()
+            skewed.close()
+
         page = browser.new_page()
         deadline = datetime.combine(today + timedelta(days=7), time.min, JST)
-        page.clock.install(time=deadline - timedelta(seconds=2))
+        page.clock.install(time=device_time - timedelta(days=30))
         assert page.goto(origin + BASE).ok
         lead = page.locator("[data-schedule-lead]")
+        expect(lead.get_by_text("受付中")).to_be_visible()
+        expect(lead.get_by_text("あと6日")).to_be_visible()
+        page.clock.set_system_time(device_time + timedelta(days=30))
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        expect(lead.get_by_role("heading", name="第1回 情報活用検定")).to_be_visible()
+        expect(lead.get_by_text("受付中")).to_be_visible()
+        expect(lead.get_by_text("あと6日")).to_be_visible()
+
+        advance_schedule_to(page, deadline - timedelta(seconds=3))
         expect(lead.get_by_text("締切当日")).to_be_visible()
-        page.clock.run_for(2500)
+        page.clock.run_for(4000)
         expect(lead.get_by_text("受付終了")).to_be_visible()
         expect(lead.locator("[data-countdown]")).to_be_hidden()
-        page.clock.set_system_time(datetime.combine(today + timedelta(days=17), time.min, JST))
+        page.clock.set_system_time(device_time - timedelta(days=30))
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        expect(lead.get_by_text("受付終了")).to_be_visible()
+        expect(lead.locator("[data-countdown]")).to_be_hidden()
+        advance_schedule_to(page, datetime.combine(today + timedelta(days=17), time.min, JST))
         page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
         expect(lead.get_by_role("heading", name="第2回 情報活用検定")).to_be_visible()
         expect(page.get_by_role("heading", name="第1回 情報活用検定")).to_have_count(0)
         sql(container, f"UPDATE exam_occurrences SET kind='UNANNOUNCED', rolling=0 WHERE exam_version_id={old}")
         assert page.goto(origin + BASE + "/2025").ok
         expect(page.get_by_text("日程未発表", exact=True)).to_be_visible()
+        timed_deadline = datetime.now(JST).replace(microsecond=0) + timedelta(hours=2)
+        utc_deadline = timed_deadline.astimezone(timezone.utc).strftime("%F %T")
+        sql(container, f"""UPDATE exam_occurrences
+            SET apply_deadline_exclusive_at='{utc_deadline}', apply_deadline_precision='TIME'
+            WHERE exam_version_id={standard} AND code='near'""")
+        timed_page = browser.new_page()
+        timed_page.clock.install(time=device_time + timedelta(days=30))
+        assert timed_page.goto(origin + BASE).ok
+        timed_lead = timed_page.locator("[data-schedule-lead]")
+        advance_schedule_to(timed_page, timed_deadline - timedelta(seconds=3))
+        expect(timed_lead.get_by_text("あと0日0時間1分")).to_be_visible()
+        timed_page.clock.run_for(4000)
+        expect(timed_lead.get_by_text("受付終了")).to_be_visible()
+        expect(timed_lead.locator("[data-countdown]")).to_be_hidden()
+        timed_page.close()
+        print("IMP-AD-004-REV01 R01: fast, slow and changed device clocks; date-only and timed deadlines PASS")
         print("IMP-AD-004 D03: SSR, no-JS, date countdown, automatic midnight and visibility boundary, multiple rounds, CBT, unannounced PASS")
 
         assert page.goto(origin + BASE).ok

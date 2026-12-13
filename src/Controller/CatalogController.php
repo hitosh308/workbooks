@@ -6,6 +6,7 @@ namespace App\Controller;
 use App\Service\Account\MemberSessions;
 use App\Service\CertificationCatalog;
 use App\Service\CertificationPresentation;
+use App\Service\ExamSchedule;
 use App\Service\Materials;
 use App\Service\Practice\GuestStore;
 use App\Service\Practice\PracticeActor;
@@ -317,9 +318,11 @@ final class CatalogController extends AppController
             $practiceActor = new PracticeActor($this->request, new PracticeCatalog($this->getTableLocator()));
             $examId = (int)$selected['id'];
             $learning = $practiceActor->practice()->overview(bounded: true, exam: $examId);
+            $scheduleAsOf = new DateTimeImmutable();
             $this->set([
                 'metrics' => $presentation->metrics($examId),
-                'schedule' => $presentation->schedule($examId, new DateTimeImmutable()),
+                'schedule' => $presentation->schedule($examId, $scheduleAsOf),
+                'scheduleAsOf' => ExamSchedule::milliseconds($scheduleAsOf),
                 'materials' => (new Materials($db))->forPlacement($examId, $version ? 'S006' : 'S005'),
             ]);
             $statistics = $learning['statistics'][$examId];
