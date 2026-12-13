@@ -205,18 +205,18 @@ def verify(origin, container, page, password, guest):
     print("PASS IMP-AD-003-B scoped drafts, validation, image admission, reauthentication, audit and conflicts")
 
 
-def import_preview(page, origin, payload, expected=200, upload=False):
+def import_preview(page, origin, payload, expected=200, upload=False, headers=None):
     path = origin + "/admin/catalog/imports"
     assert page.goto(path).ok
     token = page.locator('#catalog-import input[name="_csrfToken"]').input_value()
     source = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
     if upload:
-        response = page.request.post(path, multipart={
+        response = page.request.post(path, headers=headers, multipart={
             "_csrfToken": token, "operation": "dry-run",
             "catalog_file": {"name": "fixture.json", "mimeType": "application/json", "buffer": source.encode()},
         })
     else:
-        response = page.request.post(path, form={
+        response = page.request.post(path, headers=headers, form={
             "_csrfToken": token, "operation": "dry-run", "catalog_json": source,
         })
     assert response.status == expected, (response.status, response.text()[:1800])
@@ -358,7 +358,8 @@ def verify_bulk(origin, container, manager, manager_password, owner, owner_passw
     dry = catalog_post(manager, imports, {"_csrfToken": tokens, "operation": "dry-run",
                                          "catalog_json": json.dumps(packet)}, 200)
     assert sql(container, read_state) == before
-    assert "公開保留理由" in dry.text() or "公開保留" in dry.text()
+    assert "掲載条件を満たす広告リンクはありません" in dry.text()
+    assert "公開には掲載条件を満たす販売先が必要です" not in dry.text()
     assert "未設定の任意項目" in dry.text()
 
     form = bulk_save(manager, dry, manager_password)
@@ -516,6 +517,47 @@ def verify_bulk(origin, container, manager, manager_password, owner, owner_passw
     catalog_post(manager, cancel_url, cancel, 303)
     catalog_post(manager, cancel_url, cancel | {"reason": "rights"}, 409)
     assert manager.goto(cancel_url).ok and "取消済み" in manager.locator("main").inner_text()
+
+    # Existing draft payloads can be approved directly with the campaign registry empty.
+    direct_book = {k: v for k, v in book.items() if k not in {"offers", "isbn"}} | {
+        "code": "bulk-direct-book", "title": "広告なしの参考書", "canonical_url": "https://publisher.invalid/books/direct",
+    }
+    direct_course = course | {"code": "bulk-direct-course", "title": "広告なしのUdemy講座"}
+    assert "正規" in import_preview(manager, origin, materials(direct_book | {
+        "canonical_url": "https://hb.afl.rakuten.co.jp/ichiba/fixture/",
+    }), 422).text()
+    no_campaigns = {"X-Catalog-Fixture-Revoked": "all"}
+    for actor in (manager, owner, learner):
+        actor.context.set_extra_http_headers(no_campaigns)
+    try:
+        # A known URL still cannot be used after its campaign has been removed.
+        assert "正規URL" in import_preview(manager, origin, materials(direct_book | {
+            "canonical_url": "https://shop.invalid/bulk-book/",
+        }), 422, headers=no_campaigns).text()
+        plain = import_preview(manager, origin, materials(direct_book, direct_course), headers=no_campaigns)
+        assert "公開保留理由" not in plain.text()
+        direct_batch = catalog_post(manager, imports, bulk_save(manager, plain, manager_password), 303, headers=no_campaigns)
+        batch_id = direct_batch.headers["location"].split("batch=")[1].split("&")[0]
+        for material in (direct_book, direct_course):
+            path = drafts + "/" + item(material["code"], batch_id)
+            form = decision_form(owner, path, owner_password)
+            expect(owner.get_by_text("掲載条件を満たす広告リンクはありません", exact=False)).to_be_visible()
+            catalog_post(owner, path, form, 303, headers=no_campaigns)
+        assert sql(container, "SELECT COUNT(*) FROM materials WHERE code LIKE 'bulk-direct-%' "
+                              "AND status='PUBLISHED'").strip() == "2"
+        assert sql(container, "SELECT COUNT(*) FROM material_links l JOIN materials m ON m.id=l.material_id "
+                              "WHERE m.code LIKE 'bulk-direct-%'").strip() == "0"
+        for suffix in ("", "/2026"):
+            assert learner.goto(origin + "/certifications/sample-ai" + suffix).ok
+            for material in (direct_book, direct_course):
+                card = learner.locator(".catalog-material").filter(has_text=material["title"])
+                expect(card.get_by_role("link")).to_have_attribute("href", material["canonical_url"])
+                expect(card.locator("[data-material], a[rel~=sponsored]")).to_have_count(0)
+                expect(card.get_by_text("広告・アフィリエイトリンク")).to_have_count(0)
+                expect(card.locator("img")).to_have_attribute("src", "/img/material-placeholder.png")
+    finally:
+        for actor in (manager, owner, learner):
+            actor.context.set_extra_http_headers({})
     assert owner.request.get(origin + "/admin/imports/export").body() == export
     assert "https" not in sql(container, "SELECT COALESCE(GROUP_CONCAT(details),'') FROM admin_audit_logs "
                                        "WHERE action IN ('catalog-batch-save','catalog-draft-approve','catalog-draft-cancel')")

@@ -33,7 +33,7 @@ if ($material['image_id'] !== null) {
         <?php if ($resultCard) : ?>
             <p class="small fw-semibold mb-1"><?= $book ? '書籍' : ($video ? 'YouTube学習動画' : 'Udemy講座') ?></p>
         <?php endif; ?>
-        <?php if (!$video) : ?>
+        <?php if ($material['links']) : ?>
             <p class="small fw-semibold text-body-secondary mb-1">広告・アフィリエイトリンク</p>
         <?php endif; ?>
         <h3 class="h5"><?= h($material['title']) ?></h3>
@@ -50,12 +50,18 @@ if ($material['image_id'] !== null) {
         <?php if ($material['learning_purpose']) : ?><p class="small mb-2"><?= h($material['learning_purpose']) ?></p><?php endif; ?>
         <?php if ($video) : ?>
             <?= $this->Ui->externalLink('YouTubeで視聴（無料）', $material['canonical_url'], class: 'catalog-source-link') ?>
-        <?php else : ?>
+        <?php elseif ($material['links']) : ?>
             <ul class="catalog-offers list-unstyled mb-0">
                 <?php foreach ($material['links'] as $link) : ?>
                     <?= $this->element('material/offer', compact('material', 'screenId', 'link')) ?>
                 <?php endforeach; ?>
             </ul>
+        <?php else : ?>
+            <?= $this->Ui->externalLink(
+                $book ? '出版社・商品ページで詳細を見る' : 'Udemyで講座の詳細を見る',
+                $material['canonical_url'],
+                class: 'catalog-source-link',
+            ) ?>
         <?php endif; ?>
     </div>
 </article>

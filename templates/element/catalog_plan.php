@@ -52,6 +52,14 @@ $display = static function (mixed $value): string {
     <?php endforeach; ?>
     </ul>
 <?php endif; ?>
+<?php if ($plan['kind'] === 'materials' && $plan['data']['material_type'] !== 'YOUTUBE') : ?>
+    <h4 class="h6">広告掲載</h4>
+    <?php if ($plan['adScreens']) : ?>
+        <p>案件承認の対象画面 · <?= h(implode('、', $plan['adScreens'])) ?></p>
+    <?php else : ?>
+        <p>掲載条件を満たす広告リンクはありません。教材公開時は正規URLを使用します。</p>
+    <?php endif; ?>
+<?php endif; ?>
 <?php if ($plan['offers']) : ?>
     <h4 class="h6">承認対象の販売先</h4>
     <ul class="text-break">

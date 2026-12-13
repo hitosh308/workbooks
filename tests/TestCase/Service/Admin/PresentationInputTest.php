@@ -7,6 +7,7 @@ use App\Service\Admin\AdminDenied;
 use App\Service\Admin\PresentationInput;
 use App\Service\Materials;
 use Cake\Core\Configure;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 final class PresentationInputTest extends TestCase
@@ -41,6 +42,67 @@ final class PresentationInputTest extends TestCase
             'kind' => 'FIXED', 'official_url' => 'https://exam.invalid/schedule', 'checked_on' => '2020-02-29',
             'exam_starts' => ['date' => '2026-02-29'],
         ], []);
+    }
+
+    /** @return array<string,array{string,string}> */
+    public static function nonCanonicalProductUrls(): array
+    {
+        return [
+            'Amazon affiliate' => ['REFERENCE', 'https://www.amazon.co.jp/dp/0123456789?tag=fixture-22'],
+            'Rakuten redirect' => ['WORKBOOK', 'https://hb.afl.rakuten.co.jp/ichiba/fixture/'],
+            'A8 redirect' => ['REFERENCE', 'https://px.a8.net/svt/ejp'],
+            'short URL' => ['REFERENCE', 'https://amzn.to/book'],
+            'redirect parameter' => ['WORKBOOK', 'https://publisher.invalid/book?next=https://example.invalid'],
+            'redirect path' => ['WORKBOOK', 'https://publisher.invalid/redirect.php?id=book'],
+            'encoded path' => ['WORKBOOK', 'https://publisher.invalid/%72edirect/book'],
+            'dot path' => ['WORKBOOK', 'https://publisher.invalid/book/../workbook'],
+            'credentials' => ['REFERENCE', 'https://publisher.invalid@example.invalid/books/one'],
+            'control characters' => ['REFERENCE', 'https://publisher.invalid/book%0A'],
+            'IPv4 shortcut' => ['REFERENCE', 'https://127.1/book'],
+            'home page' => ['REFERENCE', 'https://publisher.invalid/'],
+            'Udemy affiliate host' => ['UDEMY', 'https://udemy.pxf.io/course/test/'],
+            'Udemy referral code' => ['UDEMY', 'https://www.udemy.com/course/test/?couponCode=fixture'],
+        ];
+    }
+
+    #[DataProvider('nonCanonicalProductUrls')]
+    public function testMaterialRejectsNonCanonicalProductUrl(string $type, string $url): void
+    {
+        $this->expectException(AdminDenied::class);
+        $this->expectExceptionCode(422);
+        PresentationInput::material(['material_type' => $type, 'title' => '検証用教材', 'canonical_url' => $url]);
+    }
+
+    public function testProductUrlRejectsKnownCampaignAndAcceptsDirectProductPages(): void
+    {
+        $configuration = Configure::read('Materials.campaigns');
+        $offer = 'https://shop.invalid/books/approved-ad';
+        try {
+            Configure::write('Materials.campaigns', [
+                'sample' => ['hosts' => ['shop.invalid'], 'placements' => [
+                    ['url' => $offer, 'material_code' => 'another-book', 'screens' => ['S014']],
+                ]],
+            ]);
+            $direct = [
+                ['REFERENCE', 'https://shop.invalid/books/ordinary/'],
+                ['WORKBOOK', 'https://publisher.invalid/book/detail.php?bookId=1234'],
+                ['WORKBOOK', 'https://publisher.invalid/ec/products/detail/id=1234'],
+                ['WORKBOOK', 'https://publisher.invalid/books/%E6%95%99%E6%9D%90'],
+                ['UDEMY', 'https://www.udemy.com/course/test/'],
+            ];
+            foreach ($direct as [$type, $url]) {
+                self::assertSame($url, PresentationInput::material([
+                    'material_type' => $type, 'title' => '検証用教材', 'canonical_url' => $url,
+                ])['canonical_url']);
+            }
+            $this->expectException(AdminDenied::class);
+            $this->expectExceptionCode(422);
+            PresentationInput::material([
+                'material_type' => 'REFERENCE', 'title' => '検証用教材', 'canonical_url' => $offer . '/',
+            ]);
+        } finally {
+            Configure::write('Materials.campaigns', $configuration);
+        }
     }
 
     /** Check exact campaign scope and the cutover for grants without approved placements. */
