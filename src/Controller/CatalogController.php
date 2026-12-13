@@ -5,6 +5,7 @@ namespace App\Controller;
 
 use App\Service\Account\MemberSessions;
 use App\Service\CertificationCatalog;
+use App\Service\MaterialImages;
 use App\Service\Materials;
 use App\Service\Practice\GuestStore;
 use App\Service\Practice\PracticeActor;
@@ -61,6 +62,15 @@ final class CatalogController extends AppController
             ?? $materials->forExam((int)$exam, 'S006')[(int)$material] ?? null;
         if (!$book || !$book['image_id']) {
             throw new NotFoundException();
+        }
+        if ($book['material_image_id'] !== null) {
+            $path = (new MaterialImages($db))->publishedPath((int)$material);
+            if ($path === null) {
+                throw new NotFoundException();
+            }
+
+            return $this->response->withFile($path)->withHeader('Cache-Control', 'no-store')
+                ->withHeader('X-Content-Type-Options', 'nosniff');
         }
         $asset = $db->execute("SELECT * FROM media_assets WHERE id=? AND status='PUBLISHED'
             AND media_type='IMAGE' AND TRIM(rights_notes)<>''", [$book['image_id']])->fetch('assoc');

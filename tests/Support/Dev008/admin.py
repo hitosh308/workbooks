@@ -20,7 +20,7 @@ import zipfile
 from playwright.sync_api import expect, sync_playwright
 from browser import sql, uuid4
 from materials import RAKUTEN_HTML, verify as verify_materials
-from catalog_presentation import edit as edit_catalog, verify as verify_catalog
+from catalog_presentation import edit as edit_catalog, verify as verify_catalog, verify_bulk, verify_guest_bulk
 from content import verify as verify_content
 from content_import import verify as verify_import
 from publication import verify as verify_publication, verify_aut
@@ -82,7 +82,7 @@ def verify(origin, container, executable, directory, pin):
 
         def check_menu(p):
             paths = ["/admin" + suffix for suffix in ("", "/certifications", "/exam-versions", "/questions",
-                     "/imports", "/quality", "/question-reports", "/members", "/accounts")]
+                     "/imports", "/catalog/imports", "/quality", "/question-reports", "/members", "/accounts")]
             for path in paths:
                 assert show(p, path) == 200
                 menus = p.locator('aside nav[aria-label="管理メニュー"]')
@@ -273,6 +273,7 @@ def verify(origin, container, executable, directory, pin):
                    "WHERE l.action='init' AND l.result='OK' AND a.login_id='root'").strip() == "1"
         assert "assignment" in audit
         assert "DENIED" in audit and all(value not in audit for value in (recovery, root_pw, root_temp, reset, new_pw))
+        verify_bulk(origin, container, catalog_manager, catalog_pw, old, recovered_pw, page())
         secrets = [recovery, root_pw, root_temp, reset, new_pw, temp, superseded,
                    next(c["value"] for c in cookies if c["name"] == "__Host-workbooks-admin")]
         for log in [directory / "server.log", *Path("logs").glob("*.log")]:
@@ -370,6 +371,7 @@ def verify_guest(origin, container, executable, directory, pin):
 
         learner = browser.new_context(ignore_https_errors=True).new_page()
         verify_publication(origin, container, owner, password, learner, directory, guest_release=True)
+        verify_guest_bulk(origin, container, owner, password)
         learner.context.add_cookies([{"name": "cw_member", "value": "f" * 64, "url": origin}])
         assert learner.goto(origin + "/privacy").ok
         for choice in ("同意しない", "同意する", "同意しない"):
@@ -384,7 +386,9 @@ def verify_guest(origin, container, executable, directory, pin):
 if __name__ == "__main__":
     backend, container, executable, root = sys.argv[1:]
     directory = Path(root)
-    fixture_headers = ("x-aut006-fixture",) if os.environ.get("AUT006_PUBLICATION") == "1" else ()
+    fixture_headers = ("x-aut006-fixture",) if os.environ.get("AUT006_PUBLICATION") == "1" else (
+        "x-catalog-fixture-revoked",
+    )
     web, pin = proxy.tls_proxy(directory, int(backend), fixture_headers)
     threading.Thread(target=web.serve_forever, daemon=True).start()
     try:

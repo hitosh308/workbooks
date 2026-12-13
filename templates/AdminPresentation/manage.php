@@ -10,13 +10,6 @@ $submitted = isset($plan);
 $confirmed = $copyConfirmed ?? false;
 $codeKind = in_array($kind, ['schedule', 'materials', 'images'], true);
 $url = fn(array $params): string => $path . '?' . http_build_query($params);
-$display = static function (mixed $value): string {
-    if (is_array($value)) {
-        return str_replace(['T', '+09:00'], [' ', ' JST'], $value['date'] ?? $value['at'] ?? '');
-    }
-
-    return $value === null || $value === '' ? '未設定' : (string)$value;
-};
 $reasons = PresentationCatalog::REASONS;
 $authIndex = 0;
 $authFields = function () use ($reasons, &$authIndex): string {
@@ -87,10 +80,12 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
 <?php if ($drafts !== []) : ?>
 <section class="mb-4">
     <h2 class="h4">下書き</h2>
+    <p><a href="/admin/catalog/drafts">下書き・登録履歴</a></p>
     <ul>
     <?php foreach ($drafts as $entry) : ?>
-        <li><a href="<?= h($url(['draft' => $entry['id']])) ?>"><?= h($codeKind ? $entry['code'] : $title) ?>
-            #<?= (int)$entry['id'] ?> · 改訂 <?= (int)$entry['revision'] ?></a></li>
+        <li><a href="/admin/catalog/<?= $certId ?>/<?= (int)$entry['editor_exam'] ?>/<?= h($kind) ?>?draft=<?= (int)$entry['id'] ?>"><?= h($codeKind ? $entry['code'] : $title) ?>
+            #<?= (int)$entry['id'] ?> · 改訂 <?= (int)$entry['revision'] ?></a>
+            · <a href="/admin/catalog/drafts/<?= (int)$entry['id'] ?>">下書きを確認・承認</a></li>
     <?php endforeach; ?>
     </ul>
 </section>
@@ -190,7 +185,11 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
     <?php endif; ?>
     <section class="card p-3 p-md-4 mb-4">
         <h2 class="h4"><?= $draft ? '下書きを編集' : '入力内容' ?></h2>
-        <p>保存した変更は承認待ちの下書きになります。</p>
+        <p>保存した変更は承認待ちの下書きになります。
+            <?php if ($draft) : ?>
+                <a href="/admin/catalog/drafts/<?= (int)$draft['id'] ?>">この明細の確認・承認へ</a>
+            <?php endif; ?>
+        </p>
         <?= $this->Form->create(null, ['url' => $path, 'autocomplete' => 'off', 'id' => 'catalog-editor']) ?>
         <?= $this->Form->hidden('request_id', ['value' => $requestId]) ?>
         <?= $this->Form->hidden('revision', ['value' => $revision]) ?>
@@ -209,26 +208,41 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
             value="1" <?= $confirmed ? 'checked' : '' ?> required> 適用先でも各項目の値・出典・条件が妥当であることを確認した</label>
         <?php endif; ?>
         <?= $this->element('catalog_presentation_fields', compact('kind', 'fields', 'offer', 'state')) ?>
+        <?php if ($groupEditions) : ?>
+        <fieldset class="mt-3">
+            <legend class="h5">同じ明細で承認する他の試験版</legend>
+            <?php foreach ($groupEditions as $id => $edition) : ?>
+                <div class="row g-3 mb-3">
+                    <p class="col-12 mb-0"><?= h($edition['name']) ?>（<?= h($edition['code']) ?>）</p>
+                    <div class="col-md-4">
+                        <?= $this->Form->control("material_group.editions.$id.sort_order", ['type' => 'number', 'min' => 0,
+                            'max' => 4294967295, 'label' => '表示順', 'class' => 'form-control', 'value' => $edition['sort_order']]) ?>
+                    </div>
+                    <div class="col-md-8">
+                        <?= $this->Form->control("material_group.editions.$id.learning_purpose", ['label' => '学習目的',
+                            'maxlength' => 255, 'class' => 'form-control', 'value' => $edition['learning_purpose'] ?? '']) ?>
+                    </div>
+                </div>
+            <?php endforeach; ?>
+        </fieldset>
+        <?php endif; ?>
+        <?php foreach ($groupOffers as $index => $groupOffer) : ?>
+            <details class="admin-action mt-2">
+                <summary class="text-break">同じ明細の販売先 <?= h($groupOffer['provider']) ?> · <?= (int)$index + 1 ?></summary>
+                <?= $this->element('catalog_offer_fields', ['prefix' => "material_group.offers.$index", 'offer' => $groupOffer]) ?>
+                <label class="d-block mt-2">
+                    <input class="form-check-input" type="checkbox" name="material_group[offers][<?= (int)$index ?>][remove]"
+                        value="1" <?= ($groupOffer['remove'] ?? null) === '1' ? 'checked' : '' ?>>
+                    この販売先の変更を下書きから取り除く
+                </label>
+            </details>
+        <?php endforeach; ?>
         <?php if ($submitted) : ?>
             <?= $this->Form->hidden('plan_hash', ['value' => $plan['planHash']]) ?>
             <section class="border-top pt-3 mt-4" aria-labelledby="catalog-diff">
                 <h3 class="h5" id="catalog-diff">変更差分</h3>
-                <?php if (!$plan['changes'] && !$plan['offerData'] && $state['edition']) : ?><p>変更はありません。</p><?php endif; ?>
-                <dl class="mb-0">
-                <?php foreach ($plan['changes'] as $key => [$before, $after]) : ?>
-                    <dt><?= h($this->get('catalogFieldLabels')[$key] ?? $key) ?></dt>
-                    <dd class="text-break">変更前 <?= h($display($before)) ?><br>変更後 <?= h($display($after)) ?></dd>
-                <?php endforeach; ?>
-                </dl>
-                <?php if ($plan['offerData']) : ?>
-                    <p class="text-break">販売先 <?= h($plan['offerData']['provider']) ?> ·
-                        <?= h($plan['offerData']['affiliate_url']) ?> ·
-                        <?= h(implode('、', $plan['offerData']['approved_screens']) ?: '掲載承認なし') ?></p>
-                <?php endif; ?>
-                <?php if ($plan['holds']) : ?>
-                    <h4 class="h6">公開前の確認事項</h4>
-                    <ul><?php foreach ($plan['holds'] as $hold) : ?><li><?= h($hold) ?></li><?php endforeach; ?></ul>
-                <?php endif; ?>
+                <?php if ($plan['classification'] === 'UNCHANGED') : ?><p>変更はありません。</p><?php endif; ?>
+                <?= $this->element('catalog_plan', compact('plan')) ?>
             </section>
             <?= $authFields() ?>
             <button class="btn btn-primary mt-3" name="operation" value="save">下書きを保存</button>

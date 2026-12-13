@@ -7,6 +7,8 @@ use App\Service\MaterialImages;
 use App\Service\Materials;
 use Cake\Database\Connection;
 use Cake\Utility\Text;
+use DateTimeImmutable;
+use DateTimeZone;
 
 final class PresentationCatalog
 {
@@ -90,12 +92,15 @@ final class PresentationCatalog
             default => [],
         };
         $drafts = $kind === 'images' ? [] : $this->db->execute(
-            "SELECT i.id,i.revision,i.item_key,JSON_UNQUOTE(JSON_EXTRACT(i.draft_payload,'$.code')) AS code
+            "SELECT i.id,i.revision,i.item_key,JSON_UNQUOTE(JSON_EXTRACT(i.draft_payload,'$.code')) AS code,
+                    JSON_VALUE(i.draft_payload,'$.exam_version_id' RETURNING UNSIGNED) AS editor_exam
              FROM catalog_import_items i JOIN catalog_import_batches b ON b.id=i.batch_id
              WHERE b.certification_id=? AND i.kind=? AND i.status='DRAFT'
-                 AND JSON_VALUE(i.draft_payload,'$.exam_version_id' RETURNING UNSIGNED)=?
+                 AND (JSON_VALUE(i.draft_payload,'$.exam_version_id' RETURNING UNSIGNED)=?
+                    OR JSON_CONTAINS(JSON_KEYS(JSON_EXTRACT(i.draft_payload,'$.material_group.editions')),
+                        JSON_QUOTE(CAST(? AS CHAR))))
              ORDER BY i.id DESC LIMIT 100",
-            [$cert, self::KINDS[$kind][0], $exam],
+            [$cert, self::KINDS[$kind][0], $exam, $exam],
         )->fetchAll('assoc');
         $copyOptions = $kind === 'metrics' ? $this->db->execute(
             "SELECT e.id,e.name,e.code FROM exam_versions e JOIN exam_version_profiles p ON p.exam_version_id=e.id
@@ -103,7 +108,14 @@ final class PresentationCatalog
             [$cert, $exam],
         )->fetchAll('assoc') : [];
 
+        $group = $draft['payload']['material_group'] ?? null;
+        $groupEditions = [];
+        foreach ($group['editions'] ?? [] as $id => $edition) {
+            $groupEditions[$id] = $edition + $this->scope('materials', $cert, $id)['exam'];
+        }
+
         return compact('code', 'fields', 'state', 'records', 'drafts', 'draft', 'source', 'copyOptions') + [
+            'groupEditions' => $groupEditions, 'groupOffers' => $group['offers'] ?? [],
             'previewImage' => $previewImage,
             'revision' => self::revision($state, $draft),
             'requestId' => Text::uuid(),
@@ -117,6 +129,7 @@ final class PresentationCatalog
      * @param array{cert:array<string,mixed>,exam:?array<string,mixed>} $scope Management scope.
      * @param array<string,mixed> $fields Candidate fields. Omitted keys preserve current values.
      * @param array<string,mixed>|null $offer Optional additional/changed offer.
+     * @param array<string,mixed>|null $materialGroup Additional edition and offer inputs.
      * @return array<string,mixed>
      */
     public function plan(
@@ -131,13 +144,23 @@ final class PresentationCatalog
         bool $lock = false,
         ?string $revision = null,
         ?string $sourceHash = null,
+        ?array $materialGroup = null,
     ): array {
         if ($kind === 'images' || (in_array($kind, ['schedule', 'materials'], true) && $code === null)) {
             throw new AdminDenied('登録する対象コードを入力してください。', 422);
         }
         $state = $this->snapshot($kind, $scope, $code, $lock);
         $draft = $draftId === 0 ? null : $this->draft($kind, $scope, $draftId, $lock);
-        $baseHash = $state['base_hash'];
+        $savedGroup = $draft['payload']['material_group'] ?? null;
+        $group = $this->mergeMaterialGroup($savedGroup, $materialGroup);
+        if ($group !== null) {
+            ksort($group['editions'], SORT_NUMERIC);
+        }
+        $editionScopes = [];
+        foreach ($group['editions'] ?? [] as $id => $edition) {
+            $editionScopes[$id] = $this->scope('materials', (int)$scope['cert']['id'], $id, $lock);
+        }
+        $baseHash = $group === null ? $state['base_hash'] : self::digest([$state['base_hash'], $editionScopes]);
         if (
             ($revision !== null && !hash_equals(self::revision($state, $draft), $revision))
             || ($draft !== null && ($draft['payload']['code'] !== $code || $draft['base_hash'] !== $baseHash))
@@ -147,6 +170,12 @@ final class PresentationCatalog
         $before = $this->inputFor($kind, $state);
         $previous = $draft['payload']['fields'] ?? $before;
         $copiedFrom = $draft['payload']['copied_from'] ?? null;
+        if ($copiedFrom !== null) {
+            $source = $this->copySource((int)$scope['cert']['id'], (int)$copiedFrom['exam_version_id'], $lock);
+            if (!hash_equals($copiedFrom['hash'], $source['hash'])) {
+                throw new AdminDenied('複製元の指標が変更されました。適用先への妥当性を再確認してください。', 409);
+            }
+        }
         if ($copy !== 0) {
             if ($kind !== 'metrics' || $copy === (int)($scope['exam']['id'] ?? 0) || $draft !== null || !$confirmed) {
                 throw new AdminDenied('複製する情報が適用先の試験版にも妥当か確認してください。', 422);
@@ -169,22 +198,54 @@ final class PresentationCatalog
             ],
             default => throw new AdminDenied('対象を確認してください。', 404),
         };
+        if ($kind === 'materials' && empty($state['row']['image_asset_id'])) {
+            $data['clear_legacy_image'] = 0;
+        }
         $values = $kind === 'schedule' ? PresentationInput::occurrenceForInput($data) : $data;
         if (array_diff_key($fields, $values)) {
             throw new AdminDenied('管理項目を確認してください。', 422);
         }
-        $holds = [];
-        $offerData = null;
+        $holds = $offerChanges = $eligibleOffers = $offers = $editions = $warnings = [];
+        $impact = $state['impact'];
         $image = null;
         if ($kind === 'materials') {
-            [$holds, $offerData, $image] = $this->materialPlan($code ?? '', $data, $offer, $state, $lock);
-        } elseif ($offer !== null) {
+            $offerInputs = $group['offers'] ?? [];
+            if ($offer !== null) {
+                $offerInputs[] = $offer;
+            }
+            [$holds, $offers, $image, $offerChanges, $eligibleOffers] =
+                $this->materialPlan($code ?? '', $data, $offerInputs, $state, $lock);
+            $editions = $this->editionPlan($scope, $editionScopes, $group['editions'] ?? [], $data, $state);
+            $currentImpact = array_column($impact, null, 'exam_version_id');
+            $impact = array_values($currentImpact + array_column($editions, 'scope', 'id'));
+            if ($group !== null) {
+                $group['editions'] = array_map(
+                    static fn(array $row): array => $row['after'],
+                    array_slice($editions, 1, null, true),
+                );
+                $group['offers'] = array_map(self::offerForInput(...), $offers);
+                $offer = null;
+            }
+            if ($data['isbn'] !== '') {
+                $matches = $this->db->execute(
+                    "SELECT code FROM materials WHERE isbn=? AND COALESCE(edition,'')=? AND code<>?
+                     ORDER BY code LIMIT 20",
+                    [$data['isbn'], $data['edition'], $code],
+                )->fetchAll('assoc');
+                if ($matches) {
+                    $warnings[] = 'ISBN・書籍の版が一致する登録済み教材コード · ' . implode('、', array_column($matches, 'code'));
+                }
+            }
+        } elseif ($offer !== null || $group !== null) {
             throw new AdminDenied('販売先は教材にのみ登録できます。', 422);
         }
-        if ($kind === 'profile' && $data['category'] === null) {
+        if ($kind === 'profile' && $data['category'] === null && $state['row'] === null) {
             $holds[] = '資格区分は未確認です。';
         }
-        if ($kind === 'metrics' && !array_filter($data, static fn($value) => $value !== null)) {
+        if (
+            $kind === 'metrics' && $state['row'] === null
+            && !array_filter($data, static fn($value) => $value !== null)
+        ) {
             $holds[] = '指標は未確認です。';
         }
 
@@ -194,16 +255,162 @@ final class PresentationCatalog
             'exam_version_id' => $exam, 'code' => $code, 'fields' => $values,
             'offer_input' => $offer, 'copied_from' => $copiedFrom,
         ];
+        if ($group !== null) {
+            $payload['material_group'] = $group;
+        }
         $changes = [];
         foreach ($values as $field => $value) {
+            if ($kind === 'materials' && in_array($field, ['sort_order', 'learning_purpose'], true)) {
+                continue;
+            }
             if (self::compareValue($before[$field] ?? null) !== self::compareValue($value)) {
                 $changes[$field] = [$before[$field] ?? null, $value];
             }
         }
 
-        return compact('kind', 'key', 'payload', 'baseHash', 'data', 'holds', 'changes', 'offerData', 'image', 'draft')
-            + ['planHash' => self::digest([$key, $baseHash, $payload, $offerData, $image, $holds]),
-                'impact' => $state['impact']];
+        $requiresRepublish = ($state['row']['status'] ?? null) === 'SUSPENDED'
+            || in_array('SUSPENDED', array_column(array_column($offerChanges, 'before'), 'status'), true);
+        $status = $state['row']['status'] ?? null;
+        $editionChanged = in_array(true, array_column($editions, 'changed'), true);
+        $classification = match (true) {
+            $state['row'] === null => 'NEW',
+            (bool)$changes || (bool)$offerChanges || $editionChanged
+                || $status !== 'PUBLISHED' || ($image['status'] ?? null) === 'DRAFT' => 'UPDATE',
+            default => 'UNCHANGED',
+        };
+        $missing = $this->missing($kind, $data);
+        $offerData = $offers[0] ?? null;
+
+        $planHash = self::digest([$key, $baseHash, $payload, $offers, $eligibleOffers, $image, $holds, $warnings]);
+
+        return compact(
+            'kind',
+            'key',
+            'payload',
+            'baseHash',
+            'data',
+            'holds',
+            'changes',
+            'offerData',
+            'image',
+            'draft',
+            'editions',
+            'offers',
+            'offerChanges',
+            'impact',
+            'scope',
+            'classification',
+            'requiresRepublish',
+            'missing',
+            'warnings',
+        ) + [
+            'planHash' => $planHash,
+            'targetId' => $state['row'][self::KINDS[$kind][3]] ?? null,
+        ];
+    }
+
+    /**
+     * Keep saved associations and candidate links unless the editor supplies an explicit change.
+     *
+     * @param array<string,mixed>|null $saved Stored grouped draft.
+     * @param array<string,mixed>|null $edit Initial group or scoped form changes.
+     * @return array<string,mixed>|null
+     */
+    private function mergeMaterialGroup(?array $saved, ?array $edit): ?array
+    {
+        if ($saved === null || $edit === null) {
+            return $saved ?? $edit;
+        }
+        foreach (['editions', 'offers'] as $type) {
+            if (array_diff_key($edit[$type], $saved[$type])) {
+                throw new AdminDenied('下書きの試験版または販売先を確認してください。', 422);
+            }
+            foreach ($edit[$type] as $id => $values) {
+                if (!is_array($values)) {
+                    throw new AdminDenied('下書きの試験版または販売先を確認してください。', 422);
+                }
+                if ($type === 'offers' && ($values['remove'] ?? null) === '1') {
+                    unset($saved['offers'][$id]);
+                    continue;
+                }
+                unset($values['remove']);
+                $saved[$type][$id] = $values + $saved[$type][$id];
+            }
+        }
+        $saved['offers'] = array_values($saved['offers']);
+
+        return $saved;
+    }
+
+    /**
+     * Build the per-edition diff, retaining the published association fields the candidate omits.
+     *
+     * @param array<string,mixed> $anchor Primary edit screen scope.
+     * @param array<int,array<string,mixed>> $scopes Additional edition scopes.
+     * @param array<int,array<string,mixed>> $editions Additional edition input.
+     * @param array<string,mixed> $data Normalized primary fields.
+     * @param array<string,mixed> $state Current snapshot.
+     * @return array<int,array<string,mixed>>
+     */
+    private function editionPlan(array $anchor, array $scopes, array $editions, array $data, array $state): array
+    {
+        $primary = (int)$anchor['exam']['id'];
+        $scopes = [$primary => $anchor] + $scopes;
+        $keys = ['sort_order' => true, 'learning_purpose' => true];
+        $editions = [$primary => array_intersect_key($data, $keys)] + $editions;
+        $current = array_column($state['impact'], null, 'exam_version_id');
+        $plans = [];
+        foreach ($editions as $id => $values) {
+            $scope = $scopes[$id];
+            $original = $current[$id] ?? null;
+            if (array_diff_key($values, $keys)) {
+                throw new AdminDenied('対応試験版の入力項目を確認してください。', 422);
+            }
+            $before = $original === null ? null : [
+                'sort_order' => (int)$original['sort_order'],
+                'learning_purpose' => $original['learning_purpose'] === '' ? null : $original['learning_purpose'],
+            ];
+            $values += $before ?? [];
+            $after = [
+                'sort_order' => PresentationInput::integer($values['sort_order'] ?? 0, 0, 4294967295, '表示順') ?? 0,
+                'learning_purpose' => PresentationInput::text($values['learning_purpose'] ?? null, 255, '学習目的'),
+            ];
+            $scope = [
+                'exam_version_id' => $id, 'exam_code' => $scope['exam']['code'], 'exam_name' => $scope['exam']['name'],
+                'exam_status' => $scope['exam']['status'], 'cert_id' => $scope['cert']['id'],
+                'cert_code' => $scope['cert']['code'], 'cert_name' => $scope['cert']['name'],
+                'cert_status' => $scope['cert']['status'],
+            ];
+            $plans[$id] = compact('id', 'scope', 'before', 'after') + ['changed' => $before !== $after];
+        }
+
+        return $plans;
+    }
+
+    /**
+     * @param array<string,mixed> $data Normalized candidate fields.
+     * @return list<string>
+     */
+    private function missing(string $kind, array $data): array
+    {
+        $labels = match ($kind) {
+            'profile' => ['category' => '資格区分', 'category_conditions' => '適用条件'],
+            'metrics' => ['difficulty_level' => '難易度', 'study_hours_min' => '勉強時間',
+                'pass_rate_pct' => '合格率', 'fee_jpy' => '受験料'],
+            'schedule' => ['title' => '開催回名', 'exam_starts_at' => '試験開始', 'exam_ends_exclusive_at' => '試験終了',
+                'apply_starts_at' => '申込開始', 'apply_deadline_exclusive_at' => '申込期限'],
+            'materials' => ['image_code' => '教材画像', 'description' => '紹介文', 'learning_purpose' => '学習目的']
+                + (in_array($data['material_type'], ['UDEMY', 'YOUTUBE'], true)
+                    ? ['presenter_name' => '講師名・チャンネル名', 'duration_seconds' => '動画時間']
+                    : ['publisher' => '出版社', 'edition' => '書籍の版', 'isbn' => 'ISBN']),
+            default => [],
+        };
+
+        return array_values(array_filter(
+            $labels,
+            static fn(string $field): bool => $data[$field] === null || $data[$field] === '',
+            ARRAY_FILTER_USE_KEY,
+        ));
     }
 
     /**
@@ -464,11 +671,11 @@ final class PresentationCatalog
      * Check external identifiers, the authorized image and the candidate offer without publishing.
      *
      * @param array<string,mixed> $data Normalized material.
-     * @param array<string,mixed>|null $offer Candidate offer form.
+     * @param list<array<string,mixed>> $offerInputs Candidate offer forms.
      * @param array<string,mixed> $state Current material and associations.
-     * @return array{list<string>,?array<string,mixed>,?array<string,mixed>}
+     * @return array{list<string>,list<array<string,mixed>>,?array<string,mixed>,list<array<string,mixed>>,array<int,list<string>>}
      */
-    private function materialPlan(string $code, array $data, ?array $offer, array $state, bool $lock): array
+    private function materialPlan(string $code, array $data, array $offerInputs, array $state, bool $lock): array
     {
         $holds = [];
         if ($data['canonical_url'] === null || $data['source_url'] === null || $data['checked_on'] === null) {
@@ -496,54 +703,126 @@ final class PresentationCatalog
             }
         }
         if ($data['material_type'] === 'YOUTUBE') {
-            if ($offer !== null || $state['links']) {
+            if ($offerInputs || $state['links']) {
                 throw new AdminDenied('YouTubeの無料動画には広告・案件リンクを設定できません。', 422);
             }
 
-            return [$holds, null, $image];
+            return [$holds, [], $image, [], []];
+        }
+        if (count($offerInputs) > 20) {
+            throw new AdminDenied('一つの教材に指定できる販売先は20件までです。', 422);
         }
 
-        $candidate = $offer === null ? null : PresentationInput::offer($offer);
-        if ($candidate !== null && $candidate['affiliate_url'] === $data['canonical_url']) {
-            throw new AdminDenied('正規URLとアフィリエイトURLを区別してください。', 422);
+        $current = array_column($state['links'], null, 'id');
+        $byUrl = [];
+        foreach ($current as $id => $link) {
+            $byUrl[$link['affiliate_url']][] = $id;
         }
-        $eligible = false;
-        foreach ($state['links'] as $link) {
-            if ($candidate !== null && (int)$link['id'] === $candidate['id']) {
-                if ($candidate['previous_url'] !== $link['affiliate_url']) {
-                    throw new AdminDenied('差し替え前のアフィリエイトURLを確認してください。', 409);
+        $offers = $selectedIds = $selectedUrls = $changes = $eligibleOffers = [];
+        foreach ($offerInputs as $input) {
+            if (!isset($input['id']) && isset($input['previous_url'])) {
+                $ids = is_string($input['previous_url']) ? ($byUrl[$input['previous_url']] ?? []) : [];
+                if (count($ids) !== 1) {
+                    throw new AdminDenied('差し替え前のURLと販売先を一意に確認してください。', 409);
                 }
-                continue;
+                $input['id'] = $ids[0];
             }
-            $eligible = $eligible || ($link['status'] === 'PUBLISHED' && $link['checked_at'] !== null
-                && Materials::approvedScreens(
-                    $link['provider'],
-                    $link['affiliate_url'],
-                    $code,
-                    $link['affiliate_html'],
-                ));
-        }
-        if ($candidate !== null) {
-            if ($candidate['id'] !== 0 && !isset(array_column($state['links'], null, 'id')[$candidate['id']])) {
-                throw new AdminDenied('販売先と教材の組み合わせを確認してください。', 404);
+            $candidate = PresentationInput::offer($input);
+            $url = $candidate['affiliate_url'];
+            if ($url === $data['canonical_url']) {
+                throw new AdminDenied('正規URLとアフィリエイトURLを区別してください。', 422);
+            }
+            $id = $candidate['id'];
+            $matching = $byUrl[$url] ?? [];
+            if ($id === 0 && count($matching) === 1 && $current[$matching[0]]['provider'] === $candidate['provider']) {
+                $id = $candidate['id'] = $matching[0];
+                $candidate['previous_url'] = $url;
+            }
+            $previous = $current[$id] ?? null;
+            if ($id !== 0 && ($previous === null || $previous['affiliate_url'] !== $candidate['previous_url'])) {
+                throw new AdminDenied('差し替え前のアフィリエイトURLと販売先を確認してください。', 409);
+            }
+            if (isset($selectedUrls[$url]) || isset($selectedIds[$id]) || array_diff($matching, [$id])) {
+                throw new AdminDenied('同じ販売先またはアフィリエイトURLを重複して登録できません。', 422);
+            }
+            $selectedUrls[$url] = true;
+            if ($id !== 0) {
+                $selectedIds[$id] = true;
+            }
+            $before = $previous === null ? null : [
+                'provider' => $previous['provider'], 'affiliate_url' => $previous['affiliate_url'],
+                'affiliate_html' => $previous['affiliate_html'], 'sort_order' => (int)$previous['sort_order'],
+                'checked_at' => self::offerDate($previous['checked_at']), 'status' => $previous['status'],
+            ];
+            if ($before !== null) {
+                foreach (['checked_at', 'sort_order'] as $field) {
+                    if (!array_key_exists($field, $input)) {
+                        $candidate[$field] = $before[$field];
+                    }
+                }
             }
             $candidate['approved_screens'] = Materials::approvedScreens(
                 $candidate['provider'],
-                $candidate['affiliate_url'],
+                $url,
                 $code,
                 $candidate['affiliate_html'],
             );
             if (!$candidate['approved_screens'] || $candidate['checked_at'] === null) {
-                $holds[] = '販売先は案件の掲載承認またはリンク確認日が未確認です。';
-            } else {
-                $eligible = true;
+                $holds[] = '販売先 ' . $candidate['provider'] . ' の案件掲載承認またはリンク確認日が未確認です。';
+            }
+            $after = [
+                'provider' => $candidate['provider'], 'affiliate_url' => $url,
+                'affiliate_html' => $candidate['affiliate_html'], 'sort_order' => $candidate['sort_order'],
+                'checked_at' => $candidate['checked_at'], 'status' => 'PUBLISHED',
+            ];
+            if ($before !== $after) {
+                $unchangedCheck = $previous !== null && $before['checked_at'] === $after['checked_at'];
+                $changes[] = compact('before', 'after') + [
+                    'id' => $id, 'existing_checked_at' => $unchangedCheck ? $previous['checked_at'] : null,
+                ];
+            }
+            $offers[] = $candidate;
+        }
+        foreach (array_diff_key($current, $selectedIds) as $id => $link) {
+            if ($link['status'] === 'PUBLISHED' && $link['checked_at'] !== null) {
+                $eligibleOffers[$id] = Materials::approvedScreens(
+                    $link['provider'],
+                    $link['affiliate_url'],
+                    $code,
+                    $link['affiliate_html'],
+                );
             }
         }
-        if (!$eligible) {
+        $eligibleCandidates = array_filter(
+            $offers,
+            static fn(array $offer): bool => (bool)$offer['approved_screens'] && $offer['checked_at'] !== null,
+        );
+        if (!array_filter($eligibleOffers) && !$eligibleCandidates) {
             $holds[] = '公開には掲載条件を満たす販売先が必要です。';
         }
 
-        return [$holds, $candidate, $image];
+        return [array_values(array_unique($holds)), $offers, $image, $changes, $eligibleOffers];
+    }
+
+    /**
+     * @param array<string,mixed> $offer Validated seller.
+     * @return array<string,mixed>
+     */
+    private static function offerForInput(array $offer): array
+    {
+        unset($offer['approved_screens']);
+        if ($offer['affiliate_html'] !== null) {
+            $offer['affiliate_url'] = null;
+        }
+
+        return $offer;
+    }
+
+    /** Display the local date of a stored UTC confirmation timestamp. */
+    public static function offerDate(?string $value): ?string
+    {
+        return $value === null ? null : (new DateTimeImmutable($value, new DateTimeZone('UTC')))
+            ->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d');
     }
 
     /**

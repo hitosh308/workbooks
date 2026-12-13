@@ -1,0 +1,54 @@
+{
+  "format": "certification-materials-1",
+  "request_id": "d7050d14-580d-4542-9899-834fde419902",
+  "certification_code": "example-cert",
+  "materials": [
+    {
+      "code": "example-book",
+      "type": "REFERENCE",
+      "title": "資格対策の参考書（サンプル）",
+      "canonical_url": "https://publisher.example.invalid/book",
+      "source_url": "https://publisher.example.invalid/catalog",
+      "checked_on": "2026-11-20",
+      "description": "試験範囲の基礎を解説する参考書",
+      "editions": [
+        {"exam_version_code": "example-2026", "sort_order": 10, "learning_purpose": "初学者向け"},
+        {"exam_version_code": "example-2027", "sort_order": 20}
+      ],
+      "offers": [
+        {
+          "provider": "example-asp",
+          "affiliate_url": "https://store.example.invalid/book?ref=example",
+          "checked_at": "2026-11-20",
+          "sort_order": 10
+        },
+        {
+          "provider": "example-other-asp",
+          "affiliate_url": "https://books.example.invalid/example-book?ref=example",
+          "checked_at": "2026-11-20",
+          "sort_order": 20
+        }
+      ]
+    },
+    {
+      "code": "example-course",
+      "type": "UDEMY",
+      "title": "資格対策講座（サンプル）",
+      "canonical_url": "https://www.udemy.com/course/example-unregistered-course/",
+      "source_url": "https://review.example.invalid/course",
+      "checked_on": "2026-11-20",
+      "provider_item_key": "example-course-id",
+      "editions": [{"exam_version_code": "example-2027", "sort_order": 30}]
+    },
+    {
+      "code": "example-video",
+      "type": "YOUTUBE",
+      "title": "試験対策の無料動画（サンプル）",
+      "canonical_url": "https://www.youtube.com/watch?v=EXAMPLE0001",
+      "source_url": "https://review.example.invalid/video",
+      "checked_on": "2026-11-20",
+      "provider_item_key": "EXAMPLE0001",
+      "editions": [{"exam_version_code": "example-2026", "sort_order": 40}]
+    }
+  ]
+}

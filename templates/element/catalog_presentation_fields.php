@@ -1,6 +1,5 @@
 <?php
 use App\Service\Admin\PresentationInput;
-use App\Service\RakutenTextLink;
 
 $labels = [];
 $text = function (string $key, string $label, array $options = []) use ($fields, &$labels): string {
@@ -99,14 +98,7 @@ $number = fn(string $key, string $caption, int $min, int $max) =>
     <p>YouTubeの無料動画は正規視聴URLを使用します。</p>
     <label class="d-block mb-2"><input class="form-check-input" type="checkbox" name="offer_enabled" value="1"
         <?= $offer ? 'checked' : '' ?>> 販売先の変更を下書きに含める</label>
-    <?php foreach (['id' => '変更する販売先（新規は0）', 'provider' => 'ASPコード', 'previous_url' => '差し替え前のURL',
-        'affiliate_url' => 'アフィリエイトURL', 'affiliate_html' => '楽天のASP公式テキストリンクHTML',
-        'checked_at' => 'リンク確認日（JST）', 'sort_order' => '販売先の表示順'] as $key => $label) : ?>
-        <?= $this->Form->control('offer.' . $key, ['label' => $label, 'class' => 'form-control',
-            'value' => $offer[$key] ?? (in_array($key, ['id', 'sort_order'], true) ? '0' : ''),
-            'type' => match ($key) {'affiliate_html' => 'textarea', 'checked_at' => 'date', default => 'text'},
-            'maxlength' => $key === 'affiliate_html' ? RakutenTextLink::HTML_LIMIT : RakutenTextLink::URL_LIMIT]) ?>
-    <?php endforeach; ?>
+    <?= $this->element('catalog_offer_fields', ['prefix' => 'offer', 'offer' => $offer]) ?>
 </details>
 <?php endif; ?>
 <?php $this->set('catalogFieldLabels', $labels); ?>

@@ -104,15 +104,15 @@ final class AdminAuth
      * Read management content under the same active administrator session lock.
      *
      * @template T
-     * @param \Closure():T $read Screen query.
+     * @param \Closure(string):T $read Screen query with the active role.
      * @return T
      */
-    public function contentScreen(string $token, Closure $read): mixed
+    public function contentScreen(string $token, Closure $read, bool $touch = true): mixed
     {
-        return $this->operation(function () use ($token, $read) {
-            $this->session($token, 'content-view', false);
+        return $this->operation(function () use ($token, $read, $touch) {
+            $session = $this->session($token, 'content-view', false, $touch);
 
-            return $read();
+            return $read($session['role']);
         });
     }
 
@@ -128,8 +128,8 @@ final class AdminAuth
         bool $ownerOnly = false,
     ): mixed {
         return $this->operation(function () use ($token, $action, $work, $password, $targetType, $ownerOnly) {
-            if ($ownerOnly) {
-                // Serialize owner approvals before acquiring individual account and content locks.
+            if ($ownerOnly || str_starts_with($action, 'catalog-')) {
+                // Take the directory lock before account and catalog locks, including global receipt UUIDs.
                 $this->lockDirectory();
             }
             $session = $this->session($token, $action, false);
@@ -336,12 +336,19 @@ final class AdminAuth
     }
 
     /** @return array<string,mixed> */
-    private function session(string $token, string $action, bool $allowPending): array
+    private function session(string $token, string $action, bool $allowPending, bool $touch = true): array
     {
         $hash = $this->digest($token);
         $login = $this->db->execute('SELECT a.login_id FROM admins a JOIN admin_sessions s ON a.id=s.admin_id
             WHERE s.token_hash=UNHEX(?)', [$hash])->fetchColumn(0);
-        $actor = is_string($login) ? $this->account($login) : false;
+        $actor = false;
+        if (is_string($login)) {
+            $actor = $touch ? $this->account($login)
+                : $this->db->execute(
+                    'SELECT id,role,status FROM admins WHERE login_id=? FOR UPDATE',
+                    [$login],
+                )->fetch('assoc');
+        }
         $session = $this->db->execute(
             'SELECT id FROM admin_sessions WHERE token_hash=UNHEX(?) AND revoked_at IS NULL
             AND last_accessed_at > UTC_TIMESTAMP(6)-INTERVAL 30 MINUTE AND expires_at > UTC_TIMESTAMP(6) FOR UPDATE',
@@ -353,8 +360,10 @@ final class AdminAuth
         if (!$allowPending && $actor['status'] !== 'ACTIVE') {
             $this->deny((int)$actor['id'], $action, 403, message: '先に仮パスワードを変更してください。');
         }
-        $this->db->execute('UPDATE admin_sessions SET last_accessed_at=UTC_TIMESTAMP(6),modified=UTC_TIMESTAMP(6)
-            WHERE id=?', [$session]);
+        if ($touch) {
+            $this->db->execute('UPDATE admin_sessions SET last_accessed_at=UTC_TIMESTAMP(6),modified=UTC_TIMESTAMP(6)
+                WHERE id=?', [$session]);
+        }
         $actor['session_id'] = $session;
 
         return $actor;

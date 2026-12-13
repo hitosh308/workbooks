@@ -42,12 +42,17 @@ if (
     $screens = ['S005', 'S006', 'S011', 'S014'];
     $rakuten = 'https://hb.afl.rakuten.co.jp/ichiba/dev-021-aff01.fixture/'
         . '?pc=https%3A%2F%2Fshop.invalid%2Fbook&link_type=text&ut=fixture';
+    $bulk = ($_SERVER['HTTP_X_CATALOG_FIXTURE_REVOKED'] ?? '') === '1' ? [] : [
+        ['url' => 'https://shop.invalid/bulk-book', 'material_code' => 'bulk-book', 'screens' => $screens],
+    ];
     putenv('MATERIAL_CAMPAIGNS=' . json_encode([
         'fixture' => ['hosts' => ['shop.invalid'], 'placements' => [
             ['url' => 'https://shop.invalid/book', 'material_code' => $code, 'screens' => $screens],
+            ...$bulk,
         ]],
         'second' => ['hosts' => ['seller.invalid'], 'placements' => [
             ['url' => 'https://seller.invalid/book', 'material_code' => $code, 'screens' => ['S005']],
+            ['url' => 'https://seller.invalid/bulk-book', 'material_code' => 'bulk-book', 'screens' => ['S005', 'S006']],
         ]],
         'rakuten' => ['hosts' => ['hb.afl.rakuten.co.jp'], 'placements' => [
             ['url' => $rakuten, 'material_code' => $code, 'screens' => $screens],
