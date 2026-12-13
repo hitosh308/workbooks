@@ -246,6 +246,11 @@ if [[ "${DEV021_GUEST_RELEASE:-0}" == 1 ]]; then
     php tests/Support/Dev008/guest-release.php open
     router=(bin/isolated-http.php)
 fi
+if [[ "${IMP_AD004_DETAILS:-0}" == 1 ]]; then
+    export QUESTION_MEDIA_ROOT="$sandbox/material-fixtures"
+    export MATERIAL_CAMPAIGNS
+    MATERIAL_CAMPAIGNS=$(PYTHONDONTWRITEBYTECODE=1 python3 tests/Support/Dev008/catalog_details.py --campaigns)
+fi
 PHP_CLI_SERVER_WORKERS=4 setsid php "${server_options[@]}" -S "127.0.0.1:$port" -t webroot "${router[@]}" > >(sed -u -E 's#(/account/login/callback)\?[^ ]*#\1?[redacted]#g' >"$sandbox/server.log") 2>&1 &
 server=$!
 for ((attempt = 0; attempt < 60; attempt++)); do
@@ -259,6 +264,11 @@ done
 if [[ "${AUT006_PUBLICATION:-0}" == 1 ]]; then
     PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/admin.py "$port" "$container" \
         "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox"
+    exit
+fi
+if [[ "${IMP_AD004_DETAILS:-0}" == 1 ]]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/catalog_details.py "$origin" "$container" \
+        "${DEV008_CHROMIUM:-/usr/bin/chromium}" "${DEV008_SCREENSHOTS:-}"
     exit
 fi
 if [[ "${GAP011_DELETE:-0}" == 1 ]]; then

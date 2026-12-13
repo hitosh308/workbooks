@@ -27,17 +27,7 @@ if (
                 <p><?= h($book['learning_purpose']) ?></p>
                 <p class="small">紹介料は採点・解説・学習分析に影響しません。</p>
                 <ul><?php foreach ($book['links'] as $link) : ?>
-                    <li data-material="<?= h($book['code']) ?>" data-certification="<?= h($book['certification_code']) ?>"
-                        data-placement="<?= h($screenId) ?>" data-edition="<?= h($book['exam_code']) ?>"
-                        data-provider="<?= h($link['label']) ?>">
-                        <?php if ($link['html'] !== null) : ?>
-                            楽天市場（外部サイト・別タブ）
-                            <?php // Materials has verified the exact source against the approved href. ?>
-                            <?= $link['html'] ?>
-                        <?php else : ?>
-                            <?= $this->Ui->externalLink($link['label'], $link['url'], 'sponsored noopener noreferrer') ?>
-                        <?php endif; ?>
-                    </li>
+                    <?= $this->element('material/offer', ['material' => $book, 'screenId' => $screenId, 'link' => $link]) ?>
                 <?php endforeach; ?></ul>
             <?php elseif ($this->Ui->isHttpsUrl($url ?? '')) : ?>
                 <?= $this->Ui->externalLink(
