@@ -20,6 +20,7 @@ import zipfile
 from playwright.sync_api import expect, sync_playwright
 from browser import sql, uuid4
 from materials import RAKUTEN_HTML, verify as verify_materials
+from catalog_presentation import edit as edit_catalog, verify as verify_catalog
 from content import verify as verify_content
 from content_import import verify as verify_import
 from publication import verify as verify_publication, verify_aut
@@ -177,6 +178,9 @@ def verify(origin, container, executable, directory, pin):
         activate(worker, "worker", temp, worker_pw)
         check_menu(owner)
         check_menu(worker)
+        catalog_manager, catalog_pw = page(), token_hex(24)
+        activate(catalog_manager, "catalog-manager", issued(action(owner, "add", root_pw, "catalog-manager")), catalog_pw)
+        verify_catalog(origin, container, catalog_manager, catalog_pw, page())
         verify_materials(origin, container, worker, worker_pw, page())
         verify_operations(origin, container, member, worker, page(), worker_pw)
         verify_import(origin, container, directory, worker, owner)
@@ -337,23 +341,32 @@ def verify_guest(origin, container, executable, directory, pin):
         assert commit.ok and commit.json()["data"]["status"] == "COMMITTED", commit.text()
         exam, cert = sql(container, "SELECT e.id,c.id FROM exam_versions e JOIN certifications c ON c.id=e.certification_id "
                          "WHERE c.code='sample-ai' AND e.code='2026'").split()
-        assert owner.goto(origin + f"/admin/exam-versions?cert={cert}&id={exam}").ok
-        form = owner.locator('form[action$="/actions/save-material"]:has(input[name="target"][value="0"])')
-        fields = form.evaluate("f => Object.fromEntries(new FormData(f))")
-        fields.update(code="guest-release-book", title="ゲスト公開の隔離教材", status="DRAFT",
-                      current=password, reason="correction")
-        saved = owner.request.post(origin + form.get_attribute("action"), form=fields, max_redirects=0)
+        path = f"/admin/catalog/{cert}/{exam}/materials"
+        saved = edit_catalog(owner, origin, path, {
+            "code": "guest-release-book", "fields[title]": "ゲスト公開の隔離教材", "fields[material_type]": "REFERENCE",
+            "offer_enabled": "1", "offer[provider]": "rakuten", "offer[affiliate_html]": RAKUTEN_HTML,
+            "offer[checked_at]": datetime.now(timezone.utc).date().isoformat(),
+        }, password)
         assert saved.status == 303, saved.text()
-        assert owner.goto(origin + f"/admin/exam-versions?cert={cert}&id={exam}").ok
-        form = owner.locator('form[action$="/actions/save-link"]:has(input[name="target"][value="0"])')
-        fields = form.evaluate("f => Object.fromEntries(new FormData(f))")
-        fields.update(provider="rakuten", affiliate_format="html", affiliate_url="", affiliate_html=RAKUTEN_HTML,
-                      status="DRAFT", checked_at=datetime.now(timezone.utc).date().isoformat(),
-                      current=password, reason="correction")
-        link = owner.request.post(origin + form.get_attribute("action"), form=fields, max_redirects=0)
-        assert link.status == 303, link.text()
         assert owner.goto(origin + "/admin").ok
-        assert sql(container, "SELECT COUNT(*) FROM materials WHERE code='guest-release-book'").strip() == "1"
+        assert sql(container, "SELECT COUNT(*) FROM materials WHERE code='guest-release-book'").strip() == "0"
+        assert sql(container, "SELECT COUNT(*) FROM catalog_import_items WHERE item_key LIKE '%:guest-release-book' "
+                              "AND status='DRAFT'").strip() == "1"
+
+        image_path = f"/admin/catalog/{cert}/{exam}/images"
+        assert owner.goto(origin + image_path).ok
+        image_form = owner.locator('form[enctype="multipart/form-data"]')
+        image_token = image_form.locator('input[name="_csrfToken"]').input_value()
+        picture = Path("webroot/img/questions/dev007-diagram.png").read_bytes()
+        uploaded = owner.request.post(origin + image_path, max_redirects=0, multipart={
+            "_csrfToken": image_token, "operation": "upload", "code": "guest-catalog-cover",
+            "alt_text": "隔離の教材画像", "rights_notes": "隔離試験の許諾", "rights_confirmed": "1",
+            "reason": "rights", "current": password,
+            "image": {"name": "fixture.png", "mimeType": "image/png", "buffer": picture},
+        })
+        assert uploaded.status == 303, uploaded.text()
+        assert owner.request.get(origin + "/admin/catalog/images/guest-catalog-cover").body() == picture
+        assert owner.goto(origin + "/admin").ok
 
         learner = browser.new_context(ignore_https_errors=True).new_page()
         verify_publication(origin, container, owner, password, learner, directory, guest_release=True)

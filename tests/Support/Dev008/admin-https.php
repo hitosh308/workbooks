@@ -38,14 +38,19 @@ if (
         header("Content-Security-Policy: style-src 'self'");
     }
     putenv('GA4_MEASUREMENT_ID=G-FIXTURE20');
+    $code = 'fixture-book';
+    $screens = ['S005', 'S006', 'S011', 'S014'];
+    $rakuten = 'https://hb.afl.rakuten.co.jp/ichiba/dev-021-aff01.fixture/'
+        . '?pc=https%3A%2F%2Fshop.invalid%2Fbook&link_type=text&ut=fixture';
     putenv('MATERIAL_CAMPAIGNS=' . json_encode([
-        'fixture' => ['hosts' => ['shop.invalid'], 'urls' => ['https://shop.invalid/book']],
-        'second' => ['hosts' => ['seller.invalid'], 'urls' => ['https://seller.invalid/book']],
-        'rakuten' => ['hosts' => ['hb.afl.rakuten.co.jp'], 'urls' => [
-            'https://hb.afl.rakuten.co.jp/ichiba/dev-021-aff01.fixture/'
-            . '?pc=https%3A%2F%2Fshop.invalid%2Fbook&link_type=text&ut=fixture',
-            'https://hb.afl.rakuten.co.jp/ichiba/dev-021-aff01.fixture/'
-            . '?pc=https%3A%2F%2Fshop.invalid%2Fbook&link_type=text&ut=fixture-other',
+        'fixture' => ['hosts' => ['shop.invalid'], 'placements' => [
+            ['url' => 'https://shop.invalid/book', 'material_code' => $code, 'screens' => $screens],
+        ]],
+        'second' => ['hosts' => ['seller.invalid'], 'placements' => [
+            ['url' => 'https://seller.invalid/book', 'material_code' => $code, 'screens' => ['S005']],
+        ]],
+        'rakuten' => ['hosts' => ['hb.afl.rakuten.co.jp'], 'placements' => [
+            ['url' => $rakuten, 'material_code' => $code, 'screens' => $screens],
         ]],
     ], JSON_THROW_ON_ERROR));
 }

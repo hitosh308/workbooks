@@ -56,7 +56,9 @@ final class CatalogController extends AppController
     public function materialImage(string $exam, string $material): Response
     {
         $db = $this->fetchTable('Categories')->getConnection();
-        $book = (new Materials($db))->forExam((int)$exam, publicCatalog: true)[(int)$material] ?? null;
+        $materials = new Materials($db);
+        $book = $materials->forExam((int)$exam, 'S005')[(int)$material]
+            ?? $materials->forExam((int)$exam, 'S006')[(int)$material] ?? null;
         if (!$book || !$book['image_id']) {
             throw new NotFoundException();
         }
@@ -310,7 +312,7 @@ final class CatalogController extends AppController
             $examId = (int)$selected['id'];
             $learning = $practiceActor->practice()->overview(bounded: true, exam: $examId);
             $db = $this->fetchTable('Categories')->getConnection();
-            $this->set('materials', (new Materials($db))->forExam($examId, publicCatalog: true));
+            $this->set('materials', (new Materials($db))->forExam($examId, $version ? 'S006' : 'S005'));
             $statistics = $learning['statistics'][$examId];
             $this->set([
                 'examLearning' => $learning,

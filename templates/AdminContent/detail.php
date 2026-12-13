@@ -12,8 +12,11 @@ $form = fn($action, $target, $label, $exam = 0) => $this->element('admin_content
 <h1><?= h($title) ?></h1>
 <?= $this->element('admin_content_navigation') ?>
 <p><?= h($c['name']) ?> · <?= h($c['code']) ?> · <?= $this->element('admin_status', ['status' => $c['status']]) ?></p>
-<?php if ($section === 'certifications' && $c['status'] === 'PUBLISHED') : ?>
-    <?= $form('stop-certification', $id, '資格を停止') ?>
+<?php if ($section === 'certifications') : ?>
+    <p><a class="btn btn-outline-primary" href="/admin/catalog/<?= (int)$cert ?>/0/profile">資格紹介情報を管理</a></p>
+    <?php if ($c['status'] === 'PUBLISHED') : ?>
+        <?= $form('stop-certification', $id, '資格を停止') ?>
+    <?php endif; ?>
 <?php elseif (isset($detail['exam'])) : ?>
     <?php $e = $detail['exam']; ?>
     <h2><?= h($e['name']) ?></h2>
@@ -30,19 +33,15 @@ $form = fn($action, $target, $label, $exam = 0) => $this->element('admin_content
         <?php endif; ?>
         <?= $form('stop-exam', $id, '試験版を停止') ?>
     <?php endif; ?>
-    <h3>教材・販売先リンク</h3>
-    <?= $form('save-material', 0, '教材を登録') ?>
-    <?= $form('attach-material', 0, '既存教材をこの試験版に追加') ?>
+    <h3>紹介情報と教材</h3>
+    <ul class="list-inline">
+    <?php foreach (['metrics' => '試験版別の指標', 'schedule' => '試験日程', 'materials' => '教材・販売先', 'images' => '教材画像'] as $key => $label) : ?>
+        <li class="list-inline-item mb-2"><a class="btn btn-outline-primary" href="/admin/catalog/<?= (int)$cert ?>/<?= (int)$id ?>/<?= h($key) ?>"><?= h($label) ?></a></li>
+    <?php endforeach; ?>
+    </ul>
     <?php foreach ($detail['materials'] as $book) : ?>
         <h4><?= h($book['title']) ?> · <?= $this->element('admin_status', ['status' => $book['status']]) ?></h4>
-        <?= $form('save-material', $book['id'], '教材を変更・停止') ?>
         <?= $form('detach-material', $book['id'], 'この試験版の対応教材から外す') ?>
-        <?= $form('save-link', 0, '販売先を追加', $book['id']) ?>
-        <?php foreach ($detail['links'] as $link) : ?>
-            <?php if ($link['material_id'] == $book['id']) : ?>
-                <?= $form('save-link', $link['id'], $link['provider'] . ' の変更・停止', $book['id']) ?>
-            <?php endif; ?>
-        <?php endforeach; ?>
     <?php endforeach; ?>
     <?= $form('test-settings', $id, '実力テスト設定を保存') ?>
 <?php elseif (isset($detail['question'])) : ?>

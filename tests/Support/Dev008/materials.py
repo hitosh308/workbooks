@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from playwright.sync_api import expect
 
 from browser import capture_external_links, external_icon_point, question_navigation, sql
+from catalog_presentation import edit, stop
 
 
 RAKUTEN_URL = "https://hb.afl.rakuten.co.jp/ichiba/dev-021-aff01.fixture/?pc=https%3A%2F%2Fshop.invalid%2Fbook&link_type=text&ut=fixture"
@@ -20,17 +21,8 @@ RAKUTEN_HTML = (f'<a href="{RAKUTEN_HREF}"  target="_blank" '
 def verify(origin, container, manager, password, learner):
     exam, cert = sql(container, "SELECT e.id,c.id FROM exam_versions e JOIN certifications c "
                      "ON c.id=e.certification_id WHERE c.code='sample-ai' AND e.code='2026'").split()
-    scope = f"/admin/exam-versions?cert={cert}&id={exam}"
-
-    def save(action, target, expected=303, **values):
-        assert manager.goto(origin + scope).ok
-        form = manager.locator(f'form[action$="/actions/{action}"]').filter(
-            has=manager.locator(f'input[name="target"][value="{target}"]'))
-        fields = form.evaluate("f => Object.fromEntries(new FormData(f))")
-        response = manager.request.post(origin + form.get_attribute("action"), max_redirects=0,
-                                        form=fields | {"current": password, "reason": "correction"} | values)
-        assert response.status == expected, (action, response.status, response.text()[:300])
-
+    path = f"/admin/catalog/{cert}/{exam}/materials"
+    book_path = path + "?code=fixture-book"
     cover = Path("webroot/img/questions/dev007-diagram.png").read_bytes()
     asset = sql(container, f"""
         INSERT INTO media_assets (code,media_type,storage_path,alt_text,mime_type,content_hash,rights_notes,status,
@@ -38,13 +30,27 @@ def verify(origin, container, manager, password, learner):
             UNHEX('{sha256(cover).hexdigest()}'),'架空の許諾','PUBLISHED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
         SELECT LAST_INSERT_ID();
     """).strip()
-    save("save-material", 0, image_asset_id=asset, code="fixture-book", title="隔離参考書", status="PUBLISHED")
-    book = sql(container, "SELECT id FROM materials WHERE code='fixture-book'").strip()
-    offer = {"provider": "fixture", "checked_at": datetime.now(timezone.utc).date().isoformat()}
-    for invalid in ["http://shop.invalid/book", "https://shop.invalid.evil.invalid/book",
-                    "https://user@shop.invalid/book", "https://shop.invalid/unapproved"]:
-        save("save-link", 0, 422, affiliate_url=invalid, **(offer | {"status": "PUBLISHED"}))
-    save("save-link", 0, affiliate_url="https://shop.invalid/book", **(offer | {"status": "PUBLISHED"}))
+    # Seed already-approved rows to regress their existing public behavior. New admin edits below are draft-only.
+    book = sql(container, f"""INSERT INTO materials (code,material_type,title,image_asset_id,status,created,modified)
+        VALUES ('fixture-book','REFERENCE','隔離参考書',{asset},'PUBLISHED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+        SELECT LAST_INSERT_ID();""").strip()
+    sql(container, f"INSERT INTO material_exam_versions (material_id,exam_version_id) VALUES ({book},{exam})")
+
+    def approved_offer(provider, url, html=None):
+        original = 'NULL' if html is None else "UNHEX('" + html.encode().hex() + "')"
+        return sql(container, f"""INSERT INTO material_links (material_id,provider,affiliate_url,affiliate_html,status,
+            checked_at,created,modified) VALUES ({book},'{provider}','{url}',{original},'PUBLISHED',
+            UTC_DATE(),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)); SELECT LAST_INSERT_ID();""").strip()
+
+    approved_offer("fixture", "https://shop.invalid/book")
+    checked = datetime.now(timezone.utc).date().isoformat()
+    offer = {"offer_enabled": "1", "offer[provider]": "fixture", "offer[checked_at]": checked}
+    for invalid in ["http://shop.invalid/book", "https://user@shop.invalid/book"]:
+        assert edit(manager, origin, book_path, offer | {"offer[affiliate_url]": invalid}).status == 422
+    for mismatched in ["https://shop.invalid.evil.invalid/book", "https://shop.invalid/unapproved"]:
+        output = edit(manager, origin, book_path, offer | {"offer[affiliate_url]": mismatched})
+        assert output.ok and "掲載承認なし" in output.text()
+    assert manager.request.post(origin + f"/admin/exam-versions/actions/save-link").status == 404
     context = learner.context
     requests, measured = [], []
     tag_offline = False
@@ -76,28 +82,37 @@ def verify(origin, container, manager, password, learner):
     assert learner.request.get(origin + image).body() == cover
     sql(container, f"UPDATE media_assets SET rights_notes='' WHERE id={asset}")
     assert learner.request.get(origin + image).status == 404
-    save("save-material", book, material_type="WORKBOOK", image_asset_id="")
-    sql(container, f"DELETE FROM media_assets WHERE id={asset}")
-    old_scope = scope
+    changed = edit(manager, origin, book_path, {"fields[material_type]": "WORKBOOK",
+                   "fields[clear_legacy_image]": "1"}, password)
+    assert changed.status == 303, changed.text()
+    assert sql(container, f"SELECT CONCAT(material_type,':',image_asset_id) FROM materials WHERE id={book}").strip() == f"REFERENCE:{asset}"
     old = sql(container, f"SELECT id FROM exam_versions WHERE certification_id={cert} AND code='2025'").strip()
-    scope = f"/admin/exam-versions?cert={cert}&id={old}"
     assert learner.goto(origin + "/certifications/sample-ai/2025").ok
     expect(learner.locator('a[rel~="sponsored"]')).to_have_count(0)
-    save("attach-material", 0, code="fixture-book")
-    learner.reload()
-    expect(learner.locator('a[rel~="sponsored"]')).to_have_count(1)
-    save("detach-material", book)
+    attach = edit(manager, origin, f"/admin/catalog/{cert}/{old}/materials?code=fixture-book", {}, password)
+    assert attach.status == 303, attach.text()
     learner.reload()
     expect(learner.locator('a[rel~="sponsored"]')).to_have_count(0)
-    scope = old_scope
-    save("save-link", 0, provider="second", checked_at=offer["checked_at"], affiliate_url="https://seller.invalid/book",
-         status="PUBLISHED")
+    sql(container, f"INSERT INTO material_exam_versions (material_id,exam_version_id) VALUES ({book},{old})")
+    assert manager.goto(origin + book_path).ok
+    expect(manager.get_by_text("2025年度版（2025）", exact=False)).to_be_visible()
+    scope = f"/admin/exam-versions?cert={cert}&id={old}"
+    assert manager.goto(origin + scope).ok
+    form = manager.locator('form[action$="/actions/detach-material"]')
+    fields = form.evaluate("f => Object.fromEntries(new FormData(f))")
+    assert manager.request.post(origin + form.get_attribute("action"), form=fields | {
+        "current": password, "reason": "correction",
+    }, max_redirects=0).status == 303
+    learner.reload()
+    expect(learner.locator('a[rel~="sponsored"]')).to_have_count(0)
+    second_link = approved_offer("second", "https://seller.invalid/book")
     assert learner.goto(origin + "/certifications/sample-ai").ok
     expect(learner.locator('a[rel~="sponsored"]')).to_have_count(2)
-    second_link = sql(container, f"SELECT id FROM material_links WHERE material_id={book} AND provider='second'").strip()
-    save("save-link", second_link, status="SUSPENDED")
+    assert learner.goto(origin + "/certifications/sample-ai/2026").ok
+    expect(learner.locator('a[rel~="sponsored"]')).to_have_count(1)
+    stop(manager, origin, book_path, password, second_link)
 
-    rakuten = offer | {"provider": "rakuten", "affiliate_format": "html", "status": "DRAFT"}
+    rakuten = offer | {"offer[provider]": "rakuten"}
     for invalid in (
         RAKUTEN_HTML + RAKUTEN_HTML,
         RAKUTEN_HTML.replace("</a>", "<img></a>"),
@@ -124,44 +139,30 @@ def verify(origin, container, manager, password, learner):
         RAKUTEN_HTML.replace("隔離教材 &amp; 問題集", "&nbsp"),
         RAKUTEN_HTML.replace("隔離教材", "界" * 3000),
     ):
-        save("save-link", 0, 422, affiliate_url="", affiliate_html=invalid, **rakuten)
-    save("save-link", 0, 422, affiliate_url=RAKUTEN_URL, provider="rakuten", affiliate_format="url")
-    save("save-link", 0, 422, affiliate_url=RAKUTEN_URL, provider="fixture", affiliate_format="url")
-    save("save-link", 0, 422, affiliate_url="https://shop.invalid/book", affiliate_html=RAKUTEN_HTML, **rakuten)
-    save("save-link", 0, 422, affiliate_url="", affiliate_html=RAKUTEN_HTML.replace("ut=fixture", "ut=unapproved"),
-         **(rakuten | {"status": "PUBLISHED"}))
-
-    assert manager.goto(origin + scope).ok
-    new_link = manager.locator("details").filter(has=manager.get_by_text("販売先を追加", exact=True))
-    new_link.locator("summary").click()
-    new_link.locator('[name="affiliate_format"]').select_option("html")
-    expect(new_link.locator('[name="affiliate_url"]')).to_be_hidden()
-    expect(new_link.locator('[name="affiliate_url"]')).to_be_disabled()
-    new_link.locator('[name="affiliate_html"]').fill(RAKUTEN_HTML)
-    new_link.locator('[name="provider"]').fill("rakuten")
-    new_link.locator('[name="checked_at"]').fill(offer["checked_at"])
-    new_link.locator('[name="reason"]').select_option("correction")
-    new_link.locator('[name="current"]').fill(password)
-    new_link.get_by_role("button", name="販売先を追加").click()
-    expect(manager.locator("summary").filter(has_text="rakuten の変更・停止")).to_have_count(1)
+        assert edit(manager, origin, book_path, rakuten | {"offer[affiliate_html]": invalid}).status == 422
+    assert edit(manager, origin, book_path, rakuten | {"offer[affiliate_url]": RAKUTEN_URL}).status == 422
+    assert edit(manager, origin, book_path, offer | {"offer[affiliate_url]": RAKUTEN_URL}).status == 422
+    assert edit(manager, origin, book_path, rakuten | {"offer[affiliate_url]": "https://shop.invalid/book",
+                                                      "offer[affiliate_html]": RAKUTEN_HTML}).status == 422
+    unapproved = edit(manager, origin, book_path, rakuten | {
+        "offer[affiliate_html]": RAKUTEN_HTML.replace("ut=fixture", "ut=unapproved"),
+    })
+    assert unapproved.ok and "掲載承認なし" in unapproved.text()
+    entered = edit(manager, origin, book_path, rakuten | {"offer[affiliate_html]": RAKUTEN_HTML}, password)
+    assert entered.status == 303, entered.text()
     assert RAKUTEN_HTML not in learner.request.get(origin + "/certifications/sample-ai").text()
-
-    rakuten_id = sql(container, f"SELECT id FROM material_links WHERE material_id={book} AND provider='rakuten'").strip()
-    edit = manager.locator(f'form[action$="/actions/save-link"]:has(input[name="target"][value="{rakuten_id}"])')
-    expect(edit.locator('[name="affiliate_format"]')).to_have_value("html")
-    expect(edit.locator('[name="affiliate_html"]')).to_have_value(RAKUTEN_HTML)
+    assert manager.goto(origin + entered.headers["location"]).ok
+    expect(manager.locator('[name="offer[affiliate_html]"]')).to_have_value(RAKUTEN_HTML)
+    rakuten_id = approved_offer("rakuten", RAKUTEN_URL, RAKUTEN_HTML)
     edited_html = RAKUTEN_HTML.replace("隔離教材", "隔離参考書 改訂版")
-    fields = edit.evaluate("f => Object.fromEntries(new FormData(f))")
-    action = origin + edit.get_attribute("action")
-    post = fields | {"affiliate_html": edited_html, "status": "PUBLISHED", "reason": "correction", "current": password}
-    assert manager.request.post(action, form={k: v for k, v in post.items() if k != "_csrfToken"},
-                                max_redirects=0).status == 403
-    assert manager.request.post(action, form=post | {"current": ""}, max_redirects=0).status == 401
-    sql(container, f"UPDATE material_links SET affiliate_html=UNHEX('{edited_html.encode().hex()}') WHERE id={rakuten_id}")
-    assert manager.request.post(action, form=post, max_redirects=0).status == 409
-    save("save-link", rakuten_id, affiliate_html=edited_html, status="PUBLISHED")
+    campaign_edit = rakuten | {"offer[id]": rakuten_id, "offer[affiliate_html]": edited_html,
+                              "offer[previous_url]": RAKUTEN_URL}
+    assert edit(manager, origin, book_path, campaign_edit | {"offer[previous_url]": "https://wrong.invalid"}).status == 409
+    draft = edit(manager, origin, book_path, campaign_edit, password)
+    assert draft.status == 303, draft.text()
     assert sql(container, f"SELECT HEX(affiliate_html),affiliate_url FROM material_links WHERE id={rakuten_id}").split() == [
-        edited_html.encode().hex().upper(), RAKUTEN_URL]
+        RAKUTEN_HTML.encode().hex().upper(), RAKUTEN_URL]
+    edited_html = RAKUTEN_HTML
     rakuten_link = learner.locator('li[data-provider="rakuten"] > a')
     learner.add_init_script("""document.addEventListener('securitypolicyviolation', e => {
         if (e.effectiveDirective === 'style-src-attr') window.affiliateStyleBlocked = true;
@@ -189,9 +190,10 @@ def verify(origin, container, manager, password, learner):
         assert 'data-provider="rakuten"' not in learner.request.get(detail_url).text()
         sql(container, f"UPDATE material_links SET affiliate_html=UNHEX('{edited_html.encode().hex()}'), "
             f"affiliate_url='{RAKUTEN_URL}' WHERE id={rakuten_id}")
-    save("save-link", rakuten_id, status="SUSPENDED")
+    stop(manager, origin, book_path, password, rakuten_id)
     assert edited_html not in learner.request.get(detail_url).text()
-    save("save-link", rakuten_id, status="PUBLISHED")
+    # Restore the already-approved fixture for the remaining public regression checks.
+    sql(container, f"UPDATE material_links SET status='PUBLISHED' WHERE id={rakuten_id}")
     for path in ["/", "/certifications/search?q=private-query", "/questions/practice-example-1", "/about",
                  "/faq", "/contact", "/terms", "/advertising", "/privacy"]:
         assert learner.goto(origin + path).ok, path
@@ -346,7 +348,7 @@ def verify(origin, container, manager, password, learner):
     second.goto(origin + "/questions/practice-example-1")
     second.get_by_role("button", name="この問題を解く").click()
     expect(second.locator("#question-answer")).to_be_visible()
-    save("save-material", book, status="SUSPENDED")
+    stop(manager, origin, book_path, password)
     assert second.goto(origin + "/certifications/sample-ai").ok
     expect(second.locator('a[rel~="sponsored"]')).to_have_count(0)
     context.close()

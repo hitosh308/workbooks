@@ -160,6 +160,12 @@ $deny('unknown migration');
 $writer->execute('DELETE FROM cake_migrations WHERE version=20261231000001');
 $restore();
 
+$writer->execute("INSERT INTO admin_audit_logs (action,target_type,target_id,result,created)
+    VALUES ('catalog-image-store','questions',1,'OK',UTC_TIMESTAMP(6))");
+$deny('unclassified catalog audit target');
+$writer->execute("DELETE FROM admin_audit_logs WHERE action='catalog-image-store' AND target_type='questions'");
+$restore();
+
 $writer->execute('SET FOREIGN_KEY_CHECKS=0');
 foreach (
     [

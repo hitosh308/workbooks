@@ -14,20 +14,70 @@ final class Materials
     {
     }
 
-    /** Require an individually approved campaign URL and an exact authorized seller host. */
-    public static function approved(string $provider, string $url): bool
+    public const SCREENS = ['S005', 'S006', 'S011', 'S014'];
+
+    /**
+     * Require a record for the exact provider, host, URL, material code and surface.
+     *
+     * @return list<string>
+     */
+    public static function approvedScreens(string $provider, string $url, string $code, ?string $html): array
     {
+        if (
+            !preg_match('/\A[A-Za-z0-9_-]{1,32}\z/', $provider)
+            || strlen($url) > RakutenTextLink::URL_LIMIT || !QuestionMarkdown::isAllowedLink($url)
+        ) {
+            return [];
+        }
         $campaign = Configure::read('Materials.campaigns.' . $provider);
         $parts = parse_url($url);
+        if (
+            !is_array($campaign) || !is_array($parts) || isset($parts['pass']) || isset($parts['port'])
+            || isset($parts['fragment']) || !is_array($campaign['hosts'] ?? null)
+            || !in_array($parts['host'] ?? '', $campaign['hosts'], true)
+            || !is_array($campaign['placements'] ?? null)
+        ) {
+            return [];
+        }
+        $rakuten = RakutenTextLink::requiresHtml($provider, $url);
+        if (
+            $rakuten ? ($provider !== RakutenTextLink::PROVIDER || $html === null
+            || RakutenTextLink::href($html) !== $url) : $html !== null
+        ) {
+            return [];
+        }
+        $allowed = $rakuten ? ['S005', 'S006'] : self::SCREENS;
+        $screens = [];
+        foreach ($campaign['placements'] as $placement) {
+            if (
+                is_array($placement) && ($placement['url'] ?? null) === $url
+                && ($placement['material_code'] ?? null) === $code
+                && is_array($placement['screens'] ?? null) && array_is_list($placement['screens'])
+                && !array_filter($placement['screens'], static fn($screen) => !in_array($screen, self::SCREENS, true))
+            ) {
+                foreach ($placement['screens'] as $screen) {
+                    $screens[$screen] = true;
+                }
+            }
+        }
 
-        return preg_match('/\A[A-Za-z0-9_-]{1,32}\z/', $provider) === 1
-            && is_array($campaign) && is_array($parts)
-            && ($parts['scheme'] ?? '') === 'https' && !isset($parts['user']) && !isset($parts['pass'])
-            && !isset($parts['port']) && !isset($parts['fragment']) && !str_contains($url, '\\')
-            && QuestionMarkdown::isAllowedLink($url)
-            && is_array($campaign['hosts'] ?? null) && is_array($campaign['urls'] ?? null)
-            && in_array($parts['host'] ?? '', $campaign['hosts'], true)
-            && in_array($url, $campaign['urls'], true);
+        return array_values(array_filter($allowed, static fn($screen) => isset($screens[$screen])));
+    }
+
+    /** Check an individual placement, including the existing public-only Rakuten restriction. */
+    public static function approved(string $provider, string $url, string $code, string $screen, ?string $html): bool
+    {
+        if (
+            $html !== null && (
+            getenv('APP_ENV') === 'staging'
+            || isset($_SERVER['PHP_AUTH_USER']) || strcasecmp($_SERVER['AUTH_TYPE'] ?? '', 'Basic') === 0
+            || strncasecmp($_SERVER['HTTP_AUTHORIZATION'] ?? '', 'Basic ', 6) === 0
+            )
+        ) {
+            return false;
+        }
+
+        return in_array($screen, self::approvedScreens($provider, $url, $code, $html), true);
     }
 
     /**
@@ -35,7 +85,7 @@ final class Materials
      *
      * @return array<int,array<string,mixed>>
      */
-    public function forExam(int $exam, bool $publicCatalog = false): array
+    public function forExam(int $exam, string $screen): array
     {
         if (!Configure::read('Materials.campaigns')) {
             return [];
@@ -54,23 +104,11 @@ final class Materials
                 AND l.status='PUBLISHED' AND l.checked_at<=UTC_TIMESTAMP(6)
             ORDER BY map.sort_order,m.id,l.sort_order,l.id", [$exam])->fetchAll('assoc');
         $books = [];
-        $rakutenAllowed = $publicCatalog && getenv('APP_ENV') !== 'staging'
-            && !isset($_SERVER['PHP_AUTH_USER']) && strcasecmp($_SERVER['AUTH_TYPE'] ?? '', 'Basic') !== 0
-            && strncasecmp($_SERVER['HTTP_AUTHORIZATION'] ?? '', 'Basic ', 6) !== 0;
         foreach ($rows as $row) {
             $provider = $row['provider'];
             $url = $row['affiliate_url'];
             $html = $row['affiliate_html'];
-            if (!self::approved($provider, $url)) {
-                continue;
-            }
-            if ($html === null) {
-                if (RakutenTextLink::requiresHtml($provider, $url)) {
-                    continue;
-                }
-            } elseif (
-                !$rakutenAllowed || $provider !== RakutenTextLink::PROVIDER || RakutenTextLink::href($html) !== $url
-            ) {
+            if (!self::approved($provider, $url, $row['code'], $screen, $html)) {
                 continue;
             }
             $id = (int)$row['id'];

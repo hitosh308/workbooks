@@ -12,8 +12,7 @@ final class ContentChanges
     public const ACTIONS = [
         'certifications' => ['stop-certification' => 'certifications'],
         'exam-versions' => ['default-exam' => 'exam_versions', 'test-settings' => 'exam_versions',
-            'save-material' => 'materials', 'attach-material' => 'materials', 'detach-material' => 'materials',
-            'save-link' => 'material_links', 'stop-exam' => 'exam_versions'],
+            'detach-material' => 'materials', 'stop-exam' => 'exam_versions'],
         'questions' => ['stop-question' => 'questions', 'edit-draft' => 'question_versions',
             'stop-version' => 'question_versions', 'new-version' => 'exam_questions',
             'stop-inclusion' => 'exam_questions'],
@@ -53,8 +52,16 @@ final class ContentChanges
             throw new AdminDenied('内容が変更されています。一覧から対象を再確認してください。', 409);
         }
         $table = self::ACTIONS[$screen][$action];
-        if ($table === 'materials' || $table === 'material_links') {
-            return (new MaterialChanges($this->db))->save($action, $target, $exam, $id, $input, $state);
+        if ($action === 'detach-material') {
+            if ($exam !== 0 || !isset($state['materials'][$target])) {
+                throw new AdminDenied('取り外す教材を確認してください。', 409);
+            }
+            $this->db->execute(
+                'DELETE FROM material_exam_versions WHERE material_id=? AND exam_version_id=?',
+                [$target, $id],
+            );
+
+            return $target;
         }
         $row = match ($table) {
             'certifications' => $state['certification'],
@@ -62,6 +69,7 @@ final class ContentChanges
             'questions' => $state['question'],
             'question_versions' => $state['versions'][$target] ?? null,
             'exam_questions' => $state['inclusions'][$target] ?? null,
+            default => null,
         };
         if (!$row || (int)$row['id'] !== $target || $exam !== (int)($row['exam_version_id'] ?? 0)) {
             throw new AdminDenied('対象の所属を確認してください。', 409);

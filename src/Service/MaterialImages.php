@@ -8,6 +8,7 @@ use App\Service\Content\ImportPackage;
 use App\Service\Question\QuestionMedia;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
+use Closure;
 use finfo;
 use RuntimeException;
 use Throwable;
@@ -35,9 +36,17 @@ final class MaterialImages
     /**
      * Store a privately supplied, explicitly authorized image as a new draft.
      * A replacement uses a new code and becomes visible only after a separate approval and reference change.
+     *
+     * @param \Closure(\Closure():array{id:int,replayed:bool}):int|null $transaction Authorized transaction runner.
      */
-    public function store(string $code, string $bytes, string $alt, string $rights, bool $rightsConfirmed): int
-    {
+    public function store(
+        string $code,
+        string $bytes,
+        string $alt,
+        string $rights,
+        bool $rightsConfirmed,
+        ?Closure $transaction = null,
+    ): int {
         $size = strlen($bytes);
         if (
             !$rightsConfirmed || trim($rights) === '' || trim($alt) === '' || mb_strlen($alt) > 255
@@ -70,8 +79,21 @@ final class MaterialImages
         $file = "$root/$relative";
         $newFile = false;
         $committing = false;
-        try {
-            $this->db->begin();
+        $write = function () use (
+            $driver,
+            $code,
+            $relative,
+            $mime,
+            $hash,
+            $size,
+            $alt,
+            $rights,
+            $file,
+            &$newFile,
+            $bytes,
+            $root,
+            $directory,
+): array {
             if (!$driver->inTransaction()) {
                 throw new RuntimeException('Material image transaction is unavailable.');
             }
@@ -112,16 +134,37 @@ final class MaterialImages
                 // Confirm durability before adopting a file from an interrupted writer.
                 AtomicFile::syncDirectory($directory);
             }
+
+            return ['id' => (int)$id, 'replayed' => $stored !== false];
+        };
+        try {
+            if ($transaction !== null) {
+                $id = $transaction($write);
+                // Read back on the writer while the file lock still excludes retries.
+                if (
+                    $driver->inTransaction()
+                    || (int)$driver->execute(
+                        'SELECT id FROM material_images WHERE code=? AND storage_path=?',
+                        [$code, $relative],
+                    )->fetchColumn(0) !== $id
+                ) {
+                    throw new RuntimeException('Material image commit is unconfirmed. Retry with the same input.');
+                }
+
+                return $id;
+            }
+            $this->db->begin();
+            $saved = $write();
             $committing = true;
             if (!$this->db->commit()) {
                 throw new RuntimeException('Material image commit was not acknowledged.');
             }
 
-            return (int)$id;
+            return $saved['id'];
         } catch (Throwable $error) {
             try {
                 if (
-                    $this->rollback($driver) && !$driver->inTransaction() && $newFile
+                    $transaction === null && $this->rollback($driver) && !$driver->inTransaction() && $newFile
                     && self::verifiedPath($root, $code, $relative, $mime, $hash, $size) !== null
                     && $driver->execute('SELECT 1 FROM material_images WHERE storage_path=?', [$relative])
                         ->fetchColumn(0) === false
