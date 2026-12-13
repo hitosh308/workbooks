@@ -60,7 +60,7 @@ final class BackupArchive
     }
 
     /** Prefix the shared source list with a streaming SHA-256 inventory. */
-    public function inventory(): void
+    public function inventory(array $expectedImages = []): void
     {
         $paths = self::open($this->work . '/paths', 'rb');
         $tarList = self::open($this->work . '/tar-paths', 'xb');
@@ -77,10 +77,15 @@ final class BackupArchive
                     && $stat['nlink'] === 1 && $stat['size'] < 8589934592);
                 $total += $stat['size'];
                 self::need($total <= self::MAX_CONTENT);
-                self::write($inventory, self::digest($path) . ' ' . base64_encode($relative) . "\n");
+                $digest = self::digest($path);
+                if (isset($expectedImages[$relative])) {
+                    self::need(hash_equals($expectedImages[$relative], $digest));
+                    unset($expectedImages[$relative]);
+                }
+                self::write($inventory, $digest . ' ' . base64_encode($relative) . "\n");
                 self::write($tarList, $relative . "\0");
             }
-            self::need(feof($paths) && fflush($inventory) && fflush($tarList));
+            self::need(!$expectedImages && feof($paths) && fflush($inventory) && fflush($tarList));
         } finally {
             fclose($inventory);
             fclose($tarList);

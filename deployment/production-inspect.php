@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 
+use App\Service\Release\GuestDataInventory;
 use App\Service\Release\GuestMaintenance;
 use App\Service\Release\ProductionGuest;
 use Cake\Cache\Cache;
@@ -43,8 +44,8 @@ try {
     }
     $baseline = in_array($mode, ['migrate', 'inspect'], true);
     [, , $history] = ProductionGuest::validate($db, baseline: $baseline);
-    if ($mode === 'migrate' && count($history) < 18) {
-        if (!(new Migrations())->migrate(['target' => 20261211000001])) {
+    if ($mode === 'migrate' && count($history) < GuestDataInventory::CATALOG_GENERATION) {
+        if (!(new Migrations())->migrate(['target' => (int)GuestDataInventory::CATALOG_MIGRATION])) {
             throw new RuntimeException();
         }
         [, , $history] = ProductionGuest::validate($db);

@@ -8,7 +8,13 @@ use RuntimeException;
 
 final class GuestDataInventory
 {
-    private const SCHEMA = '54119c645c913b5c830c65f046f02a30f5e156941322af8acb82eb8d34c96b83';
+    private const SCHEMA = 'bfede0152aa0c9761bad2a9c9e9521778df9bd7fc98cd31b43a8bea1b2b1a046';
+    public const CATALOG_MIGRATION = '20261213000001';
+    public const CATALOG_GENERATION = 19;
+    public const CATALOG_COLUMNS = [
+        'catalog_import_batches' => 8, 'catalog_import_items' => 13, 'certification_profiles' => 8,
+        'exam_occurrences' => 19, 'exam_version_profiles' => 25, 'material_images' => 11,
+    ];
     public const REGISTRATION_TABLES = ['aut_registration_results', 'aut_preregistration_reviews'];
 
     private const EMPTY_TABLES = [
@@ -47,6 +53,7 @@ final class GuestDataInventory
         '20261206000006' => 'CreateMaterials',
         '20261208000001' => 'AddMaterialAffiliateHtml',
         '20261211000001' => 'CreateAutRegistration',
+        self::CATALOG_MIGRATION => 'ExtendPresentationCatalog',
     ];
 
     /** Hash schema metadata only. View replacement, unknown tables and column drift fail closed. */
@@ -68,7 +75,7 @@ final class GuestDataInventory
             IS_NULLABLE, COLUMN_KEY, EXTRA, COLLATION_NAME FROM information_schema.COLUMNS
             WHERE TABLE_SCHEMA=DATABASE() ORDER BY BINARY TABLE_NAME, ORDINAL_POSITION')->fetchAll('num');
         $digest = hash('sha256', serialize($columns));
-        if (count($columns) !== 432 + 7 || $digest !== self::SCHEMA) {
+        if (count($columns) !== 523 + 7 || $digest !== self::SCHEMA) {
             throw new RuntimeException('Guest database column inventory mismatch.');
         }
 
@@ -80,15 +87,16 @@ final class GuestDataInventory
      *
      * @return list<string>
      */
-    public static function history(Mysql $writer, bool $baseline = false): array
+    public static function history(Mysql $writer, bool $baseline = false, ?int $expectedGeneration = null): array
     {
         $rows = $writer->execute('SELECT /*+ MAX_EXECUTION_TIME(2000) */ version,migration_name,plugin,breakpoint
-            FROM cake_migrations ORDER BY version LIMIT 19')->fetchAll('num');
+            FROM cake_migrations ORDER BY version LIMIT 20')->fetchAll('num');
         $count = count($rows);
-        $expected = $baseline && in_array($count, [16, 17], true)
-            ? array_slice(self::MIGRATIONS, 0, $count, true) : self::MIGRATIONS;
+        $generation = $expectedGeneration ?? ($baseline ? $count : self::CATALOG_GENERATION);
+        $expected = in_array($generation, [16, 17, 18], true)
+            ? array_slice(self::MIGRATIONS, 0, $generation, true) : self::MIGRATIONS;
         if (
-            array_column($rows, 1, 0) !== $expected || count($rows) !== count($expected)
+            $count !== $generation || array_column($rows, 1, 0) !== $expected || count($rows) !== count($expected)
             || array_filter($rows, static fn(array $row): bool => $row[2] !== null
                 || !in_array($row[3], [false, 0, '0'], true))
         ) {
@@ -111,11 +119,23 @@ final class GuestDataInventory
      *
      * @return list<string>
      */
-    public static function tables(int $generation = 18): array
+    public static function tables(int $generation = self::CATALOG_GENERATION): array
     {
         $base = [...self::EMPTY_TABLES, ...self::OTHER_TABLES];
 
-        return $generation >= 18 ? [...$base, ...self::REGISTRATION_TABLES] : $base;
+        return match ($generation) {
+            16, 17 => $base,
+            18 => [...$base, ...self::REGISTRATION_TABLES],
+            self::CATALOG_GENERATION => [...$base, ...self::REGISTRATION_TABLES, ...array_keys(self::CATALOG_COLUMNS)],
+            default => throw new RuntimeException('Guest migration generation is unapproved.'),
+        };
+    }
+
+    /** Check whether the catalog migration is recorded; callers separately verify the physical schema. */
+    public static function catalogInstalled(Mysql $db): bool
+    {
+        return $db->execute('SELECT 1 FROM cake_migrations WHERE version=?', [self::CATALOG_MIGRATION])
+            ->fetchColumn(0) !== false;
     }
 
     /** Inspect member and unclassified rows without returning identifiers. */

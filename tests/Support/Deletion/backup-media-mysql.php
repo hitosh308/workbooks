@@ -17,6 +17,7 @@ use App\Service\Deletion\IsolatedRestoreFence;
 use App\Service\Deletion\MemberAdmission;
 use App\Service\Deletion\WithdrawalDeletionReceipts;
 use App\Service\Deletion\WithdrawalTransitionRejected;
+use App\Service\MaterialImages;
 use App\Service\Practice\GuestStore;
 use App\Service\Practice\OperationContext;
 use Cake\Database\Connection;
@@ -207,6 +208,15 @@ $db->execute(
     SELECT id,'rakuten',?,?,'DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6) FROM materials WHERE code='restore-book'",
     [$bookUrl, $bookHtml],
 );
+$catalogMedia = $argv[1] . '/catalog-media';
+putenv("QUESTION_MEDIA_ROOT=$catalogMedia");
+$cover = imagecreatetruecolor(1, 1);
+check($cover !== false, 'Synthetic catalog cover');
+ob_start();
+imagepng($cover);
+$coverBytes = (string)ob_get_clean();
+$coverId = (new MaterialImages($db))->store('restore-cover', $coverBytes, 'Cover', 'Fixture license', true);
+$db->execute("UPDATE materials SET material_image_id=? WHERE code='restore-book'", [$coverId]);
 $fixtureRoots = [$argv[2], $argv[1]];
 $elapsed = IsolatedBackupCatalog::RETENTION_SECONDS + 60;
 [$root, $witness] = provision($fixtureRoots, 'normal');
@@ -1555,7 +1565,10 @@ $restoredShape = $target->query(
     "SELECT COUNT(DISTINCT TABLE_NAME), COUNT(*) FROM information_schema.COLUMNS
      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME NOT IN ('cake_migrations','cake_seeds')",
 )->fetch(PDO::FETCH_NUM);
-check(array_map('intval', $restoredShape) === [49, 432], 'Imported current application schema');
+check(array_map('intval', $restoredShape) === [55, 523], 'Imported current application schema');
+$restoredCover = $target->query("SELECT i.content_hash FROM material_images i JOIN materials m
+    ON m.material_image_id=i.id WHERE m.code='restore-book'")->fetchColumn();
+check($restoredCover === hash('sha256', $coverBytes, true), 'Material image and related row retained after restore');
 check(
     $target->query("SELECT affiliate_url,affiliate_html FROM material_links WHERE provider='rakuten'")
         ->fetch(PDO::FETCH_NUM) === [$bookUrl, $bookHtml],

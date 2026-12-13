@@ -96,7 +96,8 @@ final class StagingDeploy
                 $phase = $detail['phase'] ?? '';
                 if (in_array($phase, ['local_originals', 'drive_configuration', 'external_results_sheet_unavailable',
                     'drive_readback', 'original_generation_changed', 'staging_lock_environment', 'archive-configuration',
-                    'database-identity', 'mysqldump', 'archive-verify', 'deploy-sql-conditions', 'cleanup'], true)) {
+                    'database-identity', 'mysqldump', 'media-inventory', 'archive-verify', 'deploy-sql-conditions',
+                    'cleanup'], true)) {
                     $this->record['child_phase'] = $phase;
                 }
             }

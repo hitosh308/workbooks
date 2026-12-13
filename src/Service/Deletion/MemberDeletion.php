@@ -6,6 +6,8 @@ namespace App\Service\Deletion;
 use App\Service\Account\LoginSessionFiles;
 use App\Service\Account\MemberSessions;
 use App\Service\Account\WithdrawalRecordStore;
+use App\Service\Release\GuestDataInventory;
+use App\Service\Release\GuestSchema;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use DateTimeImmutable;
@@ -619,20 +621,37 @@ final class MemberDeletion
         if ($engine !== 'InnoDB') {
             throw new RuntimeException('Transactional withdrawal receipt storage unavailable');
         }
-        $materialTables = $db->execute("SELECT TABLE_NAME,COUNT(*) AS n FROM information_schema.COLUMNS
-            WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ('materials','material_exam_versions','material_links')
-            GROUP BY TABLE_NAME ORDER BY TABLE_NAME")->fetchAll('assoc');
         $materialMigration = $db->execute('SELECT 1 FROM cake_migrations WHERE version=20261206000006')->fetchColumn(0);
+        $driver = $db->getWriteDriver();
+        if (!$driver instanceof Mysql) {
+            throw new RuntimeException('Deletion schema verification requires MySQL');
+        }
+        $catalogInstalled = GuestDataInventory::catalogInstalled($driver);
+        $materialTables = ['material_exam_versions', 'material_links', 'materials', ...array_keys(
+            GuestDataInventory::CATALOG_COLUMNS,
+        )];
+        $marks = implode(',', array_fill(0, count($materialTables), '?'));
+        $materialColumns = $db->execute(
+            "SELECT TABLE_NAME,COUNT(*) AS n FROM information_schema.COLUMNS
+            WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ($marks) GROUP BY TABLE_NAME ORDER BY TABLE_NAME",
+            $materialTables,
+        )->fetchAll('assoc');
         $htmlMigrated = $db->execute('SELECT 1 FROM cake_migrations WHERE version=20261208000001')->fetchColumn(0)
             !== false;
         $htmlColumn = $db->execute("SELECT DATA_TYPE,IS_NULLABLE FROM information_schema.COLUMNS
             WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='material_links'
             AND COLUMN_NAME='affiliate_html'")->fetch('num');
         $expectedMaterials = $materialMigration === false ? [] : [
-            'material_exam_versions' => 4, 'material_links' => $htmlMigrated ? 10 : 9, 'materials' => 12,
+            'material_exam_versions' => 4, 'material_links' => $htmlMigrated ? 10 : 9,
+            'materials' => $catalogInstalled ? 19 : 12,
         ];
+        if ($catalogInstalled) {
+            $expectedMaterials += GuestDataInventory::CATALOG_COLUMNS;
+            ksort($expectedMaterials, SORT_STRING);
+            GuestSchema::verify($driver, GuestSchema::mysqlVersion($driver), allowSeedLedger: true);
+        }
         if (
-            array_map('intval', array_column($materialTables, 'n', 'TABLE_NAME')) !== $expectedMaterials
+            array_map('intval', array_column($materialColumns, 'n', 'TABLE_NAME')) !== $expectedMaterials
             || $htmlColumn !== ($htmlMigrated ? ['text', 'YES'] : false)
         ) {
             throw new RuntimeException('Unexpected shared material schema');

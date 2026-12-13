@@ -11,7 +11,8 @@ final class GuestRestoreSql
 {
     private const DDL = [16 => 'c5a49d67a3694ae8e2c289e24f55cc96a1f2c26bae9fcea4fc5f974700dedf1d',
         17 => 'e04ca3b09eb608c106da75028b33c24a27e5510c5f7de9f8cfc22349be0fe261',
-        18 => 'e5d6bc7b1881ff80b5ba7bd7a9ec18acbb5e24f947602077c84f8941ba4f124a'];
+        18 => 'e5d6bc7b1881ff80b5ba7bd7a9ec18acbb5e24f947602077c84f8941ba4f124a',
+        19 => '4ee9ad20fe9084beac8a3eef28a6d3c1c42bdca729f27d6cfdea09b05df2e61e'];
 
     // mysqldump emits an explicit list of writable columns for tables with generated columns.
     private const INSERT_COLUMNS = [
@@ -24,17 +25,17 @@ final class GuestRestoreSql
     /** Validate the complete mysqldump before issuing any statement to the empty restore database. */
     public static function inspect(string $file, int $generation): void
     {
-        $ddl = self::fingerprint($file);
+        $ddl = self::fingerprint($file, $generation);
         if ($ddl !== (self::DDL[$generation] ?? null)) {
             throw new RuntimeException('Production restore SQL DDL is unapproved.');
         }
     }
 
     /** Hash the exact CREATE statements with only AUTO_INCREMENT counters normalized. */
-    public static function fingerprint(string $file): string
+    public static function fingerprint(string $file, int $generation = GuestDataInventory::CATALOG_GENERATION): string
     {
         $tables = [];
-        foreach (self::statements($file) as [$table, $sql, $create]) {
+        foreach (self::statements($file, $generation) as [$table, $sql, $create]) {
             if ($create) {
                 if (isset($tables[$table])) {
                     throw new RuntimeException('Duplicate production restore table.');
@@ -63,7 +64,7 @@ final class GuestRestoreSql
         $db->execute('SET NAMES utf8mb4');
         $db->execute('SET SESSION foreign_key_checks=0');
         try {
-            foreach (self::statements($file) as [, $sql]) {
+            foreach (self::statements($file, $generation) as [, $sql]) {
                 $db->execute($sql);
             }
         } finally {
@@ -108,13 +109,13 @@ final class GuestRestoreSql
     }
 
     /** Accept only this launcher's compact MySQL dump format. Never execute its SET comments. */
-    private static function statements(string $file): Generator
+    private static function statements(string $file, int $generation): Generator
     {
+        $allowed = GuestDataInventory::tables($generation);
         $handle = fopen($file, 'rb');
         if ($handle === false) {
             throw new RuntimeException('Production restore SQL is unavailable.');
         }
-        $allowed = GuestDataInventory::tables();
         $disallowRows = GuestDataInventory::emptyTables();
         $disallowRows[] = 'admin_sessions';
         try {

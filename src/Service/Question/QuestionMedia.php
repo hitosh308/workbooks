@@ -104,15 +104,19 @@ final class QuestionMedia
         ) {
             return null;
         }
-        $mime = (new finfo(FILEINFO_MIME_TYPE))->file($file);
-        if (
-            $mimeType !== $mime
-            || $digest === null || $digest !== hash_file('sha256', $file, true)
-        ) {
-            return null;
+
+        return self::matchesImage($file, $mimeType, $digest) ? $file : null;
+    }
+
+    /** Verify the on-disk bytes using the recorded MIME, SHA-256 and optional size. */
+    public static function matchesImage(string $file, ?string $mimeType, ?string $digest, ?int $size = null): bool
+    {
+        if ($digest === null || ($size !== null && filesize($file) !== $size)) {
+            return false;
         }
 
-        return $file;
+        return $mimeType === (new finfo(FILEINFO_MIME_TYPE))->file($file)
+            && $digest === hash_file('sha256', $file, true);
     }
 
     /** @param Asset $asset Video metadata. */

@@ -7,8 +7,12 @@ use App\Poc07\AtomicFile;
 use App\Service\Account\LoginSessionFiles;
 use App\Service\Account\MemberSessions;
 use App\Service\Account\WithdrawalReauthentication;
+use App\Service\MaterialImages;
 use App\Service\Practice\GuestSessionFiles;
+use App\Service\Release\GuestDataInventory;
+use App\Service\Release\GuestSchema;
 use Cake\Database\Connection;
+use Cake\Database\Driver\Mysql;
 use Closure;
 use Throwable;
 
@@ -17,6 +21,7 @@ use Throwable;
 final class IsolatedBackupMedia
 {
     private const DUMP = 'mysqldump-single-transaction:';
+    private const IMAGE_RECORD = '-- workbooks-material-image-v1 ';
 
     /** Bind media operations to the socket-only isolated writer. */
     public function __construct(private readonly Connection $db)
@@ -130,6 +135,31 @@ final class IsolatedBackupMedia
                 throw self::unavailable();
             }
             $expected = [49, 432];
+        }
+        if (in_array('material_images', $tables, true)) {
+            // MemberDeletion above checked the exact generation and all catalog metadata.
+            if ($expected !== [49, 432]) {
+                throw self::unavailable();
+            }
+            $expected = [55, 523];
+        }
+        $oldGeneration = match ($expected) {
+            [47, 411] => 16,
+            [47, 412] => 17,
+            [49, 432] => 18,
+            default => null,
+        };
+        if ($oldGeneration !== null) {
+            $driver = $db->getWriteDriver();
+            if (!$driver instanceof Mysql) {
+                throw self::unavailable();
+            }
+            GuestSchema::verify(
+                $driver,
+                GuestSchema::mysqlVersion($driver),
+                expectedGeneration: $oldGeneration,
+                allowSeedLedger: true,
+            );
         }
         if (
             $this->tables($db) !== $tables
@@ -493,6 +523,7 @@ final class IsolatedBackupMedia
                 ) {
                     throw self::unavailable();
                 }
+                $this->verifyCatalogImages($db, $sql);
                 $this->verifyRestoredReferences($db);
                 $ledger->requireSettled($latest);
                 $retired = array_diff_key($acquired, $ledger->scan($latest));
@@ -1481,7 +1512,79 @@ final class IsolatedBackupMedia
             $status = proc_close($process);
         }
 
-        return $copied > 0 && $status === 0;
+        if (!$copied || $status !== 0) {
+            return false;
+        }
+        $driver = $this->db->getWriteDriver();
+        if (!$driver instanceof Mysql) {
+            throw self::unavailable();
+        }
+        $root = MaterialImages::root();
+        $images = MaterialImages::inventory($driver, $root, in_array('material_images', $tables, true));
+        foreach ($images as $path => $hash) {
+            $bytes = @file_get_contents("$root/$path");
+            if ($bytes === false || !hash_equals($hash, hash('sha256', $bytes))) {
+                throw self::unavailable();
+            }
+            // The existing whole-file digest and copy/erasure lineage cover the image bytes.
+            $record = self::IMAGE_RECORD . $path . ' ' . base64_encode($bytes) . "\n";
+            if (fwrite($output, $record) !== strlen($record)) {
+                throw self::unavailable();
+            }
+        }
+
+        return true;
+    }
+
+    /** Read the image records into a private transient root and check them against the restored rows. */
+    private function verifyCatalogImages(Connection $db, string $sql): void
+    {
+        $driver = $db->getWriteDriver();
+        if (!$driver instanceof Mysql) {
+            throw self::unavailable();
+        }
+        $installed = GuestDataInventory::catalogInstalled($driver);
+        $prefix = "\n" . self::IMAGE_RECORD;
+        $offset = strpos($sql, $prefix);
+        if ($offset === false) {
+            if ($installed && $driver->execute('SELECT 1 FROM material_images LIMIT 1')->fetchColumn(0) !== false) {
+                throw self::unavailable();
+            }
+
+            return;
+        }
+        $root = '/dev/shm/workbooks-material-' . bin2hex(random_bytes(16));
+        $directory = "$root/" . MaterialImages::DIRECTORY;
+        if (!$installed || !mkdir($directory, 0700, true)) {
+            throw self::unavailable();
+        }
+        try {
+            while ($offset !== false) {
+                $start = $offset + strlen($prefix);
+                $end = strpos($sql, "\n", $start);
+                $space = strpos($sql, ' ', $start);
+                if ($end === false || $space === false || $space >= $end) {
+                    throw self::unavailable();
+                }
+                $path = substr($sql, $start, $space - $start);
+                $bytes = base64_decode(substr($sql, $space + 1, $end - $space - 1), true);
+                if (
+                    !preg_match('~\Amaterial-images/material-[a-f0-9]{64}\.(?:png|jpg|webp)\z~', $path)
+                    || $bytes === false || @lstat("$root/$path") !== false
+                ) {
+                    throw self::unavailable();
+                }
+                AtomicFile::replace("$root/$path", $bytes);
+                $offset = strpos($sql, $prefix, $end);
+            }
+            MaterialImages::inventory($driver, $root, true);
+        } finally {
+            foreach (glob("$directory/*") ?: [] as $file) {
+                unlink($file);
+            }
+            rmdir($directory);
+            rmdir($root);
+        }
     }
 
     /** Report inability to prove safe operation without exposing paths or keys. */
