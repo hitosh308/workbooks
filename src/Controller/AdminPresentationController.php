@@ -1,0 +1,350 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Controller;
+
+use App\Service\Admin\AdminDenied;
+use App\Service\Admin\ContentChanges;
+use App\Service\Admin\PresentationCatalog;
+use App\Service\Admin\PresentationInput;
+use App\Service\Content\ImportPackage;
+use App\Service\MaterialImages;
+use Cake\Database\Connection;
+use Cake\Datasource\ConnectionManager;
+use Cake\Http\Response;
+use Closure;
+use Psr\Http\Message\UploadedFileInterface;
+use RuntimeException;
+
+final class AdminPresentationController extends AdminController
+{
+    private Connection $db;
+    private PresentationCatalog $catalog;
+
+    /** @inheritDoc */
+    public function initialize(): void
+    {
+        parent::initialize();
+        /** @var \Cake\Database\Connection $db */
+        $db = ConnectionManager::get('default');
+        $this->db = $db;
+        $this->catalog = new PresentationCatalog($db);
+    }
+
+    /** Dispatch management reads, dry runs, authorized draft saves and reasoned stops. */
+    public function manage(string $cert, string $exam, string $kind): Response
+    {
+        try {
+            $certId = ContentChanges::id($cert);
+            $examId = ContentChanges::id($exam);
+            $path = '/admin/catalog/' . $cert . '/' . $exam . '/' . $kind;
+            $this->set(compact('certId', 'examId', 'path', 'kind'));
+            if ($this->request->is('post')) {
+                return $this->submit($kind, $certId, $examId, $path);
+            }
+            $view = $this->auth->contentScreen($this->token, function () use ($kind, $certId, $examId): array {
+                $scope = $this->catalog->scope($kind, $certId, $examId);
+
+                return $this->catalog->screen(
+                    $kind,
+                    $scope,
+                    PresentationInput::code($this->request->getQuery('code')),
+                    ContentChanges::id($this->request->getQuery('draft', '0')),
+                    ContentChanges::id($this->request->getQuery('copy', '0')),
+                ) + $scope;
+            });
+            $this->set($view);
+
+            return $this->render('manage');
+        } catch (AdminDenied $error) {
+            return $this->rejected($error);
+        }
+    }
+
+    /** Stream only a verified, rights-confirmed material image to the active administrator. */
+    public function image(string $code): Response
+    {
+        try {
+            return $this->auth->contentScreen($this->token, function () use ($code): Response {
+                $image = $this->catalog->image($code);
+                $path = $image === null ? null : $this->catalog->imagePath($image);
+                if ($path === null) {
+                    throw new AdminDenied('表示できる教材画像が見つかりません。', 404);
+                }
+
+                return $this->response->withFile($path)->withType($image['mime_type'])
+                    ->withHeader('Cache-Control', 'private, no-store')->withHeader('X-Content-Type-Options', 'nosniff');
+            });
+        } catch (AdminDenied $error) {
+            return $this->rejected($error);
+        }
+    }
+
+    /** Parse the common edit envelope and dispatch a single operation. */
+    private function submit(string $kind, int $cert, int $exam, string $path): Response
+    {
+        $operation = $this->request->getData('operation');
+        if (!in_array($operation, ['preview', 'save', 'stop', 'stop-offer', 'upload'], true)) {
+            throw new AdminDenied('管理操作を確認してください。', 422);
+        }
+        if ($operation === 'upload' && $kind === 'images') {
+            return $this->upload($cert, $exam, $path);
+        }
+        $code = PresentationInput::code($this->request->getData('code'));
+        if ($code !== null && !in_array($kind, ['schedule', 'materials', 'images'], true)) {
+            throw new AdminDenied('対象コードを確認してください。', 422);
+        }
+        $revision = $this->hex('revision', 64);
+        if ($operation === 'stop' || ($operation === 'stop-offer' && $kind === 'materials')) {
+            $this->stop($operation, $kind, $cert, $exam, $code, $revision);
+
+            return $this->redirectTo($path, ['code' => $code]);
+        }
+        if (!in_array($operation, ['preview', 'save'], true) || $kind === 'images') {
+            throw new AdminDenied('管理操作を確認してください。', 422);
+        }
+
+        $draft = ContentChanges::id($this->request->getData('draft', '0'));
+        $copy = ContentChanges::id($this->request->getData('copy', '0'));
+        $confirmed = $this->request->getData('copy_confirmed') === '1';
+        $sourceHash = $copy === 0 ? null : $this->hex('source_hash', 64);
+        $fields = $this->fields($kind);
+        $offer = $this->request->getData('offer_enabled') === '1' ? $this->request->getData('offer') : null;
+        if ($offer !== null && !is_array($offer)) {
+            throw new AdminDenied('販売先の登録内容を確認してください。', 422);
+        }
+        $requestId = $this->request->getData('request_id');
+        if (
+            !is_string($requestId)
+            || !preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $requestId)
+        ) {
+            throw new AdminDenied('受付IDを確認してください。', 422);
+        }
+        $prepare = fn(bool $lock) => $this->catalog->plan(
+            $kind,
+            $this->catalog->scope($kind, $cert, $exam, $lock),
+            $code,
+            $fields,
+            $offer,
+            $draft,
+            $copy,
+            $confirmed,
+            $lock,
+            $revision,
+            $sourceHash,
+        );
+
+        if ($operation === 'preview') {
+            $view = $this->auth->contentScreen($this->token, function () use (
+                $kind,
+                $cert,
+                $exam,
+                $code,
+                $draft,
+                $copy,
+                $prepare,
+            ): array {
+                $scope = $this->catalog->scope($kind, $cert, $exam);
+
+                return $this->catalog->screen($kind, $scope, $code, $draft, $copy)
+                    + ['plan' => $prepare(false)] + $scope;
+            });
+            $this->set(array_replace($view, [
+                'fields' => $view['plan']['payload']['fields'],
+                'offer' => $offer ?? [], 'requestId' => $requestId,
+                'copyConfirmed' => $confirmed,
+                'previewImage' => $view['plan']['image'],
+            ]));
+
+            return $this->render('manage');
+        }
+
+        $reason = $this->reason();
+        $planHash = $this->hex('plan_hash', 64);
+        $inputHash = PresentationCatalog::digest([
+            $cert, $exam, $kind, $code, $fields, $offer, $copy, $confirmed, $sourceHash, $reason,
+        ]);
+        $result = $this->auth->importOperation(
+            $this->token,
+            'catalog-draft-save',
+            function (int $actor) use (
+                $kind,
+                $cert,
+                $exam,
+                $draft,
+                $requestId,
+                $inputHash,
+                $prepare,
+                $planHash,
+                $reason,
+            ): array {
+                if ($draft === 0) {
+                    $this->catalog->scope($kind, $cert, $exam, true);
+                    $saved = $this->catalog->replay($cert, $actor, $requestId, $inputHash);
+                    if ($saved !== null) {
+                        return $saved;
+                    }
+                }
+                $plan = $prepare(true);
+                if (!hash_equals($plan['planHash'], $planHash)) {
+                    throw new AdminDenied('変更差分を再確認してください。', 409);
+                }
+
+                return $this->catalog->save($plan, $cert, $actor, $requestId, $inputHash, $reason);
+            },
+            password: $this->password(),
+            targetType: 'catalog_import_items',
+        );
+
+        return $this->redirectTo($path, ['draft' => $result['id'], 'saved' => 1]);
+    }
+
+    /** @return array<string,mixed> Shared typed fields from standard HTML controls. */
+    private function fields(string $kind): array
+    {
+        $fields = $this->request->getData('fields');
+        if (!is_array($fields)) {
+            throw new AdminDenied('変更項目を確認してください。', 422);
+        }
+        if ($kind === 'schedule') {
+            foreach (PresentationInput::BOUNDARIES as $key => [, $label]) {
+                $raw = $fields[$key] ?? null;
+                if ($raw !== null && !is_string($raw)) {
+                    throw new AdminDenied($label . 'を確認してください。', 422);
+                }
+                if ($raw === '' || $raw === null) {
+                    $fields[$key] = null;
+                } elseif (strlen($raw) === 10) {
+                    $fields[$key] = ['date' => $raw];
+                } else {
+                    $local = str_replace(' ', 'T', $raw);
+                    $fields[$key] = ['at' => $local . (strlen($local) === 16 ? ':00' : '') . '+09:00'];
+                }
+            }
+        }
+
+        return $fields;
+    }
+
+    /** Use the same authenticated change transaction for immediate, restrictive operations. */
+    private function stop(
+        string $operation,
+        string $kind,
+        int $cert,
+        int $exam,
+        ?string $code,
+        string $revision,
+    ): void {
+        $reason = $this->reason();
+        $targetType = $operation === 'stop-offer' ? 'material_links' : PresentationCatalog::KINDS[$kind][2];
+        $this->auth->importOperation(
+            $this->token,
+            'catalog-' . $operation,
+            function () use ($kind, $cert, $exam, $code, $revision, $reason, $operation): array {
+                $scope = $this->catalog->scope($kind, $cert, $exam, true);
+                if ($operation === 'stop-offer') {
+                    return $this->catalog->stopOffer(
+                        $scope,
+                        $code,
+                        ContentChanges::id($this->request->getData('offer_id')),
+                        $revision,
+                        $reason,
+                    );
+                }
+
+                return $this->catalog->stop($kind, $scope, $code, $revision, $reason);
+            },
+            password: $this->password(),
+            targetType: $targetType,
+        );
+    }
+
+    /** Hold the request admission permit and register the private image with the reauthenticated audit. */
+    private function upload(int $cert, int $exam, string $path): Response
+    {
+        $this->auth->contentScreen($this->token, fn() => $this->catalog->scope('images', $cert, $exam));
+        $code = PresentationInput::code($this->request->getData('code'));
+        $alt = PresentationInput::text($this->request->getData('alt_text'), 255, '代替テキスト');
+        $rights = PresentationInput::text($this->request->getData('rights_notes'), 4000, '画像の許諾根拠');
+        $confirmed = $this->request->getData('rights_confirmed') === '1';
+        $file = $this->request->getUploadedFile('image');
+        if (
+            !$confirmed || !$file instanceof UploadedFileInterface || $file->getError() !== UPLOAD_ERR_OK
+            || $file->getSize() < 1 || $file->getSize() > ImportPackage::MAX_UPLOAD
+            || $code === null || $alt === null || $rights === null
+        ) {
+            throw new AdminDenied('許諾確認・画像ファイル・代替テキストを確認してください。', 422);
+        }
+        $bytes = $file->getStream()->read(ImportPackage::MAX_UPLOAD + 1);
+        $reason = $this->reason();
+        try {
+            (new MaterialImages($this->db))->store(
+                $code,
+                $bytes,
+                $alt,
+                $rights,
+                $confirmed,
+                function (Closure $write) use ($cert, $exam, $reason): int {
+                    $result = $this->auth->importOperation(
+                        $this->token,
+                        'catalog-image-store',
+                        function () use ($cert, $exam, $reason, $write): array {
+                            $this->catalog->scope('images', $cert, $exam, true);
+
+                            return $write() + ['reason' => $reason, 'context' => [
+                                'certification_id' => $cert, 'exam_version_id' => $exam,
+                            ]];
+                        },
+                        password: $this->password(),
+                        targetType: 'material_images',
+                    );
+
+                    return (int)$result['id'];
+                },
+            );
+        } catch (AdminDenied $denied) {
+            throw $denied;
+        } catch (RuntimeException $error) {
+            $message = '画像を登録できませんでした。同じコード・画像・許諾情報で再試行できます。';
+            throw new AdminDenied($message, 422);
+        }
+
+        return $this->redirectTo($path, ['code' => $code, 'saved' => 1]);
+    }
+
+    /** Verify a form revision or dry-run hash before comparing it on the writer. */
+    private function hex(string $field, int $size): string
+    {
+        $value = $this->request->getData($field);
+        if (!is_string($value) || strlen($value) !== $size || !ctype_xdigit($value)) {
+            throw new AdminDenied('対象の内容を再確認してください。', 409);
+        }
+
+        return $value;
+    }
+
+    /** Require a controlled reason, without copying arbitrary form values to the log. */
+    private function reason(): string
+    {
+        $value = $this->request->getData('reason');
+        if (!is_string($value) || !isset(PresentationCatalog::REASONS[$value])) {
+            throw new AdminDenied('操作理由を選択してください。', 422);
+        }
+
+        return $value;
+    }
+
+    /** Use the existing password verification and lockout rules. */
+    private function password(): string
+    {
+        $password = $this->request->getData('current');
+
+        return is_string($password) ? $password : '';
+    }
+
+    /** @param array<string,int|string|null> $query Safe redirect context. */
+    private function redirectTo(string $path, array $query): Response
+    {
+        return $this->response->withStatus(303)->withLocation($path . '?' . http_build_query($query));
+    }
+}

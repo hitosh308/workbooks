@@ -391,7 +391,8 @@ final class PracticeController extends AppController
         [$session] = $this->practice->read($id);
         $this->set(['session' => $session, 'result' => $this->resultData($session)]);
         $db = $this->practice->catalog->connection();
-        $this->set('materials', (new Materials($db))->forExam((int)$session['exam_id']));
+        $screen = $session['mode'] === Practice::MOCK_TEST ? 'S014' : 'S011';
+        $this->set('materials', (new Materials($db))->forExam((int)$session['exam_id'], $screen));
         if ($session['mode'] === Practice::MOCK_TEST) {
             $domains = $this->practice->catalog->domains($session['exam_id']);
             $this->set('domainNames', array_column($domains, 'name', 'code'));

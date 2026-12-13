@@ -158,8 +158,10 @@ final class AdminAuth
                 $action,
                 $target,
                 in_array($outcome, ['INVALID', 'FAILED'], true) ? 'DENIED' : 'OK',
-                reason: $targetType === 'member' ? ($result['reason'] ?? null) : null,
+                reason: $targetType === 'member' || str_starts_with($action, 'catalog-')
+                    ? ($result['reason'] ?? null) : null,
                 targetType: $targetType,
+                context: str_starts_with($action, 'catalog-') ? ($result['context'] ?? []) : [],
             );
 
             return $result;

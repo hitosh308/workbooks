@@ -152,6 +152,12 @@ return function (RouteBuilder $routes): void {
 
         $builder->get('/admin/questions/media/{version}/{code}', 'AdminContent::media')
             ->setPatterns(['version' => '[1-9][0-9]*', 'code' => '[A-Za-z0-9_-]{1,64}'])->setPass(['version', 'code']);
+        $builder->connect('/admin/catalog/{cert}/{exam}/{kind}', 'AdminPresentation::manage')
+            ->setMethods(['GET', 'HEAD', 'POST'])
+            ->setPatterns(['cert' => '[1-9][0-9]*', 'exam' => '[0-9]+', 'kind' => 'profile|metrics|schedule|materials|images'])
+            ->setPass(['cert', 'exam', 'kind']);
+        $builder->get('/admin/catalog/images/{code}', 'AdminPresentation::image')
+            ->setPatterns(['code' => '[A-Za-z0-9_-]{1,64}'])->setPass(['code']);
         $sections = 'certifications|exam-versions|questions';
         $builder->get('/admin/{section}', 'AdminContent::index')
             ->setPatterns(['section' => $sections])->setPass(['section']);

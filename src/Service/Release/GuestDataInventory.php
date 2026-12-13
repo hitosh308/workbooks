@@ -175,7 +175,18 @@ final class GuestDataInventory
                     AND target_id IS NOT NULL)
                     AND BINARY action IN ('default-exam','test-settings','new-version','edit-draft','stop-exam',
                         'stop-question','stop-version','stop-inclusion','stop-certification','save-material',
-                        'attach-material','detach-material','save-link'), 0))";
+                        'attach-material','detach-material','save-link')
+                OR (target_type IS NULL AND target_id IS NULL AND BINARY result='DENIED'
+                    AND BINARY action IN ('catalog-draft-save','catalog-image-store',
+                        'catalog-stop','catalog-stop-offer'))
+                OR (target_id IS NOT NULL AND BINARY result='OK' AND (
+                    BINARY action='catalog-draft-save' AND BINARY target_type='catalog_import_items'
+                    OR BINARY action='catalog-image-store' AND BINARY target_type='material_images'
+                    OR BINARY action='catalog-stop-offer' AND BINARY target_type='material_links'
+                    OR BINARY action='catalog-stop' AND BINARY target_type IN
+                        ('certification_profiles','exam_version_profiles','exam_occurrences',
+                         'materials','material_images')
+                )), 0))";
         $checks[] = "EXISTS (SELECT 1 FROM import_batches WHERE admin_id IS NULL
             OR BINARY schema_version NOT IN ('1.0','review-1.0'))";
         $checks[] = "EXISTS (SELECT 1 FROM publication_events WHERE
