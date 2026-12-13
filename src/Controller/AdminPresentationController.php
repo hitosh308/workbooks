@@ -6,12 +6,15 @@ namespace App\Controller;
 use App\Service\Admin\AdminDenied;
 use App\Service\Admin\ContentChanges;
 use App\Service\Admin\PresentationCatalog;
+use App\Service\Admin\PresentationDecisions;
+use App\Service\Admin\PresentationImport;
 use App\Service\Admin\PresentationInput;
 use App\Service\Content\ImportPackage;
 use App\Service\MaterialImages;
 use Cake\Database\Connection;
 use Cake\Datasource\ConnectionManager;
 use Cake\Http\Response;
+use Cake\Utility\Text;
 use Closure;
 use Psr\Http\Message\UploadedFileInterface;
 use RuntimeException;
@@ -59,6 +62,195 @@ final class AdminPresentationController extends AdminController
         } catch (AdminDenied $error) {
             return $this->rejected($error);
         }
+    }
+
+    /** Accept a JSON file or pasted JSON, then render a read-only review or save the reviewed batch. */
+    public function imports(): Response
+    {
+        $path = '/admin/catalog/imports';
+        $imports = new PresentationImport($this->db, $this->catalog);
+        try {
+            if (!$this->request->is('post')) {
+                $this->auth->contentScreen($this->token, static fn() => null);
+                $this->set(compact('path'));
+
+                return $this->render('imports');
+            }
+            $operation = $this->request->getData('operation');
+            if ($operation === 'dry-run') {
+                $view = $this->auth->contentScreen($this->token, function () use ($imports): array {
+                    $json = '';
+                    try {
+                        $json = $this->importJson();
+
+                        return ['json' => $json, 'preview' => $imports->plan(
+                            PresentationImport::parse($json),
+                            PresentationImport::payloadHash($json),
+                        )];
+                    } catch (AdminDenied $error) {
+                        return [
+                            'json' => $json, 'inputError' => $error->getMessage(), 'statusCode' => $error->getCode(),
+                        ];
+                    }
+                }, touch: false);
+                $this->set($view + compact('path'));
+                $status = $view['statusCode'] ?? ($view['preview']['errors'] ? 422 : 200);
+                $this->setResponse($this->response->withStatus($status));
+
+                return $this->render('imports');
+            }
+            if ($operation !== 'save-batch') {
+                throw new AdminDenied('一括登録の操作を確認してください。', 422);
+            }
+            $planHash = $this->hex('plan_hash', 64);
+            $reason = $this->reason();
+            $saved = $this->auth->importOperation(
+                $this->token,
+                'catalog-batch-save',
+                function (int $actor) use ($imports, $planHash, $reason): array {
+                    $json = $this->importJson();
+
+                    return $imports->save(
+                        PresentationImport::parse($json),
+                        $actor,
+                        PresentationImport::payloadHash($json),
+                        $planHash,
+                        $reason,
+                    );
+                },
+                password: $this->password(),
+                targetType: 'catalog_import_batches',
+            );
+
+            return $this->redirectTo('/admin/catalog/drafts', ['batch' => $saved['id'], 'saved' => 1]);
+        } catch (AdminDenied $error) {
+            return $this->rejected($error);
+        }
+    }
+
+    /** Show draft, apply and cancellation history for a batch or across the catalog. */
+    public function drafts(): Response
+    {
+        try {
+            $batch = ContentChanges::id($this->request->getQuery('batch', '0'));
+            $before = ContentChanges::id($this->request->getQuery('before', '0'));
+            $status = $this->request->getQuery('status', '');
+            if ($status !== '' && (!is_string($status) || !isset(PresentationDecisions::STATES[$status]))) {
+                throw new AdminDenied('明細の状態を確認してください。', 422);
+            }
+            $decisions = new PresentationDecisions($this->db, $this->catalog);
+            $items = $this->auth->contentScreen(
+                $this->token,
+                fn() => $decisions->history($batch, $before, $status === '' ? null : $status),
+            );
+            $next = count($items) > 50 ? (int)$items[49]['id'] : null;
+            $this->set(['items' => array_slice($items, 0, 50)] + compact('batch', 'status', 'next'));
+
+            return $this->render('drafts');
+        } catch (AdminDenied $error) {
+            return $this->rejected($error);
+        }
+    }
+
+    /** Review and decide one item, including a draft saved by the individual editor. */
+    public function draft(string $item): Response
+    {
+        $path = '/admin/catalog/drafts/' . $item;
+        $decisions = new PresentationDecisions($this->db, $this->catalog);
+        try {
+            $id = ContentChanges::id($item);
+            if (!$this->request->is('post')) {
+                $view = $this->auth->contentScreen(
+                    $this->token,
+                    fn(string $role) => $decisions->review($id) + ['owner' => $role === 'OWNER'],
+                );
+                $this->set($view + ['path' => $path, 'decisionId' => Text::uuid(), 'cancelId' => Text::uuid()]);
+
+                return $this->render('draft');
+            }
+            $operation = $this->request->getData('operation');
+            if (!in_array($operation, ['approve', 'cancel'], true)) {
+                throw new AdminDenied('明細の操作を確認してください。', 422);
+            }
+            $uuid = $this->uuid($this->request->getData('decision_id'));
+            $revision = ContentChanges::id($this->request->getData('draft_revision'));
+            $planHash = $this->hex('plan_hash', 64);
+            $reason = $this->reason();
+            $approve = $operation === 'approve';
+            $republish = $approve && $this->request->getData('republish') === '1';
+            $confirmed = $this->request->getData('impact_confirmed') === '1';
+            $videoConfirmed = $approve && $this->request->getData('video_confirmed') === '1';
+            $decide = function (int $actor) use (
+                $decisions,
+                $id,
+                $operation,
+                $uuid,
+                $revision,
+                $planHash,
+                $reason,
+                $republish,
+                $confirmed,
+                $videoConfirmed,
+            ): array {
+                if ($operation === 'approve' && !$confirmed) {
+                    throw new AdminDenied('承認する差分と影響範囲を確認してください。', 422);
+                }
+
+                return $decisions->decide(
+                    $id,
+                    $actor,
+                    $operation,
+                    $uuid,
+                    $revision,
+                    $planHash,
+                    $reason,
+                    $republish,
+                    $videoConfirmed,
+                );
+            };
+            $this->auth->importOperation(
+                $this->token,
+                'catalog-draft-' . $operation,
+                $decide,
+                password: $this->password(),
+                targetType: 'catalog_import_items',
+                ownerOnly: $approve,
+            );
+
+            return $this->redirectTo($path, ['decided' => 1]);
+        } catch (AdminDenied $error) {
+            return $this->rejected($error);
+        }
+    }
+
+    /** Bound the uploaded stream before decoding and reject mixed input sources. */
+    private function importJson(): string
+    {
+        $json = $this->request->getData('catalog_json', '');
+        $file = $this->request->getUploadedFile('catalog_file');
+        if (!is_string($json)) {
+            throw new AdminDenied('JSONを入力してください。', 422);
+        }
+        if ($file !== null && $file->getError() !== UPLOAD_ERR_NO_FILE) {
+            if (
+                $file->getSize() > PresentationImport::MAX_BYTES
+                || in_array($file->getError(), [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)
+            ) {
+                throw new AdminDenied('JSONは1 MiBまでです。', 413);
+            }
+            if (trim($json) !== '' || $file->getError() !== UPLOAD_ERR_OK) {
+                throw new AdminDenied('アップロードまたは貼り付けのいずれかで入力してください。', 422);
+            }
+            $json = $file->getStream()->read(PresentationImport::MAX_BYTES + 1);
+        }
+        if (strlen($json) > PresentationImport::MAX_BYTES) {
+            throw new AdminDenied('JSONは1 MiBまでです。', 413);
+        }
+        if (trim($json) === '') {
+            throw new AdminDenied('JSONを入力してください。', 422);
+        }
+
+        return $json;
     }
 
     /** Stream only a verified, rights-confirmed material image to the active administrator. */
@@ -113,12 +305,18 @@ final class AdminPresentationController extends AdminController
         if ($offer !== null && !is_array($offer)) {
             throw new AdminDenied('販売先の登録内容を確認してください。', 422);
         }
-        $requestId = $this->request->getData('request_id');
-        if (
-            !is_string($requestId)
-            || !preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/', $requestId)
-        ) {
-            throw new AdminDenied('受付IDを確認してください。', 422);
+        $requestId = $this->uuid($this->request->getData('request_id'));
+        $group = null;
+        $groupInput = $this->request->getData('material_group');
+        if ($groupInput !== null) {
+            if (
+                $kind !== 'materials' || $draft === 0 || !is_array($groupInput)
+                || array_diff_key($groupInput, ['editions' => true, 'offers' => true])
+                || !is_array($groupInput['editions'] ?? []) || !is_array($groupInput['offers'] ?? [])
+            ) {
+                throw new AdminDenied('下書きの試験版または販売先を確認してください。', 422);
+            }
+            $group = $groupInput + ['editions' => [], 'offers' => []];
         }
         $prepare = fn(bool $lock) => $this->catalog->plan(
             $kind,
@@ -132,6 +330,7 @@ final class AdminPresentationController extends AdminController
             $lock,
             $revision,
             $sourceHash,
+            $group,
         );
 
         if ($operation === 'preview') {
@@ -149,6 +348,11 @@ final class AdminPresentationController extends AdminController
                 return $this->catalog->screen($kind, $scope, $code, $draft, $copy)
                     + ['plan' => $prepare(false)] + $scope;
             });
+            foreach (['editions' => 'groupEditions', 'offers' => 'groupOffers'] as $type => $viewKey) {
+                foreach ($group[$type] ?? [] as $id => $values) {
+                    $view[$viewKey][$id] = $values + $view[$viewKey][$id];
+                }
+            }
             $this->set(array_replace($view, [
                 'fields' => $view['plan']['payload']['fields'],
                 'offer' => $offer ?? [], 'requestId' => $requestId,
@@ -310,6 +514,19 @@ final class AdminPresentationController extends AdminController
         }
 
         return $this->redirectTo($path, ['code' => $code, 'saved' => 1]);
+    }
+
+    /** Read UUIDs generated by the existing individual editor and decision forms. */
+    private function uuid(mixed $value): string
+    {
+        if (
+            !is_string($value)
+            || !preg_match('/\\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\z/', $value)
+        ) {
+            throw new AdminDenied('受付IDまたは決定IDを確認してください。', 422);
+        }
+
+        return $value;
     }
 
     /** Verify a form revision or dry-run hash before comparing it on the writer. */

@@ -1,0 +1,407 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "certification-presentation-1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "format": {
+      "const": "certification-presentation-1"
+    },
+    "request_id": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+    },
+    "certification_code": {
+      "$ref": "#/$defs/code"
+    },
+    "profile": {
+      "$ref": "#/$defs/profile"
+    },
+    "exam_profiles": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/exam_profile"
+      },
+      "minItems": 1,
+      "maxItems": 100
+    },
+    "occurrences": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/occurrence"
+      },
+      "minItems": 1,
+      "maxItems": 100
+    }
+  },
+  "required": [
+    "format",
+    "request_id",
+    "certification_code"
+  ],
+  "anyOf": [
+    {
+      "required": [
+        "profile"
+      ]
+    },
+    {
+      "required": [
+        "exam_profiles"
+      ]
+    },
+    {
+      "required": [
+        "occurrences"
+      ]
+    }
+  ],
+  "$defs": {
+    "code": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "url": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "format": "uri",
+      "pattern": "^https://"
+    },
+    "date": {
+      "type": "string",
+      "format": "date",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "category": {
+          "enum": [
+            "NATIONAL",
+            "PUBLIC",
+            "PRIVATE",
+            "OTHER",
+            null
+          ]
+        },
+        "category_source_url": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/url"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "category_checked_on": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/date"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "category_conditions": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 500
+        }
+      },
+      "minProperties": 1
+    },
+    "exam_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "exam_version_code": {
+          "$ref": "#/$defs/code"
+        },
+        "difficulty_level": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 5
+        },
+        "difficulty_basis": {
+          "enum": [
+            "OFFICIAL",
+            "ESTIMATE",
+            null
+          ]
+        },
+        "difficulty_source_url": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/url"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "difficulty_checked_on": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/date"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "difficulty_conditions": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "study_hours_min": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "study_hours_max": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "study_basis": {
+          "enum": [
+            "OFFICIAL",
+            "ESTIMATE",
+            null
+          ]
+        },
+        "study_source_url": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/url"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "study_checked_on": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/date"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "study_conditions": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "pass_rate_pct": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "pass_exam_year": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 9999
+        },
+        "pass_exam_session": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "pass_source_url": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/url"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pass_checked_on": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/date"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pass_conditions": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "fee_jpy": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "fee_source_url": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/url"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fee_checked_on": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/date"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fee_conditions": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 500
+        }
+      },
+      "required": [
+        "exam_version_code"
+      ],
+      "minProperties": 2
+    },
+    "occurrence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "exam_version_code": {
+          "$ref": "#/$defs/code"
+        },
+        "code": {
+          "$ref": "#/$defs/code"
+        },
+        "kind": {
+          "enum": [
+            "FIXED",
+            "CBT",
+            "UNANNOUNCED"
+          ]
+        },
+        "official_url": {
+          "$ref": "#/$defs/url"
+        },
+        "checked_on": {
+          "$ref": "#/$defs/date"
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "rolling": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "exam_starts": {
+          "$ref": "#/$defs/boundary"
+        },
+        "exam_ends": {
+          "$ref": "#/$defs/boundary"
+        },
+        "apply_starts": {
+          "$ref": "#/$defs/boundary"
+        },
+        "apply_deadline": {
+          "$ref": "#/$defs/boundary"
+        }
+      },
+      "required": [
+        "exam_version_code",
+        "code",
+        "kind",
+        "official_url",
+        "checked_on"
+      ]
+    },
+    "boundary": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "date": {
+              "$ref": "#/$defs/date"
+            }
+          },
+          "required": [
+            "date"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "at": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,6})?\\+09:00$"
+            }
+          },
+          "required": [
+            "at"
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -93,17 +93,19 @@ final class Materials
         $rows = $this->db->execute("SELECT m.id,m.code,m.title,m.material_type,m.publisher,m.edition,m.isbn,
             m.description,map.learning_purpose,l.provider,l.affiliate_url,l.affiliate_html,
             c.code AS certification_code,c.name AS certification,e.code AS exam_code,e.name AS version,
-            a.alt_text,a.id AS image_id
+            a.alt_text,a.id AS image_id,m.material_image_id,i.alt_text AS approved_alt_text
             FROM material_exam_versions map JOIN exam_versions e ON e.id=map.exam_version_id
             JOIN certifications c ON c.id=e.certification_id JOIN materials m ON m.id=map.material_id
             JOIN material_links l ON l.material_id=m.id
             LEFT JOIN media_assets a ON a.id=m.image_asset_id AND a.status='PUBLISHED' AND a.media_type='IMAGE'
                 AND TRIM(a.rights_notes)<>'' AND TRIM(a.alt_text)<>''
+            LEFT JOIN material_images i ON i.id=m.material_image_id
             WHERE e.id=? AND c.status='PUBLISHED' AND e.status='PUBLISHED' AND m.status='PUBLISHED'
                 AND m.material_type IN ('REFERENCE','WORKBOOK')
                 AND l.status='PUBLISHED' AND l.checked_at<=UTC_TIMESTAMP(6)
             ORDER BY map.sort_order,m.id,l.sort_order,l.id", [$exam])->fetchAll('assoc');
         $books = [];
+        $images = new MaterialImages($this->db);
         foreach ($rows as $row) {
             $provider = $row['provider'];
             $url = $row['affiliate_url'];
@@ -112,7 +114,14 @@ final class Materials
                 continue;
             }
             $id = (int)$row['id'];
-            $books[$id] ??= $row + ['links' => [], 'exam' => $exam];
+            if (!isset($books[$id])) {
+                if ($row['material_image_id'] !== null) {
+                    $valid = $images->publishedPath($id) !== null;
+                    $row['image_id'] = $valid ? $row['material_image_id'] : null;
+                    $row['alt_text'] = $valid ? $row['approved_alt_text'] : null;
+                }
+                $books[$id] = $row + ['links' => [], 'exam' => $exam];
+            }
             $books[$id]['links'][] = ['label' => $provider, 'url' => $url, 'html' => $html];
         }
 

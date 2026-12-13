@@ -178,9 +178,12 @@ final class GuestDataInventory
                         'attach-material','detach-material','save-link')
                 OR (target_type IS NULL AND target_id IS NULL AND BINARY result='DENIED'
                     AND BINARY action IN ('catalog-draft-save','catalog-image-store',
-                        'catalog-stop','catalog-stop-offer'))
+                        'catalog-stop','catalog-stop-offer','catalog-batch-save',
+                        'catalog-draft-approve','catalog-draft-cancel'))
                 OR (target_id IS NOT NULL AND BINARY result='OK' AND (
-                    BINARY action='catalog-draft-save' AND BINARY target_type='catalog_import_items'
+                    BINARY action IN ('catalog-draft-save','catalog-draft-approve','catalog-draft-cancel')
+                        AND BINARY target_type='catalog_import_items'
+                    OR BINARY action='catalog-batch-save' AND BINARY target_type='catalog_import_batches'
                     OR BINARY action='catalog-image-store' AND BINARY target_type='material_images'
                     OR BINARY action='catalog-stop-offer' AND BINARY target_type='material_links'
                     OR BINARY action='catalog-stop' AND BINARY target_type IN

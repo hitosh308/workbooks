@@ -1,0 +1,61 @@
+{
+  "format": "certification-presentation-1",
+  "request_id": "6b42b9e0-ff35-4a15-afaf-f539ac930901",
+  "certification_code": "example-cert",
+  "profile": {
+    "category": "PRIVATE",
+    "category_source_url": "https://exam.example.invalid/about",
+    "category_checked_on": "2026-11-20"
+  },
+  "exam_profiles": [
+    {
+      "exam_version_code": "example-2026",
+      "difficulty_level": 2,
+      "difficulty_basis": "ESTIMATE",
+      "difficulty_conditions": "出題範囲と公式例題を比較した推定",
+      "difficulty_checked_on": "2026-11-20",
+      "study_hours_min": 20,
+      "study_hours_max": 35,
+      "study_basis": "OFFICIAL",
+      "study_source_url": "https://exam.example.invalid/study",
+      "study_checked_on": "2026-11-20",
+      "pass_rate_pct": 62.5,
+      "pass_exam_year": 2025,
+      "pass_exam_session": null,
+      "pass_source_url": "https://exam.example.invalid/results",
+      "pass_checked_on": "2026-11-20",
+      "pass_conditions": "年度集計（全開催回）",
+      "fee_jpy": 5000,
+      "fee_source_url": "https://exam.example.invalid/fees",
+      "fee_checked_on": "2026-11-20"
+    },
+    {
+      "exam_version_code": "example-2027",
+      "fee_jpy": 6000,
+      "fee_source_url": "https://exam.example.invalid/fees-2027",
+      "fee_checked_on": "2026-11-20"
+    }
+  ],
+  "occurrences": [
+    {
+      "exam_version_code": "example-2026",
+      "code": "example-2026-second",
+      "kind": "FIXED",
+      "title": "第2回",
+      "official_url": "https://exam.example.invalid/calendar",
+      "checked_on": "2026-11-20",
+      "exam_starts": {"date": "2026-12-20"},
+      "exam_ends": {"date": "2026-12-20"},
+      "apply_starts": {"date": "2026-11-20"},
+      "apply_deadline": {"at": "2026-12-15T17:00:00+09:00"}
+    },
+    {
+      "exam_version_code": "example-2027",
+      "code": "example-2027-cbt",
+      "kind": "CBT",
+      "rolling": 1,
+      "official_url": "https://exam.example.invalid/calendar",
+      "checked_on": "2026-11-20"
+    }
+  ]
+}

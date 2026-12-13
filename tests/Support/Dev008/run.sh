@@ -377,6 +377,8 @@ if [[ "${DEV021_GUEST_RELEASE:-0}" == 1 ]]; then
     [[ $(curl -sS -o /dev/null -w '%{http_code}' "$origin/js/analytics.js") == 503 ]]
     [[ $(curl -sS -o /dev/null -w '%{http_code}' "$origin/admin/catalog/images/fixture-cover") == 503 ]]
     [[ $(curl -sS -o /dev/null -w '%{http_code}' -X POST "$origin/admin/catalog/1/1/images") == 503 ]]
+    [[ $(curl -sS -o /dev/null -w '%{http_code}' "$origin/admin/catalog/drafts") == 503 ]]
+    [[ $(curl -sS -o /dev/null -w '%{http_code}' -X POST "$origin/admin/catalog/imports") == 503 ]]
     if php bin/cake.php purge_guest_sessions; then
         exit 1
     fi
