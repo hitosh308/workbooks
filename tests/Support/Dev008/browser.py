@@ -1381,8 +1381,12 @@ def run(origin, screenshots, executable, container):
         later = settings | {"operation_id": uuid4(), "question_count": 20}
         for operation in (settings, later, settings):
             assert api_request(ctx, origin, "/learning-preferences/bulk", "PUT", operation, actor).ok
-        page.goto(settings_url)
-        expect(page.locator('select[name="question_count"]')).to_have_value("20")
+        sql(container, set_standard.format("bulk"))
+        try:
+            assert page.goto(settings_url).ok
+            expect(page.locator('select[name="question_count"]')).to_have_value("20")
+        finally:
+            sql(container, set_standard.format("2026"))
         print("ブックマーク・設定 PASS: 100件上限、解除後登録、古い操作の再送で逆戻りなし")
         print("実測: 通常・復習各4演習、計170枠、100件ブックマーク", bulk_file.stat().st_size, "bytes")
         ctx.close()
