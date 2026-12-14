@@ -84,22 +84,13 @@ require __DIR__ . '/seo.php';
             $standardId = $item['default_exam_version_id'];
             $standard = $versions[$standardId] ?? null;
             $count = $versionCounts[$standardId] ?? 0;
-            $otherVersions = [];
-            if (!$standard) {
-                foreach ($versions as $candidate) {
-                    if ($candidate['certification_id'] === $item['id']) {
-                        $otherVersions[] = $candidate['name'] . ' ' . ($versionCounts[$candidate['id']] ?? 0) . '問';
-                    }
-                }
-            }
             $labels = array_column(array_intersect_key($categories, array_flip($memberships[$item['id']] ?? [])), 'name');
             ?>
             <div class="col">
                 <?= $this->element('ui/certification', [
                     'name' => $item['name'],
                     'version' => $standard ? $standard['name'] : '標準公開版は未設定',
-                    'questionCount' => $standard || !$otherVersions ? $count : null,
-                    'otherVersions' => $otherVersions,
+                    'questionCount' => $count,
                     'categories' => $labels,
                     'aliases' => $aliases[$item['id']] ?? [],
                     'url' => '/certifications/' . rawurlencode($item['code']),

@@ -1196,18 +1196,22 @@ def run(origin, screenshots, executable, container):
         print("実測: 複数の確定・終了済み演習を含む検証用Session", guest_file.stat().st_size, "bytes")
         ctx = browser.new_context()
         page = ctx.new_page()
-        small_exam = origin + "/certifications/sample-ai/2025"
-        page.goto(small_exam)
-        page.get_by_role("button", name="クイック演習（全分野から5問）").click()
-        expect(page.get_by_role("heading", name="出題数の確認")).to_be_visible()
-        page.get_by_role("button", name="1問で開始").click()
-        expect(page.locator("main")).to_contain_text("第1問 / 1問")
+        small_exam = origin + "/certifications/sample-ai"
+        set_standard = """UPDATE certifications c JOIN exam_versions e ON e.certification_id=c.id
+            SET c.default_exam_version_id=e.id WHERE c.code='sample-ai' AND e.code='{}'"""
+        sql(container, set_standard.format("2025"))
+        try:
+            page.goto(small_exam)
+            page.get_by_role("button", name="クイック演習（全分野から5問）").click()
+            expect(page.get_by_role("heading", name="出題数の確認")).to_be_visible()
+            page.get_by_role("button", name="1問で開始").click()
+            expect(page.locator("main")).to_contain_text("第1問 / 1問")
+        finally:
+            sql(container, set_standard.format("2026"))
 
         page.goto(origin + "/practice/setup?certification_code=sample-empty&exam_version_code=2026")
-        with page.expect_response(lambda response: response.request.method == "POST") as no_questions:
-            page.get_by_role("button", name="演習を開始").click()
-        assert no_questions.value.status == 409
-        expect(page.get_by_text("出題可能な問題がありません。")).to_be_visible()
+        expect(page.get_by_text("演習は準備中です。", exact=False)).to_be_visible()
+        expect(page.get_by_role("button", name="演習を開始")).to_have_count(0)
         print("不足・0問 PASS: クイック1問の調整確認、0問開始拒否")
 
         def begin_individual():

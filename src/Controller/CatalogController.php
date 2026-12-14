@@ -218,7 +218,11 @@ final class CatalogController extends AppController
         $items = $query->limit($home ? 6 : 20)->page($page)->all()->toList();
         $ids = array_column($items, 'id');
         $versions = $catalog->versions($ids);
-        $versionCounts = (new PublicQuestions($this->getTableLocator()))->counts(array_keys($versions));
+        $standardVersions = array_intersect_key($versions, array_flip(array_column(
+            array_filter($items, static fn(array $item): bool => $item['default_exam_version_id'] !== null),
+            'default_exam_version_id',
+        )));
+        $versionCounts = (new PublicQuestions($this->getTableLocator()))->counts(array_keys($standardVersions));
         $memberships = $catalog->memberships($ids);
         $aliases = $catalog->aliases($ids);
         $params = array_filter(

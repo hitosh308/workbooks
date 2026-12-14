@@ -55,7 +55,7 @@
     <?php endif; ?>
     <div class="dashboard-actions">
         <?= $this->Html->link('実力テスト設定', '/mock-test/setup?' . http_build_query([
-            'certification_code' => $session['certification_code'], 'exam_version_code' => $session['exam_code'],
+            'certification_code' => $session['certification_code'],
         ]), ['class' => 'btn btn-outline-primary']) ?>
 
         <?= $this->Html->link('復習メニュー', '/review?' . http_build_query([

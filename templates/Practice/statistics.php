@@ -60,7 +60,7 @@ $accuracy = [
             <?= $this->Html->link('復習メニュー', '/review?' . $selection, ['class' => 'btn btn-primary']) ?>
             <?= $this->Html->link('試験版詳細', '/certifications/' . $examPath, ['class' => 'btn btn-outline-primary']) ?>
             <?php if ($progress['total'] > 0) : ?>
-                <?= $this->Html->link('演習設定', '/practice/setup?' . $selection, ['class' => 'btn btn-outline-primary']) ?>
+                <?= $this->Html->link('演習設定', '/practice/setup?' . http_build_query(['certification_code' => $certification]), ['class' => 'btn btn-outline-primary']) ?>
             <?php endif; ?>
         </div>
     </section>

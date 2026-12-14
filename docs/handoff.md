@@ -1,5 +1,6 @@
 # Codex引継ぎ
 ## 現在の作業状況
+- IMP-VER-001-STEP3は `feature/imp-ver-001`、基準main `353abc5b`。既存の管理指定を通常の新規演習・復習に統一。旧版参照・履歴文脈と既存JSON APIを維持。実装後はPRのCIとPMレビューを確認する。配備は別承認。[設計・試験・リリース前確認](imp-ad-002-rev01.md#imp-ver-001-標準試験版による新規演習)
 - AUT-011-ERR02-STEP7-C01-FIX01は `fix/aut-011-err02-step7-c01-fix01`。基準main `7691e461` は [PR #118](https://github.com/hitosh308/workbooks/pull/118) 統合後で [CI #346](https://github.com/hitosh308/workbooks/actions/runs/49219096946) 成功、検証配備済み（オーナー報告）。`queue-hold partial:inspect` で未定義ROOTとなる原因を独立CLIで再現し、完成ZIP・S050・独立レビューのSchema参照をクラスの配置基準へ修正。次回はドラフトPRと最新CIのPMレビュー後、別承認で検証配備とAUT-REQ-004全50問の比較範囲確認を再開する。46問の登録復旧は見送り。
 - IMP-AD-009は `feature/imp-ad-009`。基準main `2e8c43ab` の [CI](https://github.com/hitosh308/workbooks/actions/runs/49093795169) は成功。S005・S006・S011・S014で、書籍・Udemyは広告販売先がなくても正規URLで公開できる。既存の検証環境では第19世代への移行・紹介／日程7件承認・教材9件下書き登録まで完了済み（オーナー報告）。次回は最新PR HEADのCIとレビューを確認し、別承認の配備後に既存9件を個別確認する。発売前教材の公開時期はOWNERが判断する。[設計・画面・隔離受入](imp-ad-002-rev01.md#16-imp-ad-009-教材公開と広告掲載条件の分離) · [登録手順](catalog-import.md) · [制作標準](catalog-production.md)
 - AUT-015-REV01は基準main `ddfc69b3` の `feature/aut-015`・PR #108を継続。R01はQueueと設定取得の前後版を通して照合し、取得間の変更を拒否。R02はSHA名の固定原本を重複排除して依頼にSHA・取得版を保存し、既存暗号化保全に追加。旧インライン読取互換・品質・容量・登録・環境分離を維持。関連PHPUnit 214件（11.145秒）、隔離MySQL 78件（46.997秒）、CS 317ファイル・PHPStan成功。前HEAD CI #316成功（7分29秒）。実環境・Drive・cron・本番・main未操作。[列定義・移行・運用・試験](aut-015.md)。次回は最新CIとレビュー、別承認の現地切替・復元受入を確認する。
@@ -20,7 +21,6 @@
 - AUT-004 REV01は基準main `bb791c88` に反映済み。改訂ごとのレビュー会話・担当の照合、支援データの取得から初回利用開始までの36時間判定を継承する。[契約と検証](aut-004.md) · [PR #89](https://github.com/hitosh308/workbooks/pull/89)
 - AUT-003（PR #88）は `bab44a3` でmainに統合済み。全資格・全問題版の整合スナップショット、収録集計と固定 `support.zip` の生成・読戻しを実装。[main CI #268](https://github.com/hitosh308/workbooks/actions/runs/48509975447) は全13ジョブ成功（7分17秒）。実Drive、配備、日次cronは承認後の工程。[出力仕様・試験・障害対応](aut-003.md)
 - AUT-002（PR #87）は `c2e6d2e` でmainに統合済み。独自プロパティを任意化し、承認済みDriveフォルダ構成に対応。[main CI #266](https://github.com/hitosh308/workbooks/actions/runs/48503949520) は全13ジョブ成功（7分24秒）。検証環境の実Drive受入、AUT-004・005の投入ZIP環境照合、AUT-005の冪等性とAUT-QA-001の正式ルール改訂は後続。[承認・運用・受入結果](aut-002.md) · [PR #87](https://github.com/hitosh308/workbooks/pull/87)
-
 - CNT-112-I13は `feature/cnt-112-i13` で公式サイト、根拠資料、Markdown、教材、管理資料の外部リンクアイコンを統一。楽天指定HTMLは原本と別タブの表示案内を維持。次回はPR最新HEADの全回帰CIの結果・実測時間とオーナーレビューを確認する。[PR一覧](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fcnt-112-i13) · [受入検証・画面キャプチャ](ui-design/cnt-112-i13/README.md)
 - CNT-112-I12（PR #84）は `d60e545` でmainに統合済み。S047に試験版ステータス検索を追加し、S049とドロップダウン、GETパラメーター検証を共通化。[全回帰CI #259](https://github.com/hitosh308/workbooks/actions/runs/48445838322) は全13ジョブ成功。[AC01〜20・SQL計測・画面キャプチャ](ui-design/cnt-112-i12/README.md)
 - CNT-112-I06（PR #83）は `bff92a0` でmainに統合済み。S049の資格＞試験版＞問題のツリー、最新版の複数状態検索、収録履歴と未収録の表示、独立ページングを追加。[AC01〜42・SQL計測・画面キャプチャ](ui-design/cnt-112-i06/README.md)

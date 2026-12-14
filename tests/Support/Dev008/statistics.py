@@ -194,7 +194,7 @@ def run(origin, container, executable, fixture, screenshots):
         for path in (CATALOG, CATALOG + "/2026"):
             assert guest[0].goto(origin + path).ok
             expect(guest[0].get_by_role("progressbar", name="学習進捗率")).to_have_attribute("value", "0")
-            expect(guest[0].get_by_text("公開 5問", exact=False)).to_be_visible()
+            expect(guest[0].get_by_text("収録問題 5問", exact=True)).to_be_visible()
         assert guest[0].goto(origin + "/mypage").ok
         assert set(storage.glob("sess_*")) == initial
         stats(owner, 0, 5, 0, ["未測定"] * 4)

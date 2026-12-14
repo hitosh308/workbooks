@@ -80,7 +80,7 @@ def run(origin, container, executable, fixture):
         before_files = set(storage.glob("sess_*"))
         guest = learner()
         page, _ = guest
-        assert page.goto(origin + "/certifications/sample-ai/2026").ok
+        assert page.goto(origin + "/certifications/sample-ai").ok
         page.get_by_role("link", name="実力テスト", exact=True).click()
         assert "/mock-test/setup" in page.url
         expect(page.locator('select[name=question_count]')).to_have_value("20")
@@ -621,8 +621,17 @@ def run(origin, container, executable, fixture):
             })
             assert started["question_count"] == count
             assert query(f"SELECT COUNT(*) FROM learning_session_items WHERE learning_session_id='{started['session_id']}'") == str(count)
-        assert page.goto(origin + SETUP.replace("exam_version_code=2026", "exam_version_code=2025")).ok
-        expect(page.get_by_text("この試験版では実力テストを実施できません。")).to_be_visible()
+        old_setup = origin + SETUP.replace("exam_version_code=2026", "exam_version_code=2025")
+        assert page.goto(old_setup).status == 409
+        expect(page.get_by_role("link", name="資格詳細へ")).to_have_attribute("href", "/certifications/sample-ai")
+        designate = """UPDATE certifications c JOIN exam_versions e ON e.certification_id=c.id
+            SET c.default_exam_version_id=e.id WHERE c.code='sample-ai' AND e.code='{}'"""
+        query(designate.format("2025"))
+        try:
+            assert page.goto(old_setup).ok
+            expect(page.get_by_text("この試験版では実力テストを実施できません。")).to_be_visible()
+        finally:
+            query(designate.format("2026"))
 
         query("UPDATE exam_versions SET test_enabled=1 WHERE certification_id="
               "(SELECT id FROM certifications WHERE code='sample-empty')")
