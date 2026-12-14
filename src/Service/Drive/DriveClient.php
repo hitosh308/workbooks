@@ -236,11 +236,17 @@ final class DriveClient
             $response = $this->json($this->http->request(new Request('GET', $url, $headers), $limit));
             $sheet = $response['sheets'][0] ?? [];
             $data = $sheet['data'][0]['rowData'] ?? [];
-            if (
-                $before !== $this->sheetVersion(true) || ($sheet['properties']['sheetId'] ?? null) !== $tab
-                || ($sheet['properties']['title'] ?? null) !== 'ResultsV2' || count($data) > 5001
-            ) {
-                throw new DriveFailure('sheet_identity');
+            if (($sheet['properties']['sheetId'] ?? null) !== $tab) {
+                throw new DriveFailure('sheet_tab_id');
+            }
+            if (($sheet['properties']['title'] ?? null) !== 'ResultsV2') {
+                throw new DriveFailure('sheet_tab_title');
+            }
+            if (count($data) > 5001) {
+                throw new DriveFailure('sheet_row_limit');
+            }
+            if ($before !== $this->sheetVersion(true)) {
+                throw new DriveFailure('sheet_version_changed', true);
             }
             $rows = [];
             foreach ($data as $row) {
@@ -265,7 +271,10 @@ final class DriveClient
         if ($actual === $next) {
             return;
         }
-        if ($actual !== $previous || count($next) > 5001) {
+        if (count($next) > 5001) {
+            throw new DriveFailure('sheet_row_limit');
+        }
+        if ($actual !== $previous) {
             throw new DriveFailure('sheet_conflict');
         }
         $rows = [];
@@ -285,9 +294,17 @@ final class DriveClient
             throw new DriveFailure('capacity');
         }
         $this->http->requireVerificationTime();
-        $this->http->request(new Request('POST', $this->settings->resultsSheetUrl(true), $headers, $body), $limit);
-        if ($read() !== $next) {
-            throw new DriveFailure('sheet_readback');
+        try {
+            $this->http->request(new Request('POST', $this->settings->resultsSheetUrl(true), $headers, $body), $limit);
+        } catch (DriveFailure $failure) {
+            throw new DriveFailure($failure->category, $failure->retryable, $failure->category === 'transport');
+        }
+        try {
+            if ($read() !== $next) {
+                throw new DriveFailure('sheet_readback');
+            }
+        } catch (DriveFailure $failure) {
+            throw new DriveFailure($failure->category, $failure->retryable, true);
         }
     }
 
@@ -494,17 +511,24 @@ final class DriveClient
             );
             ($this->admit)();
             $this->http->requireVerificationTime();
-            $ambiguous = false;
+            $writeFailure = null;
             try {
                 $this->http->request($request, self::JSON_LIMIT)->getBody()->close();
             } catch (DriveFailure $failure) {
                 if (!$failure->retryable && !in_array($failure->category, ['capacity', 'local_io'], true)) {
                     throw $failure;
                 }
-                $ambiguous = true;
+                $writeFailure = $failure;
             }
             try {
-                $record = $this->verifyUpdate($this->fetchRecord($target['id']), $hash);
+                [$record, $file] = $this->verified($this->fetchRecord($target['id']));
+                fclose($file);
+                if (!hash_equals($record['sha256Checksum'], $hash)) {
+                    if ($writeFailure !== null && $writeFailure->retryable && self::matches($before, $record)) {
+                        throw $writeFailure;
+                    }
+                    throw new DriveFailure('integrity');
+                }
                 if (
                     !self::matches(['id' => $before['id'], 'mimeType' => $before['mimeType'],
                     'version' => $before['version']], $record)
@@ -512,10 +536,10 @@ final class DriveClient
                     throw new DriveFailure('changed');
                 }
             } catch (DriveFailure $failure) {
-                throw new DriveFailure($failure->category, updateUnconfirmed: true);
+                throw new DriveFailure($failure->category, $failure->retryable, updateUnconfirmed: true);
             }
 
-            return ['file' => $record, 'result' => $ambiguous ? 'reconciled' : 'updated'];
+            return ['file' => $record, 'result' => $writeFailure !== null ? 'reconciled' : 'updated'];
         } finally {
             $source->close();
         }

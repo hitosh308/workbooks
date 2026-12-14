@@ -48,6 +48,24 @@ def moment(hours=-1):
 
 
 class Parity(unittest.TestCase):
+    def test_work_blocks_existing_or_unconfirmed_submissions(self):
+        request = {"request_sha256": "a" * 64, "run_id": "run-" + "b" * 32,
+                   "completion_folder_id": "pending", "evidence_folder_id": "evidence"}
+        queue = {"number": 2, "request": request}
+        inventory = {"queue_number": 2, "request_sha256": request["request_sha256"], "run_id": request["run_id"],
+                     "completion": {"folder_id": "pending", "complete": True, "names": []},
+                     "evidence": {"folder_id": "evidence", "complete": True, "names": []}}
+        batch.require_empty_submissions(queue, inventory)
+        for role in ("completion", "evidence"):
+            with self.assertRaisesRegex(ValueError, "existing submission"):
+                batch.require_empty_submissions(queue, inventory | {role: inventory[role] | {"names": ["submitted"]}})
+            with self.assertRaisesRegex(ValueError, "inventory incomplete"):
+                batch.require_empty_submissions(queue, inventory | {role: inventory[role] | {"complete": False}})
+        with self.assertRaisesRegex(ValueError, "inventory binding"):
+            batch.require_empty_submissions(queue | {"number": 3}, inventory)
+        with self.assertRaisesRegex(ValueError, "inventory binding"):
+            batch.require_empty_submissions(queue, None)
+
     def test_batch_source_vectors(self):
         fixed, reviewed = "2026-12-13T00:00:00Z", "2026-12-13T01:00:00Z"
         url = "https://example.org/fictional"
@@ -764,6 +782,7 @@ def batch_fixture(directory, raw, common=False, original=None, scenario="default
     official = {"format": "aut-comparison-population-1", "rows": []}
     request = batch.RULE | {"format": "aut-production-request-2", "generation": "fixture", "requested": 50,
         "request_id": "batch-one", "run_id": "run-"+"a"*32, "created_by": "work", "skill_commit": "f"*40,
+        "completion_folder_id": "pending", "evidence_folder_id": "evidence",
         "plan": {f"P{i:04}": {"sort_order": i, "choice_count": 4, "practice_only": False, "difficulty": "BASIC",
                  "knowledge": master["knowledge"], "domains": [master["domain"]], "learning_goal": f"goal-{i}",
                  "syllabus_ids": ["synthetic"]} for i in range(1, 51)},
@@ -775,13 +794,16 @@ def batch_fixture(directory, raw, common=False, original=None, scenario="default
     if original:
         request = original["request"]
     queue = {"environment": "staging", "request": request, "generation": "fixture", "format": "aut-drive-queue-2",
-             "state": "READY", "official_examples": official}
+             "state": "READY", "number": 1, "official_examples": official}
     p.save(directory / "queue.json", queue)
     observed = {"generation": "fixture", "file_id": "support", "parent_id": "parent",
                 "worker": "work", "started_at": c.now(), "downloaded_at": c.now()}
     if original:
         observed.update(version="2", after_version="3")
-    batch.start(directory, queue, raw, observed, "f"*40)
+    inventory = {"queue_number": 1, "request_sha256": request["request_sha256"], "run_id": request["run_id"],
+                 "completion": {"folder_id": "pending", "complete": True, "names": []},
+                 "evidence": {"folder_id": "evidence", "complete": True, "names": []}}
+    batch.start(directory, queue, raw, observed, "f"*40, inventory)
     saved = p.load(directory / "run.json")["observation"]
     assert saved["version"] == observed.get("version") and saved["after_version"] == observed.get("after_version")
     assert saved["zip_sha256"] == c.sha(raw) and saved["zip_size"] == len(raw)

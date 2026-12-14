@@ -46,7 +46,7 @@ final class DriveHttp
     {
         // Leave time for the upload, two metadata requests and the readback.
         if ($this->deadline - hrtime(true) < 4 * $this->settings->timeout() * 1000000000) {
-            throw new DriveFailure('deadline');
+            throw new DriveFailure('deadline', true);
         }
     }
 
@@ -86,7 +86,7 @@ final class DriveHttp
             ($this->admit)();
             $remaining = intdiv($this->deadline - hrtime(true), 1000000);
             if ($remaining < 1) {
-                throw new DriveFailure('deadline');
+                throw new DriveFailure('deadline', true);
             }
             $body = $this->files->scratch();
             $retryAfter = 0;
@@ -104,6 +104,7 @@ final class DriveHttp
                 }
                 throw match (true) {
                     $status === 401 || ($method === 'POST' && $status === 400) => new DriveFailure('authentication'),
+                    $status === 403 && self::rateLimited($body) => new DriveFailure('rate_limit', true),
                     $status === 403 || $status === 404 => new DriveFailure('permission'),
                     $status === 408 || $status === 429 || $status >= 500 => new DriveFailure('transport', true),
                     $method === 'PATCH' && $status >= 200 && $status < 300 => new DriveFailure('transport', true),
@@ -122,6 +123,26 @@ final class DriveHttp
                 sleep($delay);
             }
         }
+    }
+
+    /** @param resource $body Private response spool. */
+    private static function rateLimited($body): bool
+    {
+        rewind($body);
+        $bytes = stream_get_contents($body, 65536);
+        $payload = is_string($bytes) ? json_decode($bytes, true) : null;
+        $errors = $payload['error']['errors'] ?? null;
+        if (!is_array($errors) || !$errors) {
+            return false;
+        }
+        foreach ($errors as $error) {
+            $reason = is_array($error) ? $error['reason'] ?? null : null;
+            if (!in_array($reason, ['rateLimitExceeded', 'userRateLimitExceeded'], true)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**

@@ -40,6 +40,7 @@ use Cake\Database\Exception\QueryException;
 use Cake\Database\StatementInterface;
 use Closure;
 use DateTimeImmutable;
+use DateTimeZone;
 use PHPUnit\Framework\Attributes\TestWith;
 use Psr\Http\Message\RequestInterface;
 use RuntimeException;
@@ -227,6 +228,7 @@ final class AutRegistrationMysqlTest extends DriveClientTest
             self::assertSame($registered, $process($path, $pkg, $proof));
             if ($allPass) {
                 self::assertSame(50, $this->reviewCount());
+                $this->checkBatchDailyResultRecovery($fixture, $request, $registered, $run);
 
                 return;
             }
@@ -324,6 +326,162 @@ final class AutRegistrationMysqlTest extends DriveClientTest
             putenv('APP_ENV=dev004-isolated');
             putenv($rule === false ? 'AUT_QUALITY_APPROVED_RULE_V2' : 'AUT_QUALITY_APPROVED_RULE_V2=' . $rule);
         }
+    }
+
+    /**
+     * @param array<string,mixed> $request
+     * @param array<string,mixed> $result
+     */
+    private function checkBatchDailyResultRecovery(string $fixture, array $request, array $result, DriveRun $run): void
+    {
+        $this->comparisonQueue($request);
+        $config = QueueDocument::read($this->private . '/drive.json');
+        $this->profile(['registration_enabled' => '1', 'max_attempts' => '1'] + $config);
+        $settings = DriveSettings::load($this->private, 'staging');
+        $profile = QueueProfile::load($this->private, $settings);
+        $batch = new BatchQueue($this->private, $profile, true);
+        $id = $request['request_id'];
+        $attempt = $this->batchAttempt($fixture);
+        $completion = $this->batchFile($fixture . '/completion.zip', $attempt, $result['drive_file_id']);
+        $completion['version'] = $result['drive_version'];
+        $evidence = $this->batchFile($fixture . '/evidence.zip', $attempt, 'evidence-one');
+        $journal = $this->private . '/aut-batch-state.json';
+        QueueDocument::save($journal, [
+            'active' => $id,
+            'last_day' => (new DateTimeImmutable('yesterday', new DateTimeZone('Asia/Tokyo')))->format('Y-m-d'),
+            'waiting' => [$id => 0, 'next-request' => 1],
+            'entries' => [$id => [
+                'request' => $request, 'profile' => $profile->digest, 'state' => 'RECEIVED', 'published' => true,
+                'attempt_id' => $attempt, 'package_id' => $result['package_id'], 'counts' => $result['counts'],
+                'completion' => $completion, 'evidence' => $evidence, 'attempts' => [],
+                'db_resolution_required' => true, 'results_pending' => false, 'sheet_pending' => true,
+            ]],
+        ] + $batch->state());
+
+        $queue = '{}';
+        $queueVersion = 1;
+        $rows = [['values' => array_map(static fn($value) => [
+            'userEnteredValue' => ['stringValue' => $value],
+        ], BatchQueue::HEADER)]];
+        $fault = 'artifact';
+        $queueWrites = $sheetWrites = 0;
+        $this->override = function (RequestInterface $http) use (
+            $completion,
+            $evidence,
+            $fixture,
+            $request,
+            &$queue,
+            &$queueVersion,
+            &$rows,
+            &$fault,
+            &$queueWrites,
+            &$sheetWrites,
+        ): ?array {
+            $id = basename($http->getUri()->getPath());
+            $media = str_contains($http->getUri()->getQuery(), 'alt=media');
+            if (in_array($id, ['evidence', 'requests'], true)) {
+                return [200, ['id' => $id, 'trashed' => false, 'parents' => ['exchange'], 'mimeType' => DriveSettings::FOLDER]];
+            }
+            if ($id === $completion['id'] || $id === $evidence['id']) {
+                $role = $id === $completion['id'] ? 'completion' : 'evidence';
+                $file = $role === 'completion' ? $completion : $evidence;
+                if ($media) {
+                    return $fault === 'artifact' ? [503, 'private response'] : [200, file_get_contents("$fixture/$role.zip")];
+                }
+
+                return [200, [
+                    'parents' => [$role === 'completion' ? 'pending' : 'evidence'], 'trashed' => false,
+                    'name' => $request['run_id'] . '-' . $file['attempt'] . '-' . $role . '.zip',
+                    'createdTime' => $file['submitted_at'], 'size' => (string)$file['size'],
+                    'owners' => [['emailAddress' => 'worker@example.invalid']],
+                    'lastModifyingUser' => ['emailAddress' => 'worker@example.invalid'],
+                ] + $file];
+            }
+            if ($id === 'fixed-queue') {
+                if ($http->getMethod() === 'PATCH') {
+                    $queue = (string)$http->getBody();
+                    $queueVersion++;
+                    $queueWrites++;
+                }
+
+                return $media ? [200, $queue] : [200, [
+                    'id' => $id, 'trashed' => false, 'parents' => ['requests'], 'name' => 'queue.json',
+                    'mimeType' => DriveSettings::JSON, 'version' => (string)$queueVersion, 'size' => (string)strlen($queue),
+                    'sha256Checksum' => hash('sha256', $queue),
+                ]];
+            }
+            if ($id === 'display:batchUpdate') {
+                $rows = QueueDocument::decode((string)$http->getBody())['requests'][0]['updateCells']['rows'];
+                $sheetWrites++;
+
+                return [503, 'lost response'];
+            }
+            if ($id === 'display') {
+                if ($http->getUri()->getHost() === 'sheets.googleapis.com') {
+                    return [200, ['sheets' => [['properties' => ['sheetId' => 42, 'title' => 'ResultsV2'],
+                        'data' => [['rowData' => $rows]]]]]];
+                }
+
+                return [200, ['id' => $id, 'trashed' => false, 'parents' => ['requests'],
+                    'mimeType' => 'application/vnd.google-apps.spreadsheet', 'version' => '4',
+                    'owners' => [['emailAddress' => 'owner@example.invalid']], 'capabilities' => ['canEdit' => true]]];
+            }
+            if ($id === 'results' && $fault === 'result_readback' && $http->getMethod() === 'GET' && $this->patches > 0) {
+                return [503, 'private response'];
+            }
+
+            return null;
+        };
+        QueueDocument::save($this->work . '/queue-publication.json', [
+            'generation' => 'prior', 'environment' => 'staging',
+            'confirmed' => ['id' => 'fixed-queue', 'version' => '1', 'sha256Checksum' => hash('sha256', $queue)],
+        ]);
+        $daily = fn(string $command) => $run->exclusive(fn() => (new QueueCommands(
+            $this->private,
+            $this->work,
+            $settings,
+            $run,
+            $this->client(...),
+            fn() => $this->db,
+        ))->execute($command, []));
+        self::assertTrue($this->failure('transport', fn() => $daily('queue-register'))->retryable);
+        self::assertTrue(QueueDocument::read($journal)['entries'][$id]['db_resolution_required']);
+        self::assertSame(0, $this->patches);
+
+        $fault = null;
+        $original = $this->work . '/in-batch-' . $completion['sha256Checksum'] . '.zip';
+        $this->write($original, 'modified original');
+        self::assertFalse($this->failure('evidence_hash', fn() => $daily('queue-tick'))->retryable);
+        self::assertSame('modified original', file_get_contents($original));
+        self::assertTrue(QueueDocument::read($journal)['entries'][$id]['db_resolution_required']);
+        $this->write($original, file_get_contents($fixture . '/completion.zip'));
+
+        $fault = 'result_readback';
+        $this->disconnect = true;
+        $failure = $this->failure('transport', fn() => $daily('queue-tick'));
+        self::assertTrue($failure->retryable && $failure->updateUnconfirmed);
+        $saved = QueueDocument::read($journal)['entries'][$id];
+        self::assertSame('DONE', $saved['state']);
+        self::assertFalse($saved['db_resolution_required']);
+        self::assertTrue($saved['results_pending']);
+
+        $fault = null;
+        $this->disconnect = false;
+        self::assertTrue($this->failure('transport', fn() => $daily('queue-register'))->updateUnconfirmed);
+        self::assertSame('transport', QueueDocument::read($journal)['sheet_error']);
+        $recovered = $daily('queue-tick');
+        self::assertSame($result, $recovered['result']);
+        self::assertFalse($recovered['results_pending']);
+        self::assertFalse($recovered['sheet_pending']);
+        $final = QueueDocument::read($journal);
+        self::assertNull($final['active']);
+        self::assertArrayNotHasKey('outbox', $final);
+        self::assertArrayNotHasKey('next-request', $final['entries']);
+        self::assertSame(1, $this->patches);
+        self::assertSame(1, $queueWrites);
+        self::assertSame(1, $sheetWrites);
+        self::assertSame(50, $this->reviewCount());
+        self::assertSame(1, (int)$this->db->execute('SELECT COUNT(*) FROM aut_registration_results')->fetchColumn(0));
     }
 
     /**
@@ -440,6 +598,32 @@ final class AutRegistrationMysqlTest extends DriveClientTest
                 $this->failure($reason, static fn() => $files->select($fixed, $data, $official));
             }
         }
+        $original = $entry['attempts'][$next]['evidence']['second'];
+        $pending = ['request' => $queue['request'], 'attempts' => [$next => $entry['attempts'][$next]]];
+        unlink($this->work . '/in-batch-' . $original['sha256Checksum'] . '.zip');
+        $unavailable = true;
+        $run = $queue['request']['run_id'];
+        $this->override = static function (RequestInterface $http) use ($original, $fixture, $run, &$unavailable): ?array {
+            return match (basename($http->getUri()->getPath())) {
+                'evidence' => [200, ['id' => 'evidence', 'trashed' => false, 'parents' => ['exchange'],
+                    'mimeType' => DriveSettings::FOLDER]],
+                'second' => str_contains($http->getUri()->getQuery(), 'alt=media')
+                    ? ($unavailable ? [503, 'private response'] : [200, file_get_contents("$fixture/alternate/evidence.zip")])
+                    : [200, [
+                        'parents' => ['evidence'], 'trashed' => false,
+                        'name' => $run . '-' . $original['attempt'] . '-evidence.zip',
+                        'createdTime' => $original['submitted_at'], 'size' => (string)$original['size'],
+                        'owners' => [['emailAddress' => 'worker@example.invalid']],
+                        'lastModifyingUser' => ['emailAddress' => 'worker@example.invalid'],
+                    ] + $original],
+                default => null,
+            };
+        };
+        $receive = fn() => $files->select($pending, $data, $official);
+        self::assertTrue($this->failure('transport', $receive)->retryable);
+        $unavailable = false;
+        self::assertSame($next, $receive()[0]->submission['attempt_id']);
+        $this->override = null;
     }
 
     /** @param array<string,mixed> $request */
@@ -590,6 +774,7 @@ final class AutRegistrationMysqlTest extends DriveClientTest
             self::fail('The mismatched review must still fail registration validation');
         } catch (AdminDenied $error) {
             self::assertStringContainsString('根拠資料', $error->getMessage());
+            self::assertSame('reference_tuple_missing_or_repeated', $error->validationCondition);
         }
         $this->write($this->private . '/aut-queue.stop', 'stop');
         $commands = new QueueCommands(
@@ -1583,7 +1768,7 @@ final class AutRegistrationMysqlTest extends DriveClientTest
             ->fetchAll('num');
         $this->commit = false;
         $this->disconnect = true;
-        self::assertTrue($this->failure('integrity', fn() => $this->registerPackage())->updateUnconfirmed);
+        self::assertTrue($this->failure('transport', fn() => $this->registerPackage())->updateUnconfirmed);
         $result = $this->audits[0];
         self::assertSame('REGISTERED', $result['status']);
         self::assertSame(2, $result['counts']['registered']);
@@ -1626,7 +1811,7 @@ final class AutRegistrationMysqlTest extends DriveClientTest
         $this->pack(comment: 'Different compressed bytes');
         $this->commit = false;
         $this->disconnect = true;
-        self::assertTrue($this->failure('integrity', fn() => $this->registerPackage())->updateUnconfirmed);
+        self::assertTrue($this->failure('transport', fn() => $this->registerPackage())->updateUnconfirmed);
         self::assertSame([$result], json_decode($this->results, true, flags: JSON_THROW_ON_ERROR)['results']);
         $this->commit = true;
         $this->disconnect = false;
