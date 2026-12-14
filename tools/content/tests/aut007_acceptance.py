@@ -706,7 +706,7 @@ class Work(unittest.TestCase):
             c.read_support(self.support.read_bytes(), "staging", 100)
 
 
-def batch_fixture(directory, raw, common=False, original=None):
+def batch_fixture(directory, raw, common=False, original=None, source_mismatch=False):
     manifest, authoring, _, _ = c.read_support(raw, "staging", batch=True)
     master = next(row for row in authoring["domain_knowledge"] if row["certification"] == batch.RULE["certification"])
     source = next(row for row in authoring["sources"] if row["code"] == "FIXTURE-SOURCE")
@@ -746,6 +746,7 @@ def batch_fixture(directory, raw, common=False, original=None):
     groups = batch.freeze(directory, 1, drafts)
     rights = {"status": "PERMITTED", "terms": "fixture terms", "basis": "synthetic"}
     contexts = {}
+    revised_id = "P0025" if source_mismatch else "P0004"
     for group, bundle in groups.items():
         context = f"context-{group}"
         event = {"reviewer": agent | {"id": "reviewer", "context_id": context},
@@ -763,17 +764,17 @@ def batch_fixture(directory, raw, common=False, original=None):
                               for k in sorted(batch.CHECKS)],
                    "major_defects": [], "rights": {"rights_checked_at": c.now(), "authorship_rights": rights,
                    "sources": [ref | {"url": source["url"], "rights": rights, "basis": "fixture", "checked_at": c.now()}]}}
-            if key == "P0004":
+            if key == revised_id:
                 out["checks"][0]["result"] = "NOT_CHECKED"
-            if key == "P0001" or key == "P0002" and not common:
+            if key == "P0001" or (not common and key == "P0002") or (source_mismatch and key == "P0003"):
                 out["checks"][0]["result"] = "FAIL"
                 out["major_defects"].append({"scope": "BATCH" if common else "ITEM", "id": "defect-" + key, "reason": "fictional error",
                                              "stage": "B", "at": c.now()})
             reports[key] = {"reviewer_context_id": context, "output": out, "sent": value["release"],
                             "sent_at": c.now(), "received_at": c.now()}
         batch.review(directory, 1, reports)
-        if "P0004" in reports:
-            ident = "P0004"
+        if revised_id in reports:
+            ident = revised_id
             draft = drafts[ident]
             fixed = draft | {"reason": "synthetic clarification",
                              "question": draft["question"] | {"explanation": "clarification"}}
@@ -792,6 +793,8 @@ def batch_fixture(directory, raw, common=False, original=None):
             sent = batch.seal(directory, 2, group, event)
             output = reports[ident]["output"]
             output["checks"][0]["result"] = "PASS"
+            if source_mismatch:
+                output["rights"]["sources"][0]["reference_location"] = "different fictional section"
             output["rights"]["rights_checked_at"] = output["rights"]["sources"][0]["checked_at"] = c.now()
             report = {"reviewer_context_id": context, "output": output, "sent": sent[ident]["release"],
                       "sent_at": c.now(), "received_at": c.now()}
@@ -801,7 +804,7 @@ def batch_fixture(directory, raw, common=False, original=None):
               "conditions": "fixture", "basis": "fixture", "distractors": "fixture"} for key in pairs}
               for ident, pairs in machine["pairs"].items() if ident in contexts}
     reasons = {key: "fixture exception" for key in request["plan"] if key not in contexts or key == "P0001"
-               or key == "P0002" and not common}
+               or (key == "P0002" and not common) or (source_mismatch and key == "P0003")}
     result = batch.finish(directory, {"machine": machine, "checked_at": c.now(), "semantic": checks, "reasons": reasons})
     if common:
         assert result["counts"] == {"requested": 50, "passed": 0, "produced": 3, "held": 2, "failed": 1}
@@ -809,7 +812,7 @@ def batch_fixture(directory, raw, common=False, original=None):
         assert not (directory / "completion.zip").exists()
         batch.evidence(directory)
         return
-    assert result["counts"]["passed"] == 48
+    assert result["counts"]["passed"] == (47 if source_mismatch else 48)
     batch.evidence(directory, "alternate" if original else "completion", (directory / "completion.zip").read_bytes())
 
 
@@ -822,6 +825,8 @@ if __name__ == "__main__":
         batch_fixture(directory / "alternate", raw, original=p.load(directory / "queue.json"))
         (directory / "common").mkdir()
         batch_fixture(directory / "common", raw, common=True)
+        (directory / "paired").mkdir()
+        batch_fixture(directory / "paired", raw, source_mismatch=True)
     elif len(sys.argv) == 4 and sys.argv[1] == "--mysql-fixture":
         work = Work()
         work.prepare(Path(sys.argv[3]), Path(sys.argv[2]))
