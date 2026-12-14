@@ -138,7 +138,8 @@ final class AutContentArchive
         if (($value->format ?? null) !== $format) {
             throw new AdminDenied("$format の形式識別子が一致しません。", 422);
         }
-        $schema = json_decode((string)file_get_contents(ROOT . '/resources/content/aut-content.schema.json'));
+        $schemaPath = dirname(__DIR__, 3) . '/resources/content/aut-content.schema.json';
+        $schema = json_decode((string)file_get_contents($schemaPath));
         $error = (new Validator())->validate($value, $schema)->error();
         if ($error !== null) {
             $paths = array_keys((new ErrorFormatter())->format($error));
