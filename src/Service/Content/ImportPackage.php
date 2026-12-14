@@ -31,7 +31,7 @@ final class ImportPackage
         }
         $json = file_get_contents($path) ?: '';
         $value = json_decode($json, false, 64);
-        $schema = json_decode((string)file_get_contents(ROOT . '/resources/content/review.schema.json'));
+        $schema = json_decode((string)file_get_contents(dirname(__DIR__, 3) . '/resources/content/review.schema.json'));
         $error = (new Validator())->validate($value, $schema)->error();
         if ($error !== null) {
             throw new AdminDenied('レビューSchemaに一致しません。' .
@@ -109,7 +109,7 @@ final class ImportPackage
             throw new AdminDenied('JSONは2 MiB以下にしてください。', 413);
         }
         $value = json_decode($json, false, 64);
-        $schemaJson = file_get_contents(ROOT . '/resources/content/import.schema.json');
+        $schemaJson = file_get_contents(dirname(__DIR__, 3) . '/resources/content/import.schema.json');
         $schema = json_decode($schemaJson ?: '', flags: JSON_THROW_ON_ERROR);
         $error = (new Validator())->validate($value, $schema)->error();
         if ($error !== null) {

@@ -59,6 +59,70 @@ final class AutContentPackageTest extends TestCase
         self::assertSame($result->zipSha256, $this->verify($archivePath)->zipSha256);
     }
 
+    public function testCliValidatesSchemasBeforeLoadingTheDatabaseBootstrap(): void
+    {
+        $manifest = array_replace($this->documents['manifest.json'], [
+            'format' => 'aut-content-2',
+            'rule_version' => 'AUT012-PRE-1.0',
+            'approval_ref' => 'AUT010-J18',
+            'skill_commit' => str_repeat('a', 40),
+            'generation' => 'fixture-generation',
+            'attempt_id' => '352fde12-ccdd-4fd8-a9b9-f84d893e09d5',
+            'request_sha256' => str_repeat('b', 64),
+        ]);
+        $manifest['counts']['requested'] = 50;
+        $manifest['support'] += ['format' => 'support-2', 'projection_sha256' => str_repeat('c', 64)];
+        $script = <<<'PHP'
+            use App\Service\Admin\AdminDenied;
+            use App\Service\Content\AutContentArchive;
+            use App\Service\Content\ImportPackage;
+            use Cake\Datasource\ConnectionManager;
+
+            $root = $argv[1];
+            require $root . '/vendor/autoload.php';
+            require $root . '/config/environment.php';
+            if (defined('ROOT')) {
+                throw new RuntimeException('The CLI fixture must start without application paths.');
+            }
+            $manifest = AutContentArchive::document(stream_get_contents(STDIN), 'aut-content-2');
+            $archive = AutContentArchive::read($root . '/tools/content/examples/aut-004/completion.zip');
+            ImportPackage::readJson($archive['files']['content.json']);
+            ImportPackage::readReview($root . '/tools/content/examples/output/review.json');
+            $manifest['counts']['requested'] = 49;
+            try {
+                AutContentArchive::document(json_encode($manifest, JSON_THROW_ON_ERROR), 'aut-content-2');
+                throw new RuntimeException('The CLI accepted an invalid batch manifest.');
+            } catch (AdminDenied $error) {
+                if ($error->getCode() !== 422) {
+                    throw $error;
+                }
+            }
+
+            define('WORKBOOKS_TEST_BOOTSTRAP', true);
+            require $root . '/config/bootstrap.php';
+            if (ROOT !== $root || (int)ConnectionManager::get('test')->execute('SELECT 1')->fetchColumn(0) !== 1) {
+                throw new RuntimeException('The application bootstrap did not open the isolated test database.');
+            }
+            echo "ok\n";
+            PHP;
+        $process = proc_open(
+            [PHP_BINARY, '-d', 'display_errors=stderr', '-r', $script, ROOT],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pipes,
+            $this->directory,
+        );
+        self::assertIsResource($process);
+        fwrite($pipes[0], self::encode($manifest));
+        fclose($pipes[0]);
+        $output = stream_get_contents($pipes[1]);
+        $errors = stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        self::assertSame(0, proc_close($process), (string)$errors);
+        self::assertSame('', $errors);
+        self::assertSame("ok\n", $output);
+    }
+
     public static function scopes(): array
     {
         return [
