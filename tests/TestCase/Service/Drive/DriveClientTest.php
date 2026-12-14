@@ -20,6 +20,7 @@ use App\Service\Drive\SupportRefresh;
 use Cake\Database\Connection;
 use Closure;
 use DateTimeImmutable;
+use DateTimeZone;
 use Firebase\JWT\JWT;
 use Firebase\JWT\Key;
 use GuzzleHttp\Psr7\Request;
@@ -196,6 +197,7 @@ class DriveClientTest extends TestCase
         SupportReceipts::confirmIssuance($this->work, $manifest, $file, 'support-folder');
         $receipt = SupportReceipts::readIssuance($this->work, $manifest['snapshot_id']);
         $this->version = 9;
+        SupportReceipts::confirmIssuance($this->work, $manifest, $this->client()->metadata('support'), 'support-folder');
         $settings = DriveSettings::load($this->private, 'staging');
         $commands = new QueueCommands(
             $this->private,
@@ -206,7 +208,8 @@ class DriveClientTest extends TestCase
             static fn() => throw new RuntimeException('DB must not be used'),
         );
         $method = new ReflectionMethod($commands, 'support');
-        [$observedReceipt] = $method->invoke($commands, $this->client(), new DateTimeImmutable('2026-12-10T01:00:00Z'));
+        $verifiedAt = (new DateTimeImmutable($manifest['generated_at']))->modify('+1 second');
+        [$observedReceipt] = $method->invoke($commands, $this->client(), $verifiedAt);
         self::assertSame($receipt, $observedReceipt);
         self::assertSame($receipt, SupportReceipts::readIssuance($this->work, $manifest['snapshot_id']));
         $audit = json_decode(file_get_contents($this->work . '/support-observation-'
@@ -227,7 +230,7 @@ class DriveClientTest extends TestCase
         $this->failure('queue_artifact_changed', fn() => $method->invoke(
             $commands,
             $this->client(),
-            new DateTimeImmutable('2026-12-10T01:00:00Z'),
+            $verifiedAt,
         ));
     }
 
@@ -304,11 +307,12 @@ class DriveClientTest extends TestCase
         self::assertSame(1, $this->patches);
     }
 
-    public function testAmbiguousUpdateWithDifferentBytesStopsWithoutResend(): void
+    public function testInterruptedUpdateWithUnchangedBaseWaitsForNextInvocation(): void
     {
         $this->disconnect = true;
         $this->commit = false;
-        $failure = $this->failure('integrity', fn() => $this->client()->update('results'));
+        $failure = $this->failure('transport', fn() => $this->client()->update('results'));
+        self::assertTrue($failure->retryable);
         self::assertTrue($failure->updateUnconfirmed);
         self::assertSame(1, $this->patches);
     }
@@ -411,6 +415,27 @@ class DriveClientTest extends TestCase
         $failure = $this->failure('transport', fn() => $this->client()->metadata('results'));
         self::assertNull($failure->getPrevious());
         self::assertSame(1, $calls);
+    }
+
+    public function testOnlyRecognizedGoogle403RateLimitsAreRetryable(): void
+    {
+        $this->profile(['max_attempts' => '1']);
+        $reasons = ['rateLimitExceeded'];
+        $this->override = static function (RequestInterface $request) use (&$reasons): ?array {
+            if ($request->getUri()->getPath() !== '/drive/v3/files/exchange') {
+                return null;
+            }
+
+            return [403, ['error' => ['errors' => array_map(static fn(string $reason) => [
+                'reason' => $reason, 'message' => 'private response',
+            ], $reasons)]]];
+        };
+        $read = fn() => $this->client()->metadata('results');
+        self::assertTrue($this->failure('rate_limit', $read)->retryable);
+        $reasons = ['userRateLimitExceeded'];
+        self::assertTrue($this->failure('rate_limit', $read)->retryable);
+        $reasons[] = 'insufficientPermissions';
+        self::assertFalse($this->failure('permission', $read)->retryable);
     }
 
     /** @return iterable<string,array{int,string}> */
@@ -586,7 +611,17 @@ class DriveClientTest extends TestCase
         ], BatchQueue::HEADER)]];
         $writes = 0;
         $tab = 42;
-        $this->override = static function (RequestInterface $request) use (&$rows, &$writes, &$tab): ?array {
+        $title = 'ResultsV2';
+        $changing = true;
+        $version = 4;
+        $this->override = static function (RequestInterface $request) use (
+            &$rows,
+            &$writes,
+            &$tab,
+            &$title,
+            &$changing,
+            &$version,
+        ): ?array {
             $uri = $request->getUri();
             $id = basename($uri->getPath());
             if ($uri->getHost() === 'sheets.googleapis.com') {
@@ -607,7 +642,11 @@ class DriveClientTest extends TestCase
                 self::assertSame('display', $id);
                 self::assertStringContainsString('ResultsV2%21A%3AT', $uri->getQuery());
 
-                return [200, ['sheets' => [['properties' => ['sheetId' => $tab, 'title' => 'ResultsV2'],
+                if ($changing) {
+                    $version++;
+                }
+
+                return [200, ['sheets' => [['properties' => ['sheetId' => $tab, 'title' => $title],
                     'data' => [['rowData' => $rows]]]]]];
             }
 
@@ -615,7 +654,7 @@ class DriveClientTest extends TestCase
                 'requests' => [200, ['id' => $id, 'trashed' => false, 'parents' => ['exchange'],
                     'mimeType' => DriveSettings::FOLDER]],
                 'display' => [200, ['id' => $id, 'trashed' => false, 'parents' => ['requests'],
-                    'mimeType' => 'application/vnd.google-apps.spreadsheet', 'version' => '4',
+                    'mimeType' => 'application/vnd.google-apps.spreadsheet', 'version' => (string)$version,
                     'owners' => [['emailAddress' => 'owner@example.invalid']], 'capabilities' => ['canEdit' => true]]],
                 default => null,
             };
@@ -625,15 +664,23 @@ class DriveClientTest extends TestCase
             0 => 'request-A', 1 => 'DONE', 13 => 48, 17 => '=literal', 18 => false, 19 => false,
         ])];
         $sync = static fn() => $client->syncResults([BatchQueue::HEADER], $next);
-        $this->failure('transport', $sync);
+        self::assertTrue($this->failure('sheet_version_changed', $sync)->retryable);
+        self::assertSame(0, $writes);
+        $changing = false;
+        self::assertTrue($this->failure('transport', $sync)->updateUnconfirmed);
         $sync();
         $tab = 0;
-        $this->failure('sheet_identity', $sync);
+        self::assertFalse($this->failure('sheet_tab_id', $sync)->retryable);
         $tab = 42;
+        $title = 'Unexpected';
+        $this->failure('sheet_tab_title', $sync);
+        $title = 'ResultsV2';
         $rows[1]['values'][0]['userEnteredValue'] = ['stringValue' => 'another'];
         $this->failure('sheet_conflict', $sync);
         $rows[1]['values'][0]['userEnteredValue'] = ['formulaValue' => '=1'];
         $this->failure('sheet_value', $sync);
+        $rows = array_fill(0, 5002, []);
+        $this->failure('sheet_row_limit', $sync);
         self::assertSame(1, $writes);
     }
 
@@ -846,6 +893,8 @@ class DriveClientTest extends TestCase
         $lost = true;
         $readBackFails = false;
         $changedMedia = false;
+        $googleUnavailable = false;
+        $applyWrite = true;
         $updates = 0;
         $this->override = static function (RequestInterface $request) use (
             &$media,
@@ -854,9 +903,15 @@ class DriveClientTest extends TestCase
             &$updates,
             &$readBackFails,
             &$changedMedia,
+            &$googleUnavailable,
+            &$applyWrite,
         ): ?array {
             $id = basename($request->getUri()->getPath());
             if ($id === 'requests') {
+                if ($googleUnavailable) {
+                    return [503, 'private response'];
+                }
+
                 return [200, ['id' => $id, 'trashed' => false, 'parents' => ['exchange'],
                     'mimeType' => DriveSettings::FOLDER]];
             }
@@ -866,10 +921,12 @@ class DriveClientTest extends TestCase
             if ($request->getMethod() === 'PATCH') {
                 self::assertSame('Bearer fixture-write', $request->getHeaderLine('Authorization'));
                 self::assertSame('application/json', $request->getHeaderLine('Content-Type'));
-                $media = (string)$request->getBody();
-                $version++;
                 $updates++;
-                $changedMedia = true;
+                if ($applyWrite) {
+                    $media = (string)$request->getBody();
+                    $version++;
+                    $changedMedia = true;
+                }
 
                 return [$lost ? 503 : 200, '{}'];
             }
@@ -924,6 +981,16 @@ class DriveClientTest extends TestCase
         $batch = ['format' => 'aut-drive-queue-2', 'generation' => 'second', 'previous_generation' => 'fixture',
             'environment' => 'staging', 'state' => 'READY'];
         $this->failure('queue_generation', fn() => $queue->sync(['previous_generation' => 'other'] + $batch));
+        $googleUnavailable = true;
+        self::assertTrue($this->failure('transport', fn() => $queue->sync($batch))->retryable);
+        self::assertSame(2, $updates);
+        $googleUnavailable = false;
+        $lost = true;
+        $applyWrite = false;
+        self::assertTrue($this->failure('transport', fn() => $queue->sync($batch))->retryable);
+        self::assertSame(3, $updates);
+        $applyWrite = true;
+        $lost = false;
         $published = $queue->sync($batch);
         self::assertSame($published, $queue->sync($batch));
         self::assertSame('aut-drive-queue-2', json_decode($media, true)['format']);
@@ -933,7 +1000,7 @@ class DriveClientTest extends TestCase
         $media = $original;
         $this->failure('queue_publication', fn() => $queue->sync($projection));
         $this->failure('queue_publication', fn() => $queue->sync($batch));
-        self::assertSame(3, $updates);
+        self::assertSame(4, $updates);
     }
 
     /** Exercise a freshly generated MySQL archive using the same fixture transport as the isolated Drive cases. */
@@ -966,8 +1033,9 @@ class DriveClientTest extends TestCase
         self::assertSame($manifest['comparison_digest'], $result['comparison_digest']);
     }
 
-    private function supportCandidate(string $pending, string $id): void
+    protected function supportCandidate(string $pending, string $id, string $age = '-1 minute'): void
     {
+        $time = new DateTimeImmutable($age, new DateTimeZone('UTC'));
         $authoring = '{"format":"authoring-1","questions":[]}';
         $coverage = '{"format":"coverage-1"}';
         $authoringHash = hash('sha256', $authoring);
@@ -976,8 +1044,8 @@ class DriveClientTest extends TestCase
             'format' => SupportArchive::FORMAT,
             'snapshot_id' => $id,
             'environment' => 'staging',
-            'acquired_at' => '2026-12-10T00:00:00.000000Z',
-            'generated_at' => '2026-12-10T00:00:01.000000Z',
+            'acquired_at' => $time->format('Y-m-d\TH:i:s.u\Z'),
+            'generated_at' => $time->modify('+1 second')->format('Y-m-d\TH:i:s.u\Z'),
             'counts' => ['questions' => 0, 'logical_questions' => 0, 'inclusions' => 0, 'published_active_inclusions' => 0],
             'files' => [
                 SupportArchive::AUTHORING => ['size' => strlen($authoring), 'sha256' => $authoringHash],

@@ -59,7 +59,7 @@ final class StagingAutPreservation
         foreach (['aut-queue-state.json', 'aut-batch-state.json', 'aut-queue-profile.json', 'aut-official/index.json',
             'aut-production-' . str_repeat('[0-9a-f]', 64) . '.json',
             'verification.json', 'verification-*.json', 'sakura-shared-mysql.json', 'success.json',
-            'drive-work/queue-publication.json', 'drive-work/batch-publication.json',
+            'drive-work/queue-publication.json', 'drive-work/batch-publication.json', 'drive-work/support-publication.json',
             'drive-work/registration-results.json', 'drive-work/support.zip',
             'drive-work/support-' . str_repeat('[0-9a-f]', 32) . '.zip',
             'drive-work/in-queue-plan-support.zip',

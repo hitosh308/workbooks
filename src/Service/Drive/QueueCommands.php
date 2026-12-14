@@ -24,6 +24,7 @@ final readonly class QueueCommands
     /**
      * @param \Closure():\App\Service\Drive\DriveClient $drive
      * @param \Closure():\Cake\Database\Connection $database
+     * @param (\Closure(array<string,mixed>):void)|null $audit
      */
     public function __construct(
         private string $private,
@@ -32,6 +33,7 @@ final readonly class QueueCommands
         private DriveRun $run,
         private Closure $drive,
         private Closure $database,
+        private ?Closure $audit = null,
     ) {
     }
 
@@ -64,6 +66,7 @@ final readonly class QueueCommands
                 $this->drive,
                 $this->database,
                 $profile,
+                $this->audit,
             ))->execute($command, $input, $manualIssue);
         }
         $queue = new ProductionQueue(

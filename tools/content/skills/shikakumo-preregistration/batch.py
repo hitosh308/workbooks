@@ -119,7 +119,24 @@ def support_observation(request, raw, observation):
     return observation | measured | {"zip_size": len(raw), "zip_sha256": digest}
 
 
-def start(root, queue, raw, observation, commit):
+def require_empty_submissions(queue, inventory):
+    request = queue["request"]
+    number = queue.get("number")
+    c.require(isinstance(inventory, dict) and type(number) is int and number > 0
+              and type(inventory.get("queue_number")) is int and inventory["queue_number"] == number
+              and inventory.get("request_sha256") == request["request_sha256"]
+              and inventory.get("run_id") == request["run_id"], "submission inventory binding")
+    for role in ("completion", "evidence"):
+        folder = request.get(role + "_folder_id")
+        listing = inventory.get(role)
+        c.require(isinstance(folder, str) and w.DRIVE_ID.fullmatch(folder)
+                  and isinstance(listing, dict) and listing.get("folder_id") == folder
+                  and listing.get("complete") is True and isinstance(listing.get("names"), list),
+                  "submission inventory incomplete")
+        c.require(not listing["names"], "existing submission: leave this run for receipt")
+
+
+def start(root, queue, raw, observation, commit, inventory):
     request = queue["request"]
     pinned = request["support"]
     official = queue["official_examples"]
@@ -137,6 +154,7 @@ def start(root, queue, raw, observation, commit):
               and request["official_sha256"] == c.digest(official)
               and (policy["official_mode"] != c.PUBLIC_REFERENCE or c.digest(official) == policy["official_index_sha256"]),
               "request, generation, rule, official inventory or skill mismatch")
+    require_empty_submissions(queue, inventory)
     manifest, authoring, coverage, projection = c.read_support(raw, "staging", batch=True)
     verified = c.now()
     observation = support_observation(request, raw, observation)
@@ -611,7 +629,8 @@ def main():
         if args.step == "start":
             data = p.load(args.input)
             commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, text=True).strip()
-            return start(root, data["queue"], w.read_file(Path(data["support_path"])), data["observation"], commit)
+            return start(root, data["queue"], w.read_file(Path(data["support_path"])), data["observation"],
+                         commit, data.get("submission_inventory"))
         if args.step == "freeze":
             return freeze(root, args.revision, p.load(args.input))
         if args.step == "seal":

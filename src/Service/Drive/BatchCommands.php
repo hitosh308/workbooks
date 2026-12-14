@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Drive;
 
 use App\Poc07\AtomicFile;
+use App\Service\Admin\AdminDenied;
 use App\Service\Content\AutContentPackage;
 use App\Service\Content\AutQualityRule;
 use App\Service\Content\AutRegistration;
@@ -32,6 +33,7 @@ final class BatchCommands
     /**
      * @param \Closure():\App\Service\Drive\DriveClient $client
      * @param \Closure():\Cake\Database\Connection $database
+     * @param (\Closure(array<string,mixed>):void)|null $audit
      */
     public function __construct(
         private string $private,
@@ -41,6 +43,7 @@ final class BatchCommands
         private Closure $client,
         private Closure $database,
         private QueueProfile $profile,
+        private ?Closure $audit = null,
     ) {
     }
 
@@ -105,6 +108,9 @@ final class BatchCommands
             );
         }
         $this->ledger();
+        if (!$entry && isset($queue->state()['outbox'])) {
+            $queue->sync($this->drive);
+        }
         if (!$entry && $command === 'queue-tick') {
             $entry = $this->prepare($manualIssue);
             $queue = $this->queue;
@@ -121,6 +127,9 @@ final class BatchCommands
         if ($entry['db_resolution_required']) {
             $prior = AutRegistrationResults::previous($this->db, $entry['completion']['sha256Checksum']);
             if ($prior !== null && !$prior['retryable']) {
+                foreach (['completion', 'evidence'] as $role) {
+                    $this->files->preserve($entry[$role], $request['run_id'], 'batch-' . $role);
+                }
                 $this->record($entry, $prior);
             }
         }
@@ -156,7 +165,6 @@ final class BatchCommands
         } catch (DriveFailure $failure) {
             $entry['sheet_pending'] = true;
             $queue->put($entry);
-            $queue->sheetFailure($failure->category);
             throw $failure;
         }
         $entry['sheet_pending'] = false;
@@ -269,9 +277,20 @@ final class BatchCommands
             return;
         }
         $this->queue->put($entry);
+        $attempt = null;
+        $phase = 'select';
         try {
-            $selected = $this->files->select($entry, $support, $official);
+            $selected = $this->files->select(
+                $entry,
+                $support,
+                $official,
+                static function (string $id, string $stage) use (&$attempt, &$phase): void {
+                    $attempt = $id;
+                    $phase = $stage;
+                },
+            );
             if ($selected !== null) {
+                $phase = 'support_observe';
                 SupportReceipts::observe(
                     $this->work,
                     $this->settings,
@@ -289,6 +308,9 @@ final class BatchCommands
                 ], true))
             ) {
                 throw $error;
+            }
+            if (!$error instanceof DriveFailure) {
+                $this->auditInvalid($error, $request, $attempt, $phase);
             }
             $this->hold($entry, $error instanceof DriveFailure ? $error->category : 'batch_invalid');
 
@@ -321,9 +343,37 @@ final class BatchCommands
             return;
         }
         $acquired = AutContentPackage::instant($request['support']['manifest']['acquired_at']);
-        if ($entry['state'] === 'READY' && !$observed && $acquired->modify('+36 hours') < new DateTimeImmutable()) {
-            $this->hold($entry, 'support_stale');
+        if ($entry['state'] === 'READY' && $acquired->modify('+36 hours') < new DateTimeImmutable()) {
+            $this->hold($entry, $observed ? 'support_stale_submission' : 'support_stale');
         }
+    }
+
+    /** @param array<string,mixed> $request */
+    private function auditInvalid(Throwable $error, array $request, ?string $attempt, string $phase): void
+    {
+        if ($this->audit === null) {
+            return;
+        }
+        $root = dirname(__DIR__, 3) . '/';
+        $location = static fn(string $file, int $line): ?string => str_starts_with($file, $root . 'src/')
+            ? substr($file, strlen($root)) . ':' . $line
+            : null;
+        $condition = null;
+        foreach ($error->getTrace() as $frame) {
+            if (isset($frame['file'], $frame['line'])) {
+                $condition = $location($frame['file'], $frame['line']);
+                if ($condition !== null) {
+                    break;
+                }
+            }
+        }
+        ($this->audit)([
+            'request_id' => $request['request_id'], 'run_id' => $request['run_id'], 'attempt_id' => $attempt,
+            'phase' => $phase, 'exception_class' => get_class($error),
+            'thrown_at' => $location($error->getFile(), $error->getLine()),
+            'condition' => $error instanceof AdminDenied ? $error->validationCondition : null,
+            'condition_at' => $condition,
+        ]);
     }
 
     /**

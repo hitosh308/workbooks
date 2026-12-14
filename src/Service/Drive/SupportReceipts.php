@@ -32,11 +32,22 @@ final class SupportReceipts
      */
     public static function confirmIssuance(string $work, array $manifest, array $file, string $parent): void
     {
-        self::save(self::path($work, $manifest['snapshot_id'], issuance: true), [
+        $path = self::path($work, $manifest['snapshot_id'], issuance: true);
+        $record = [
             'manifest' => $manifest, 'drive_file_id' => $file['id'], 'drive_version' => $file['version'],
             'drive_parent_id' => $parent, 'mime_type' => $file['mimeType'],
             'zip_size' => $file['size'], 'zip_sha256' => $file['sha256Checksum'],
-        ]);
+        ];
+        if (DriveSettings::exists($path)) {
+            $previous = self::record($path);
+            $version = $previous['drive_version'] ?? null;
+            QueueDocument::check(is_string($version) && DriveClient::matches([
+                'id' => $file['id'], 'version' => $version,
+            ], $file) && array_replace($record, ['drive_version' => $version]) === $previous, 'support_integrity');
+
+            return;
+        }
+        self::save($path, $record);
     }
 
     /** @return array<string,mixed> Drive read-back tied to the original verified manifest. */

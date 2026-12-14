@@ -15,6 +15,7 @@ use App\Service\Content\Queue\BatchQueue;
 use App\Service\Content\Queue\QueueDocument;
 use App\Service\Content\Queue\QueueEvidenceArchive;
 use Cake\Database\Connection;
+use Closure;
 use Psr\Http\Message\StreamInterface;
 use ZipArchive;
 
@@ -37,8 +38,17 @@ final readonly class BatchFiles
     {
         $name = 'batch-' . $file['sha256Checksum'] . '.zip';
         $path = $this->work . '/in-' . $name;
-        if ($refresh || !DriveSettings::exists($path)) {
-            $this->drive->inspectQueueArtifact($file, $run, $role, function (StreamInterface $body) use ($name): void {
+        $cached = DriveSettings::exists($path);
+        if ($refresh || !$cached) {
+            $this->drive->inspectQueueArtifact($file, $run, $role, function (
+                StreamInterface $body,
+            ) use (
+                $name,
+                $cached,
+            ): void {
+                if ($cached) {
+                    return;
+                }
                 $stream = $body->detach();
                 QueueDocument::check(is_resource($stream), 'local_io');
                 try {
@@ -78,9 +88,10 @@ final readonly class BatchFiles
      * @param array<string,mixed> $entry
      * @param array{authoring:array<string,mixed>,coverage:array<string,mixed>,projection:array<string,mixed>} $support
      * @param array<string,mixed> $official
+     * @param (\Closure(string,string):void)|null $checking
      * @return array{\App\Service\Content\Queue\BatchEvidence,array<string,mixed>,array<string,mixed>|null,string}|null
      */
-    public function select(array &$entry, array $support, array $official): ?array
+    public function select(array &$entry, array $support, array $official, ?Closure $checking = null): ?array
     {
         $request = $entry['request'];
         $run = $request['run_id'];
@@ -88,6 +99,7 @@ final readonly class BatchFiles
             if (isset($entry['attempt_id']) && $attempt !== $entry['attempt_id']) {
                 continue;
             }
+            $checking?->__invoke($attempt, 'submission');
             $available = QueueSubmissions::select(array_values($files['completion'] ?? []));
             if ($available !== null) {
                 $this->preserve($available, $run, 'batch-completion', false);
@@ -121,7 +133,7 @@ final readonly class BatchFiles
                             && is_int($submission['completion']['size'] ?? null))), 'queue_submission');
             } catch (DriveFailure $failure) {
                 $zip?->close();
-                if (isset($entry['attempt_id'])) {
+                if (isset($entry['attempt_id']) || $failure->retryable) {
                     throw $failure;
                 }
                 $entry['attempts'][$attempt]['error'] = $failure->category;
@@ -143,8 +155,10 @@ final readonly class BatchFiles
                     QueueDocument::check($completion['size'] === $submission['completion']['size']
                         && $completion['sha256Checksum'] === $submission['completion']['sha256'], 'evidence_hash');
                     $path = $this->preserve($completion, $run, 'batch-completion', false);
+                    $checking?->__invoke($attempt, 'completion');
                     $package = self::completion($path, $request);
                 }
+                $checking?->__invoke($attempt, 'evidence');
                 $proof = BatchEvidence::verify($zip, $request, $support, $official, $package);
                 QueueDocument::check(
                     $completion !== null || empty($files['completion']),

@@ -292,6 +292,7 @@ final class PreregistrationReview
                 && $item['authorship_rights']['status'] === 'PERMITTED'
                 && $fixed <= $rightsChecked && $rightsChecked <= $reviewed,
             '正解・解説の資料または問題の権利・利用条件の確認証跡が不足しています。',
+            'source_count_purpose_or_authorship_rights',
         );
         $expected = array_fill_keys(array_map(ImportPackage::digest(...), $references), true);
         foreach ($item['sources'] as $source) {
@@ -299,16 +300,23 @@ final class PreregistrationReview
             $reference = ImportPackage::digest(array_intersect_key($source, array_flip([
                 'code', 'reference_location', 'purpose',
             ])));
+            $message = '根拠資料・参照箇所・確認日時または資料の権利証跡が一致しません。';
+            AutContentPackage::require(isset($expected[$reference]), $message, 'reference_tuple_missing_or_repeated');
             AutContentPackage::require(
-                isset($expected[$reference]) && QuestionMarkdown::isAllowedLink($source['url'])
-                    && (!isset($catalog[$code]) || $catalog[$code]['url'] === $source['url'])
-                    && AutContentPackage::instant($source['checked_at']) <= $reviewed
-                    && $source['rights']['status'] === 'PERMITTED',
-                '根拠資料・参照箇所・確認日時または資料の権利証跡が一致しません。',
+                QuestionMarkdown::isAllowedLink($source['url'])
+                    && (!isset($catalog[$code]) || $catalog[$code]['url'] === $source['url']),
+                $message,
+                'source_url',
             );
+            AutContentPackage::require(
+                AutContentPackage::instant($source['checked_at']) <= $reviewed,
+                $message,
+                'source_checked_at',
+            );
+            AutContentPackage::require($source['rights']['status'] === 'PERMITTED', $message, 'source_rights');
             unset($expected[$reference]);
         }
-        AutContentPackage::require(!$expected, 'すべての根拠資料に確認証跡が必要です。');
+        AutContentPackage::require(!$expected, 'すべての根拠資料に確認証跡が必要です。', 'source_coverage');
     }
 
     /**

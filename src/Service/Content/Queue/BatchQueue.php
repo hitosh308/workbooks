@@ -7,6 +7,7 @@ use App\Service\Content\AutContentPackage;
 use App\Service\Content\AutQualityRule;
 use App\Service\Content\ImportPackage;
 use App\Service\Drive\DriveClient;
+use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveSettings;
 use DateTimeImmutable;
 use DateTimeZone;
@@ -325,18 +326,17 @@ final class BatchQueue
             $rows = $this->state['outbox'] ?? $this->rows();
             $this->state['outbox'] = $rows;
             $this->save();
-            $drive->syncResults($this->state['sheet'], $rows);
+            try {
+                $drive->syncResults($this->state['sheet'], $rows);
+            } catch (DriveFailure $failure) {
+                $this->state['sheet_error'] = $failure->category;
+                $this->save();
+                throw $failure;
+            }
             $this->state['sheet'] = $rows;
             unset($this->state['outbox'], $this->state['sheet_error']);
             $this->save();
         } while ($rows !== $this->rows());
-    }
-
-    /** Journal a failed readback without changing the authoritative outcome. */
-    public function sheetFailure(string $reason): void
-    {
-        $this->state['sheet_error'] = $reason;
-        $this->save();
     }
 
     /** UTC journal instant. */

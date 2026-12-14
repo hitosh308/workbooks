@@ -68,6 +68,7 @@ $audit = static function (
     string $result,
     ?string $error = null,
     bool $updateUnconfirmed = false,
+    array $details = [],
 ) use (
     &$environment,
     &$counts,
@@ -98,7 +99,7 @@ $audit = static function (
             'snapshot_id' => $snapshotId, 'acquired_at' => $acquiredAt, 'counts' => $counts,
         ];
     }
-    fwrite(STDERR, json_encode($record, JSON_THROW_ON_ERROR) . "\n");
+    fwrite(STDERR, json_encode($record + $details, JSON_THROW_ON_ERROR) . "\n");
 };
 
 $finished = false;
@@ -185,7 +186,11 @@ try {
                 $input = trim($bytes) === '{}' ? [] : QueueDocument::decode($bytes);
             }
 
-            return (new QueueCommands($private, $work, $settings, $run, $drive, $db))
+            $validation = static function (array $fields) use ($audit): void {
+                $audit('validation_failed', 'batch_invalid', details: ['outcome' => 'needs_attention'] + $fields);
+            };
+
+            return (new QueueCommands($private, $work, $settings, $run, $drive, $db, $validation))
                 ->execute($command, $input, $manualIssue);
         }
         if ($command === 'register-package') {
@@ -252,11 +257,34 @@ try {
         'failed',
         $failure instanceof DriveFailure ? $failure->category : 'private_configuration',
         $failure instanceof DriveFailure && $failure->updateUnconfirmed,
+        in_array($command, ['queue-tick', 'queue-register'], true) ? [
+            'outcome' => $failure instanceof DriveFailure && $failure->retryable ? 'retry_pending' : 'needs_attention',
+        ] : [],
     );
     $finished = true;
     exit(1);
 }
 ob_end_clean();
-$audit('succeeded');
+if (in_array($command, ['queue-tick', 'queue-register'], true)) {
+    $state = $result['state'] ?? null;
+    $audit('succeeded', $result['error'] ?? null, details: [
+        'outcome' => match (true) {
+            in_array($state, ['DONE', 'REGISTERED', 'PARTIALLY_REGISTERED'], true) => 'completed',
+            in_array($state, ['HELD', 'REJECTED', 'EXECUTION_ERROR'], true) => 'needs_attention',
+            ($result['db_resolution_required'] ?? false) => 'retry_pending',
+            $state === 'IDLE' => 'idle',
+            default => 'pending',
+        },
+        'state' => $state,
+        'request_id' => $result['request']['request_id'] ?? $result['request_id'] ?? null,
+        'run_id' => $result['request']['run_id'] ?? $result['run_id'] ?? null,
+        'attempt_id' => $result['attempt_id'] ?? null,
+        'db_resolution_required' => $result['db_resolution_required'] ?? null,
+        'results_pending' => $result['results_pending'] ?? null,
+        'sheet_pending' => $result['sheet_pending'] ?? null,
+    ]);
+} else {
+    $audit('succeeded');
+}
 fwrite(STDOUT, $body);
 $finished = true;

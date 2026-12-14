@@ -180,10 +180,10 @@ final readonly class AutContentPackage
     }
 
     /** @internal */
-    public static function require(bool $condition, string $message): void
+    public static function require(bool $condition, string $message, ?string $conditionCode = null): void
     {
         if (!$condition) {
-            throw new AdminDenied($message, 422);
+            throw new AdminDenied($message, 422, validationCondition: $conditionCode);
         }
     }
 

@@ -495,7 +495,7 @@ REV01の関連試験：既存DriveClientTest 61件・4185 assertions成功（4.2
 | BatchCommands::prepare | `support-<snapshot_id>.zip` | 発行時点の原本。新たに追加。同IDのreceipt／issuanceと一緒に保持。 |
 | 旧QueueCommands::support → DriveFiles::publish | `in-queue-plan-support.zip` | 旧方式で使用した読戻し原本。新たに追加。観測・発行記録と併せて保全。 |
 | SupportReceipts | `support-receipt-<snapshot_id>.json`、`support-issuance-<snapshot_id>.json`、`support-observation-<snapshot_id>-*.json` | 従来から対象。manifestのsnapshot_id、ZIPのSHA-256・サイズ、Drive観測を原本と対応付ける。 |
-| SupportRefreshの処理途中 | `pending-support.zip`、`.support-build-*/` | 従来どおり排出未完了なら停止。作業物を通常の原本として収録しない。 |
+| SupportRefreshの処理途中 | `pending-support.zip`、`support-publication.json`、`.support-build-*/` | 排出未完了なら停止。送信記録と保全済みZIPは私有原本に含める。生成途中の作業物を通常の原本として収録しない。 |
 
 inventoryの `sources` は実保存パスごとのSHA-256を残す。同じ内容の固定ZIP・世代別ZIP・旧読戻しZIPは既存の `blob-<SHA-256>` 1件へ集約する。任意の `support-backup.zip` 等を広く収集しない。現存しない過去原本は生成し直さず、保存されている新旧原本と記録を保持する。
 
