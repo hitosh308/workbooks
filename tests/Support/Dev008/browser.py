@@ -1290,7 +1290,8 @@ def run(origin, screenshots, executable, container):
         ctx = browser.new_context()
         page = ctx.new_page()
         bulk_catalog(container)
-        settings_url = origin + "/practice/setup?certification_code=sample-ai&exam_version_code=bulk"
+        # Get the actor from the standard SSR entry; the JSON API accepts the explicit bulk edition.
+        settings_url = origin + "/practice/setup?certification_code=sample-ai"
         page.goto(settings_url)
         actor = page.locator('input[name="actor"]').input_value()
         csrf = page.locator('input[name="_csrfToken"]').input_value()
