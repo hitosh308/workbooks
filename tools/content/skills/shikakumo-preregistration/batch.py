@@ -1,6 +1,7 @@
 """AUT-013 local batch stages. Drive reads and final uploads use the Work connector."""
 import argparse
 import fcntl
+import ipaddress
 import json
 import os
 import re
@@ -8,6 +9,7 @@ import subprocess
 import uuid
 from collections import Counter
 from pathlib import Path
+from urllib.parse import unquote_to_bytes, urlsplit
 
 import contract as c
 import produce as p
@@ -18,6 +20,84 @@ CHECKS = {"REQUIRED_" + code for code in (
     "ANSWER_ACCURACY", "ANSWER_UNIQUENESS", "EXPLANATION_ACCURACY", "CLARITY", "SOURCE_VALIDITY",
     "SYLLABUS_ALIGNMENT", "DUPLICATION_COPYRIGHT", "DATA_REGISTRATION")}
 METHOD = "nfkc-casefold-bigram-jaccard-55-v1"
+REFERENCE_FIELDS = ("code", "reference_location", "purpose")
+RIGHTS_FIELDS = {"sources", "authorship_rights", "rights_checked_at"}
+REVIEW_FIELDS = ("checks", "recommendations", "major_defects", "suitability_evidence")
+
+
+def allowed_source_url(url):
+    """Check the HTTPS and host restrictions used by QuestionMarkdown::isAllowedLink."""
+    if (not isinstance(url, str) or len(url) > 2048 or not url.isascii() or not url.startswith("https://")
+            or "\\" in url or re.search(rb"[\x00-\x20\x7f]", unquote_to_bytes(url))):
+        return False
+    try:
+        parts = urlsplit(url)
+        if not parts.hostname or parts.username is not None:
+            return False
+        _ = parts.port  # urlsplit only validates the numeric port when accessed.
+        authority = re.fullmatch(r"(?:\[[0-9a-fA-F:.]+\]|[^:]+)(?::[0-9]{0,5})?", parts.netloc)
+        if authority is None:
+            return False
+        if parts.netloc.startswith("["):
+            return bool(ipaddress.IPv6Address(parts.hostname))
+        hostname = parts.hostname.removesuffix(".")
+        return len(hostname) <= 253 and all(re.fullmatch(
+            r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label) for label in hostname.split("."))
+    except ValueError:
+        return False
+
+
+def source_issues(question, rights, fixed_at, reviewed_at, catalog):
+    """Validate without altering fixed references or the independent review response."""
+    def permitted(value):
+        return (isinstance(value, dict) and value.keys() == {"status", "terms", "basis"}
+                and value["status"] == "PERMITTED"
+                and all(c.text(value[key]) and len(value[key]) <= 12000 for key in ("terms", "basis")))
+
+    if not isinstance(rights, dict) or rights.keys() != RIGHTS_FIELDS or not isinstance(rights["sources"], list):
+        return ["source_shape"]
+    expected = {tuple(row[field] for field in REFERENCE_FIELDS) for row in question["sources"]}
+    sources = rights["sources"]
+    issues = []
+    if (not any(ref[2] in ("ANSWER", "EXPLANATION") for ref in expected)
+            or len(expected) != len(question["sources"])):
+        issues.append("source_fixed_references")
+    if not 1 <= len(sources) <= 500 or len(sources) != len(question["sources"]):
+        issues.append("source_count")
+    if not permitted(rights["authorship_rights"]):
+        issues.append("authorship_rights")
+    if not source_time(rights["rights_checked_at"], reviewed_at, fixed_at):
+        issues.append("authorship_rights_time")
+    observed = set()
+    for row in sources:
+        if (not isinstance(row, dict) or row.keys() != set(REFERENCE_FIELDS) | {"url", "basis", "checked_at", "rights"}
+                or not all(c.text(row[key]) and len(row[key]) <= limit
+                           for key, limit in zip(REFERENCE_FIELDS, (64, 255, 32)))):
+            issues.append("source_shape")
+            continue
+        ref = tuple(row[key] for key in REFERENCE_FIELDS)
+        if ref in observed:
+            issues.append("source_repeated")
+        observed.add(ref)
+        if not allowed_source_url(row["url"]):
+            issues.append("source_url")
+        if row["code"] not in catalog or catalog[row["code"]] != row["url"]:
+            issues.append("source_catalog")
+        if not source_time(row["checked_at"], reviewed_at):
+            issues.append("source_time")
+        if not permitted(row["rights"]) or not c.text(row["basis"]) or len(row["basis"]) > 12000:
+            issues.append("source_rights")
+    if observed != expected:
+        issues.append("source_reference_mismatch")
+    return list(dict.fromkeys(issues))
+
+
+def source_time(value, latest, earliest=None):
+    try:
+        instant = c.instant(value)
+    except ValueError:
+        return False
+    return (earliest is None or c.instant(earliest) <= instant) and instant <= c.instant(latest)
 
 
 def support_observation(request, raw, observation):
@@ -139,13 +219,16 @@ def seal(root, revision, group, event):
 
 def review(root, revision, reports):
     c.require(revision in (1, 2), "revision limit")
-    decisions = {}
+    request = p.load(root / "run.json")["request"]
+    authoring, _, _ = catalogs(root, request)
+    catalog = {row["code"]: row["url"] for row in authoring["sources"]}
+    c.require(reports.keys() <= request["plan"].keys(), "review target outside issued plan")
+    decisions, records, deliveries = {}, {}, {}
     for ident, event in reports.items():
         home = p.revision_path(root, ident, revision)
         fixed, answer, release = [p.load(home / name) for name in ("fixed.json", "answer.json", "disclosure.json")]
         output = event["output"]
-        required = {"checks", "recommendations", "major_defects", "suitability_evidence", "rights"}
-        c.require(output.keys() == required and len(output["checks"]) == 8
+        c.require(output.keys() == set(REVIEW_FIELDS) | {"rights"} and len(output["checks"]) == 8
                   and {row["check_code"] for row in output["checks"]} == CHECKS
                   and all(row["result"] in ("PASS", "FAIL", "NOT_CHECKED") and c.text(row["findings"])
                           and row["evidence"] for row in output["checks"]), "eight mandatory checks")
@@ -157,17 +240,39 @@ def review(root, revision, reports):
         failed = "FAIL" in results or correct != answer["fixed_answer"]["ids"] or output["major_defects"]
         rights = output["rights"]
         concerns = c.parse(p.preserved(root, answer["originals"]["response"])).get("concerns")
-        held = ("NOT_CHECKED" in results or c.text(concerns) or not rights.get("sources")
-                or rights.get("authorship_rights", {}).get("status") != "PERMITTED"
-                or any(row["rights"]["status"] != "PERMITTED" for row in rights.get("sources", [])))
+        held = ("NOT_CHECKED" in results or c.text(concerns) or not review_text_valid(output)
+                or source_issues(fixed["question"], rights, fixed["history"]["fixed_at"], event["received_at"], catalog))
         decision = "FAIL" if failed else "HELD" if held else "PASS"
-        record = answer["review"] | c.fields(output, required - {"rights"}) | {
+        record = answer["review"] | c.fields(output, REVIEW_FIELDS) | {
             "disclosed_at": release["disclosed_at"], "reviewed_at": event["received_at"], "decision": decision}
         history = answer["history"] | c.fields(record, ("disclosed_at", "reviewed_at", "decision")) | {
             "disclosure_sha256": c.digest(release), "review_sha256": c.digest(record)}
-        p.save(home / "review.json", {"target": fixed["target"], "review": record, "history": history, "b": event})
+        group = (int(ident[1:]) - 1) // 10
+        if group not in deliveries:
+            deliveries[group] = p.load(root / f"delivery-{revision}-{group}.json")
+        entry = {"target": fixed["target"], "review": record, "history": history, "b": event}
+        verify_review_original(root, fixed, answer, release, entry, deliveries[group])
+        path = home / "review.json"
+        if path.exists():
+            c.require(c.digest(p.load(path)) == c.digest(entry), "immutable review differs")
+        else:
+            records[path] = entry
         decisions[ident] = decision
+    for path, entry in records.items():
+        p.save(path, entry)
     return decisions
+
+
+def review_text_valid(output):
+    def text(value):
+        return c.text(value) and len(value) <= 12000
+
+    recommendations = output["recommendations"]
+    return (text(output["suitability_evidence"]) and isinstance(recommendations, list)
+            and len(recommendations) <= 100 and all(map(text, recommendations))
+            and all(text(row["findings"]) and isinstance(row["evidence"], list)
+                    and 1 <= len(row["evidence"]) <= 100 and all(map(text, row["evidence"]))
+                    for row in output["checks"]))
 
 
 def grams(value):
@@ -178,10 +283,10 @@ def similar(left, right):
     return len(left & right) * 100 >= len(left | right) * 55
 
 
-def candidates(root):
-    run = p.load(root / "run.json")
+def candidates(root, *, run=None, support=None):
+    run = run or p.load(root / "run.json")
     request = run["request"]
-    authoring, _, projection = catalogs(root, request)
+    authoring, _, projection = support if support is not None else catalogs(root, request)
     targets = p.batch_targets(root, request)
     rows = {f"{name}/{i}": row for name, values in (
         ("registered", authoring["questions"]), ("prior", projection["rows"]),
@@ -212,26 +317,113 @@ def public_checked(official, records):
     if official["format"] != "aut-official-public-reference-1":
         return True
 
-    def clear(record, source):
-        return record.get("id") == source["id"] and record.get("result") == "CLEAR" and c.text(record.get("basis"))
+    def clear(record, source, size):
+        return (isinstance(record, dict) and len(record) == size and record.get("id") == source["id"]
+                and record.get("result") == "CLEAR" and c.text(record.get("basis")))
 
     return (isinstance(records, list) and len(records) == len(official["sources"])
-            and all(clear(row, source) and len(row["examples"]) == len(source["examples"])
-                    and all(clear(a, b) for a, b in zip(row["examples"], source["examples"]))
+            and all(clear(row, source, 4) and isinstance(row.get("examples"), list)
+                    and len(row["examples"]) == len(source["examples"])
+                    and all(clear(a, b, 3) for a, b in zip(row["examples"], source["examples"]))
                     for row, source in zip(records, official["sources"])))
+
+
+def verify_review_original(root, fixed, answer, release, entry, delivery):
+    """Structural and independence failures make a submission unsafe across the batch."""
+    question, blind, target = fixed["question"], fixed["blind"], fixed["target"]
+    history = answer["history"]
+    response = c.parse(p.preserved(root, answer["originals"]["response"]))
+    received = {row["question_id"]: row for row in delivery["responses"]}
+    context = delivery["reviewer"]["context_id"]
+    c.require(delivery["work_launch"]["inherited_context"] == "NONE"
+              and delivery["work_launch"]["reviewer_context_id"] == context == history["reviewer_context_id"]
+              and history["reviewer_id"].lower() != history["author_id"].lower()
+              and context.lower() != history["author_context_id"].lower()
+              and c.instant(delivery["work_launch"]["launched_at"]) <= c.instant(history["distributed_at"])
+              and c.instant(history["fixed_at"]) <= c.instant(history["distributed_at"])
+              <= c.instant(history["received_at"]) <= c.instant(history["answered_at"])
+              < c.instant(release["disclosed_at"]), "independent delivery timeline")
+    c.require(blind in delivery["distribution"] and response == received.get(blind["question_id"])
+              and history["blind_sha256"] == c.digest(blind)
+              and blind == c.parse(p.preserved(root, answer["originals"]["distribution"]))
+              and response["ids"] == answer["fixed_answer"]["ids"] == answer["review"]["independent_answer_ids"]
+              and answer["fixed_answer"]["reviewer_id"] == history["reviewer_id"]
+              and answer["fixed_answer"]["reviewer_context_id"] == context
+              and answer["observation"] == c.fields(delivery, ("reviewer", "work_launch", "distributed_at", "received_at")) | {
+                  "question_id": blind["question_id"], "ids": response["ids"], "distributed_sha256": c.digest(blind),
+              } | answer["originals"]
+              and c.fields(history, ("distributed_at", "received_at")) == c.fields(delivery, ("distributed_at", "received_at"))
+              and c.fields(history, fixed["history"]) == fixed["history"]
+              and answer["review"]["target"] == target and answer["review"]["reviewer"] == delivery["reviewer"]
+              and answer["review"]["author"] == fixed["input"]["author"]
+              and answer["neutral_mapping"] == fixed["neutral_mapping"]
+              and history["answer_sha256"] == answer["review"]["answer_sha256"] == c.answer_digest(answer["review"], answer, history)
+              and release == c.disclosure(answer["review"] | {"disclosed_at": release["disclosed_at"]},
+                                          answer | {"blind": blind}, question), "fixed answer or disclosure binding")
+    if entry is not None:
+        event = entry["b"]
+        record = answer["review"] | c.fields(event["output"], REVIEW_FIELDS) | {
+            "disclosed_at": release["disclosed_at"], "reviewed_at": event["received_at"],
+            "decision": entry["review"]["decision"],
+        }
+        c.require(event["output"].keys() == set(REVIEW_FIELDS) | {"rights"}
+                  and entry["target"] == target and entry["review"] == record
+                  and record["decision"] in ("PASS", "HELD", "FAIL")
+                  and event["reviewer_context_id"] == context and event["sent"] == release
+                  and c.instant(release["disclosed_at"]) <= c.instant(event["sent_at"])
+                  <= c.instant(event["received_at"]) <= c.instant(c.now())
+                  and entry["history"] == history | c.fields(record, ("disclosed_at", "reviewed_at", "decision")) | {
+                      "disclosure_sha256": c.digest(release), "review_sha256": c.digest(record),
+                  }, "independent review binding")
+        if record["decision"] == "PASS":
+            correct = [choice["id"] for choice in release["choices"] if choice["is_correct"]]
+            checks = {row["check_code"] for row in record["checks"] if row["result"] == "PASS"}
+            c.require(response["ids"] == correct and not c.text(response.get("concerns"))
+                      and len(record["checks"]) == 8 and checks == CHECKS and not record["major_defects"],
+                      "PASS contradicts independent evidence")
+
+
+def verify_blind(fixed):
+    """Tie each neutral choice to the actual question, including on non-PASS slots."""
+    question, blind, mapping = fixed["question"], fixed["blind"], fixed["neutral_mapping"]
+    original = {row["code"]: row["body"] for row in question["choices"]}
+    mapping_ids = {row["id"]: row["code"] for row in mapping["choices"]}
+    private_ids = set(original) | {fixed["target"]["import_id"], fixed["target"]["production_id"]}
+    c.require(blind.keys() == {"question_id", "question_type", "required_selection_count", "body", "choices"}
+              and len(blind["choices"]) == len(mapping_ids) == len(mapping["choices"]) == len(original) == 4
+              and mapping["production_id"] == fixed["target"]["production_id"]
+              and mapping["question_id"] == blind["question_id"] and blind["question_id"] not in private_ids
+              and blind["question_id"] not in mapping_ids and not (mapping_ids.keys() & private_ids)
+              and c.fields(blind, ("question_type", "required_selection_count", "body"))
+                  == c.fields(question, ("question_type", "required_selection_count", "body"))
+              and list(mapping_ids.values()) == list(original)
+              and blind["choices"] == [{"id": ident, "body": original[code]} for ident, code in mapping_ids.items()],
+              "blind content or choice mapping differs from fixed question")
 
 
 def finish(root, comparison):
     run = p.load(root / "run.json")
     req, support = run["request"], run["support"]
     manifest = req["support"]["manifest"]
-    machine, _ = candidates(root)
+    authoring, coverage, projection = catalogs(root, req)
+    catalog = {row["code"]: row["url"] for row in authoring["sources"]}
+    c.require(req["request_sha256"] == c.digest({k: v for k, v in req.items()
+                                                if k not in {"request_sha256", "package_id", "attempt_id"}})
+              and req["official_sha256"] == c.digest(run["official"]), "request or official comparison binding")
+    machine, _ = candidates(root, run=run, support=(authoring, coverage, projection))
     c.require(comparison["machine"] == machine
               and c.instant(comparison["checked_at"]) <= c.instant(c.now()), "stale comparison")
     log = p.preserve(root, c.json_bytes(comparison), "work")
     identity = c.fields(req, c.BATCH_IDENTITY)
+    reasons = dict(comparison.get("reasons", {}))
     items, reviews, questions, inclusions, slots, finals, records, defects = [], [], [], [], {}, {}, {}, {}
-    deliveries = {path.stem: p.preserve(root, path.read_bytes(), "work") for path in root.glob("delivery-*.json")}
+    delivery_files = {path.stem: path for path in root.glob("delivery-*.json")}
+    delivered = {key: p.load(path) for key, path in delivery_files.items()}
+    contexts = {value["reviewer"]["context_id"].lower() for value in delivered.values()}
+    c.require(len(contexts) == len(delivered), "reviewer conversation cannot be reused")
+    deliveries = {key: p.preserve(root, path.read_bytes(), "work") for key, path in delivery_files.items()}
+    bundles, timeline = {}, {}
+    bodies = set()
     for ident in sorted(req["plan"]):
         target = machine["targets"].get(ident)
         if not target:
@@ -245,7 +437,29 @@ def finish(root, comparison):
                     for name in ("fixed", "answer", "disclosure", "review") if (home / f"{name}.json").exists()}
             records[ident].append(refs)
             fixed = p.load(home / "fixed.json")
+            question, inclusion = p.project(req, ident, fixed["input"]["question"], authoring, coverage)
+            frozen = fixed["target"]
+            c.require(question == fixed["question"] and inclusion == fixed["inclusion"]
+                      and frozen["production_id"] == ident and frozen["production_revision"] == revision
+                      and frozen["content_hash"] == c.content_digest(question)
+                      and frozen["scope_hash"] == c.scope_digest(question, inclusion, req | {"support": support})
+                      and fixed["history"]["support_sha256"] == c.digest(support)
+                      and fixed["history"]["author_context_id"].lower() not in contexts,
+                      "frozen content, plan or author context changed")
+            verify_blind(fixed)
+            group = f"delivery-{revision}-{(int(ident[1:]) - 1) // 10}"
+            bundles.setdefault(group, []).append(fixed["blind"])
             latest = p.load(home / "review.json") if "review" in refs else None
+            if "answer" in refs or "disclosure" in refs or latest is not None:
+                c.require("answer" in refs and "disclosure" in refs and group in delivered, "incomplete independent originals")
+                answer = p.load(home / "answer.json")
+                release = p.load(home / "disclosure.json")
+                verify_review_original(root, fixed, answer, release, latest, delivered[group])
+                timeline.setdefault(group, []).append((c.instant(answer["history"]["answered_at"]),
+                                                       c.instant(release["disclosed_at"])))
+            c.require(revision == 1 or (history and history[-1]["decision"] != "PASS"
+                      and c.instant(history[-1]["reviewed_at"]) < c.instant(fixed["history"]["fixed_at"])
+                      and history[-1]["content_hash"] != frozen["content_hash"]), "invalid revision chain")
             if latest:
                 for issue in latest["review"]["major_defects"]:
                     c.require(issue.keys() == {"scope", "id", "reason", "stage", "at"}
@@ -259,6 +473,14 @@ def finish(root, comparison):
                                if revision < target["production_revision"] else {}))
         finals[ident] = refs["fixed"]
         slots[ident] = latest["review"]["decision"] if latest else "HELD"
+        if latest:
+            issues = source_issues(fixed["question"], latest["b"]["output"]["rights"], fixed["history"]["fixed_at"],
+                                   latest["review"]["reviewed_at"], catalog)
+            if not review_text_valid(latest["b"]["output"]):
+                issues.append("review_text")
+            if issues and slots[ident] != "FAIL":
+                slots[ident] = "HELD"
+                reasons[ident] = "mechanical_review " + " ".join(issues)
         if slots[ident] != "PASS":
             continue
         verdicts = comparison["semantic"].get(ident, {})
@@ -276,6 +498,11 @@ def finish(root, comparison):
                 or not public_checked(run["official"], comparison.get("public", {}).get(ident))):
             slots[ident] = "HELD"
             continue
+        if fixed["question"]["body"] in bodies:
+            slots[ident] = "FAIL"
+            reasons[ident] = "duplicate_question_body"
+            continue
+        bodies.add(fixed["question"]["body"])
         answer = p.load(home / "answer.json")
         items.append(c.fields(fixed, ("target", "blind", "neutral_mapping")) | latest["b"]["output"]["rights"] | {
             "history": history, "comparison_sha256": log["sha256"], "fixed_answer": answer["fixed_answer"],
@@ -284,7 +511,15 @@ def finish(root, comparison):
         reviews.append(latest["review"])
         questions.append(fixed["question"])
         inclusions.append(fixed["inclusion"])
-    reasons = comparison.get("reasons", {})
+    for group, delivery in delivered.items():
+        bundle = bundles.get(group, [])
+        keys = {row["question_id"] for row in bundle}
+        response_ids = [row["question_id"] for row in delivery["responses"]]
+        c.require(bundle and bundle == delivery["distribution"] and len(keys) == len(bundle)
+                  and len(set(response_ids)) == len(response_ids) and set(response_ids) <= keys, "delivery scope")
+    for times in timeline.values():
+        c.require(max(answer for answer, _ in times) < min(release for _, release in times),
+                  "answers were not all fixed before group disclosure")
     c.require(reasons.keys() <= slots.keys() and all(c.text(reasons.get(key)) for key, value in slots.items()
               if value != "PASS"), "state a reason for every excluded or unproduced slot")
     common = [v for v in defects.values() if v["scope"] == "BATCH"]

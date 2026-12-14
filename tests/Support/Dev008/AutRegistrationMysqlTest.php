@@ -40,6 +40,7 @@ use Cake\Database\Exception\QueryException;
 use Cake\Database\StatementInterface;
 use Closure;
 use DateTimeImmutable;
+use PHPUnit\Framework\Attributes\TestWith;
 use Psr\Http\Message\RequestInterface;
 use RuntimeException;
 use ZipArchive;
@@ -113,7 +114,9 @@ final class AutRegistrationMysqlTest extends DriveClientTest
         $db->execute("DELETE FROM admins WHERE login_id='aut006-owner'");
     }
 
-    public function testBatchRegistersOnlyFortyEightAndPreservesTwoDetections(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testBatchRegistersVerifiedQuestions(bool $allPass): void
     {
         $this->fixture(seed: false);
         $this->fixtureCertification = AutQualityRule::CERTIFICATION;
@@ -133,10 +136,13 @@ final class AutRegistrationMysqlTest extends DriveClientTest
         $fixture = $sandbox . '/fixture';
         self::assertTrue(mkdir($fixture, 0700));
         $script = ROOT . '/tools/content/tests/aut007_acceptance.py';
-        exec('python3 -B ' . escapeshellarg($script) . ' --batch-fixture ' . escapeshellarg($sandbox . '/support.zip')
+        $option = $allPass ? '--batch-full-fixture' : '--batch-fixture';
+        exec('python3 -B ' . escapeshellarg($script) . ' ' . $option . ' ' . escapeshellarg($sandbox . '/support.zip')
             . ' ' . escapeshellarg($fixture) . ' 2>&1', $output, $status);
         self::assertSame(0, $status, implode("\n", $output));
-        $this->checkPairedHeld($fixture . '/paired', $db, $support);
+        if (!$allPass) {
+            $this->checkPairedHeld($fixture . '/paired', $db, $support);
+        }
         $queue = QueueDocument::decode(file_get_contents($fixture . '/queue.json'));
         $request = $queue['request'];
         $path = $fixture . '/completion.zip';
@@ -156,17 +162,19 @@ final class AutRegistrationMysqlTest extends DriveClientTest
         $archive = new QueueEvidenceArchive($fixture . '/evidence.zip', self::LIMIT);
         $proof = BatchEvidence::verify($archive, $request, $data, $queue['official_examples'], $pkg);
         $archive->close();
-        $common = QueueDocument::decode(file_get_contents($fixture . '/common/queue.json'));
-        $archive = new QueueEvidenceArchive($fixture . '/common/evidence.zip', self::LIMIT);
-        $held = BatchEvidence::verify($archive, $common['request'], $data, $common['official_examples'], null);
-        self::assertTrue($held->report['batch_hold']);
-        self::assertNull($held->submission['completion']);
-        self::assertSame(47, $held->report['unproduced']);
-        $archive->close();
+        if (!$allPass) {
+            $common = QueueDocument::decode(file_get_contents($fixture . '/common/queue.json'));
+            $archive = new QueueEvidenceArchive($fixture . '/common/evidence.zip', self::LIMIT);
+            $held = BatchEvidence::verify($archive, $common['request'], $data, $common['official_examples'], null);
+            self::assertTrue($held->report['batch_hold']);
+            self::assertNull($held->submission['completion']);
+            self::assertSame(47, $held->report['unproduced']);
+            $archive->close();
+            $this->checkBatchMutations($fixture, $queue, $data, $pkg);
+            $this->checkMixedAttempts($fixture, $queue, $data);
+        }
         self::assertNull($proof->supportVersion);
-        $this->checkBatchMutations($fixture, $queue, $data, $pkg);
-        $this->checkMixedAttempts($fixture, $queue, $data);
-        self::assertSame(2, $proof->report['quality_summary']['detected_major_defects']);
+        self::assertSame($allPass ? 0 : 2, $proof->report['quality_summary']['detected_major_defects']);
         self::assertSame(
             ['passed' => 0, 'registration' => null, 'publication' => null],
             $proof->report['quality_summary']['residual_major_defects'],
@@ -215,8 +223,13 @@ final class AutRegistrationMysqlTest extends DriveClientTest
                 return $process($path, $pkg, $proof);
             });
             self::assertSame('REGISTERED', $registered['status'], self::encode($registered));
-            self::assertSame(48, $registered['counts']['registered']);
+            self::assertSame($allPass ? 50 : 48, $registered['counts']['registered']);
             self::assertSame($registered, $process($path, $pkg, $proof));
+            if ($allPass) {
+                self::assertSame(50, $this->reviewCount());
+
+                return;
+            }
             $otherPath = $fixture . '/alternate/completion.zip';
             $other = AutContentPackage::verify(
                 $otherPath,

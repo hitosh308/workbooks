@@ -11,6 +11,7 @@ import uuid
 import zipfile
 from datetime import timedelta
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SKILL = HERE.parent / "skills" / "shikakumo-preregistration"
@@ -47,6 +48,55 @@ def moment(hours=-1):
 
 
 class Parity(unittest.TestCase):
+    def test_batch_source_vectors(self):
+        fixed, reviewed = "2026-12-13T00:00:00Z", "2026-12-13T01:00:00Z"
+        url = "https://example.org/fictional"
+        ref = {"code": "REF", "reference_location": "§ 1", "purpose": "ANSWER"}
+        second = ref | {"reference_location": "§ 2", "purpose": "EXPLANATION"}
+        permission = {"status": "PERMITTED", "terms": "fixture", "basis": "fixture"}
+
+        def evidence(ref, **changes):
+            return ref | {"url": url, "basis": "fixture", "checked_at": reviewed, "rights": permission} | changes
+
+        def vector(refs, sources, expected, *, catalog=None, **rights):
+            return ({"question": {"sources": refs}, "rights": {"sources": sources,
+                     "authorship_rights": permission, "rights_checked_at": fixed} | rights,
+                     "fixed": fixed, "reviewed": reviewed, "catalog": {"REF": url} if catalog is None else catalog}, expected)
+
+        vectors = [
+            vector([ref, second], [evidence(second), evidence(ref)], True),
+            vector([ref], [evidence(ref, code="OTHER")], False),
+            vector([ref], [evidence(ref, reference_location="§ 1 ")], False),
+            vector([ref], [evidence(ref, purpose="EXPLANATION")], False),
+            vector([ref, second], [evidence(ref)], False),
+            vector([ref, second], [evidence(ref), evidence(ref)], False),
+            vector([ref, ref], [evidence(ref), evidence(ref)], False),
+            vector([ref], [evidence(ref), evidence(second)], False),
+            vector([ref], [evidence(ref)], False, catalog={}),
+            vector([ref], [evidence(ref, url=url + "/other")], False),
+            vector([ref], [evidence(ref, checked_at="2026-12-13T01:00:00.000001Z")], False),
+            vector([ref], [evidence(ref, checked_at="2026-02-30T01:00:00Z")], False),
+            vector([ref], [evidence(ref, rights=permission | {"status": "RESTRICTED"})], False),
+            vector([ref], [evidence(ref)], False, rights_checked_at="2026-12-12T23:59:59Z"),
+            vector([ref], [evidence(ref)], False, authorship_rights=permission | {"status": "NOT_CHECKED"}),
+        ]
+        for link, expected in [
+            ("https://example.org/%E6%97%A5", True), ("https://[::1]:443/path", True),
+            ("http://example.org", False), ("https://user@example.org", False),
+            ("https://example.org/a%20b", False), ("https://example.org/%7f", False),
+            ("https://example.org/a\\b", False), ("https://example.org:65536", False),
+            ("https://-example.org", False), ("https://[::1]extra", False),
+            ("https://example.org/%5Cpath", True),
+        ]:
+            vectors.append(vector([ref], [evidence(ref, url=link)], expected, catalog={"REF": link}))
+        payload = [case for case, _ in vectors]
+        expected = [verdict for _, verdict in vectors]
+        checked = php("batch-sources", payload)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertEqual(c.parse(checked.stdout), expected)
+        self.assertEqual([not batch.source_issues(row["question"], row["rights"], row["fixed"],
+                                                  row["reviewed"], row["catalog"]) for row in payload], expected)
+
     def test_common_vectors(self):
         clocks = [["2024-02-29T01:00:00.000000Z", "2024-02-29T01:00:01Z",
                    "2024-02-29T01:00:02Z", value] for value in (
@@ -706,7 +756,8 @@ class Work(unittest.TestCase):
             c.read_support(self.support.read_bytes(), "staging", 100)
 
 
-def batch_fixture(directory, raw, common=False, original=None, source_mismatch=False):
+def batch_fixture(directory, raw, common=False, original=None, scenario="default"):
+    source_mismatch = scenario in {"legacy_mismatch", "review_guard", "finish_guard"}
     manifest, authoring, _, _ = c.read_support(raw, "staging", batch=True)
     master = next(row for row in authoring["domain_knowledge"] if row["certification"] == batch.RULE["certification"])
     source = next(row for row in authoring["sources"] if row["code"] == "FIXTURE-SOURCE")
@@ -743,10 +794,12 @@ def batch_fixture(directory, raw, common=False, original=None, source_mismatch=F
               "body": key + str(i), "explanation": "理由" + str(i)} for i in range(4)]}} for key, slot in request["plan"].items()}
     if common:
         drafts = dict(list(drafts.items())[:3])
+    if source_mismatch:
+        drafts["P0025"]["question"]["sources"] = [ref, ref | {"reference_location": "second fictional section"}]
     groups = batch.freeze(directory, 1, drafts)
     rights = {"status": "PERMITTED", "terms": "fixture terms", "basis": "synthetic"}
     contexts = {}
-    revised_id = "P0025" if source_mismatch else "P0004"
+    revised_id = None if scenario == "full" else "P0025" if source_mismatch else "P0004"
     for group, bundle in groups.items():
         context = f"context-{group}"
         event = {"reviewer": agent | {"id": "reviewer", "context_id": context},
@@ -763,10 +816,12 @@ def batch_fixture(directory, raw, common=False, original=None, source_mismatch=F
                    "checks": [{"check_code": k, "result": "PASS", "findings": "fixture", "evidence": ["fixture §1"]}
                               for k in sorted(batch.CHECKS)],
                    "major_defects": [], "rights": {"rights_checked_at": c.now(), "authorship_rights": rights,
-                   "sources": [ref | {"url": source["url"], "rights": rights, "basis": "fixture", "checked_at": c.now()}]}}
+                   "sources": [reference | {"url": source["url"], "rights": rights, "basis": "fixture",
+                                "checked_at": c.now()} for reference in drafts[key]["question"]["sources"]]}}
             if key == revised_id:
                 out["checks"][0]["result"] = "NOT_CHECKED"
-            if key == "P0001" or (not common and key == "P0002") or (source_mismatch and key == "P0003"):
+            if scenario != "full" and (key == "P0001" or (not common and key == "P0002")
+                                       or (source_mismatch and key == "P0003")):
                 out["checks"][0]["result"] = "FAIL"
                 out["major_defects"].append({"scope": "BATCH" if common else "ITEM", "id": "defect-" + key, "reason": "fictional error",
                                              "stage": "B", "at": c.now()})
@@ -794,25 +849,79 @@ def batch_fixture(directory, raw, common=False, original=None, source_mismatch=F
             output = reports[ident]["output"]
             output["checks"][0]["result"] = "PASS"
             if source_mismatch:
-                output["rights"]["sources"][0]["reference_location"] = "different fictional section"
-            output["rights"]["rights_checked_at"] = output["rights"]["sources"][0]["checked_at"] = c.now()
+                for index, row in enumerate(output["rights"]["sources"], 1):
+                    row["reference_location"] = f"different fictional section {index}"
+            output["rights"]["rights_checked_at"] = c.now()
+            for row in output["rights"]["sources"]:
+                row["checked_at"] = c.now()
             report = {"reviewer_context_id": context, "output": output, "sent": sent[ident]["release"],
                       "sent_at": c.now(), "received_at": c.now()}
-            assert batch.review(directory, 2, {ident: report}) == {ident: "PASS"}
+            if scenario in {"legacy_mismatch", "finish_guard"}:
+                # Test-only legacy acceptance of the raw mismatch before the final gate.
+                with mock.patch.object(batch, "source_issues", return_value=[]):
+                    assert batch.review(directory, 2, {ident: report}) == {ident: "PASS"}
+            else:
+                expected = "HELD" if scenario == "review_guard" else "PASS"
+                assert batch.review(directory, 2, {ident: report}) == {ident: expected}
+            retained = p.load(p.revision_path(directory, ident, 2) / "review.json")
+            assert retained["b"] == report
+            if scenario == "review_guard":
+                path = p.revision_path(directory, ident, 2) / "review.json"
+                original_bytes = path.read_bytes()
+                retry = dict(reversed(list(report.items())))
+                assert batch.review(directory, 2, {ident: retry}) == {ident: "HELD"}
+                assert path.read_bytes() == original_bytes
     machine, _ = batch.candidates(directory)
     checks = {ident: {key: {"result": "CLEAR", "context_id": contexts[ident], "goal": "synthetic",
               "conditions": "fixture", "basis": "fixture", "distractors": "fixture"} for key in pairs}
               for ident, pairs in machine["pairs"].items() if ident in contexts}
-    reasons = {key: "fixture exception" for key in request["plan"] if key not in contexts or key == "P0001"
-               or (key == "P0002" and not common) or (source_mismatch and key == "P0003")}
-    result = batch.finish(directory, {"machine": machine, "checked_at": c.now(), "semantic": checks, "reasons": reasons})
+    reasons = {key: "fixture exception" for key in request["plan"] if key not in contexts or
+               (scenario != "full" and (key == "P0001" or (key == "P0002" and not common)
+                                        or (source_mismatch and key == "P0003")))}
+    comparison = {"machine": machine, "checked_at": c.now(), "semantic": checks, "reasons": reasons}
+    if scenario == "finish_guard":
+        try:
+            batch.finish(directory, comparison | {"machine": machine | {"count": -1}})
+            raise AssertionError("changed comparison scope passed")
+        except ValueError as error:
+            assert "stale comparison" in str(error)
+        load = p.load
+
+        def changed_delivery(path):
+            value = load(path)
+            if Path(path).name == "delivery-1-0.json":
+                return value | {"work_launch": value["work_launch"] | {"inherited_context": "AUTHOR"}}
+            return value
+
+        with mock.patch.object(p, "load", side_effect=changed_delivery):
+            try:
+                batch.finish(directory, comparison)
+                raise AssertionError("inherited reviewer context passed")
+            except ValueError as error:
+                assert "independent delivery" in str(error)
+        assert not (directory / "completion.zip").exists()
+    if scenario == "legacy_mismatch":
+        # Preserve the STEP3 recovery fixture with the invalid pair produced by the old skill.
+        with mock.patch.object(batch, "source_issues", return_value=[]):
+            result = batch.finish(directory, comparison)
+    else:
+        result = batch.finish(directory, comparison)
     if common:
         assert result["counts"] == {"requested": 50, "passed": 0, "produced": 3, "held": 2, "failed": 1}
         assert result["unproduced"] == 47 and result["batch_hold"]
         assert not (directory / "completion.zip").exists()
         batch.evidence(directory)
         return
-    assert result["counts"]["passed"] == (47 if source_mismatch else 48)
+    expected_passed = {"full": 50, "legacy_mismatch": 47, "review_guard": 46, "finish_guard": 46}.get(scenario, 48)
+    assert result["counts"]["passed"] == expected_passed
+    if scenario in {"review_guard", "finish_guard"}:
+        dispositions = p.load(directory / "dispositions.json")
+        assert result["counts"] == {"requested": 50, "produced": 50, "passed": 46, "held": 1, "failed": 3}
+        assert dispositions["slots"]["P0025"] == "HELD"
+        assert "source_reference_mismatch" in dispositions["reasons"]["P0025"]
+        with zipfile.ZipFile(directory / "completion.zip") as package:
+            assert "P0025" not in {row["target"]["production_id"] for row in
+                                   c.parse(package.read("reviews.json"))["reviews"]}
     batch.evidence(directory, "alternate" if original else "completion", (directory / "completion.zip").read_bytes())
 
 
@@ -826,7 +935,16 @@ if __name__ == "__main__":
         (directory / "common").mkdir()
         batch_fixture(directory / "common", raw, common=True)
         (directory / "paired").mkdir()
-        batch_fixture(directory / "paired", raw, source_mismatch=True)
+        batch_fixture(directory / "paired", raw, scenario="legacy_mismatch")
+        for scenario in ("review_guard", "finish_guard"):
+            target = directory / scenario
+            target.mkdir()
+            batch_fixture(target, raw, scenario=scenario)
+            received = php("batch-receive", {}, target, sys.argv[2])
+            assert received.returncode == 0, received.stderr.decode()
+            assert c.parse(received.stdout)["counts"]["passed"] == 46
+    elif len(sys.argv) == 4 and sys.argv[1] == "--batch-full-fixture":
+        batch_fixture(Path(sys.argv[3]), Path(sys.argv[2]).read_bytes(), scenario="full")
     elif len(sys.argv) == 4 and sys.argv[1] == "--mysql-fixture":
         work = Work()
         work.prepare(Path(sys.argv[3]), Path(sys.argv[2]))
