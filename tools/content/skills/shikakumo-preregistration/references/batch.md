@@ -20,9 +20,12 @@
 5. rights は rights_checked_at, authorship_rights, sources。各資料は原稿の参照に url, basis, checked_at, rights を加える。各権利は status, terms, basis。許諾確認済みだけ PERMITTED。重大指摘は id（英字始まりで試行内一意）, scope（ITEM／BATCH）, reason, stage（AUTHOR／A／B）, at を実検出時から保持する。特定不能・共通根拠の誤りはBATCHとして全体保留する。独立性を失った記録を作り直さない。
 6. 必須品質を回復できる問だけ reason を加え、対象をまとめて `--revision 2` で再固定し、新規会話でAから再実行する。既存原票は保持し、同一登録版の修正は1回まで。推奨のみなら修正しない。
 
+`review` は独立レビューの資料を、固定済み問題の `code`・`reference_location`・`purpose` と完全一致で照合する。資料の順序は自由。件数、欠落、重複、余分な資料、HTTPS URLと支援マスターとの一致、資料確認がレビュー完了以前であること、著作権確認が固定からレビュー完了までの間であること、許諾・根拠を確認する。個別で確認できない場合は `HELD` とし、応答原票と固定済み解答をそのまま保持する。該当問に限って上記の改訂・保留手順を使う。
+
 ## 比較・最終提出
 
 - 最終 `compare` で全制作分、登録済み、未登録等、許諾済み公式原文を比較する。機械方式はNFKC・casefold・空白正規化、本文または選択肢の文字2-gram Jaccard 55%以上、同一主知識または学習目標。`machine.pairs` と `rows` を使い、候補を省略せず、改訂で失効した比較のみ元の独立会話で更新する。観測不能な同時試行は対象外。候補なしを意味比較済みと報告しない。
 - `finish comparison.json` に machine 原本、checked_at、semantic（制作ID→候補キー→ context_id, result, goal, conditions, basis, distractors）、reasons（合格以外の全枠→具体理由）を渡す。意味比較は学習目標・判断条件・正答根拠・誤答構成の差を記す。重複はFOUND、不明はNOT_CHECKED、非重複を確認した場合だけCLEAR。`PUBLIC_SOURCE_REVIEW` では公式原文を転記せず公開元を直接確認し、public に制作ID別の索引順の全資料と各 examples の id, result, basis を記録する。欠落・閲覧不能・候補過多は保留する。
+- `finish` で、固定済み原本と保存済みの独立レビュー応答の資料を再照合する。個別の不整合は完成ZIPから外し、処置理由に `mechanical_review` と条件コードを記録する。証跡ZIPには元のレビューと最終固定原本を含める。依頼・比較集合、固定内容、中立ID、配布・解答・開示・レビューの結合、会話分離に異常があれば試行全体の提出を停止する。既存のBATCH重大指摘は従来どおり合格分を全件保留する。
 - 件数、検出と残存、ZIP・各JSON・索引の容量を確認する。完成ZIPは合格分だけを03へ `<prefix>-completion.zip` で作成する。実バイトを読戻し `evidence 読戻しZIP --completion-id 実ID` を実行する。0合格は完成ZIPなしで `evidence`。最後に06へ `<prefix>-evidence.zip` を作成して読戻し、`confirm 読戻し証跡ZIP` で終了時刻を得る。応答不明は全ページを照合し、同名別内容は停止。未確認の提出を成功扱いしない。
 - 各試行の実時間、取得先・回数・転送量、子起動数・同時数、上限待ち、介入、処置、検出数・段階別残存数を記録する。未確認値はnull。Work自己記録を第三者観測として扱わない。

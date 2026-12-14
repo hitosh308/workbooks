@@ -12,9 +12,11 @@ use App\Service\Content\ImportPackage;
 use App\Service\Content\PreregistrationReview;
 use App\Service\Content\QualityScore;
 use App\Service\Content\QuestionContent;
+use App\Service\Content\Queue\BatchEvidence;
 use App\Service\Content\Queue\OfficialExampleIndex;
 use App\Service\Content\Queue\QueueDocument;
 use App\Service\Content\Queue\QueueEvidence;
+use App\Service\Content\Queue\QueueEvidenceArchive;
 use App\Service\Content\Queue\QueueProfile;
 use App\Service\Drive\SupportArchive;
 use App\Service\Drive\SupportReceipts;
@@ -33,6 +35,89 @@ function aut007Fixture(array $args): mixed
     $data = stream_get_contents(STDIN);
     $input = AutContentArchive::decode($data, true);
     switch ($args[0]) {
+        case 'batch-sources':
+            $verify = new ReflectionMethod(PreregistrationReview::class, 'verifySources');
+            $scope = ['certification' => 'CERT', 'exam' => 'EXAM', 'knowledge' => 'KNOWLEDGE',
+                'domain' => 'DOMAIN', 'status' => 'PUBLISHED'];
+            $target = $scope + ['domains' => ['DOMAIN']];
+            $plan = ['practice_only' => false, 'sort_order' => 1, 'knowledge' => 'KNOWLEDGE',
+                'domains' => ['DOMAIN'], 'difficulty' => 'BASIC', 'choice_count' => 4,
+                'learning_goal' => 'fixture', 'syllabus_ids' => ['fixture']];
+            $coverage = array_fill_keys(['certifications', 'exam_versions', 'exam_domains', 'knowledge_items'], [$scope]);
+            $verdicts = [];
+            foreach ($input as $case) {
+                $item = $case['rights'] + ['target' => $target];
+                $sources = [];
+                foreach ($case['catalog'] as $code => $url) {
+                    $sources[] = ['code' => $code, 'url' => $url];
+                }
+                try {
+                    $verify->invoke(
+                        null,
+                        $item,
+                        $case['question'],
+                        [],
+                        AutContentPackage::instant($case['fixed']),
+                        AutContentPackage::instant($case['reviewed']),
+                    );
+                    AutEvidenceVerification::masters(
+                        $item,
+                        $case['question'] + ['difficulty' => 'BASIC', 'choices' => [1, 2, 3, 4]],
+                        ['sort_order' => 1],
+                        $plan,
+                        [
+                            'coverage' => $coverage,
+                            'authoring' => ['domain_knowledge' => [$scope], 'sources' => $sources],
+                        ],
+                    );
+                    $verdicts[] = true;
+                } catch (AdminDenied) {
+                    $verdicts[] = false;
+                }
+            }
+
+            return $verdicts;
+        case 'batch-receive':
+            [, $fixture, $supportPath] = $args;
+            $limit = 32 * 1024 * 1024;
+            $queue = QueueDocument::read($fixture . '/queue.json');
+            $manifest = SupportArchive::verify($supportPath, 'staging', $limit);
+            $support = new ZipArchive();
+            if ($support->open($supportPath, ZipArchive::RDONLY) !== true) {
+                throw new RuntimeException('Invalid support fixture');
+            }
+            try {
+                $readMember = static function (string $name) use ($support): array {
+                    $bytes = $support->getFromName($name);
+                    if ($bytes === false) {
+                        throw new RuntimeException('Unreadable support fixture member: ' . $name);
+                    }
+
+                    return QueueDocument::decode($bytes);
+                };
+                $data = [
+                    'authoring' => $readMember(SupportArchive::AUTHORING),
+                    'coverage' => $readMember(SupportArchive::COVERAGE),
+                    'projection' => $readMember(SupportArchive::COMPARISON),
+                ];
+            } finally {
+                $support->close();
+            }
+            $completion = $fixture . '/completion.zip';
+            $pkg = is_file($completion) ? AutContentPackage::verify(
+                $completion,
+                'staging',
+                AutQualityRule::CERTIFICATION,
+                AutQualityRule::EXAM,
+                $manifest,
+                rule: AutQualityRule::BATCH,
+            ) : null;
+            $evidence = new QueueEvidenceArchive($fixture . '/evidence.zip', $limit);
+            try {
+                return BatchEvidence::verify($evidence, $queue['request'], $data, $queue['official_examples'], $pkg)->report;
+            } finally {
+                $evidence->close();
+            }
         case 'parity':
             $logical = AutContentArchive::decode($data);
             $freshness = [];
