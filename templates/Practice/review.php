@@ -3,6 +3,9 @@ $title = $listing ? 'ブックマーク一覧' : '復習メニュー';
 $this->assign('title', $title);
 $path = $listing ? '/review/bookmarks' : '/review';
 $query = $selection ? '?' . http_build_query($selection) : '';
+$setupSelection = $standardReview && $exam
+    ? $selection + ['exam_version_code' => $exam['code'], 'standard_review' => '1']
+    : $selection;
 ?>
 <div class="learning-dashboard">
     <h1><?= h($title) ?></h1>
@@ -14,16 +17,14 @@ $query = $selection ? '?' . http_build_query($selection) : '';
     <?php endif; ?>
     <section class="dashboard-panel">
         <?php if ($exam) : ?>
-            <p class="dashboard-context">選択中の資格・試験版　<?= h($exam['certification']) ?> ／ <?= h($exam['name']) ?></p>
+            <p class="dashboard-context">対象資格・試験版　<?= h($exam['certification']) ?> ／ <?= h($exam['name']) ?></p>
         <?php endif; ?>
         <details <?= $exam ? '' : 'open' ?>>
-            <summary>資格・試験版を選ぶ</summary>
+            <summary>資格を選ぶ</summary>
             <ul>
-                <?php foreach ($exams as $choice) : ?>
-                    <li><?= $this->Html->link($choice['certification'] . ' ／ ' . $choice['name'], $path . '?'
-                        . http_build_query([
-                            'certification_code' => $choice['certification_code'], 'exam_version_code' => $choice['code'],
-                        ])) ?></li>
+                <?php foreach ($certifications as $choice) : ?>
+                    <li><?= $this->Html->link($choice['name'], $path . '?'
+                        . http_build_query(['certification_code' => $choice['code']])) ?></li>
                 <?php endforeach; ?>
             </ul>
         </details>
@@ -39,7 +40,7 @@ $query = $selection ? '?' . http_build_query($selection) : '';
         ];
         ?>
         <?php if (!$exam) : ?>
-            <p>復習する資格・試験版を選んでください。</p>
+            <p><?= $standardReview ? '演習は準備中です。' : '復習する資格を選んでください。' ?></p>
         <?php endif; ?>
         <div class="dashboard-review-grid">
             <?php foreach ($reviews as $key => [$mode, $description]) : ?>
@@ -51,7 +52,7 @@ $query = $selection ? '?' . http_build_query($selection) : '';
                         <p>出題可能 <?= h($summary[$key]) ?>問</p>
                         <?php if ($summary[$key] > 0) : ?>
                             <p><?= $this->Html->link($label . 'の設定へ', '/practice/setup?' . http_build_query(
-                                $selection + ['mode' => $mode],
+                                $setupSelection + ['mode' => $mode],
                             ), ['class' => 'btn btn-primary']) ?></p>
                         <?php else : ?>
                             <p class="small">この試験版には、条件に合う問題がありません。</p>
@@ -67,13 +68,13 @@ $query = $selection ? '?' . http_build_query($selection) : '';
                 <p>出題可能 <?= h($bookmarks['available']) ?>問</p>
                 <?php if ($bookmarks['available'] > 0) : ?>
                     <p><?= $this->Html->link('ブックマーク復習の設定へ', '/practice/setup?' . http_build_query(
-                        $selection + ['mode' => \App\Service\Practice\Practice::BOOKMARK_REVIEW],
+                        $setupSelection + ['mode' => \App\Service\Practice\Practice::BOOKMARK_REVIEW],
                     ), ['class' => 'btn btn-primary']) ?></p>
                 <?php else : ?>
                     <p>この試験版に出題可能なブックマークはありません。</p>
                 <?php endif; ?>
             <?php else : ?>
-                <p>復習する資格・試験版を選んでください。</p>
+                <p><?= $standardReview ? '演習は準備中です。' : '復習する資格を選んでください。' ?></p>
             <?php endif; ?>
         </section>
         <p>登録総数 <?= h($bookmarks['total']) ?>件</p>

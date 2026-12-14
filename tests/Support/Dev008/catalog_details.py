@@ -246,9 +246,13 @@ def verify(origin, container, executable, output):
             expect(page.get_by_role("heading", name="架空 情報活用検定")).to_be_visible()
             for content in ("民間資格", "★★★☆☆", "64.5%", "35〜60時間", "6,800円", "受付中", "あと6日", "一般受験・税込"):
                 expect(page.get_by_text(content, exact=True).first).to_be_visible()
-            expect(page.locator(".catalog-menu").get_by_text("演習可能", exact=False)).to_contain_text("公開 7問")
-            for name in ("学習状況", "出題分野", "対応試験版", "関連資格", "情報更新日・出典"):
+            expect(page.locator("#catalog-coverage")).to_contain_text("収録問題 7問")
+            for name in ("学習状況", "出題分野", "関連資格", "情報更新日・出典"):
                 expect(page.get_by_role("heading", name=name, exact=True)).to_be_visible()
+            expect(page.get_by_role("heading", name="対応試験版", exact=True)).to_have_count(0)
+            expect(page.get_by_text("試験版を選ぶ", exact=True)).to_have_count(0)
+            expect(page.locator(".catalog-detail > :last-child").get_by_role("heading", name="情報更新日・出典")).to_be_visible()
+            assert page.locator("html").evaluate("(node) => node.scrollWidth <= window.innerWidth"), width
             assert page.locator('link[rel="canonical"]').get_attribute("href").endswith(BASE)
             for label in ("終了済み 隔離開催回", "停止済み 隔離開催回", "不適格な先頭候補", "未承認の教材", "停止した講座"):
                 expect(page.get_by_text(label, exact=True)).to_have_count(0)
@@ -276,15 +280,17 @@ def verify(origin, container, executable, output):
             for text in ("旧公開版", "随時CBT", "随時受付"):
                 expect(page.get_by_text(text, exact=True)).to_be_visible()
             expect(page.locator(".catalog-metric-value")).to_have_text(["★★★★★ 5 / 5", "0%", "70時間", "0円"])
-            expect(page.locator(".catalog-menu").get_by_text("演習可能", exact=False)).to_contain_text("公開 1問")
+            expect(page.locator("#catalog-coverage")).to_contain_text("収録問題 1問")
             expect(page.locator("meta[name=robots]")).to_have_attribute("content", "noindex,follow")
+            expect(page.get_by_role("button", name="クイック演習（全分野から5問）")).to_have_count(0)
+            expect(page.get_by_role("link", name="資格詳細へ", exact=True)).to_have_attribute("href", BASE)
             expect(page.get_by_text("64.5%")).to_have_count(0)
             expect(group(page, "books")).to_have_count(0)
             capture(page, f"s006-old-{device}")
             assert page.goto(origin + "/certifications/sample-empty").ok
             expect(page.locator(".catalog-metric-value")).to_have_text(["未確認"] * 4)
             expect(page.get_by_text("日程未確認", exact=True)).to_be_visible()
-            expect(page.locator(".catalog-menu").get_by_text("演習可能", exact=False)).to_contain_text("公開 0問")
+            expect(page.locator("#catalog-coverage")).to_contain_text("収録問題 0問")
             expect(page.locator(".catalog-material")).to_have_count(0)
             expect(page.get_by_role("button", name="クイック演習（全分野から5問）")).to_have_count(0)
             expect(page.get_by_text("この試験版では実力テストを提供していません。")).to_be_visible()
@@ -392,17 +398,41 @@ def verify(origin, container, executable, output):
         sql(container, "UPDATE material_images SET rights_notes='' WHERE code='detail-cover-book-1'")
         assert page.request.get(origin + material_image_url).status == 404
         sql(container, "UPDATE material_images SET rights_notes='fixture' WHERE code='detail-cover-book-1'")
-        sql(container, f"UPDATE certifications SET default_exam_version_id={old} WHERE id={cert}")
+        sql(container, f"""
+            UPDATE exam_versions SET valid_from='2099-01-01' WHERE id={old};
+            UPDATE certifications SET default_exam_version_id={old} WHERE id={cert};
+        """)
         assert page.request.get(origin + material_image_url).status == 404
         assert page.request.get(origin + material_image_url.replace("S005", "S006")).ok
         page.reload()
+        expect(page.locator("#catalog-coverage")).to_contain_text("2025年度版")
         expect(page.locator(".catalog-metric-value").nth(1)).to_have_text("0%")
         expect(group(page, "books")).to_have_count(0)
-        sql(container, f"UPDATE certifications SET default_exam_version_id=NULL WHERE id={cert}")
-        page.reload()
-        expect(page.get_by_text("標準公開版は未設定です。", exact=False)).to_be_visible()
+        for route in ("/", "/certifications", "/certifications/search?q=情報活用", "/categories/sample-it"):
+            assert page.goto(origin + route).ok
+            card = page.locator("article.catalog-cert").filter(has_text="架空 情報活用検定")
+            expect(card).to_contain_text("2025年度版")
+            expect(card).to_contain_text("収録 1問")
+            expect(card).not_to_contain_text("2026年度版")
+
+        sql(container, f"UPDATE exam_versions SET status='DRAFT',name='非公開の識別用版名' WHERE id={old}")
+        assert page.goto(origin + BASE).ok
+        expect(page.get_by_text("演習は準備中です。", exact=True)).to_be_visible()
+        expect(page.get_by_text("非公開の識別用版名")).to_have_count(0)
+        expect(page.locator("#catalog-coverage")).to_have_count(0)
+        assert page.request.get(origin + BASE + "/2025").status == 404
+        assert page.goto(origin + "/certifications").ok
+        expect(page.get_by_text("非公開の識別用版名")).to_have_count(0)
+        sql(container, f"""
+            UPDATE exam_versions SET status='PUBLISHED',name='2025年度版',valid_from='2025-01-01' WHERE id={old};
+            UPDATE certifications SET default_exam_version_id=NULL WHERE id={cert};
+        """)
+        assert page.goto(origin + BASE).ok
+        expect(page.get_by_text("演習は準備中です。", exact=True)).to_be_visible()
         expect(page.locator(".catalog-metric-value")).to_have_text(["未確認"] * 4)
+        expect(page.get_by_role("button", name="クイック演習（全分野から5問）")).to_have_count(0)
         sql(container, f"UPDATE certifications SET default_exam_version_id={standard} WHERE id={cert}")
+        print("IMP-VER-001 PASS: designated future edition, entry card parity, hidden nonpublic edition and no fallback")
         sql(container, f"UPDATE exam_versions SET status='SUSPENDED' WHERE id={standard}")
         assert page.request.get(origin + material_image_url).status == 404
         assert page.goto(origin + BASE + "/2026").ok

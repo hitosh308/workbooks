@@ -131,9 +131,10 @@ final class Practice
      * Start a new exercise or replay the existing start receipt.
      *
      * @param array<string, mixed> $input Submitted operation fields.
+     * @param bool $standardOnly Require the current standard version for a new SSR session.
      * @return array<string, mixed>
      */
-    public function start(array $input): array
+    public function start(array $input, bool $standardOnly = false): array
     {
         $this->analyticsEvents = [];
         $idempotency = self::uuid($input['operation_id'] ?? null);
@@ -172,9 +173,13 @@ final class Practice
             throw new NotFoundException('ゲスト学習データが見つかりません。');
         }
         try {
-            $examRow = $this->catalog->exam($cert, $exam);
+            $examRow = $standardOnly ? null : $this->catalog->exam($cert, $exam);
             $previous = $this->receipt($data, $idempotency, $fingerprint, strict: $mock || $review);
             if ($previous !== null) {
+                if ($standardOnly) {
+                    $this->catalog->exam($cert, $exam);
+                }
+
                 return $this->withPublicationLock(function () use ($data, $previous): array {
                     $stored = $this->owned($data, $previous);
                     if (isset($stored['test_result'])) {
@@ -207,6 +212,7 @@ final class Practice
                 $question,
                 $quick,
             ): array {
+                $examRow ??= $this->catalog->requireStandardExam($cert, $exam);
                 if ($mock && !(bool)$examRow['test_enabled']) {
                     throw new ConflictException('この試験版では実力テストを開始できません。');
                 }
@@ -1142,9 +1148,10 @@ final class Practice
      *
      * @param string $exam Exam version identifier.
      * @param array<string, mixed> $input Submitted operation fields.
+     * @param bool $standardOnly Require the current standard version for an SSR settings write.
      * @return void
      */
-    public function savePreferences(string $exam, array $input): void
+    public function savePreferences(string $exam, array $input, bool $standardOnly = false): void
     {
         $cert = self::code($input['certification_code'] ?? null);
         $op = self::uuid($input['operation_id'] ?? null);
@@ -1164,9 +1171,19 @@ final class Practice
         try {
             $hash = $this->fingerprint(['preferences', $examId, $settings]);
             if ($this->receipt($data, $op, $hash) === null) {
-                $data['preferences'][$examId] = $settings;
-                $data['operations'][$op] = [$hash, 'preferences'];
-                $this->store->save($data);
+                $save = function () use ($standardOnly, $cert, $exam, $examId, $settings, $data, $op, $hash): void {
+                    if ($standardOnly) {
+                        $this->catalog->requireStandardExam($cert, $exam);
+                    }
+                    $data['preferences'][$examId] = $settings;
+                    $data['operations'][$op] = [$hash, 'preferences'];
+                    $this->store->save($data);
+                };
+                if ($standardOnly) {
+                    $this->withPublicationLock($save);
+                } else {
+                    $save();
+                }
             }
         } finally {
             $this->store->abort();

@@ -6,9 +6,9 @@ require __DIR__ . '/seo.php';
 $stopped = $certification['status'] === 'SUSPENDED' || ($version['status'] ?? null) === 'SUSPENDED';
 $selected = $version ?? $standard;
 $count = $statistics['progress']['total'] ?? 0;
-$selection = $selected ? http_build_query([
-    'certification_code' => $certification['code'], 'exam_version_code' => $selected['code'],
-]) : '';
+$qualification = ['certification_code' => $certification['code']];
+$selection = $selected ? http_build_query($qualification + ['exam_version_code' => $selected['code']]) : '';
+$reviewSelection = $version ? $selection : http_build_query($qualification);
 $official = $certification['official_url'];
 $profile ??= [];
 $metrics ??= [];
@@ -31,6 +31,12 @@ $materials ??= [];
             <?= $this->Html->link($category['name'], '/categories/' . rawurlencode($category['code']), ['class' => 'catalog-tag']) ?>
         <?php endforeach; ?>
     </div>
+    <?php if (!$stopped && $selected) : ?>
+        <div class="d-flex flex-wrap gap-2 mt-2" id="catalog-coverage">
+            <?php if (!$version) : ?><span>対応試験版　<?= h($selected['name']) ?></span><?php endif; ?>
+            <strong>収録問題 <?= h($count) ?>問</strong>
+        </div>
+    <?php endif; ?>
 </header>
 <?php if ($stopped) : ?>
     <p class="alert alert-warning mb-0">利用停止中です。演習は開始できません。</p>
@@ -56,16 +62,10 @@ $materials ??= [];
 <?php if (!$stopped) : ?>
     <?= $this->element('catalog/metrics', compact('metrics')) ?>
     <div class="catalog-overview">
-        <?= $this->element('catalog/exercise', compact('selected', 'count', 'selection')) ?>
+        <?= $this->element('catalog/exercise', compact('selected', 'count', 'selection', 'reviewSelection')) ?>
         <?= $this->element('catalog/schedule', compact('schedule', 'selected')) ?>
     </div>
     <?= $this->element('material/groups', ['materials' => $materials, 'screenId' => $version ? 'S006' : 'S005', 'limit' => 2]) ?>
-    <?= $this->element('catalog/sources', compact('profile', 'metrics')) ?>
-<?php elseif ($selected) : ?>
-    <section class="card p-3 p-md-4">
-        <h2 class="h4 mb-3"><?= $version ? '収録問題' : '標準公開版' ?></h2>
-        <p class="mb-0"><?= h($selected['name']) ?>　<strong>公開 <?= h($count) ?>問</strong></p>
-    </section>
 <?php endif; ?>
 <?php if ($selected && !$stopped) : ?>
     <section class="card p-3 p-md-4" id="catalog-learning">
@@ -85,24 +85,6 @@ $materials ??= [];
         </ul>
     </section>
 <?php endif; ?>
-<?php if ($versions) : ?>
-    <section class="card p-3 p-md-4" id="catalog-versions">
-        <h2 class="h4">対応試験版</h2>
-        <ul class="list-group list-group-flush">
-            <?php if ($standard) : ?>
-                <li class="list-group-item px-0"><?= $this->Html->link($standard['name'] . '（標準公開版）', $path . '/' . rawurlencode($standard['code'])) ?></li>
-            <?php endif; ?>
-            <?php foreach ($versions as $candidate) : ?>
-                <?php if ($candidate['id'] !== ($standard['id'] ?? null)) : ?>
-                    <li class="list-group-item px-0"><?= $this->Html->link(
-                        $candidate['name'] . ($candidate['status'] === 'SUSPENDED' ? '（停止中）' : ''),
-                        $path . '/' . rawurlencode($candidate['code']),
-                    ) ?></li>
-                <?php endif; ?>
-            <?php endforeach; ?>
-        </ul>
-    </section>
-<?php endif; ?>
 <?php if (!$version && $related) : ?>
     <section class="card p-3 p-md-4">
         <h2 class="h4">関連資格</h2>
@@ -112,5 +94,8 @@ $materials ??= [];
         <?php endforeach; ?>
         </ul>
     </section>
+<?php endif; ?>
+<?php if (!$stopped) : ?>
+    <?= $this->element('catalog/sources', compact('profile', 'metrics')) ?>
 <?php endif; ?>
 </div>

@@ -60,6 +60,8 @@ final class OperationContext
                 isset($input['question_code']) ? Practice::code($input['question_code']) : null,
                 isset($input['repeat_from']) ? Practice::uuid($input['repeat_from']) : null,
                 isset($input['exclude_from']) ? Practice::uuid($input['exclude_from']) : null,
+                ...(array_key_exists('standard_review', $input)
+                    ? [Practice::code($input['standard_review'])] : []),
             ],
             'preferences' => [Practice::code($input['certification_code'] ?? null), Practice::code($id)],
             'register', 'remove' => [Practice::code($id)],

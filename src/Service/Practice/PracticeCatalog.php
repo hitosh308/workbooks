@@ -43,18 +43,66 @@ final class PracticeCatalog
      */
     public function exam(string $certification, string $exam): array
     {
-        $row = $this->tables->get('ExamVersions', ['allowFallbackClass' => true])->find()
-            ->innerJoin(['c' => 'certifications'], 'c.id = ExamVersions.certification_id')
-            ->select(['id', 'name', 'code', 'certification_id', 'certification' => 'c.name',
-                'test_enabled', 'default_test_count'])
-            ->where(['c.code' => $certification, 'ExamVersions.code' => $exam,
-                'c.status' => 'PUBLISHED', 'ExamVersions.status' => 'PUBLISHED'], ['c.code' => 'string'])
-            ->disableHydration()->first();
+        $row = $this->publishedExams()->where(
+            ['ExamVersions.code' => $exam, 'c.code' => $certification],
+            ['c.code' => 'string'],
+        )->first();
         if ($row === null) {
             throw new NotFoundException('公開中の試験版を選んでください。');
         }
 
         return $row;
+    }
+
+    /**
+     * Read the public version designated by the administrator.
+     *
+     * @return array<string,mixed>|null
+     */
+    public function standardExam(string $certification): ?array
+    {
+        return $this->publishedExams()->where(
+            ['c.code' => $certification, 'ExamVersions.id = c.default_exam_version_id'],
+            ['c.code' => 'string'],
+        )->first();
+    }
+
+    /**
+     * Hold the certification row through session creation, in the same order as the admin update.
+     *
+     * @return array<string,mixed>
+     */
+    public function requireStandardExam(string $certification, string $expected): array
+    {
+        $db = $this->connection();
+        $lock = $db->getDriver() instanceof Mysql ? ' FOR SHARE' : '';
+        $id = $db->execute(
+            "SELECT default_exam_version_id FROM certifications WHERE code = ? AND status = ?$lock",
+            [$certification, 'PUBLISHED'],
+        )->fetchColumn(0);
+        $query = $this->publishedExams()->where([
+            'c.code' => $certification, 'ExamVersions.id' => (int)$id, 'ExamVersions.code' => $expected,
+        ], ['c.code' => 'string']);
+        if ($lock !== '') {
+            $query->epilog('FOR SHARE');
+        }
+        $row = $id ? $query->first() : null;
+        if ($row === null) {
+            throw new StandardExamChanged();
+        }
+
+        return $row;
+    }
+
+    /** @return \Cake\ORM\Query\SelectQuery<array<string,mixed>> */
+    private function publishedExams(): SelectQuery
+    {
+        return $this->tables->get('ExamVersions', ['allowFallbackClass' => true])->find()
+            ->innerJoin(['c' => 'certifications'], 'c.id = ExamVersions.certification_id')
+            ->select(['id', 'name', 'code', 'certification_id', 'certification' => 'c.name',
+                'test_enabled', 'default_test_count'])
+            ->where(['c.status' => 'PUBLISHED', 'ExamVersions.status' => 'PUBLISHED'])
+            ->disableHydration();
     }
 
     /**
@@ -247,18 +295,16 @@ final class PracticeCatalog
     }
 
     /**
-     * Published qualification and exam choices for the review menu.
+     * Published qualification choices for the general review entry point.
      *
      * @return list<array<string,mixed>>
      */
-    public function reviewExams(): array
+    public function reviewCertifications(): array
     {
-        return array_values($this->tables->get('ExamVersions', ['allowFallbackClass' => true])->find()
-            ->innerJoin(['c' => 'certifications'], 'c.id = ExamVersions.certification_id')
-            ->select(['code', 'name', 'certification_code' => 'c.code', 'certification' => 'c.name'])
-            ->where(['ExamVersions.status' => 'PUBLISHED', 'c.status' => 'PUBLISHED'])
-            ->orderBy(['c.name' => 'ASC', 'ExamVersions.name' => 'ASC', 'ExamVersions.id' => 'ASC'])
-            ->disableHydration()->all()->toList());
+        $rows = (new CertificationCatalog($this->tables))->certifications()
+            ->where(['status' => 'PUBLISHED'])->orderBy(['name' => 'ASC', 'id' => 'ASC'])->all();
+
+        return array_values($rows->toList());
     }
 
     /**

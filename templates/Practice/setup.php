@@ -9,7 +9,7 @@ $this->assign('title', $title);
             <span class="small text-body-secondary">対象資格・試験版</span>
             <p class="fw-semibold mb-0"><?= h($exam['certification']) ?> ／ <?= h($exam['name']) ?></p>
         </div>
-        <?= $this->Html->link('資格・試験版を選び直す', '/certifications') ?>
+        <?= $this->Html->link('資格を選び直す', '/certifications') ?>
     </div>
     <?php if (!empty($warning)) : ?>
         <?= $this->element('ui/message', ['message' => $warning]) ?>
@@ -28,6 +28,9 @@ $this->assign('title', $title);
     <?= $this->Form->create(null, ['url' => '/learning', 'class' => 'card']) ?>
     <?php
     $target = ['certification_code' => $cert, 'exam_version_code' => $exam['code'], 'mode' => $mode, 'actor' => $actor];
+    if ($standardReview) {
+        $target['standard_review'] = '1';
+    }
     $proof = $operationFields('start', $target);
     if (!$review) {
         foreach ($operationFields('preferences', $target, $exam['code']) as $name => $value) {

@@ -13,6 +13,7 @@ use App\Service\Practice\Practice;
 use App\Service\Practice\PracticeActor;
 use App\Service\Practice\PracticeCatalog;
 use App\Service\Practice\Progress;
+use App\Service\Practice\StandardExamChanged;
 use App\Service\Question\QuestionMarkdown;
 use App\Service\Question\QuestionMedia;
 use Cake\Http\Exception\BadRequestException;
@@ -140,14 +141,27 @@ final class PracticeController extends AppController
         $this->request->allowMethod(['get', 'head']);
         $cert = $this->request->getQuery('certification_code');
         $version = $this->request->getQuery('exam_version_code');
-        if ($cert === null || $version === null) {
+        if ($cert === null) {
             return $this->response->withLocation('/certifications');
         }
-        $exam = $this->practice->catalog->exam(Practice::code($cert), Practice::code($version));
+        $cert = Practice::code($cert);
+        $expected = $version === null ? null : Practice::code($version);
         $mode = $this->request->getParam('mockScreen')
             ? Practice::MOCK_TEST : $this->request->getQuery('mode', 'PRACTICE');
         if (!in_array($mode, ['PRACTICE', Practice::MOCK_TEST, ...array_keys(Practice::REVIEW_MODES)], true)) {
             throw new BadRequestException('演習モードが無効です。');
+        }
+        $review = isset(Practice::REVIEW_MODES[$mode]);
+        $standardReview = $review && ($expected === null || $this->request->getQuery('standard_review') === '1');
+        $standard = !$review || $standardReview;
+        $exam = $standard
+            ? $this->practice->catalog->standardExam($cert)
+            : $this->practice->catalog->exam($cert, Practice::code($expected));
+        if ($standard && $expected !== null && $expected !== ($exam['code'] ?? null)) {
+            return $this->standardNotice($cert, new StandardExamChanged());
+        }
+        if ($exam === null) {
+            return $this->standardNotice($cert);
         }
         if ($mode === Practice::MOCK_TEST) {
             $this->set([
@@ -159,8 +173,10 @@ final class PracticeController extends AppController
 
             return $this->render('mock_setup');
         }
-        $review = isset(Practice::REVIEW_MODES[$mode]);
-        $this->set(['mode' => $mode, 'review' => $review]);
+        if (!$review && !$this->practice->catalog->candidates((int)$exam['id'], [], null)) {
+            return $this->standardNotice($cert);
+        }
+        $this->set(compact('mode', 'review', 'standardReview'));
         try {
             $settings = $review ? Practice::settings([]) : $this->practice->preferences((int)$exam['id']);
             if ($review) {
@@ -192,10 +208,13 @@ final class PracticeController extends AppController
         $this->request->allowMethod(['get', 'head']);
         $listing = $this->request->getParam('bookmarkList') === true;
         $selection = $this->reviewSelection((array)$this->request->getQueryParams());
-        $exam = $selection ? $this->practice->catalog->exam(
-            $selection['certification_code'],
-            $selection['exam_version_code'],
-        ) : null;
+        $cert = $selection['certification_code'] ?? null;
+        $explicit = $selection['exam_version_code'] ?? null;
+        $standardReview = $cert !== null && $explicit === null;
+        $exam = $cert !== null
+            ? ($explicit === null ? $this->practice->catalog->standardExam($cert)
+                : $this->practice->catalog->exam($cert, $explicit))
+            : null;
         $page = $listing ? Practice::number($this->request->getQuery('page', 1)) : null;
         try {
             if ($listing) {
@@ -207,19 +226,19 @@ final class PracticeController extends AppController
             $this->set('warning', $exception->getMessage());
             $bookmarks = ['available' => 0, 'total' => 0, 'page' => 1, 'pages' => 1, 'items' => []];
         }
-        $this->set(compact('listing', 'selection', 'exam') + [
+        $this->set(compact('listing', 'selection', 'exam', 'standardReview') + [
             'bookmarks' => $bookmarks ?? null, 'summary' => $summary ?? null,
         ]);
-        $this->set('exams', $this->practice->catalog->reviewExams());
+        $this->set('certifications', $this->practice->catalog->reviewCertifications());
 
         return $this->render('review');
     }
 
     /**
-     * Validate the pair of public IDs used in review navigation.
+     * Validate the qualification and the optional explicit exam used in review navigation.
      *
      * @param array<string,mixed> $input Submitted codes.
-     * @return array{certification_code:string,exam_version_code:string}|array{}
+     * @return array{certification_code:string,exam_version_code?:string}|array{}
      */
     private function reviewSelection(array $input): array
     {
@@ -227,10 +246,12 @@ final class PracticeController extends AppController
             return [];
         }
 
-        return [
-            'certification_code' => Practice::code($input['certification_code'] ?? null),
-            'exam_version_code' => Practice::code($input['exam_version_code'] ?? null),
-        ];
+        $selection = ['certification_code' => Practice::code($input['certification_code'] ?? null)];
+        if (isset($input['exam_version_code'])) {
+            $selection['exam_version_code'] = Practice::code($input['exam_version_code']);
+        }
+
+        return $selection;
     }
 
     /**
@@ -264,7 +285,16 @@ final class PracticeController extends AppController
         $this->actorCheck();
         $input = (array)$this->request->getData();
         $this->actor->authorize('start', $input, $input['operation_context'] ?? null);
-        $outcome = $this->practice->start($input);
+        $mode = $input['mode'] ?? null;
+        $standard = $mode === Practice::MOCK_TEST
+            || ($mode === 'PRACTICE' && !isset($input['repeat_from']) && !isset($input['exclude_from']))
+            || (is_string($mode) && isset(Practice::REVIEW_MODES[$mode])
+                && ($input['standard_review'] ?? null) === '1');
+        try {
+            $outcome = $this->practice->start($input, $standard);
+        } catch (StandardExamChanged $exception) {
+            return $this->standardNotice(Practice::code($input['certification_code']), $exception);
+        }
         if (isset($outcome['available'])) {
             $this->set(['input' => $input, 'available' => $outcome['available']]);
 
@@ -273,6 +303,20 @@ final class PracticeController extends AppController
 
         return AnalyticsEvents::success($this->request, $this->response, $this->practice->analyticsEvents)
             ->withStatus(303)->withLocation($this->destination($outcome['session']));
+    }
+
+    /** Render the current qualification link when an SSR start cannot proceed. */
+    private function standardNotice(string $certification, ?StandardExamChanged $changed = null): Response
+    {
+        if ($changed !== null) {
+            $this->setResponse($this->response->withStatus(409));
+        }
+        $this->set([
+            'qualificationUrl' => '/certifications/' . rawurlencode($certification),
+            'message' => $changed?->getMessage() ?? '演習は準備中です。資格詳細をご確認ください。',
+        ]);
+
+        return $this->render('standard_notice');
     }
 
     /**
@@ -577,7 +621,11 @@ final class PracticeController extends AppController
         $input = (array)$this->request->getData();
         $input['operation_id'] = $input['preferences_operation_id'] ?? null;
         $this->actor->authorize('preferences', $input, $input['preferences_operation_context'] ?? null, $exam);
-        $this->practice->savePreferences(Practice::code($exam), $input);
+        try {
+            $this->practice->savePreferences(Practice::code($exam), $input, standardOnly: true);
+        } catch (StandardExamChanged $exception) {
+            return $this->standardNotice(Practice::code($input['certification_code']), $exception);
+        }
 
         return $this->response->withStatus(303)->withLocation('/practice/setup?' . http_build_query([
             'certification_code' => $input['certification_code'], 'exam_version_code' => $exam, 'saved' => 1,

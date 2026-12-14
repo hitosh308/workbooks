@@ -3,12 +3,15 @@
 import json
 from pathlib import Path
 import sys
+import subprocess
+import time
+from urllib.parse import parse_qsl, urlencode
 
 from playwright.sync_api import expect, sync_playwright
 
 from browser import (api_request, bookmark_button, check_bookmark_interruption, check_bookmark_order,
                      check_completed_bookmark_recovery, check_navigation, fictional_metadata,
-                     question_navigation, signed_update, sql, uuid4)
+                     mysql, question_navigation, signed_update, sql, uuid4)
 
 
 def check_bookmark_form_order(browser, page, origin, item_path, actor, label):
@@ -206,6 +209,119 @@ def check_review_navigation(browser, origin, container, page, actor, other):
     print("CNT-112-I02 PASS: member review navigation, suspended position, bookmark race and immutable answers")
 
 
+def check_standard_switch(browser, origin, container, token):
+    """The certification's standard is authoritative only for new general SSR starts."""
+    base = "/certifications/sample-ai"
+    certification = "?certification_code=sample-ai"
+    old_context = certification + "&exam_version_code=2026"
+    form_selector = 'form[action="/learning"]'
+
+    def set_standard(code):
+        return f"""UPDATE certifications c JOIN exam_versions e ON e.certification_id=c.id
+            SET c.default_exam_version_id=e.id WHERE c.code='sample-ai' AND e.code='{code}';"""
+
+    def form(page):
+        return page.locator(form_selector).first.evaluate(
+            "(form) => new URLSearchParams(new FormData(form)).toString()"
+        )
+
+    def send(page, data):
+        return page.request.post(origin + "/learning", data=data, max_redirects=0,
+                                 headers={"Content-Type": "application/x-www-form-urlencoded"})
+
+    def stored():
+        return sql(container, """SELECT (SELECT COUNT(*) FROM learning_sessions),
+            (SELECT COUNT(*) FROM learning_preferences);""")
+
+    for actor in (None, token):
+        ctx = browser.new_context()
+        if actor is not None:
+            ctx.add_cookies([{"name": "cw_member", "value": actor, "url": origin, "httpOnly": True}])
+        page = ctx.new_page()
+        try:
+            assert page.goto(origin + base).ok
+            first = form(page)
+            completed = send(page, first)
+            assert completed.status == 303, completed.text()
+            assert page.goto(origin + "/practice/setup" + old_context).ok
+            stale_practice = form(page)
+            assert page.goto(origin + "/mock-test/setup" + old_context).ok
+            page.get_by_role("button", name="実力テストを開始").click()
+            expect(page.get_by_role("heading", name="出題数の確認")).to_be_visible()
+            stale_shortage = form(page)
+            assert page.goto(origin + "/review" + certification).ok
+            expect(page.get_by_text("資格を選ぶ", exact=True)).to_be_visible()
+            expect(page.locator("details a[href*='exam_version_code']")).to_have_count(0)
+            page.get_by_role("link", name="未回答問題の演習の設定へ").click()
+            standard_review = dict(parse_qsl(form(page)))
+            assert standard_review["standard_review"] == "1"
+            before = stored()
+
+            if actor is None:
+                # Give the operator the certification row first. The start must wait for the
+                # transaction to commit and then observe the newly selected edition.
+                with subprocess.Popen(mysql(container), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      text=True) as writer:
+                    try:
+                        writer.stdin.write("START TRANSACTION; " + set_standard("2025") + " SELECT 'locked';\n")
+                        writer.stdin.flush()
+                        assert writer.stdout.readline().strip() == "locked"
+                        page.evaluate("""(body) => {
+                            window.pendingStart = fetch('/learning', {method: 'POST', body: new URLSearchParams(body)})
+                                .then(response => response.status);
+                        }""", stale_practice)
+                        deadline = time.monotonic() + 8
+                        while time.monotonic() < deadline:
+                            if "SELECT default_exam_version_id FROM certifications" in sql(container, "SHOW FULL PROCESSLIST;"):
+                                break
+                            time.sleep(0.05)
+                        else:
+                            raise AssertionError("Start did not wait for the certification row.")
+                        writer.stdin.write("COMMIT; SELECT 'committed';\n")
+                        writer.stdin.flush()
+                        assert writer.stdout.readline().strip() == "committed"
+                        assert page.evaluate("window.pendingStart") == 409
+                    finally:
+                        writer.stdin.close()
+            else:
+                sql(container, set_standard("2025"))
+            for stale in (stale_practice, stale_shortage, urlencode(standard_review)):
+                rejected = send(page, stale)
+                assert rejected.status == 409 and "演習対象の試験版が変更" in rejected.text()
+            old_settings = page.request.post(
+                origin + "/learning-preferences/2026", data=stale_practice, max_redirects=0,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            assert old_settings.status == 409, old_settings.text()
+            standard_review.pop("standard_review")
+            assert send(page, urlencode(standard_review)).status == 403
+            replay = send(page, first)
+            assert replay.status == 303 and replay.headers["location"] == completed.headers["location"]
+            assert stored() == before
+            assert page.goto(origin + completed.headers["location"]).ok
+
+            assert page.goto(origin + "/review" + certification).ok
+            expect(page.locator(".dashboard-context")).to_contain_text("2025年度版")
+            assert page.goto(origin + "/review" + old_context).ok
+            page.get_by_role("link", name="未回答問題の演習の設定へ").click()
+            expect(page.locator('input[name="standard_review"]')).to_have_count(0)
+            page.locator('select[name="question_count"]').select_option("5")
+            old_start = send(page, form(page))
+            assert old_start.status == 303, old_start.text()
+            assert page.goto(origin + old_start.headers["location"]).ok
+
+            rejected = page.goto(origin + "/practice/setup" + old_context)
+            assert rejected.status == 409
+            expect(page.get_by_role("link", name="資格詳細へ")).to_have_attribute("href", base)
+            assert page.goto(origin + base).ok
+            expect(page.locator("#catalog-coverage")).to_contain_text("2025年度版")
+        finally:
+            sql(container, set_standard("2026"))
+            ctx.close()
+    print("IMP-VER-001 PASS: guest/member stale forms, signed review, shortage, receipt, old review and concurrent designation")
+
+
+
 def run(origin, container, executable, fixtures, screenshots):
     screenshots.mkdir(parents=True, exist_ok=True)
     tokens = json.loads(fixtures.read_text())
@@ -226,6 +342,8 @@ def run(origin, container, executable, fixtures, screenshots):
             page = context.new_page()
             page.goto(setup)
             return context, page, page.locator("input[name=actor]").input_value()
+
+        check_standard_switch(browser, origin, container, tokens["other"])
 
         guest, page, actor = learner()
         page.goto(menu)

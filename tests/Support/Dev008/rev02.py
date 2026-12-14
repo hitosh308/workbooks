@@ -202,7 +202,7 @@ def run(origin, spec_path, container, executable, screenshots):
                 assert s010.status == 503 and "現在、解説を表示できません" in s010.text()
                 assert page.request.get(origin + "/questions/practice-example-1").status == 404
                 page.goto(origin + "/certifications/sample-ai/2026")
-                expect(page.get_by_text("公開 6問", exact=False).first).to_be_visible()
+                expect(page.get_by_text("収録問題 6問", exact=False).first).to_be_visible()
                 # SSR preserves the failed selection and response ID for retry.
                 page.goto(pending_url)
                 page.locator("#question-answer .ui-choices input").first.check()

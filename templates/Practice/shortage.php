@@ -8,7 +8,7 @@
                 + array_intersect_key($input, array_flip([
                     'operation_id', 'operation_context', 'certification_code', 'exam_version_code', 'mode',
                     'domain_codes', 'question_count', 'quick', 'order', 'shuffle_choices', 'question_code',
-                    'repeat_from', 'exclude_from',
+                    'repeat_from', 'exclude_from', 'standard_review',
                 ])),
             'label' => $available . '問で開始',
         ]) ?>
@@ -16,6 +16,6 @@
     <?php $setup = $input['mode'] === 'MOCK_TEST' ? '/mock-test/setup' : '/practice/setup'; ?>
     <?= $this->Html->link('演習設定に戻る', $setup . '?' . http_build_query([
         'certification_code' => $input['certification_code'], 'exam_version_code' => $input['exam_version_code'],
-        'mode' => $input['mode'],
+        'mode' => $input['mode'], 'standard_review' => $input['standard_review'] ?? null,
     ])) ?>
 </div>
