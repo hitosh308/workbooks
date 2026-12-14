@@ -228,7 +228,8 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
         manifest, excluded, inclusion,
     )
     assert query("SELECT default_exam_version_id IS NULL FROM certifications WHERE code='publication-test'") == "1"
-    assert learner.goto(origin + "/practice/setup?certification_code=publication-test").ok
+    public = origin if guest_release else "http://127.0.0.1:" + os.environ.get("DEV008_HTTP_PORT", "8769")
+    assert learner.goto(public + "/practice/setup?certification_code=publication-test").ok
     assert learner.get_by_text("演習は準備中です。", exact=False).is_visible()
     assert learner.locator('form[action="/learning"]').count() == 0
     if guest_release:
@@ -246,11 +247,10 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
         print("PASS REV01-AC08 guest exercise uses only the adopted revision")
         print("GUEST02 PASS: quality review, approval, publication and guest visibility")
         return
-    public = "http://127.0.0.1:" + os.environ.get("DEV008_HTTP_PORT", "8769")
     learner.context.add_cookies([{"url": public, "name": "cw_member",
                                  "value": json.loads((directory / "members.json").read_text())["other"]}])
-    assert learner.goto(public + "/questions/" + code).ok
-    actor = learner.locator("input[name=actor]").first.input_value()
+    assert learner.goto(public + "/practice/setup?certification_code=sample-ai").ok
+    actor = learner.locator("input[name=actor]").input_value()
     def start():
         response = api_request(learner.context, public, "/learning-sessions", "POST", {
             "certification_code": "publication-test", "exam_version_code": "first", "mode": "SINGLE_QUESTION",
