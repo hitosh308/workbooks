@@ -96,8 +96,9 @@ def verify(origin, container, manager, password, learner):
     sql(container, f"INSERT INTO material_exam_versions (material_id,exam_version_id) VALUES ({book},{old})")
     assert manager.goto(origin + book_path).ok
     expect(manager.get_by_text("2025年度版（2025）", exact=False)).to_be_visible()
-    scope = f"/admin/exam-versions?cert={cert}&id={old}"
+    scope = f"/admin/catalog/{cert}/{old}/materials"
     assert manager.goto(origin + scope).ok
+    manager.get_by_role("link", name="対応教材の関連付け").click()
     form = manager.locator('form[action$="/actions/detach-material"]')
     fields = form.evaluate("f => Object.fromEntries(new FormData(f))")
     assert manager.request.post(origin + form.get_attribute("action"), form=fields | {

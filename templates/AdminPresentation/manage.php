@@ -1,5 +1,6 @@
 <?php
 use App\Service\Admin\PresentationCatalog;
+use App\Service\Admin\PresentationInput;
 
 [, $title] = PresentationCatalog::KINDS[$kind];
 $this->assign('title', $title);
@@ -7,6 +8,10 @@ $parent = $examId === 0 ? 'certifications' : 'exam-versions';
 $parentUrl = '/admin/' . $parent . '?' . http_build_query(['cert' => $certId, 'id' => $examId ?: $certId]);
 $record = $state['row'];
 $submitted = isset($plan);
+$showEditor = $exam === null || $draft !== null || $source !== null || $submitted || $code !== null
+    || $this->getRequest()->getQuery('edit') === '1';
+$displayBoundary = static fn(?array $boundary): string => $boundary === null ? '未確認'
+    : ($boundary['date'] ?? str_replace(['T', '+09:00'], [' ', ''], $boundary['at']));
 $confirmed = $copyConfirmed ?? false;
 $codeKind = in_array($kind, ['schedule', 'materials', 'images'], true);
 $url = fn(array $params): string => $path . '?' . http_build_query($params);
@@ -32,54 +37,94 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
         . $this->Form->end() . '</details>';
 };
 ?>
-<h1><?= h($title) ?></h1>
 <?= $this->element('admin_content_navigation') ?>
-<p><a href="<?= h($parentUrl) ?>"><?= $examId === 0 ? '資格管理' : '試験版管理' ?>へ戻る</a></p>
-<p><?= h($cert['name']) ?> <span class="text-body-secondary"><?= h($cert['code']) ?></span>
-    <?php if ($exam !== null) : ?> · <?= h($exam['name']) ?> <span class="text-body-secondary"><?= h($exam['code']) ?></span><?php endif; ?>
-</p>
-<?php if ($exam !== null) : ?>
-<nav aria-label="紹介・教材の管理" class="d-flex flex-wrap gap-2 mb-3">
-    <?php foreach (PresentationCatalog::KINDS as $key => [, $name]) : ?>
-        <?php if ($key === 'profile') {
-            continue;
-        } ?>
-        <a class="btn <?= $key === $kind ? 'btn-primary' : 'btn-outline-primary' ?>"
-            <?= $key === $kind ? 'aria-current="page"' : '' ?>
-            href="/admin/catalog/<?= $certId ?>/<?= $examId ?>/<?= h($key) ?>"><?= h($name) ?></a>
-    <?php endforeach; ?>
-</nav>
+<?php if ($exam === null) : ?>
+    <h1><?= h($title) ?></h1>
+    <p><a href="<?= h($parentUrl) ?>">資格管理へ戻る</a></p>
+    <p><?= h($cert['name']) ?> <span class="text-body-secondary"><?= h($cert['code']) ?></span></p>
+<?php else : ?>
+    <?= $this->element('admin_exam_header', [
+        'certification' => $cert, 'examVersion' => $exam,
+        'activeTab' => $kind === 'images' ? 'materials' : $kind, 'reference' => false,
+    ]) ?>
+    <?php if ($kind === 'materials' || $kind === 'images') : ?>
+        <div class="d-flex flex-wrap gap-2 mb-3">
+            <?php if ($kind === 'images') : ?>
+                <a class="btn btn-outline-secondary btn-sm" href="/admin/catalog/<?= $certId ?>/<?= $examId ?>/materials">対応教材一覧へ戻る</a>
+            <?php else : ?>
+                <a class="btn btn-outline-secondary btn-sm" href="/admin/catalog/<?= $certId ?>/<?= $examId ?>/images">教材画像を管理</a>
+                <a class="btn btn-outline-secondary btn-sm" href="<?= h($parentUrl . '&panel=materials') ?>">対応教材の関連付け</a>
+            <?php endif; ?>
+        </div>
+    <?php endif; ?>
 <?php endif; ?>
 <?php if ($this->getRequest()->getQuery('saved') === '1') : ?>
 <p class="alert alert-success" role="status">下書きを保存しました。</p>
 <?php endif; ?>
 <?php if ($codeKind) : ?>
 <section class="mb-4">
-    <h2 class="h4">登録済み<?= $kind === 'images' ? '画像' : '情報' ?></h2>
-    <?php if ($records === []) : ?><p>登録済みの情報はありません。</p><?php endif; ?>
-    <ul class="list-unstyled">
-    <?php foreach ($records as $entry) : ?>
-        <li class="mb-2">
-            <a href="<?= h($url(['code' => $entry['code']])) ?>"><?= h($entry['title'] ?: $entry['code']) ?></a>
-            <span class="text-body-secondary"><?= h($entry['code']) ?></span>
-            <?= $this->element('admin_status', ['status' => $entry['status']]) ?>
-        </li>
-    <?php endforeach; ?>
-    </ul>
-    <p><a class="btn btn-outline-primary btn-sm" href="<?= h($path) ?>"><?= $kind === 'images' ? '画像を登録' : '新規作成' ?></a></p>
+    <h3><?= $kind === 'images' ? '登録済み画像' : ($kind === 'materials' ? '対応教材一覧' : '試験日程一覧') ?></h3>
+    <?php if ($records === []) : ?>
+        <p>登録済みの情報はありません。</p>
+    <?php else : ?>
+        <div class="table-responsive">
+            <table class="table align-middle">
+                <thead><tr>
+                    <th scope="col"><?= $kind === 'images' ? '画像名' : ($kind === 'materials' ? '教材名' : '開催回') ?></th>
+                    <?php if ($kind === 'materials') : ?><th scope="col">種別</th><?php endif; ?>
+                    <?php if ($kind === 'schedule') : ?><th scope="col">試験日</th><th scope="col">申込期間</th><?php endif; ?>
+                    <th scope="col">状態</th>
+                </tr></thead>
+                <tbody>
+                <?php foreach ($records as $entry) : ?>
+                    <tr>
+                        <td>
+                            <a href="<?= h($url(['code' => $entry['code']])) ?>"><?= h($entry['title'] ?: $entry['code']) ?></a>
+                            <div class="small text-body-secondary"><?= h($entry['code']) ?></div>
+                        </td>
+                        <?php if ($kind === 'materials') : ?>
+                            <td><?= h(PresentationInput::MATERIALS[$entry['material_type']] ?? $entry['material_type']) ?></td>
+                        <?php endif; ?>
+                        <?php if ($kind === 'schedule') : ?>
+                            <?php $dates = PresentationInput::occurrenceForInput($entry); ?>
+                            <td><?= $entry['kind'] === 'UNANNOUNCED' ? '日程未発表' : h($displayBoundary($dates['exam_starts'])) ?>
+                                <?php if ($dates['exam_ends'] !== null && $dates['exam_ends'] !== $dates['exam_starts']) : ?>
+                                    〜 <?= h($displayBoundary($dates['exam_ends'])) ?>
+                                <?php endif; ?>
+                            </td>
+                            <td><?= $entry['rolling'] ? '随時受付' : h($displayBoundary($dates['apply_starts']) . ' 〜 ' .
+                                $displayBoundary($dates['apply_deadline'])) ?></td>
+                        <?php endif; ?>
+                        <td><?= $this->element('admin_status', ['status' => $entry['status']]) ?></td>
+                    </tr>
+                <?php endforeach; ?>
+                </tbody>
+            </table>
+        </div>
+    <?php endif; ?>
+    <?php if ($code !== null || $draft !== null) : ?>
+        <p><a class="btn btn-outline-primary btn-sm" href="<?= h($url(['edit' => 1])) ?>"><?= $kind === 'images' ? '画像を登録' : '新規作成' ?></a></p>
+    <?php endif; ?>
     <?php if ($kind === 'materials' || $kind === 'images') : ?>
-    <form method="get" action="<?= h($path) ?>" class="d-flex flex-wrap gap-2 align-items-end">
-        <label><?= $kind === 'materials' ? '既存教材コード' : '既存画像コード' ?>
-            <input class="form-control" name="code" required maxlength="64" pattern="[A-Za-z0-9_\-]+">
-        </label>
-        <button class="btn btn-outline-secondary">開く</button>
-    </form>
+    <details class="admin-action">
+        <summary><?= $kind === 'materials' ? '既存教材をコードで開く' : '既存画像をコードで開く' ?></summary>
+        <form method="get" action="<?= h($path) ?>" class="d-flex flex-wrap gap-2 align-items-end">
+            <label><?= $kind === 'materials' ? '既存教材コード' : '既存画像コード' ?>
+                <input class="form-control" name="code" required maxlength="64" pattern="[A-Za-z0-9_\-]+">
+            </label>
+            <button class="btn btn-outline-secondary">開く</button>
+        </form>
+    </details>
     <?php endif; ?>
 </section>
 <?php endif; ?>
 <?php if ($drafts !== []) : ?>
-<section class="mb-4">
-    <h2 class="h4">下書き</h2>
+    <?php if ($exam !== null) : ?>
+    <details class="admin-action mb-4"<?= $draft !== null ? ' open' : '' ?>>
+        <summary>下書き <?= count($drafts) ?> 件</summary>
+    <?php else : ?>
+    <section class="mb-4"><h2 class="h4">下書き</h2>
+    <?php endif; ?>
     <p><a href="/admin/catalog/drafts">下書き・登録履歴</a></p>
     <ul>
     <?php foreach ($drafts as $entry) : ?>
@@ -88,12 +133,26 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
             · <a href="/admin/catalog/drafts/<?= (int)$entry['id'] ?>">下書きを確認・承認</a></li>
     <?php endforeach; ?>
     </ul>
-</section>
+    <?php if ($exam !== null) : ?></details><?php else : ?></section><?php endif; ?>
 <?php endif; ?>
+<?php if ($kind === 'metrics' && $record === null) : ?><p>指標は未登録です。</p><?php endif; ?>
 <?php if ($record !== null) : ?>
 <section class="mb-4">
-    <h2 class="h4">選択中の登録済み情報</h2>
+    <h3><?= $kind === 'metrics' ? '登録済みの指標' : '選択中の登録済み情報' ?></h3>
     <p><?= $this->element('admin_status', ['status' => $record['status']]) ?> <?= h($code) ?></p>
+    <?php if ($kind === 'metrics') : ?>
+        <dl class="row">
+            <dt class="col-sm-4">難易度</dt>
+            <dd class="col-sm-8"><?= isset($record['difficulty_level']) ? h($record['difficulty_level'] . ' / 5') : '未確認' ?></dd>
+            <dt class="col-sm-4">勉強時間</dt>
+            <dd class="col-sm-8"><?= isset($record['study_hours_min']) ? h($record['study_hours_min'] . '〜' .
+                $record['study_hours_max'] . ' 時間') : '未確認' ?></dd>
+            <dt class="col-sm-4">合格率</dt>
+            <dd class="col-sm-8"><?= isset($record['pass_rate_pct']) ? h($record['pass_rate_pct'] . '%') : '未確認' ?></dd>
+            <dt class="col-sm-4">受験料</dt>
+            <dd class="col-sm-8"><?= isset($record['fee_jpy']) ? h(number_format((int)$record['fee_jpy']) . ' 円') : '未確認' ?></dd>
+        </dl>
+    <?php endif; ?>
     <?php if ($kind === 'images') : ?>
         <?php if ($previewImage !== null) : ?>
             <img src="/admin/catalog/images/<?= rawurlencode($code) ?>" alt="<?= h($record['alt_text']) ?>"
@@ -112,7 +171,7 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
     <?php endif; ?>
 </section>
 <?php endif; ?>
-<?php if (in_array($kind, ['materials', 'images'], true)) : ?>
+<?php if (in_array($kind, ['materials', 'images'], true) && $showEditor) : ?>
 <section class="mb-4">
     <h2 class="h4">影響する資格・試験版</h2>
     <?php if (!$state['impact']) : ?><p>他の試験版への登録済みの関連付けはありません。</p><?php endif; ?>
@@ -127,8 +186,10 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
 </section>
 <?php endif; ?>
 <?php if ($kind === 'images') : ?>
-<section class="card p-3 p-md-4 mb-4">
-    <h2 class="h4">許諾確認済みの画像を登録</h2>
+<details class="admin-action mb-4"<?= $this->getRequest()->getQuery('edit') === '1' ? ' open' : '' ?>>
+    <summary>画像を登録</summary>
+<section class="card p-3 p-md-4 mt-2">
+    <h3 class="h5">許諾確認済みの画像を登録</h3>
     <p>差し替える画像は新しいコードで登録し、教材の編集画面でそのコードを指定してください。</p>
     <?= $this->Form->create(null, ['url' => $path, 'type' => 'file', 'autocomplete' => 'off']) ?>
     <div class="row g-3">
@@ -145,8 +206,11 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
     <button class="btn btn-primary mt-3" name="operation" value="upload">画像を下書き登録</button>
     <?= $this->Form->end() ?>
 </section>
+</details>
 <?php else : ?>
     <?php if ($kind === 'metrics' && $copyOptions && !$draft && !$submitted) : ?>
+        <details class="admin-action mb-3">
+            <summary>別の試験版から指標を複製</summary>
         <form method="get" action="<?= h($path) ?>" class="d-flex flex-wrap align-items-end gap-2 mb-4">
             <label>複製元の試験版
                 <select class="form-select" name="copy" required>
@@ -158,8 +222,9 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
             </label>
             <button class="btn btn-outline-secondary">入力欄に複製</button>
         </form>
+        </details>
     <?php endif; ?>
-    <?php if ($kind === 'materials') : ?>
+    <?php if ($kind === 'materials' && $showEditor) : ?>
     <div class="d-flex gap-3 align-items-center mb-4">
         <?php if ($previewImage !== null) : ?>
             <img src="/admin/catalog/images/<?= rawurlencode($previewImage['code']) ?>" alt="<?= h($previewImage['alt_text']) ?>"
@@ -182,6 +247,10 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
             <?php endif; ?>
         <?php endforeach; ?>
     </section>
+    <?php endif; ?>
+    <?php if ($exam !== null) : ?>
+    <details class="admin-action mb-4"<?= $showEditor ? ' open' : '' ?>>
+        <summary><?= $draft ? '下書きを編集' : ($kind === 'metrics' || $code !== null ? '編集' : '新規作成') ?></summary>
     <?php endif; ?>
     <section class="card p-3 p-md-4 mb-4">
         <h2 class="h4"><?= $draft ? '下書きを編集' : '入力内容' ?></h2>
@@ -251,4 +320,5 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
             name="operation" value="preview" formnovalidate>変更差分を確認</button>
         <?= $this->Form->end() ?>
     </section>
+    <?php if ($exam !== null) : ?></details><?php endif; ?>
 <?php endif; ?>

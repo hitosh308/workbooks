@@ -9,41 +9,93 @@ $form = fn($action, $target, $label, $exam = 0) => $this->element('admin_content
     'cert' => $cert, 'id' => $id, 'detail' => $detail, 'section' => $section,
 ]);
 ?>
-<h1><?= h($title) ?></h1>
 <?= $this->element('admin_content_navigation') ?>
-<p><?= h($c['name']) ?> · <?= h($c['code']) ?> · <?= $this->element('admin_status', ['status' => $c['status']]) ?></p>
+<?php if (!isset($detail['exam'])) : ?>
+    <h1><?= h($title) ?></h1>
+    <p><?= h($c['name']) ?> · <?= h($c['code']) ?> · <?= $this->element('admin_status', ['status' => $c['status']]) ?></p>
+<?php endif; ?>
 <?php if ($section === 'certifications') : ?>
     <p><a class="btn btn-outline-primary" href="/admin/catalog/<?= (int)$cert ?>/0/profile">資格紹介情報を管理</a></p>
     <?php if ($c['status'] === 'PUBLISHED') : ?>
         <?= $form('stop-certification', $id, '資格を停止') ?>
     <?php endif; ?>
 <?php elseif (isset($detail['exam'])) : ?>
-    <?php $e = $detail['exam']; ?>
-    <h2><?= h($e['name']) ?></h2>
-    <p><?= h($e['code']) ?> · <?= $this->element('admin_status', ['status' => $e['status']]) ?> <?= $id == $c['default_exam_version_id'] ? ' · 標準版' : '' ?></p>
-    <?php foreach ($detail['domains'] as $domain) : ?>
-        <p>分野 <?= h($domain['name']) ?> · <?= $this->element('admin_status', ['status' => $domain['status']]) ?> <?= h($domain['knowledge'] ?? '') ?></p>
-    <?php endforeach; ?>
-    <?php foreach ($detail['sources'] as $source) : ?>
-        <p>出題範囲の根拠 · <?= h($source['title']) ?> <?= h($source['domain'] ?? '') ?> <?= h($source['reference_location']) ?></p>
-    <?php endforeach; ?>
-    <?php if ($e['status'] === 'PUBLISHED') : ?>
-        <?php if ($id != $c['default_exam_version_id'] && $c['status'] === 'PUBLISHED') : ?>
-            <?= $form('default-exam', $id, '標準試験版に設定') ?>
+    <?php
+    $e = $detail['exam'];
+    $panel = $this->getRequest()->getQuery('panel');
+    $reference = $panel === 'scope';
+    $related = $panel === 'materials';
+    echo $this->element('admin_exam_header', [
+        'certification' => $c, 'examVersion' => $e,
+        'activeTab' => $related ? 'materials' : 'basic', 'reference' => $reference,
+    ]);
+    ?>
+    <?php if ($reference) : ?>
+        <h3>出題範囲・知識項目</h3>
+        <?php
+        $domains = [];
+        foreach ($detail['domains'] as $domain) {
+            $key = $domain['code'];
+            $domains[$key] ??= ['name' => $domain['name'], 'status' => $domain['status'], 'knowledge' => []];
+            if ($domain['knowledge'] !== null) {
+                $domains[$key]['knowledge'][] = $domain['knowledge'];
+            }
+        }
+        ?>
+        <?php if (!$domains) : ?><p>出題範囲は未登録です。</p><?php endif; ?>
+        <?php foreach ($domains as $domain) : ?>
+            <section class="border-top py-3">
+                <h4 class="h5"><?= h($domain['name']) ?> · <?= $this->element('admin_status', ['status' => $domain['status']]) ?></h4>
+                <?php if ($domain['knowledge']) : ?>
+                    <ul class="mb-0">
+                    <?php foreach ($domain['knowledge'] as $knowledge) : ?>
+                        <li><?= h($knowledge) ?></li>
+                    <?php endforeach; ?>
+                    </ul>
+                <?php else : ?>
+                    <p class="mb-0">知識項目は未登録です。</p>
+                <?php endif; ?>
+            </section>
+        <?php endforeach; ?>
+        <h3>出題範囲の根拠資料</h3>
+        <?php if (!$detail['sources']) : ?><p>根拠資料は未登録です。</p><?php endif; ?>
+        <ul>
+        <?php foreach ($detail['sources'] as $source) : ?>
+            <li class="mb-2"><?= is_string($source['url']) && QuestionMarkdown::isAllowedLink($source['url'])
+                ? $this->Ui->externalLink($source['title'], $source['url'], 'noopener noreferrer')
+                : h($source['title']) ?>
+                <?= h($source['domain'] ?? '') ?> <?= h($source['reference_location']) ?> <?= h($source['purpose']) ?></li>
+        <?php endforeach; ?>
+        </ul>
+    <?php elseif ($related) : ?>
+        <h3>対応教材の関連付け</h3>
+        <?php if (!$detail['materials']) : ?><p>対応教材は未登録です。</p><?php endif; ?>
+        <?php foreach ($detail['materials'] as $book) : ?>
+            <section class="border-top py-3">
+                <h4 class="h5"><?= $this->Html->link($book['title'],
+                    '/admin/catalog/' . (int)$cert . '/' . (int)$id . '/materials?' . http_build_query(['code' => $book['code']])) ?>
+                    · <?= $this->element('admin_status', ['status' => $book['status']]) ?></h4>
+                <?= $form('detach-material', $book['id'], 'この試験版の対応教材から外す') ?>
+            </section>
+        <?php endforeach; ?>
+    <?php else : ?>
+        <h3>基本情報</h3>
+        <dl class="row">
+            <dt class="col-sm-4">適用開始日</dt><dd class="col-sm-8"><?= h($e['valid_from'] ?? '指定なし') ?></dd>
+            <dt class="col-sm-4">適用終了日</dt><dd class="col-sm-8"><?= h($e['valid_to'] ?? '指定なし') ?></dd>
+            <dt class="col-sm-4">標準版指定</dt><dd class="col-sm-8"><?= $id == $c['default_exam_version_id'] ? '指定あり' : '指定なし' ?></dd>
+            <dt class="col-sm-4">実力テスト</dt><dd class="col-sm-8"><?= $e['test_enabled'] ? '提供' : '停止' ?>
+                （既定 <?= (int)$e['default_test_count'] ?> 問）</dd>
+        </dl>
+        <?= $form('edit-exam', $id, '基本情報を編集') ?>
+        <?= $form('test-settings', $id, '実力テスト設定を保存') ?>
+        <?php if ($e['status'] === 'PUBLISHED') : ?>
+            <?php if ($id != $c['default_exam_version_id'] && $c['status'] === 'PUBLISHED') : ?>
+                <?= $form('default-exam', $id, '標準試験版に設定') ?>
+            <?php endif; ?>
+            <?= $form('stop-exam', $id, '試験版を停止') ?>
         <?php endif; ?>
-        <?= $form('stop-exam', $id, '試験版を停止') ?>
     <?php endif; ?>
-    <h3>紹介情報と教材</h3>
-    <ul class="list-inline">
-    <?php foreach (['metrics' => '試験版別の指標', 'schedule' => '試験日程', 'materials' => '教材・販売先', 'images' => '教材画像'] as $key => $label) : ?>
-        <li class="list-inline-item mb-2"><a class="btn btn-outline-primary" href="/admin/catalog/<?= (int)$cert ?>/<?= (int)$id ?>/<?= h($key) ?>"><?= h($label) ?></a></li>
-    <?php endforeach; ?>
-    </ul>
-    <?php foreach ($detail['materials'] as $book) : ?>
-        <h4><?= h($book['title']) ?> · <?= $this->element('admin_status', ['status' => $book['status']]) ?></h4>
-        <?= $form('detach-material', $book['id'], 'この試験版の対応教材から外す') ?>
-    <?php endforeach; ?>
-    <?= $form('test-settings', $id, '実力テスト設定を保存') ?>
 <?php elseif (isset($detail['question'])) : ?>
     <?php $question = $detail['question']; ?>
     <h2><?= h($question['code']) ?> · <?= $this->element('admin_status', ['status' => $question['status']]) ?></h2>

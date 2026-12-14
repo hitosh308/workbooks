@@ -83,8 +83,10 @@ final class PresentationCatalog
             $fields = $source['fields'];
         }
         $records = match ($kind) {
-            'schedule' => $this->db->execute('SELECT code,title,status FROM exam_occurrences
-                WHERE exam_version_id=? ORDER BY exam_starts_at,code', [$exam])->fetchAll('assoc'),
+            'schedule' => $this->db->execute('SELECT code,title,status,kind,rolling,
+                    exam_starts_at,exam_starts_precision,exam_ends_exclusive_at,exam_ends_precision,
+                    apply_starts_at,apply_starts_precision,apply_deadline_exclusive_at,apply_deadline_precision
+                FROM exam_occurrences WHERE exam_version_id=? ORDER BY exam_starts_at,code', [$exam])->fetchAll('assoc'),
             'materials' => $this->db->execute('SELECT m.code,m.title,m.status,m.material_type FROM materials m
                 JOIN material_exam_versions a ON a.material_id=m.id WHERE a.exam_version_id=?
                 ORDER BY a.sort_order,m.code', [$exam])->fetchAll('assoc'),
