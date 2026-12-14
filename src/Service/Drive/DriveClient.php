@@ -469,6 +469,7 @@ final class DriveClient
     /**
      * @param \Closure(\Psr\Http\Message\StreamInterface):void|null $checkCurrent Check the current verified bytes.
      * @param DriveRecord|null $expectedBase
+     * @param array{size:int,sha256Checksum:string}|null $expectedSource
      * @return array{file:DriveRecord,result:string}
      */
     public function update(
@@ -477,6 +478,7 @@ final class DriveClient
         ?string $localName = null,
         ?Closure $checkCurrent = null,
         ?array $expectedBase = null,
+        ?array $expectedSource = null,
     ): array {
         if ($role === 'queue' && !$verifyOnly && $expectedBase === null) {
             throw new DriveFailure('queue_managed');
@@ -487,6 +489,12 @@ final class DriveClient
         $source = Utils::streamFor($this->files->snapshot($localName, $this->settings->maxBytes()));
         try {
             $hash = $this->digest($source);
+            if (
+                $expectedSource !== null
+                && ($hash !== $expectedSource['sha256Checksum'] || $source->getSize() !== $expectedSource['size'])
+            ) {
+                throw new DriveFailure('integrity');
+            }
             $before = $this->metadata($target['id']);
             if ($expectedBase !== null && !self::matches($expectedBase, $before)) {
                 throw new DriveFailure('changed');

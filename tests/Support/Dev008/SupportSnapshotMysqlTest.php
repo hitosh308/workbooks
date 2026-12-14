@@ -4,9 +4,15 @@ declare(strict_types=1);
 namespace App\Test\Support\Dev008;
 
 use App\Service\Content\ContentExport;
+use App\Service\Content\Queue\BatchQueue;
+use App\Service\Content\Queue\QueueDocument;
 use App\Service\Content\SupportSnapshot;
 use App\Service\Drive\DriveFailure;
+use App\Service\Drive\DriveRun;
+use App\Service\Drive\DriveSettings;
 use App\Service\Drive\SupportArchive;
+use App\Service\Drive\SupportReceipts;
+use App\Service\Drive\SupportRefresh;
 use App\Service\MaterialImages;
 use App\Test\TestCase\Service\Drive\DriveClientTest;
 use Cake\Database\Connection;
@@ -15,6 +21,8 @@ use Cake\Database\Exception\QueryException;
 use Closure;
 use FilesystemIterator;
 use Laminas\Diactoros\Stream;
+use PHPUnit\Framework\Attributes\TestWith;
+use Psr\Http\Message\RequestInterface;
 use RuntimeException;
 use ZipArchive;
 
@@ -44,6 +52,179 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
     public function testRefreshStagesMysqlArchiveAndReconcilesLostPatchResponse(): void
     {
         $this->assertMysqlArchiveUpdate($this->reader);
+    }
+
+    #[TestWith(['before_patch', false, 0])]
+    #[TestWith(['uncommitted', false, 1])]
+    #[TestWith(['committed', true, 1])]
+    public function testDailySupportRecoveryKeepsTheSameSnapshot(
+        string $fault,
+        bool $committed,
+        int $firstPatches,
+    ): void {
+        $this->profile(['support_enabled' => '1', 'max_attempts' => '1']);
+        $run = new DriveRun($this->private, 'staging');
+        $settings = DriveSettings::load($this->private, 'staging');
+        $pending = $this->work . '/' . SupportRefresh::PENDING;
+        $previous = $this->results;
+        $previousLocal = file_get_contents($this->work . '/support.zip');
+        $projection = ['format' => 'aut-comparison-2', 'cutoff' => BatchQueue::now(), 'counts' => [], 'rows' => []];
+        $dbReads = 0;
+        $prepared = [];
+        $refresh = function () use ($run, $settings, $projection, &$dbReads, &$prepared): array {
+            return $run->exclusive(function () use ($run, $settings, $projection, &$dbReads, &$prepared): array {
+                return SupportRefresh::run(
+                    $settings,
+                    $run,
+                    $this->work,
+                    function () use (&$dbReads): Connection {
+                        $dbReads++;
+
+                        return $this->reader;
+                    },
+                    $this->client(...),
+                    static function (array $manifest) use (&$prepared): void {
+                        $prepared[] = $manifest['snapshot_id'];
+                    },
+                    $projection,
+                );
+            });
+        };
+        $this->override = function (RequestInterface $http) use ($fault, $pending): ?array {
+            if (
+                $http->getMethod() === 'GET' && basename($http->getUri()->getPath()) === 'support'
+                && ($fault === 'before_patch' ? is_file($pending) : $this->patches > 0)
+            ) {
+                return [503, 'fixture response'];
+            }
+
+            return null;
+        };
+        $this->disconnect = true;
+        $this->commit = $committed;
+        self::assertTrue($this->failure('transport', $refresh)->retryable);
+        self::assertSame($firstPatches, $this->patches);
+        self::assertSame($previousLocal, file_get_contents($this->work . '/support.zip'));
+        self::assertFileExists($pending);
+        $candidate = file_get_contents($pending);
+        self::assertIsString($candidate);
+        $snapshot = $prepared[0];
+        self::assertFileDoesNotExist($this->work . '/support-issuance-' . $snapshot . '.json');
+        self::assertSame($committed ? $candidate : $previous, $this->results);
+
+        $this->override = null;
+        $this->disconnect = false;
+        $this->commit = true;
+        if ($fault === 'before_patch') {
+            $this->results = 'third remote content';
+            $this->failure('support_integrity', $refresh);
+            self::assertSame($candidate, file_get_contents($pending));
+            self::assertSame(0, $this->patches);
+            $this->results = $previous;
+
+            $zip = new ZipArchive();
+            self::assertTrue($zip->open($pending));
+            self::assertTrue($zip->setArchiveComment('different bytes with the same manifest'));
+            self::assertTrue($zip->close());
+            self::assertTrue(chmod($pending, 0600));
+            $this->failure('support_integrity', $refresh);
+            self::assertSame(0, $this->patches);
+            $this->write($pending, $candidate);
+        }
+
+        // Invoke the daily refresh again with a new client and the preceding run's files.
+        $result = $refresh();
+        self::assertSame($snapshot, $result['snapshot_id']);
+        self::assertSame($committed ? 'verified' : 'updated', $result['result']);
+        self::assertSame($firstPatches + ($committed ? 0 : 1), $this->patches);
+        self::assertSame([$snapshot], array_values(array_unique($prepared)));
+        self::assertSame(1, $dbReads);
+        self::assertSame($candidate, $this->results);
+        self::assertSame($candidate, file_get_contents($this->work . '/support.zip'));
+        self::assertSame(SupportArchive::BATCH, SupportReceipts::readIssuance($this->work, $snapshot)['manifest']['format']);
+        self::assertFileDoesNotExist($pending);
+        self::assertCount(1, glob($this->work . '/support-issuance-*.json'));
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testExpiredPendingIsPreservedBeforeAFreshSnapshot(bool $alreadySent): void
+    {
+        $this->profile(['support_enabled' => '1']);
+        $run = new DriveRun($this->private, 'staging');
+        $settings = DriveSettings::load($this->private, 'staging');
+        $id = str_repeat('a', 32);
+        $pending = $this->work . '/' . SupportRefresh::PENDING;
+        $this->supportCandidate($pending, $id, '-37 hours');
+        $expired = file_get_contents($pending);
+        self::assertIsString($expired);
+        $base = $this->client()->metadata('support');
+        QueueDocument::save($this->work . '/support-publication.json', [
+            'target' => ['environment' => 'staging'] + $settings->writable('support'),
+            'base' => $base,
+            'candidate' => ['snapshot_id' => $id, 'size' => strlen($expired), 'sha256Checksum' => hash('sha256', $expired)],
+        ]);
+        if ($alreadySent) {
+            $this->disconnect = true;
+            $sent = $this->client()->update('support', localName: SupportRefresh::PENDING, expectedBase: $base);
+            self::assertSame('reconciled', $sent['result']);
+            $this->disconnect = false;
+        }
+        $previousPatches = $this->patches;
+        $result = $run->exclusive(fn() => SupportRefresh::run(
+            $settings,
+            $run,
+            $this->work,
+            fn() => $this->reader,
+            $this->client(...),
+            static function (): void {
+            },
+        ));
+        self::assertNotSame($id, $result['snapshot_id']);
+        self::assertSame($expired, file_get_contents($this->work . '/support-' . $id . '.zip'));
+        self::assertFileDoesNotExist($pending);
+        self::assertSame($previousPatches + 1, $this->patches);
+        self::assertSame($result['snapshot_id'], SupportReceipts::readIssuance($this->work, $result['snapshot_id'])['manifest']['snapshot_id']);
+        self::assertSame($this->results, file_get_contents($this->work . '/support.zip'));
+        $expiryReceipt = $this->work . '/support-issuance-' . $id . '.json';
+        if ($alreadySent) {
+            self::assertSame(hash('sha256', $expired), SupportReceipts::readIssuance($this->work, $id)['zip_sha256']);
+        } else {
+            self::assertFileDoesNotExist($expiryReceipt);
+        }
+    }
+
+    public function testLegacyPendingWithConfirmedBaseIsPreservedAndRebuilt(): void
+    {
+        $this->profile(['support_enabled' => '1']);
+        $settings = DriveSettings::load($this->private, 'staging');
+        $run = new DriveRun($this->private, 'staging');
+        $prior = $this->work . '/support.zip';
+        unlink($prior);
+        $this->supportCandidate($prior, str_repeat('b', 32));
+        $this->results = file_get_contents($prior);
+        $manifest = SupportArchive::verify($prior, 'staging', self::LIMIT);
+        SupportReceipts::confirm($this->work, $manifest);
+        SupportReceipts::confirmIssuance($this->work, $manifest, $this->client()->metadata('support'), 'support-folder');
+        $legacy = str_repeat('c', 32);
+        $pending = $this->work . '/' . SupportRefresh::PENDING;
+        $this->supportCandidate($pending, $legacy);
+        $bytes = file_get_contents($pending);
+
+        $result = $run->exclusive(fn() => SupportRefresh::run(
+            $settings,
+            $run,
+            $this->work,
+            fn() => $this->reader,
+            $this->client(...),
+            static function (): void {
+            },
+        ));
+
+        self::assertNotSame($legacy, $result['snapshot_id']);
+        self::assertSame($bytes, file_get_contents($this->work . '/support-' . $legacy . '.zip'));
+        self::assertFileDoesNotExist($this->work . '/support-issuance-' . $legacy . '.json');
+        self::assertSame(1, $this->patches);
     }
 
     public function testContentAndCoverageStayOnTheSameReadViewAcrossAConcurrentCommit(): void

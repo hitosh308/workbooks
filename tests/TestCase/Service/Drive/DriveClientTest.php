@@ -20,6 +20,7 @@ use App\Service\Drive\SupportRefresh;
 use Cake\Database\Connection;
 use Closure;
 use DateTimeImmutable;
+use DateTimeZone;
 use Firebase\JWT\JWT;
 use Firebase\JWT\Key;
 use GuzzleHttp\Psr7\Request;
@@ -196,6 +197,7 @@ class DriveClientTest extends TestCase
         SupportReceipts::confirmIssuance($this->work, $manifest, $file, 'support-folder');
         $receipt = SupportReceipts::readIssuance($this->work, $manifest['snapshot_id']);
         $this->version = 9;
+        SupportReceipts::confirmIssuance($this->work, $manifest, $this->client()->metadata('support'), 'support-folder');
         $settings = DriveSettings::load($this->private, 'staging');
         $commands = new QueueCommands(
             $this->private,
@@ -206,7 +208,8 @@ class DriveClientTest extends TestCase
             static fn() => throw new RuntimeException('DB must not be used'),
         );
         $method = new ReflectionMethod($commands, 'support');
-        [$observedReceipt] = $method->invoke($commands, $this->client(), new DateTimeImmutable('2026-12-10T01:00:00Z'));
+        $verifiedAt = (new DateTimeImmutable($manifest['generated_at']))->modify('+1 second');
+        [$observedReceipt] = $method->invoke($commands, $this->client(), $verifiedAt);
         self::assertSame($receipt, $observedReceipt);
         self::assertSame($receipt, SupportReceipts::readIssuance($this->work, $manifest['snapshot_id']));
         $audit = json_decode(file_get_contents($this->work . '/support-observation-'
@@ -227,7 +230,7 @@ class DriveClientTest extends TestCase
         $this->failure('queue_artifact_changed', fn() => $method->invoke(
             $commands,
             $this->client(),
-            new DateTimeImmutable('2026-12-10T01:00:00Z'),
+            $verifiedAt,
         ));
     }
 
@@ -1030,8 +1033,9 @@ class DriveClientTest extends TestCase
         self::assertSame($manifest['comparison_digest'], $result['comparison_digest']);
     }
 
-    private function supportCandidate(string $pending, string $id): void
+    protected function supportCandidate(string $pending, string $id, string $age = '-1 minute'): void
     {
+        $time = new DateTimeImmutable($age, new DateTimeZone('UTC'));
         $authoring = '{"format":"authoring-1","questions":[]}';
         $coverage = '{"format":"coverage-1"}';
         $authoringHash = hash('sha256', $authoring);
@@ -1040,8 +1044,8 @@ class DriveClientTest extends TestCase
             'format' => SupportArchive::FORMAT,
             'snapshot_id' => $id,
             'environment' => 'staging',
-            'acquired_at' => '2026-12-10T00:00:00.000000Z',
-            'generated_at' => '2026-12-10T00:00:01.000000Z',
+            'acquired_at' => $time->format('Y-m-d\TH:i:s.u\Z'),
+            'generated_at' => $time->modify('+1 second')->format('Y-m-d\TH:i:s.u\Z'),
             'counts' => ['questions' => 0, 'logical_questions' => 0, 'inclusions' => 0, 'published_active_inclusions' => 0],
             'files' => [
                 SupportArchive::AUTHORING => ['size' => strlen($authoring), 'sha256' => $authoringHash],
