@@ -314,20 +314,24 @@ final class FoundationTest extends TestCase
 
             $this->get('/certifications/sample-ai');
             $this->assertResponseOk();
-            $this->assertResponseContains('2026年度版（標準公開版）');
+            $this->assertResponseContains('対応試験版　2026年度版');
+            $this->assertResponseContains('収録問題 1問');
+            $this->assertResponseContains('/mock-test/setup?certification_code=sample-ai&amp;exam_version_code=2026');
+            $this->assertResponseNotContains('catalog-versions');
             $this->assertResponseContains('&lt;script&gt;sample&lt;/script&gt;');
             $this->get('/certifications/sample-ai/2026');
             $this->assertResponseOk();
             $this->assertResponseContains('基礎 1問');
             $this->assertResponseContains('入門 1問');
-            $this->assertResponseContains('公開 1問');
-            $this->assertResponseContains('/mock-test/setup?certification_code=sample-ai&amp;exam_version_code=2026');
+            $this->assertResponseContains('収録問題 1問');
+            $this->assertResponseContains('資格詳細へ');
+            $this->assertResponseNotContains('/mock-test/setup?');
             $this->assertResponseNotContains('INTERNAL_');
             $this->assertCookieNotSet(session_name());
             $this->get('/certifications/sample-ai/2025');
             $this->assertResponseOk();
             $this->assertResponseContains('旧公開版');
-            $this->assertResponseContains('この試験版では実力テストを提供していません。');
+            $this->assertResponseContains('資格詳細へ');
             $this->assertResponseNotContains('/mock-test/setup?');
             $this->get('/certifications/sample-ai/stopped');
             $this->assertResponseOk();
@@ -348,7 +352,7 @@ final class FoundationTest extends TestCase
 
             $this->get('/certifications/sample-empty/2026');
             $this->assertResponseOk();
-            $this->assertResponseContains('公開 0問');
+            $this->assertResponseContains('収録問題 0問');
             $this->assertResponseNotContains('クイック演習');
             $this->get('/certifications/sample-stopped');
             $this->assertResponseOk();
@@ -378,7 +382,7 @@ final class FoundationTest extends TestCase
         self::assertSame(6, substr_count((string)$this->_response->getBody(), '<article'));
         $this->get('/certifications/pagination-0');
         $this->assertResponseOk();
-        $this->assertResponseContains('標準公開版は未設定');
+        $this->assertResponseContains('演習は準備中です。');
         $this->assertResponseNotContains('クイック演習');
 
         $this->get('/certifications/search?q=aq');
