@@ -87,10 +87,18 @@ function aut007Fixture(array $args): mixed
                 throw new RuntimeException('Invalid support fixture');
             }
             try {
+                $readMember = static function (string $name) use ($support): array {
+                    $bytes = $support->getFromName($name);
+                    if ($bytes === false) {
+                        throw new RuntimeException('Unreadable support fixture member: ' . $name);
+                    }
+
+                    return QueueDocument::decode($bytes);
+                };
                 $data = [
-                    'authoring' => QueueDocument::decode($support->getFromName(SupportArchive::AUTHORING)),
-                    'coverage' => QueueDocument::decode($support->getFromName(SupportArchive::COVERAGE)),
-                    'projection' => QueueDocument::decode($support->getFromName(SupportArchive::COMPARISON)),
+                    'authoring' => $readMember(SupportArchive::AUTHORING),
+                    'coverage' => $readMember(SupportArchive::COVERAGE),
+                    'projection' => $readMember(SupportArchive::COMPARISON),
                 ];
             } finally {
                 $support->close();
