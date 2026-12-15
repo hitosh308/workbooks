@@ -4,9 +4,11 @@ declare(strict_types=1);
 namespace App\Service\Content;
 
 use App\Service\Admin\AdminDenied;
+use App\Service\Content\Queue\ApprovedRegistration;
 use App\Service\Deletion\MemberAdmission;
 use Cake\Database\Connection;
 use Closure;
+use Throwable;
 
 /** Read and revalidate the original AUT-005 receipt and its current publication target. */
 final class AutPublication
@@ -27,8 +29,11 @@ final class AutPublication
      *
      * @param \Closure(array<string,mixed>):bool|null $isolatedRule Fixture policy.
      */
-    public function __construct(private Connection $db, private ?Closure $isolatedRule = null)
-    {
+    public function __construct(
+        private Connection $db,
+        private ?Closure $isolatedRule = null,
+        private ?string $isolatedPrivate = null,
+    ) {
     }
 
     /**
@@ -297,11 +302,16 @@ final class AutPublication
     private function documents(array $row): array
     {
         $format = AutContentArchive::decode($row['reviews'])->format ?? null;
-        $v = $format === 'aut-reviews-2' ? 2 : 1;
+        $v = match ($format) {
+            'aut-reviews-3' => 3,
+            'aut-reviews-2' => 2,
+            default => 1,
+        };
         $r = AutContentArchive::document($row['reviews'], "aut-reviews-$v");
         $e = AutContentArchive::document($row['evidence'], "aut-evidence-$v");
         $result = json_decode($row['result'], true, flags: JSON_THROW_ON_ERROR);
-        foreach (AutContentPackage::identityKeys($r['rule_version']) as $key) {
+        AutContentPackage::require(($v === 3) === isset($result['approved_production']), '登録証跡の形式が一致しません。');
+        foreach (AutContentPackage::identityKeys($r['rule_version'], $v === 3) as $key) {
             AutContentPackage::require(
                 ($r[$key] ?? null) === ($e[$key] ?? null),
                 '登録前レビューと証跡の識別情報が一致しません。',
@@ -356,12 +366,25 @@ final class AutPublication
             $registered[$version['question_code']][$version['version_no']] = true;
         }
         AutContentPackage::validateSupport($r + ['support' => $e['support']['identity']], $e['support'], null);
+        $documents = [hash('sha256', $row['reviews']), hash('sha256', $row['evidence'])];
+        if ($v === 3) {
+            try {
+                AutContentPackage::require(getenv('APP_ENV') === $r['environment'], '公開先環境が一致しません。');
+                $isolated = $this->isolatedPrivate !== null
+                    && MemberAdmission::isolatedDatabase($this->db, stagingFixture: true);
+                $private = $isolated
+                    ? $this->isolatedPrivate : dirname(ROOT) . '/.staging.workbooks-private';
+                ApprovedRegistration::requireHistory($private, $r, $result, $documents);
+            } catch (Throwable) {
+                throw new AdminDenied('発行時承認と登録証跡の原本を確認してください。', 409);
+            }
+        }
 
         return array_diff_key($r, ['reviews' => true]) + [
             'id' => (int)$row['id'], 'registered_at' => $row['processed_at'], 'registered' => $registered,
             'reviews' => $reviews, 'items' => $items, 'support' => $e['support'],
             'quality_summary' => $e['quality_summary'] ?? null,
-            'documents' => [hash('sha256', $row['reviews']), hash('sha256', $row['evidence'])],
+            'documents' => $documents,
         ];
     }
 
@@ -527,6 +550,14 @@ final class AutPublication
     /** @param array<string,mixed> $receipt Validated identity from the original documents. */
     private function requireRule(array $receipt): void
     {
+        if ($receipt['format'] === 'aut-reviews-3') {
+            $settings = json_decode((string)getenv('AUT_QUALITY_APPROVED_RULE_V2'), true);
+            $holds = $settings['publication_holds'] ?? null;
+            AutContentPackage::require(is_array($holds) && array_is_list($holds)
+                && !in_array($receipt['package_id'], $holds, true), '公開保留設定を確認してください。');
+
+            return;
+        }
         if (in_array($receipt['rule_version'], [AutQualityRule::VERSION, AutQualityRule::BATCH], true)) {
             AutQualityRule::requireActive(
                 $receipt,

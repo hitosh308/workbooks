@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Content\Queue;
 
+use App\Service\Content\AutContentArchive;
 use App\Service\Content\AutContentPackage;
 use App\Service\Content\AutEvidenceVerification;
 use App\Service\Content\AutQualityRule;
@@ -11,6 +12,7 @@ use App\Service\Content\ImportPackage;
 use App\Service\Content\PreregistrationReview;
 use App\Service\Content\QuestionContent;
 use App\Service\Drive\DriveClient;
+use App\Service\Drive\SupportArchive;
 use DateTimeImmutable;
 
 /** Only a fully checked submission can create the receipt passed into AUT-005. */
@@ -35,7 +37,21 @@ final readonly class BatchEvidence
         return $package->manifest['rule_version'] === AutQualityRule::BATCH
             && $this->submission['completion']['id'] === $request->driveFileId
             && $this->submission['completion']['sha256'] === $package->zipSha256
-            && $this->submission['package_id'] === $package->manifest['package_id'];
+            && $this->submission['package_id'] === $package->manifest['package_id']
+            && (($this->submission['format'] === 'aut-drive-submission-3')
+                === ($package->manifest['format'] === 'aut-content-3'));
+    }
+
+    /**
+     * @param array<string,mixed> $request
+     * @return array<string,mixed>
+     */
+    public static function submission(QueueEvidenceArchive $zip, array $request): array
+    {
+        $raw = $zip->member('submission.json', 16384);
+
+        return ApprovedProduction::version($request) === 3
+            ? AutContentArchive::document($raw, 'aut-drive-submission-3') : QueueDocument::decode($raw);
     }
 
     /**
@@ -50,29 +66,48 @@ final readonly class BatchEvidence
         array $official,
         ?AutContentPackage $package,
     ): self {
-        $submission = QueueDocument::decode($zip->member('submission.json', 16384));
-        $report = QueueDocument::decode($zip->member('result.json', 262144));
-        $index = QueueDocument::decode($zip->member('external-evidence.json', 4194304));
-        $dispositions = QueueDocument::decode($zip->member('dispositions.json', 4194304));
-        $binding = array_intersect_key($request, array_flip(AutContentPackage::identityKeys(AutQualityRule::BATCH)));
+        $v = ApprovedProduction::version($request);
+        $approved = $v === 3;
+        $submission = self::submission($zip, $request);
+        $documents = [];
+        foreach (['result' => 262144, 'external-evidence' => 4194304, 'dispositions' => 4194304] as $name => $limit) {
+            $file = "$name.json";
+            $raw = $zip->member($file, $limit);
+            if ($approved) {
+                QueueDocument::check($submission['files'][$file]['size'] === strlen($raw)
+                    && $submission['files'][$file]['sha256'] === hash('sha256', $raw), 'evidence_hash');
+            }
+            $documents[$name] = $approved && $name !== 'result'
+                ? AutContentArchive::document($raw, "aut-$name-3") : QueueDocument::decode($raw);
+        }
+        $report = $documents['result'];
+        $index = $documents['external-evidence'];
+        $dispositions = $documents['dispositions'];
+        if ($approved) {
+            $fields = ['counts', 'zip_sha256', 'quality_summary', 'batch_hold', 'unproduced'];
+            QueueDocument::check(count($report) === count($fields)
+                && !array_diff($fields, array_keys($report)), 'batch_counts');
+        }
+        $keys = AutContentPackage::identityKeys(AutQualityRule::BATCH, $approved);
+        $binding = array_intersect_key($request, array_flip($keys));
         $binding += ['attempt_id' => $submission['attempt_id'], 'package_id' => $submission['package_id']];
         $slots = $submission['slots'];
         $fixedAt = AutContentPackage::instant($submission['fixed_at']);
-        QueueDocument::check($request['format'] === 'aut-production-request-2'
-            && $request['rule_version'] === AutQualityRule::BATCH
+        QueueDocument::check($request['rule_version'] === AutQualityRule::BATCH
             && $request['evidence_policy']['method'] === QueueProfile::WORK_PROCESS
             && $request['official_sha256'] === ImportPackage::digest($official)
             && $request['request_sha256'] === ImportPackage::digest(array_diff_key($request, ['request_sha256' => 1]))
-            && $submission['format'] === 'aut-drive-submission-2'
-            && count($submission) === count($binding) + 4
+            && $submission['format'] === "aut-drive-submission-$v"
+            && count($submission) === count($binding) + ($approved ? 5 : 4)
             && self::same(array_intersect_key($submission, $binding), $binding)
             && preg_match(
                 '/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/',
                 $binding['package_id'],
             )
             && $fixedAt <= new DateTimeImmutable() && $fixedAt >= AutContentPackage::instant($request['prepared_at'])
-            && $index['format'] === 'aut-external-evidence-2' && $index['method'] === QueueProfile::WORK_PROCESS
-            && self::same($index['binding'], $binding) && $dispositions['format'] === 'aut-dispositions-2'
+            && $index['format'] === "aut-external-evidence-$v" && $index['method'] === QueueProfile::WORK_PROCESS
+            && (!$approved || self::same($index['production_ref'], $request['production_ref']))
+            && self::same($index['binding'], $binding) && $dispositions['format'] === "aut-dispositions-$v"
             && count($slots) === 50 && !array_diff_key($request['plan'], $slots)
             && self::same($dispositions['slots'], $slots), 'batch_binding');
         $counts = array_count_values($slots);
@@ -111,6 +146,18 @@ final readonly class BatchEvidence
             && $issued['manifest']['files']['comparison-content.json']['sha256']
                 === $index['support']['projection_sha256']
             && $issued['manifest']['snapshot_id'] === $index['support']['snapshot_id'], 'batch_support');
+        if ($approved) {
+            $pinned = $issued['manifest'];
+            AutContentPackage::validateSupport($binding + ['support' => $index['support']], [
+                'identity' => $index['support'], 'environment' => $pinned['environment'],
+                'registered_versions' => $pinned['counts']['questions'],
+                'authoring_sha256' => $pinned['files'][SupportArchive::AUTHORING]['sha256'],
+                'coverage_sha256' => $pinned['files'][SupportArchive::COVERAGE]['sha256'],
+            ], $pinned);
+            QueueDocument::check(AutContentPackage::instant($pinned['generated_at'])
+                <= AutContentPackage::instant($request['prepared_at'])
+                && AutContentPackage::instant($index['support']['use_started_at']) <= $fixedAt, 'batch_support');
+        }
         if ($package !== null) {
             QueueDocument::check(self::same($package->manifest['counts'], $totals)
                 && self::same(array_intersect_key($package->manifest, $binding), $binding)
@@ -151,6 +198,9 @@ final readonly class BatchEvidence
                         && $history[0]['content_hash'] !== $target['content_hash']
                         && AutContentPackage::instant($history[0]['reviewed_at'])
                             < AutContentPackage::instant($fixed['history']['fixed_at']))), 'batch_target');
+                if ($approved) {
+                    self::requireApprovedSlot($fixed, $binding, $index['support'], $request['plan'][$id], $support);
+                }
                 $group = 'delivery-' . ($n + 1) . '-' . intdiv((int)substr($id, 1) - 1, 10);
                 $blind = $fixed['blind'];
                 QueueDocument::check(
@@ -208,6 +258,10 @@ final readonly class BatchEvidence
             }
             QueueDocument::check(self::same($refs['fixed'], $index['final_records'][$id]), 'batch_original');
             $finals[$id] = $fixed;
+            if ($approved && $decision !== 'HELD') {
+                QueueDocument::check($entry !== null && count($history) === count($revisions)
+                    && ($decision !== 'PASS' || $entry['review']['decision'] === 'PASS'), 'batch_selection');
+            }
             if ($decision !== 'PASS') {
                 continue;
             }
@@ -288,6 +342,63 @@ final readonly class BatchEvidence
         );
 
         return new self($submission, $report, array_keys($defects), $version);
+    }
+
+    /**
+     * @param array<string,mixed> $fixed
+     * @param array<string,mixed> $binding
+     * @param array<string,mixed> $supportIdentity
+     * @param array<string,mixed> $slot
+     * @param array{authoring:array<string,mixed>,coverage:array<string,mixed>,projection:array<string,mixed>} $support
+     */
+    private static function requireApprovedSlot(
+        array $fixed,
+        array $binding,
+        array $supportIdentity,
+        array $slot,
+        array $support,
+    ): void {
+        $target = $fixed['target'];
+        $question = $fixed['question'];
+        $inclusion = $fixed['inclusion'];
+        $pair = array_intersect_key($binding, ['certification' => true, 'exam' => true]);
+        $scope = $pair + ['environment' => $binding['environment']];
+        $domains = $inclusion['domains'];
+        sort($domains, SORT_STRING);
+        $manifest = $binding + ['format' => 'aut-content-3', 'support' => $supportIdentity];
+        QueueDocument::check(self::same(array_intersect_key($target, $scope), $scope)
+            && self::same(array_intersect_key($inclusion, $pair), $pair)
+            && $question['certification'] === $pair['certification']
+            && $target['import_id'] === ($question['local_id'] ?? $question['code'])
+            && $target['import_id'] === $inclusion['question']
+            && $target['import_version_no'] === $question['version_no']
+            && $target['import_version_no'] === $inclusion['version_no']
+            && $target['domains'] === $domains && $target['knowledge'] === $question['knowledge']
+            && AutQualityRule::allowsQuestion($question)
+            && $target['scope_hash'] === AutContentPackage::scopeDigest(
+                AutContentPackage::masterDigest([]),
+                $question,
+                $inclusion,
+                $manifest,
+            ) && $fixed['history']['support_sha256'] === ImportPackage::digest($supportIdentity), 'batch_target');
+        $allowed = [];
+        foreach ($support['authoring']['exam_sources'] as $source) {
+            if (
+                self::same(array_intersect_key($source, $pair), $pair)
+                && ($source['domain'] === null || in_array($source['domain'], $domains, true))
+            ) {
+                $allowed[$source['source']] = true;
+            }
+        }
+        QueueDocument::check($question['sources'] !== []
+            && !array_diff(array_column($question['sources'], 'code'), array_keys($allowed)), 'batch_target');
+        AutEvidenceVerification::masters(
+            ['target' => $target, 'sources' => []],
+            $question,
+            $inclusion,
+            $slot,
+            $support,
+        );
     }
 
     /**

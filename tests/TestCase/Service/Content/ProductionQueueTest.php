@@ -319,10 +319,13 @@ final class ProductionQueueTest extends TestCase
                 array_replace($this->row('disabled', 0, false), [4 => 50])];
             self::assertNull($queue->next($rows, $now));
             $this->failure('queue_clock', fn() => $queue->next($rows, $now->modify('-1 day'), true));
+            $mixed = [...$rows, array_replace($this->row('approved', 0), [2 => 'SECOND-CERT', 3 => '2026', 4 => 50])];
+            self::assertNull($queue->next($mixed, $now, true, approvedPath: true, preserveLegacyScope: true));
             putenv('AUT_QUALITY_APPROVED_RULE_V2');
-            $this->qualityDenied(fn() => $queue->next($rows, $now, true));
+            $this->qualityDenied(fn() => $queue->next($rows, $now, true, approvedPath: true, preserveLegacyScope: true));
             putenv('AUT_QUALITY_APPROVED_RULE_V2=' . $approved);
-            $input = $queue->next($rows, $now, true);
+            $input = $queue->next($rows, $now, true, approvedPath: true, preserveLegacyScope: true);
+            self::assertFalse($queue->hasApprovedSelection());
             self::assertSame('additional', $input['request_id']);
             $additional = $queue->stage($input, [], $coverage, [], $this->settings);
             self::assertSame($entry['production_ref'], $additional['production_ref']);

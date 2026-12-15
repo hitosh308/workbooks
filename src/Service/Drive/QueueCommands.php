@@ -48,6 +48,9 @@ final readonly class QueueCommands
         QueueDocument::check(!$manualIssue || $command === 'queue-tick', 'queue_command');
         $this->settings->requireQueue();
         $profile = QueueProfile::load($this->private, $this->settings);
+        if ($this->settings->approvedProductionEnabled()) {
+            QueueDocument::check($profile->batch && $profile->productionSource() === 'sheets', 'queue_configuration');
+        }
         $stopped = DriveSettings::exists($this->private . '/aut-queue.stop');
         if ($command === 'queue-official') {
             return (new OfficialExampleIndex($this->private, $profile))->population();

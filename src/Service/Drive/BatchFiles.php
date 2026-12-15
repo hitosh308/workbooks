@@ -10,6 +10,7 @@ use App\Service\Content\AutQualityRule;
 use App\Service\Content\AutRegistrationResults;
 use App\Service\Content\ImportPackage;
 use App\Service\Content\QuestionContent;
+use App\Service\Content\Queue\ApprovedProduction;
 use App\Service\Content\Queue\BatchEvidence;
 use App\Service\Content\Queue\BatchQueue;
 use App\Service\Content\Queue\QueueDocument;
@@ -117,8 +118,9 @@ final readonly class BatchFiles
             $zip = null;
             try {
                 $zip = new QueueEvidenceArchive($path, $this->limit);
-                $submission = QueueDocument::decode($zip->member('submission.json', 16384));
-                QueueDocument::check(($submission['format'] ?? null) === 'aut-drive-submission-2'
+                $submission = BatchEvidence::submission($zip, $request);
+                $v = ApprovedProduction::version($request);
+                QueueDocument::check(($submission['format'] ?? null) === "aut-drive-submission-$v"
                     && ($submission['attempt_id'] ?? null) === $attempt
                     && ($submission['request_sha256'] ?? null) === $request['request_sha256']
                     && ($submission['run_id'] ?? null) === $run
@@ -165,7 +167,13 @@ final readonly class BatchFiles
                     $proof->report['batch_hold'] ? 'batch_major' : 'batch_completion',
                 );
                 QueueDocument::check(is_string($evidence['submitted_at'] ?? null), 'queue_submission');
-                AutContentPackage::instant($evidence['submitted_at']);
+                $submitted = AutContentPackage::instant($evidence['submitted_at']);
+                if ($v === 3) {
+                    QueueDocument::check(
+                        AutContentPackage::instant($submission['fixed_at']) <= $submitted,
+                        'queue_submission',
+                    );
+                }
             } catch (DriveFailure $error) {
                 if (
                     isset($entry['attempt_id']) || !in_array($error->category, [
@@ -200,13 +208,17 @@ final readonly class BatchFiles
                 $request['exam'],
                 $request['support']['manifest'],
                 rule: AutQualityRule::BATCH,
+                issuedFormat: $request['format'],
             );
         } catch (AdminDenied $failure) {
             // Only a malformed outer container or manifest is a format error. Never downgrade a
             // failed member hash, internal binding, quality check or independence check.
             try {
                 $archive = AutContentArchive::read($path);
-                AutContentArchive::document($archive['files']['manifest.json'], 'aut-content-2');
+                AutContentArchive::document(
+                    $archive['files']['manifest.json'],
+                    'aut-content-' . ApprovedProduction::version($request),
+                );
             } catch (AdminDenied $format) {
                 if (in_array($format->getCode(), [413, 422], true)) {
                     throw new DriveFailure('attempt_format');
@@ -317,7 +329,7 @@ final readonly class BatchFiles
                     isset($entry['partial']),
                 );
             }
-            $keys = AutContentPackage::identityKeys(AutQualityRule::BATCH);
+            $keys = AutContentPackage::identityKeys(AutQualityRule::BATCH, ApprovedProduction::version($request) === 3);
             $expected = array_intersect_key($request, array_flip($keys));
             $expected['attempt_id'] = $attempt;
             QueueDocument::check($records && ImportPackage::digest(array_intersect_key($binding, $expected))
@@ -395,12 +407,18 @@ final readonly class BatchFiles
     {
         $zip = new QueueEvidenceArchive($path, $this->limit);
         try {
-            $submission = QueueDocument::decode($zip->member('submission.json', 16384));
-            $index = QueueDocument::decode($zip->member('external-evidence.json', 4194304));
+            $v = ApprovedProduction::version($request);
+            $submission = BatchEvidence::submission($zip, $request);
+            $raw = $zip->member('external-evidence.json', 4194304);
+            $index = $v === 3
+                ? AutContentArchive::document($raw, 'aut-external-evidence-3') : QueueDocument::decode($raw);
             $binding = $index['binding'];
             $produced = array_filter($submission['slots'], static fn($s) => $s !== 'UNPRODUCED');
-            QueueDocument::check($submission['format'] === 'aut-drive-submission-2'
-                && $index['format'] === 'aut-external-evidence-2' && is_array($submission['completion'])
+            QueueDocument::check($submission['format'] === "aut-drive-submission-$v"
+                && $index['format'] === "aut-external-evidence-$v" && is_array($submission['completion'])
+                && ($v !== 3 || ($index['production_ref'] == $request['production_ref']
+                    && $submission['files']['external-evidence.json']['sha256'] === hash('sha256', $raw)
+                    && $submission['files']['external-evidence.json']['size'] === strlen($raw)))
                 && ImportPackage::digest($binding) === ImportPackage::digest(array_intersect_key($submission, $binding))
                 && count($submission['slots']) === 50 && !array_diff_key($request['plan'], $submission['slots'])
                 && count($index['items']) === count($produced) && count($index['final_records']) === count($produced)
@@ -420,7 +438,7 @@ final readonly class BatchFiles
                 $report = QueueDocument::decode($zip->member('result.json', 262144));
                 $counts = array_count_values($submission['slots']);
                 QueueDocument::check(
-                    $dispositions['format'] === 'aut-dispositions-2'
+                    $dispositions['format'] === "aut-dispositions-$v"
                     && ImportPackage::digest($dispositions['slots']) === ImportPackage::digest($submission['slots'])
                     && !array_diff($submission['slots'], ['PASS', 'HELD', 'FAIL', 'UNPRODUCED'])
                     && $report['zip_sha256'] === $submission['completion']['sha256']
@@ -466,9 +484,10 @@ final readonly class BatchFiles
         }
         $archive = AutContentArchive::read($this->preserve($file, $request['run_id'], 'batch-completion', false));
         $members = $archive['files'];
-        $manifest = AutContentArchive::document($members['manifest.json'], 'aut-content-2');
+        $v = ApprovedProduction::version($request);
+        $manifest = AutContentArchive::document($members['manifest.json'], "aut-content-$v");
         $binding = $index['binding'];
-        $keys = array_flip(AutContentPackage::identityKeys(AutQualityRule::BATCH));
+        $keys = array_flip(AutContentPackage::identityKeys(AutQualityRule::BATCH, $v === 3));
         $expected = array_intersect_key($request, $keys)
             + ['attempt_id' => $file['attempt'], 'package_id' => $manifest['package_id']];
         QueueDocument::check($archive['sha256'] === $declared['sha256'] && $archive['size'] === $declared['size']

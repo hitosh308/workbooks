@@ -29,7 +29,8 @@ final readonly class QueuePublication
      */
     public function sync(array $projection): array
     {
-        $batch = ($projection['format'] ?? null) === 'aut-drive-queue-2';
+        $format = $projection['format'] ?? 'aut-drive-queue-1';
+        $batch = in_array($format, ['aut-drive-queue-2', 'aut-drive-queue-3'], true);
         $path = $this->work . ($batch ? '/batch-publication.json' : '/queue-publication.json');
         $saved = DriveSettings::exists($path) ? QueueDocument::read($path, self::LIMIT) : null;
         $bytes = '';
@@ -62,6 +63,20 @@ final readonly class QueuePublication
         QueueDocument::check(DriveClient::matches([
             'id' => $last['id'], 'version' => $last['version'],
         ], $observed), 'queue_publication');
+        if (
+            isset($saved['pending']) && $format === 'aut-drive-queue-3' && $projection['state'] === 'HELD'
+            && DriveClient::matches($saved['confirmed'], $observed)
+        ) {
+            $pending = QueueDocument::decode($saved['pending']['body']);
+            if (
+                $pending['format'] === $format && $pending['state'] === 'READY'
+                && $pending['request']['request_sha256'] === $projection['request']['request_sha256']
+            ) {
+                // A withdrawn approval must never cause a previously uncommitted READY write to be replayed.
+                unset($saved['pending']);
+                QueueDocument::save($path, $saved, self::LIMIT);
+            }
+        }
         if (isset($saved['pending'])) {
             if ($batch) {
                 $original = $this->work . '/batch-queue-' . $saved['pending']['number'] . '.json';
@@ -76,7 +91,7 @@ final readonly class QueuePublication
         if ($digest !== $saved['projection_sha256']) {
             $number = $saved['number'] + 1;
             $document = [
-                'format' => $batch ? 'aut-drive-queue-2' : 'aut-drive-queue-1', 'number' => $number,
+                'format' => $format, 'number' => $number,
                 'published_at' => (new DateTimeImmutable())->format(DATE_ATOM),
             ] + $projection;
             $saved['pending'] = [

@@ -4,7 +4,9 @@ declare(strict_types=1);
 namespace App\Service\Content\Queue;
 
 use App\Service\Content\AutContentPackage;
+use App\Service\Content\AutQualityRule;
 use App\Service\Content\ImportPackage;
+use App\Service\Drive\DriveFailure;
 use App\Service\Drive\ProductionProfiles;
 use Closure;
 use DateTimeImmutable;
@@ -13,6 +15,7 @@ use DateTimeImmutable;
 final readonly class ApprovedProduction
 {
     public const FORMAT = 'aut-production-request-3';
+    public const QUEUE_FORMAT = 'aut-drive-queue-3';
     private const IDENTITY = ['environment', 'certification', 'exam', 'rule_version', 'approval_ref', 'skill_commit'];
 
     /**
@@ -70,6 +73,23 @@ final readonly class ApprovedProduction
     public function population(): array
     {
         return $this->official->population();
+    }
+
+    /** @param array<string,mixed> $request */
+    public static function requireActive(string $private, array $request): void
+    {
+        $active = ProductionApprovals::load($private)->requireMatch($request, $request['evidence_policy']);
+        QueueDocument::check(ImportPackage::digest($active) === $request['approval_sha256'], 'approval_identity');
+    }
+
+    /** @param array<string,mixed> $request */
+    public static function version(array $request): int
+    {
+        return match ($request['format'] ?? null) {
+            self::FORMAT => 3,
+            'aut-production-request-2' => 2,
+            default => throw new DriveFailure('batch_binding'),
+        };
     }
 
     /** @return array{approval_sha256:string,production_ref:array{sha256:string,sheet_version:?string},prepared_at:string} */
@@ -138,7 +158,7 @@ final readonly class ApprovedProduction
      * Reopen a fixed original for backup, recovery or the AUT-016-C receiver.
      *
      * @param array<string,mixed> $entry
-     * @return array{approval:array<string,mixed>,production:array<string,mixed>,official:array<string,mixed>}
+     * @return array{approval:array<string,mixed>,production:array<string,mixed>,official:array<string,mixed>,index:array<string,mixed>}
      */
     public static function restore(string $private, string $work, array $entry): array
     {
@@ -169,8 +189,17 @@ final readonly class ApprovedProduction
             );
         }
         self::requireWindow($approval, AutContentPackage::instant($request['prepared_at']));
+        QueueDocument::check($approval['rule_version'] === AutQualityRule::BATCH
+            && AutQualityRule::validSkillCommit($approval['skill_commit'])
+            && AutQualityRule::matchesPolicy(
+                $approval,
+                AutQualityRule::REQUIRED,
+            ), 'approval_identity');
         QueueDocument::check($request['evidence_policy'] === self::policyFor($approval), 'approval_official_index');
-        $official = (new OfficialExampleIndex($private, $approval, $snapshot['official_index']))->population();
+        $index = $snapshot['official_index'];
+        QueueDocument::check(AutContentPackage::instant($index['acquired_at'])
+            <= AutContentPackage::instant($request['prepared_at']), 'official_index');
+        $official = (new OfficialExampleIndex($private, $approval, $index))->population();
         QueueDocument::check($request['official_sha256'] === ImportPackage::digest($official), 'official_index');
         ProductionSnapshot::supportPath($work, $request['support']);
         unset($snapshot['approval'], $snapshot['official_index']);
@@ -186,6 +215,6 @@ final readonly class ApprovedProduction
         );
         QueueDocument::check($matched === $snapshot, 'queue_plan_scope');
 
-        return ['approval' => $approval, 'production' => $snapshot, 'official' => $official];
+        return ['approval' => $approval, 'production' => $snapshot, 'official' => $official, 'index' => $index];
     }
 }

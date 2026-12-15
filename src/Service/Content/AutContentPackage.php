@@ -60,8 +60,10 @@ final readonly class AutContentPackage
         ?array $trustedSupport = null,
         ?DateTimeImmutable $now = null,
         string $rule = self::RULE_VERSION,
+        ?string $issuedFormat = null,
     ): self {
-        $v = $rule === AutQualityRule::BATCH ? 2 : 1;
+        $approved = $issuedFormat === Queue\ApprovedProduction::FORMAT;
+        $v = $approved ? 3 : ($rule === AutQualityRule::BATCH ? 2 : 1);
         $archive = AutContentArchive::read($path);
         $files = $archive['files'];
         $manifest = AutContentArchive::document($files['manifest.json'], "aut-content-$v");
@@ -71,7 +73,9 @@ final readonly class AutContentPackage
             '依頼の環境・資格・試験版または品質ルールが一致しません。',
         );
         if ($rule !== self::RULE_VERSION) {
-            AutQualityRule::requireScope($manifest);
+            if (!$approved) {
+                AutQualityRule::requireScope($manifest);
+            }
             self::require($trustedSupport !== null, '正式ルールの検証には元のsupport.zipが必要です。');
         }
         foreach ($manifest['files'] as $name => $entry) {
@@ -84,7 +88,7 @@ final readonly class AutContentPackage
         $content = ImportPackage::readJson($files['content.json']);
         $reviews = AutContentArchive::document($files['reviews.json'], "aut-reviews-$v");
         $evidence = AutContentArchive::document($files['evidence.json'], "aut-evidence-$v");
-        foreach (self::identityKeys($rule) as $key) {
+        foreach (self::identityKeys($rule, $approved) as $key) {
             self::require(
                 ($reviews[$key] ?? null) === ($manifest[$key] ?? null)
                     && ($evidence[$key] ?? null) === ($manifest[$key] ?? null),
@@ -103,7 +107,9 @@ final readonly class AutContentPackage
         $importManifest = $content->data['manifest'];
         self::require(
             $created <= $now && self::instant($importManifest['created_at']) <= $created
-                && $importManifest['package_id'] === $manifest['package_id'],
+                && $importManifest['package_id'] === $manifest['package_id']
+                && (!$approved || ($importManifest['schema_version'] === '1.0'
+                    && $importManifest['created_by'] === $manifest['created_by'])),
             '作成日時またはS050のpackage_idが一致しません。',
         );
         self::validateSupport($manifest, $evidence['support'], $trustedSupport);
@@ -152,7 +158,10 @@ final readonly class AutContentPackage
         return ImportPackage::digest([
             'inclusion' => $inclusion, 'registration' => $registration,
             'master_sha256' => $masterDigest, 'support' => $manifest['support'],
-            'identity' => array_intersect_key($manifest, array_flip(self::identityKeys($manifest['rule_version']))),
+            'identity' => array_intersect_key($manifest, array_flip(self::identityKeys(
+                $manifest['rule_version'],
+                ($manifest['format'] ?? null) === 'aut-content-3',
+            ))),
         ]);
     }
 
@@ -174,8 +183,12 @@ final readonly class AutContentPackage
     }
 
     /** @return list<string> */
-    public static function identityKeys(string $rule): array
+    public static function identityKeys(string $rule, bool $approved = false): array
     {
+        if ($approved) {
+            return [...self::IDENTITY, ...self::BATCH_FIELDS, 'approval_sha256', 'created_by'];
+        }
+
         return $rule === AutQualityRule::BATCH ? [...self::IDENTITY, ...self::BATCH_FIELDS] : self::IDENTITY;
     }
 

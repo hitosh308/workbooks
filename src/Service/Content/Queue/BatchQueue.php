@@ -98,6 +98,7 @@ final class BatchQueue
         DateTimeImmutable $now,
         bool $manualIssue = false,
         bool $approvedPath = false,
+        bool $preserveLegacyScope = false,
     ): ?array {
         $this->approvedInput = null;
         QueueDocument::check(array_shift($rows) === ProductionQueue::INPUTS && count($rows) <= 500, 'queue_sheet');
@@ -130,20 +131,29 @@ final class BatchQueue
             return null;
         }
         $this->save();
-        if (!$pending || ($day === $this->state['last_day'] && (!$manualIssue || $approvedPath))) {
+        if (!$pending || ($day === $this->state['last_day'] && !$manualIssue)) {
             return null;
         }
         sort($pending);
         $input = $incoming[$pending[0][2]];
-        if ($approvedPath) {
+        $legacy = $this->profile->identity();
+        if ($approvedPath && (!$preserveLegacyScope || !self::matchesScope($input, $legacy))) {
+            if ($day === $this->state['last_day']) {
+                return null;
+            }
             $this->approvedInput = $input;
         } else {
-            $identity = $this->profile->identity();
-            self::requireScope($input, $identity);
-            AutQualityRule::requireActive($identity, $now, $this->profile->environment);
+            self::requireScope($input, $legacy);
+            AutQualityRule::requireActive($legacy, $now, $this->profile->environment);
         }
 
         return $input;
+    }
+
+    /** Read the selected route after the shared priority and daily limit checks. */
+    public function hasApprovedSelection(): bool
+    {
+        return $this->approvedInput !== null;
     }
 
     /**
@@ -277,10 +287,16 @@ final class BatchQueue
      */
     private static function requireScope(array $input, array $identity): void
     {
-        QueueDocument::check(
-            $input['certification'] === $identity['certification'] && $input['exam'] === $identity['exam'],
-            'queue_plan_scope',
-        );
+        QueueDocument::check(self::matchesScope($input, $identity), 'queue_plan_scope');
+    }
+
+    /**
+     * @param array<string,mixed> $input
+     * @param array<string,string> $identity
+     */
+    private static function matchesScope(array $input, array $identity): bool
+    {
+        return $input['certification'] === $identity['certification'] && $input['exam'] === $identity['exam'];
     }
 
     /** @param array<string,mixed> $entry */

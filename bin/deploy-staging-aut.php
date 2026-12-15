@@ -62,6 +62,8 @@ final class StagingAutPreservation
             'aut-official-original-' . str_repeat('[0-9a-f]', 64),
             'verification.json', 'verification-*.json', 'sakura-shared-mysql.json', 'success.json',
             'drive-work/queue-publication.json', 'drive-work/batch-publication.json', 'drive-work/support-publication.json',
+            'drive-work/approved-input-publication.json',
+            'drive-work/approved-input-' . str_repeat('[0-9a-f]', 64) . '.zip',
             'drive-work/registration-results.json', 'drive-work/support.zip',
             'drive-work/support-' . str_repeat('[0-9a-f]', 32) . '.zip',
             'drive-work/in-queue-plan-support.zip',
@@ -86,6 +88,17 @@ final class StagingAutPreservation
                 // The old checkout is still live during capture. Only a v3 journal requires the v3 verifier.
                 if (($entry['request']['format'] ?? null) === 'aut-production-request-3') {
                     ApprovedProduction::restore($this->private, $this->private . '/drive-work', $entry);
+                    if (isset($entry['attempt_id'])) {
+                        foreach (['completion', 'evidence'] as $role) {
+                            if (isset($entry[$role])) {
+                                $sha = $entry[$role]['sha256Checksum'] ?? '';
+                                self::need(is_string($sha) && preg_match('/\A[0-9a-f]{64}\z/', $sha) === 1);
+                                $path = $this->private . '/drive-work/in-batch-' . $sha . '.zip';
+                                $this->sourceFile($path);
+                                self::need(filesize($path) === $entry[$role]['size'] && hash_file('sha256', $path) === $sha);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -244,6 +257,9 @@ final class StagingAutPreservation
                 'support_file_id' => 'support_folder_id',
                 default => 'results_folder_id',
             });
+        }
+        if ($this->settings->id('approved_input_file_id') !== '') {
+            $ids[$this->settings->id('approved_input_file_id')] = $this->settings->id('request_folder_id');
         }
         $folders = [];
         foreach (['pending_folder_id', 'processed_folder_id', 'evidence_folder_id'] as $key) {

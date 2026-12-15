@@ -3,16 +3,25 @@ declare(strict_types=1);
 
 namespace App\Test\Support\Dev008;
 
+use App\Service\Admin\AdminAuth;
+use App\Service\Admin\AdminDenied;
+use App\Service\Admin\ContentCatalog;
+use App\Service\Admin\ContentChanges;
 use App\Service\Content\AutContentArchive;
+use App\Service\Content\AutContentPackage;
+use App\Service\Content\AutPublication;
 use App\Service\Content\AutQualityRule;
 use App\Service\Content\ContentExport;
 use App\Service\Content\ImportPackage;
+use App\Service\Content\Publication;
 use App\Service\Content\Queue\ApprovedProduction;
+use App\Service\Content\Queue\BatchEvidence;
 use App\Service\Content\Queue\BatchQueue;
 use App\Service\Content\Queue\ProductionApprovals;
 use App\Service\Content\Queue\ProductionQueue;
 use App\Service\Content\Queue\ProductionSnapshot;
 use App\Service\Content\Queue\QueueDocument;
+use App\Service\Content\Queue\QueueEvidenceArchive;
 use App\Service\Content\Queue\QueueProfile;
 use App\Service\Content\SupportSnapshot;
 use App\Service\Drive\BatchCommands;
@@ -29,6 +38,7 @@ use App\Test\TestCase\Service\Drive\DriveClientTest;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Database\Exception\QueryException;
+use Cake\ORM\Locator\TableLocator;
 use Closure;
 use DateTimeImmutable;
 use FilesystemIterator;
@@ -46,6 +56,9 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
 
     private Connection $reader;
     private Connection $writer;
+    private array $approvedRemote = [];
+    private bool $loseHandoffReadback = false;
+    private bool $loseDbCommit = false;
 
     protected function setUp(): void
     {
@@ -68,9 +81,12 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
         $this->assertMysqlArchiveUpdate($this->reader);
     }
 
-    public function testApprovedQueueFreezesExactPairsAndRestoresOriginals(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testApprovedQueueFreezesExactPairsAndRestoresOriginals(bool $formal): void
     {
-        $this->profile([
+        $this->profile(($formal ? ['approved_production_enabled' => '1', 'approved_input_file_id' => 'fixed-input',
+            'registration_enabled' => '1', 'queue_registration_enabled' => '1'] : []) + [
             'support_enabled' => '1', 'queue_enabled' => '1', 'queue_file_id' => 'fixed-queue',
             'queue_sheet_id' => 'owner-sheet', 'queue_owner_email' => 'owner@example.invalid',
             'queue_worker_email' => 'worker@example.invalid', 'request_folder_id' => 'requests',
@@ -105,7 +121,7 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
                 $source = 'aut016c-source-' . $i;
                 $db->execute(
                     "INSERT INTO sources (code,title,source_type,publisher,url,status,created,modified)
-                    VALUES (?,?,'DOCUMENT','fixture',?,'ACTIVE',UTC_TIMESTAMP(),UTC_TIMESTAMP())",
+                    VALUES (?,?,'DOCUMENT','fixture',?,'PUBLISHED',UTC_TIMESTAMP(),UTC_TIMESTAMP())",
                     [$source, $source, "https://example.invalid/$source"],
                 );
                 $db->execute(
@@ -124,10 +140,13 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
             $allocations[] = array_fill(0, count(ProductionProfiles::ALLOCATIONS), '');
             $allocations[] = ['fixture-0', 'aut016b-topic-0', '["aut016b-domain-0"]',
                 'STANDARD', 'weighted fixture', '["2","10"]', 2];
-            $this->exerciseApprovedQueue($rows, $profiles, $allocations, $approvals, $entries);
+            $this->exerciseApprovedQueue($rows, $profiles, $allocations, $approvals, $entries, $formal);
             $this->restoreApprovedQueue($entries);
         } finally {
             putenv('APP_ENV=dev004-isolated');
+            if ($formal) {
+                $this->removeApprovedDrafts();
+            }
             $db->execute("DELETE FROM exam_version_sources WHERE source_id IN
                 (SELECT id FROM sources WHERE code LIKE 'aut016c-source-%')");
             $db->execute("DELETE FROM sources WHERE code LIKE 'aut016c-source-%'");
@@ -144,15 +163,19 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
      * @param array<string,mixed> $request
      * @param array<string,mixed> $official
      */
-    private function exerciseApprovedSkill(array $request, array $official): void
+    private function exerciseApprovedSkill(array $request, array $official, ?string $scenario = null): string
     {
         $fixture = $this->private . '/fixture-work-' . $request['request_id'];
         self::assertTrue(mkdir($fixture, 0700));
-        $this->write("$fixture/queue.json", json_encode([
+        $this->write("$fixture/queue.json", $scenario === null ? json_encode([
             'format' => 'aut-drive-queue-3', 'state' => 'READY', 'number' => 1,
             'generation' => $request['generation'], 'environment' => $request['environment'],
             'request' => $request, 'official_examples' => $official,
-        ], JSON_THROW_ON_ERROR));
+        ], JSON_THROW_ON_ERROR) : $this->approvedRemote['fixed-queue']['body']);
+        if ($scenario !== null) {
+            $this->write("$fixture/production-input.zip", $this->approvedRemote['fixed-input']['body']);
+            $this->write("$fixture/scenario", $scenario);
+        }
         $support = ProductionSnapshot::supportPath($this->work, $request['support']);
         $script = ROOT . '/tools/content/tests/aut007_acceptance.py';
         exec(
@@ -162,11 +185,32 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
             $status,
         );
         self::assertSame(0, $status, implode("\n", $output));
+        if ($scenario !== null) {
+            return $fixture;
+        }
         $package = AutContentArchive::read("$fixture/completion.zip");
         $manifest = AutContentArchive::document($package['files']['manifest.json'], 'aut-content-3');
         self::assertSame($request['request_sha256'], $manifest['request_sha256']);
         self::assertSame($request['approval_sha256'], $manifest['approval_sha256']);
         self::assertSame(50, $manifest['counts']['passed']);
+        $package = AutContentPackage::verify(
+            "$fixture/completion.zip",
+            'staging',
+            $request['certification'],
+            $request['exam'],
+            $request['support']['manifest'],
+            rule: AutQualityRule::BATCH,
+            issuedFormat: ApprovedProduction::FORMAT,
+        );
+        $archive = new QueueEvidenceArchive("$fixture/evidence.zip", self::LIMIT);
+        try {
+            $proof = BatchEvidence::verify($archive, $request, BatchFiles::readSupport($support, $request['support'], self::LIMIT), $official, $package);
+            self::assertSame($manifest['counts'], $proof->report['counts']);
+        } finally {
+            $archive->close();
+        }
+
+        return $fixture;
     }
 
     private function approvedIndex(string $certification, string $exam, int $number): array
@@ -210,6 +254,7 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
         array $allocations,
         array $approvals,
         array &$entries,
+        bool $formal,
     ): void {
         $private = $this->private;
         $path = "$private/aut-batch-state.json";
@@ -240,6 +285,25 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
         $rows[] = ['used', 0, 'sample-ai', '2026', 50, 'terminal', true];
         $originalRows = $rows;
         $this->useApprovedSheets($rows, $profiles, $allocations, $version);
+        if ($formal) {
+            $this->useApprovedExchange();
+        }
+        $database = $formal ? new class ($this->reader->config(), $this) extends Connection {
+            public function __construct(array $config, private SupportSnapshotMysqlTest $test)
+            {
+                parent::__construct($config);
+            }
+
+            public function commit(): bool
+            {
+                $result = parent::commit();
+                if ($result && !$this->inTransaction()) {
+                    $this->test->afterApprovedCommit();
+                }
+
+                return $result;
+            }
+        } : $this->reader;
         putenv('APP_ENV=staging');
         $command = fn(string $name = 'queue-tick', array $input = [], bool $isolated = true) => $run->exclusive(fn() => (new BatchCommands(
             $private,
@@ -247,11 +311,17 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
             $settings,
             $run,
             $this->client(...),
-            fn() => $this->reader,
+            static fn() => $database,
             $profile,
+            audit: static function (array $failure): void {
+                self::fail(json_encode($failure, JSON_THROW_ON_ERROR));
+            },
             isolatedApprovalPath: $isolated,
+            isolatedRegistration: $formal,
         ))->execute($name, $input));
-        $this->failure('queue_plan_scope', fn() => $command(isolated: false));
+        if (!$formal) {
+            $this->failure('queue_plan_scope', fn() => $command(isolated: false));
+        }
         foreach (
             [[], [['enabled' => false]], [['starts_at' => '2999-01-01T00:00:00Z']],
             [['stops_at' => '2020-01-02T00:00:00Z']]] as $override
@@ -287,10 +357,17 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
         $this->failure('queue_plan_scope', $command);
         $allocations[1][1] = $topic;
         foreach ($approvals as $i => $approval) {
+            if ($formal && $i === 0) {
+                $this->loseHandoffReadback = true;
+                self::assertTrue($this->failure('integrity', $command)->updateUnconfirmed);
+                $interrupted = QueueDocument::read($path);
+                self::assertSame('PREPARED', $interrupted['entries']['fixture-0']['state']);
+                self::assertSame('{}', $this->approvedRemote['fixed-queue']['body']);
+            }
             $entry = $command();
             $request = $entry['request'];
-            self::assertSame('PREPARED', $entry['state']);
-            self::assertFalse($entry['published']);
+            self::assertSame($formal ? 'READY' : 'PREPARED', $entry['state']);
+            self::assertSame($formal, $entry['published']);
             self::assertSame('fixture-' . $i, $request['request_id']);
             self::assertSame($approval['certification'], $request['certification']);
             self::assertSame($approval['exam'], $request['exam']);
@@ -308,6 +385,15 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
                 $settings->maxBytes(),
             );
             self::assertContains('sample-ai', array_column($support['authoring']['questions'], 'certification'));
+            if ($formal) {
+                self::assertSame($i + 2, $this->approvedRemote['fixed-input']['version']);
+                $entries[] = $this->receiveApprovedFixture($entry, $frozen['official'], $i, $command, $configure, $approvals);
+                self::assertNull($command()['request'] ?? null);
+                $state = QueueDocument::read($path);
+                $state['last_day'] = '2020-01-01';
+                QueueDocument::save($path, $state);
+                continue;
+            }
             $this->exerciseApprovedSkill($request, $frozen['official']);
             $configure([]);
             $version = (string)((int)$version + 1);
@@ -340,9 +426,39 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
                 ));
             });
         }
+        if ($formal) {
+            foreach (['enabled' => false, 'stops_at' => '2020-01-02T00:00:00Z'] as $field => $new) {
+                $id = 'fixture-' . str_replace('_', '-', $field);
+                $rows[] = [$id, 0, 'sample-ai', '2026', 50, $id, true];
+                $version = (string)((int)$version + 1);
+                $issued = $command();
+                $fixed = ApprovedProduction::restore($private, $this->work, $issued);
+                $this->submitApprovedFixture($issued, $fixed['official'], 'one_pass');
+                $configure([[$field => $new] + $approvals[0], $approvals[1], $approvals[2]]);
+                $held = $command('queue-register');
+                self::assertSame('HELD', $held['state']);
+                self::assertSame('approval_inactive', $held['result']['error']);
+                self::assertSame(0, $held['result']['counts']['registered']);
+                self::assertSame(98, $this->countApprovedDrafts());
+                $entries[] = $held;
+                $state = QueueDocument::read($path);
+                $state['last_day'] = '2020-01-01';
+                QueueDocument::save($path, $state);
+                $configure($approvals);
+            }
+        }
         self::assertSame($legacyBytes, file_get_contents("$private/aut-queue-state.json"));
         self::assertSame(['used'], QueueDocument::read($path)['used']);
-        self::assertSame(0, (int)$this->reader->execute('SELECT COUNT(*) FROM aut_registration_results')->fetchColumn(0));
+        self::assertSame($formal ? 4 : 0, (int)$this->reader->execute('SELECT COUNT(*) FROM aut_registration_results')->fetchColumn(0));
+    }
+
+    /** Simulate a lost response only after a real successful commit. */
+    public function afterApprovedCommit(): void
+    {
+        if ($this->loseDbCommit) {
+            $this->loseDbCommit = false;
+            throw new RuntimeException('Fixture lost the DB commit response.');
+        }
     }
 
     private function useApprovedSheets(
@@ -378,6 +494,346 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
                 default => null,
             };
         };
+    }
+
+    private function useApprovedExchange(): void
+    {
+        $sheet = $this->override;
+        $sheetRows = [['values' => array_map(static fn(string $name): array => [
+            'userEnteredValue' => ['stringValue' => $name],
+        ], BatchQueue::HEADER)]];
+        $this->approvedRemote = [
+            'fixed-queue' => ['name' => 'queue.json', 'parent' => 'requests', 'body' => '{}', 'version' => 1],
+            'fixed-input' => ['name' => 'production-input.zip', 'parent' => 'requests',
+                'body' => "PK\x05\x06" . str_repeat("\0", 18), 'version' => 1],
+            'results' => ['name' => 'results.json', 'parent' => 'results-folder', 'body' => '{}', 'version' => 1],
+        ];
+        $this->write($this->work . '/queue-publication.json', json_encode([
+            'environment' => 'staging', 'generation' => 'old-generation', 'confirmed' => [
+                'id' => 'fixed-queue', 'size' => 2, 'sha256Checksum' => hash('sha256', '{}'),
+                'version' => '1', 'mimeType' => DriveSettings::JSON,
+            ],
+        ], JSON_THROW_ON_ERROR));
+        $this->override = function (RequestInterface $request) use ($sheet, &$sheetRows): ?array {
+            $uri = $request->getUri();
+            $id = basename($uri->getPath());
+            if ($uri->getHost() === 'sheets.googleapis.com' && $id === 'display:batchUpdate') {
+                $sheetRows = json_decode((string)$request->getBody(), true, flags: JSON_THROW_ON_ERROR)['requests'][0]['updateCells']['rows'];
+
+                return [200, '{}'];
+            }
+            if ($id === 'display') {
+                return $uri->getHost() === 'sheets.googleapis.com'
+                    ? [200, ['sheets' => [['properties' => ['sheetId' => 42, 'title' => 'ResultsV2'],
+                        'data' => [['rowData' => $sheetRows]]]]]]
+                    : [200, ['id' => $id, 'trashed' => false, 'parents' => ['requests'], 'version' => '1',
+                        'mimeType' => 'application/vnd.google-apps.spreadsheet', 'capabilities' => ['canEdit' => true],
+                        'owners' => [['emailAddress' => 'owner@example.invalid']]]];
+            }
+            if ($id === 'files') {
+                parse_str($uri->getQuery(), $query);
+                $files = [];
+                foreach ($this->approvedRemote as $fileId => $file) {
+                    if (
+                        !isset($file['run']) || !str_contains($query['q'], "'{$file['parent']}'")
+                        || (!str_contains($query['q'], "'run-'") && !str_contains($query['q'], $file['run']))
+                    ) {
+                        continue;
+                    }
+                    $files[] = $this->approvedMetadata($fileId, $file);
+                }
+
+                return [200, ['files' => $files]];
+            }
+            if (!isset($this->approvedRemote[$id])) {
+                return $sheet($request);
+            }
+            $file = &$this->approvedRemote[$id];
+            if ($request->getMethod() === 'PATCH') {
+                self::assertArrayNotHasKey('run', $file);
+                $file['body'] = (string)$request->getBody();
+                $file['version']++;
+
+                return [200, '{}'];
+            }
+            if (str_starts_with($uri->getQuery(), 'alt=media')) {
+                if ($id === 'fixed-input' && $file['version'] === 2 && $this->loseHandoffReadback) {
+                    $this->loseHandoffReadback = false;
+
+                    return [200, 'interrupted transfer'];
+                }
+
+                return [200, $file['body']];
+            }
+
+            return [200, $this->approvedMetadata($id, $file)];
+        };
+    }
+
+    /** @param array<string,mixed> $file */
+    private function approvedMetadata(string $id, array $file): array
+    {
+        return ['id' => $id, 'trashed' => false, 'name' => $file['name'], 'parents' => [$file['parent']],
+            'size' => (string)strlen($file['body']), 'sha256Checksum' => hash('sha256', $file['body']),
+            'mimeType' => str_ends_with($file['name'], '.zip') ? DriveSettings::ZIP : DriveSettings::JSON,
+            'version' => (string)$file['version'], 'createdTime' => $file['created'] ?? '2026-01-01T00:00:00Z',
+            'owners' => [['emailAddress' => 'worker@example.invalid']],
+            'lastModifyingUser' => ['emailAddress' => 'worker@example.invalid']];
+    }
+
+    private function receiveApprovedFixture(
+        array $entry,
+        array $official,
+        int $idx,
+        Closure $command,
+        Closure $configure,
+        array $approvals,
+    ): array {
+        $this->submitApprovedFixture($entry, $official, ['full', 'default', 'all_fail'][$idx]);
+        if ($idx === 0) {
+            QueueDocument::save($this->private . '/aut-queue.stop', ['test' => true]);
+            $this->failure('queue_stopped', fn() => $command('queue-register'));
+            unlink($this->private . '/aut-queue.stop');
+            $this->writer->execute("CREATE TRIGGER aut016c2_rollback BEFORE INSERT ON aut_preregistration_reviews
+                FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='isolated fault'");
+            try {
+                try {
+                    $attempt = $command('queue-register');
+                    self::fail('Expected DB fault, got ' . $attempt['state'] . ' / ' . ($attempt['error'] ?? '')
+                        . ' / ' . json_encode(array_column($attempt['attempts'], 'error'), JSON_THROW_ON_ERROR));
+                } catch (DriveFailure $failure) {
+                    self::assertSame('database_retry', $failure->category);
+                }
+                self::assertSame(0, $this->reader->execute('SELECT COUNT(*) FROM aut_registration_results')->fetchColumn(0));
+                self::assertSame(0, $this->countApprovedDrafts());
+            } finally {
+                $this->writer->execute('DROP TRIGGER aut016c2_rollback');
+            }
+            $this->loseDbCommit = true;
+        }
+        $done = $command('queue-register');
+        self::assertSame($idx === 2 ? 'HELD' : 'DONE', $done['state'], json_encode($done, JSON_UNESCAPED_UNICODE));
+        self::assertSame([50, 48, 0][$idx], $done['counts']['passed']);
+        self::assertFalse($this->loseDbCommit);
+        self::assertSame(50, $done['counts']['produced']);
+        self::assertSame([0, 2, 50][$idx], $done['counts']['failed']);
+        self::assertSame([50, 98, 98][$idx], $this->countApprovedDrafts());
+        self::assertSame('IDLE', $command('queue-register')['state']);
+        self::assertSame([50, 98, 98][$idx], $this->countApprovedDrafts());
+        if ($idx === 2) {
+            self::assertArrayNotHasKey('result', $done);
+
+            return $done;
+        }
+        $this->checkApprovedDrafts($done, $idx, $configure, $approvals);
+
+        return $done;
+    }
+
+    private function submitApprovedFixture(array $entry, array $official, string $scenario): void
+    {
+        $request = $entry['request'];
+        $root = $this->exerciseApprovedSkill($request, $official, $scenario);
+        if ($scenario === 'full') {
+            $this->rejectChangedApprovedFixture($root, $request, $official);
+        }
+        $identity = QueueDocument::read("$root/run.json")['request'];
+        foreach (['completion' => 'pending', 'evidence' => 'evidence'] as $role => $parent) {
+            if (is_file("$root/$role.zip")) {
+                $this->approvedRemote[$role . '-' . $request['request_id']] = [
+                    'name' => $request['run_id'] . '-' . $identity['attempt_id'] . "-$role.zip", 'run' => $request['run_id'],
+                    'parent' => $parent, 'version' => 1, 'created' => BatchQueue::now(),
+                    'body' => file_get_contents("$root/$role.zip"),
+                ];
+            }
+        }
+    }
+
+    private function rejectChangedApprovedFixture(string $root, array $request, array $official): void
+    {
+        try {
+            AutContentPackage::verify(
+                "$root/completion.zip",
+                'staging',
+                'sample-empty',
+                '2026',
+                $request['support']['manifest'],
+                rule: AutQualityRule::BATCH,
+                issuedFormat: ApprovedProduction::FORMAT,
+            );
+            self::fail('Accepted a completion for a different scope.');
+        } catch (AdminDenied $failure) {
+            self::assertSame(422, $failure->getCode());
+        }
+        $package = AutContentPackage::verify(
+            "$root/completion.zip",
+            'staging',
+            $request['certification'],
+            $request['exam'],
+            $request['support']['manifest'],
+            rule: AutQualityRule::BATCH,
+            issuedFormat: ApprovedProduction::FORMAT,
+        );
+        $support = BatchFiles::readSupport("$root/support.zip", $request['support'], self::LIMIT);
+        foreach (['result.json' => 'evidence_hash', 'comparison' => 'evidence_member'] as $member => $reason) {
+            $changed = "$root/changed.zip";
+            self::assertTrue(copy("$root/evidence.zip", $changed));
+            $zip = new ZipArchive();
+            self::assertTrue($zip->open($changed));
+            if ($member === 'comparison') {
+                $index = QueueDocument::decode($zip->getFromName('external-evidence.json'));
+                self::assertTrue($zip->deleteName('objects/' . $index['comparison']['reference']));
+            } else {
+                self::assertTrue($zip->addFromString($member, '{}'));
+            }
+            self::assertTrue($zip->close());
+            $archive = new QueueEvidenceArchive($changed, self::LIMIT);
+            try {
+                $this->failure($reason, fn() => BatchEvidence::verify($archive, $request, $support, $official, $package));
+            } finally {
+                $archive->close();
+            }
+        }
+    }
+
+    private function countApprovedDrafts(): int
+    {
+        return (int)$this->reader->execute("SELECT COUNT(*) FROM question_versions v
+            JOIN knowledge_items k ON k.id=v.knowledge_item_id WHERE k.code LIKE 'aut016b-topic-%'")->fetchColumn(0);
+    }
+
+    private function checkApprovedDrafts(array $entry, int $idx, Closure $configure, array $approvals): void
+    {
+        $request = $entry['request'];
+        $result = $entry['result'];
+        $bindings = $this->reader->execute('SELECT c.code certification, e.code exam, d.code domain,
+            k.code knowledge, s.code source, v.status version_status, i.status inclusion_status
+            FROM aut_preregistration_reviews r JOIN question_versions v ON v.id=r.question_version_id
+            JOIN exam_questions i ON i.id=r.exam_question_id JOIN exam_versions e ON e.id=i.exam_version_id
+            JOIN certifications c ON c.id=e.certification_id JOIN knowledge_items k ON k.id=v.knowledge_item_id
+            JOIN exam_question_domains ed ON ed.exam_question_id=i.id JOIN exam_domains d ON d.id=ed.exam_domain_id
+            JOIN question_version_sources qs ON qs.question_version_id=v.id JOIN sources s ON s.id=qs.source_id
+            WHERE r.result_id=?', [$result['result_id']])->fetchAll('assoc');
+        self::assertSame(array_fill(0, $result['counts']['registered'], [
+            'certification' => $request['certification'], 'exam' => $request['exam'], 'domain' => 'aut016b-domain-' . $idx,
+            'knowledge' => 'aut016b-topic-' . $idx, 'source' => 'aut016c-source-' . $idx,
+            'version_status' => 'DRAFT', 'inclusion_status' => 'DRAFT',
+        ]), $bindings);
+        $old = getenv('AUT_QUALITY_APPROVED_RULE_V2');
+        $panel = fn() => (new AutPublication($this->reader, isolatedPrivate: $this->private))
+            ->dashboard((int)$result['result_id'], PHP_INT_MAX, 1, true);
+        try {
+            putenv('AUT_QUALITY_APPROVED_RULE_V2=' . json_encode(['publication_holds' => []], JSON_THROW_ON_ERROR));
+            $configure([]);
+            $page = $panel();
+            self::assertSame($result['counts']['registered'], $page['counts']['pending'], json_encode(
+                array_column($page['rows'], 'blocked'),
+                JSON_UNESCAPED_UNICODE,
+            ));
+            putenv('AUT_QUALITY_APPROVED_RULE_V2=' . json_encode(['publication_holds' => [$entry['package_id']]], JSON_THROW_ON_ERROR));
+            self::assertSame($result['counts']['registered'], $panel()['counts']['held']);
+            if ($idx === 0) {
+                $this->exerciseApprovedPublication($result, $page['rows'][0]);
+            }
+        } finally {
+            $configure($approvals);
+            putenv($old === false ? 'AUT_QUALITY_APPROVED_RULE_V2' : 'AUT_QUALITY_APPROVED_RULE_V2=' . $old);
+        }
+    }
+
+    private function exerciseApprovedPublication(array $result, array $row): void
+    {
+        $db = $this->reader;
+        $db->begin();
+        try {
+            $auth = new AdminAuth($db);
+            $oneTime = $auth->provision('init', 'aut016-owner');
+            $password = bin2hex(random_bytes(24));
+            $auth->change($auth->login('aut016-owner', $oneTime), $oneTime, $password);
+            $token = $auth->login('aut016-owner', $password);
+            $publication = new Publication($db, new AutPublication($db, isolatedPrivate: $this->private));
+            $version = (int)$row['question_version_id'];
+            $input = ['result' => $result['result_id'], 'selected' => ["$version:" . $row['basis']['revision']],
+                'parents' => [$version => '1']];
+            $approve = static fn(string $current) => $auth->importOperation(
+                $token,
+                'quality-aut-publish',
+                static fn(int $owner) => $publication->approveAut($input, $owner),
+                password: $current,
+                targetType: 'publication_event',
+                ownerOnly: true,
+            );
+            try {
+                $approve($password);
+                self::fail('Published a held package.');
+            } catch (AdminDenied $failure) {
+                self::assertStringContainsString('公開保留', $failure->getMessage());
+            }
+            putenv('AUT_QUALITY_APPROVED_RULE_V2={"publication_holds":[]}');
+            $original = "$this->work/in-batch-" . $result['approved_production']['evidence_sha256'] . '.zip';
+            $raw = file_get_contents($original);
+            $this->write($original, 'damaged historical evidence');
+            try {
+                $approve($password);
+                self::fail('Published a package without intact historical evidence.');
+            } catch (AdminDenied $failure) {
+                self::assertStringContainsString('発行時承認', $failure->getMessage());
+            } finally {
+                $this->write($original, $raw);
+            }
+            try {
+                $approve('wrong password');
+                self::fail('Published without OWNER reauthentication.');
+            } catch (AdminDenied $failure) {
+                self::assertSame(401, $failure->getCode());
+            }
+            self::assertNotEmpty($approve($password)['group']);
+            $published = $db->execute(
+                'SELECT v.status,v.approved_quality_review_id,v.question_id,q.certification_id
+                FROM question_versions v JOIN questions q ON q.id=v.question_id WHERE v.id=?',
+                [$version],
+            )->fetch('assoc');
+            self::assertSame('PUBLISHED', $published['status']);
+            $review = (int)$published['approved_quality_review_id'];
+            $owner = (int)$db->execute("SELECT id FROM admins WHERE login_id='aut016-owner'")->fetchColumn(0);
+            $catalog = new ContentCatalog($db, new TableLocator());
+            $state = $catalog->detail('questions', (int)$published['certification_id'], (int)$published['question_id']);
+            $auth->changeContent($token, new ContentChanges($db, $catalog), 'questions', 'stop-version', [
+                'cert' => (string)$published['certification_id'], 'id' => (string)$published['question_id'],
+                'target' => (string)$version, 'exam' => '0', 'current' => $password, 'reason' => 'maintenance',
+                'revision' => ContentCatalog::revision($state, 'stop-version', $version, 0),
+            ]);
+            $status = fn() => $db->execute('SELECT status FROM question_versions WHERE id=?', [$version])->fetchColumn(0);
+            self::assertSame('SUSPENDED', $status());
+            $publication->change('republish', ['selected' => [$review],
+                'revision' => [$review => $publication->autMaintenance($review)['revision']],
+                'reason' => 'fixture'], $owner, true);
+            self::assertSame('PUBLISHED', $status());
+        } finally {
+            $db->rollback(true);
+        }
+    }
+
+    private function removeApprovedDrafts(): void
+    {
+        $db = $this->writer;
+        $db->execute("DELETE FROM aut_preregistration_reviews WHERE result_id IN
+            (SELECT id FROM aut_registration_results WHERE request_id LIKE 'fixture-%')");
+        $db->execute("DELETE FROM aut_registration_results WHERE request_id LIKE 'fixture-%'");
+        $questions = $db->execute("SELECT DISTINCT v.question_id FROM question_versions v
+            JOIN knowledge_items k ON k.id=v.knowledge_item_id WHERE k.code LIKE 'aut016b-topic-%'")->fetchAll('num');
+        if (!$questions) {
+            return;
+        }
+        $ids = implode(',', array_map('intval', array_column($questions, 0)));
+        $versions = "(SELECT id FROM question_versions WHERE question_id IN ($ids))";
+        $db->execute("DELETE FROM exam_question_domains WHERE exam_question_id IN
+            (SELECT id FROM exam_questions WHERE question_id IN ($ids))");
+        $db->execute("DELETE FROM exam_questions WHERE question_id IN ($ids)");
+        $db->execute("DELETE FROM question_choices WHERE question_version_id IN $versions");
+        $db->execute("DELETE FROM question_version_sources WHERE question_version_id IN $versions");
+        $db->execute("DELETE FROM question_versions WHERE question_id IN ($ids)");
+        $db->execute("DELETE FROM questions WHERE id IN ($ids)");
     }
 
     private function restoreApprovedQueue(array $entries): void
@@ -425,11 +881,25 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
         foreach ($entries as $entry) {
             $id = $entry['request']['request_id'];
             $historical = $restoredJournal['entries'][$id];
-            self::assertSame('HELD', $historical['state']);
+            self::assertSame($entry['published'] ? $entry['state'] : 'HELD', $historical['state']);
             self::assertSame(
                 ApprovedProduction::restore($private, $this->work, $entry),
                 ApprovedProduction::restore($restored, "$restored/drive-work", $historical),
             );
+            if (isset($entry['result']) && $entry['result']['status'] === 'REGISTERED') {
+                $old = getenv('AUT_QUALITY_APPROVED_RULE_V2');
+                try {
+                    putenv('AUT_QUALITY_APPROVED_RULE_V2={"publication_holds":[]}');
+                    $panel = new AutPublication($this->reader, isolatedPrivate: $restored);
+                    $result = $entry['result'];
+                    self::assertSame(
+                        $result['counts']['registered'],
+                        $panel->dashboard((int)$result['result_id'], PHP_INT_MAX, 1, true)['counts']['pending'],
+                    );
+                } finally {
+                    putenv($old === false ? 'AUT_QUALITY_APPROVED_RULE_V2' : 'AUT_QUALITY_APPROVED_RULE_V2=' . $old);
+                }
+            }
         }
         // Restoring historical requests does not depend on the live approval or live per-pair index.
         unlink("$restored/" . ProductionApprovals::FILE);

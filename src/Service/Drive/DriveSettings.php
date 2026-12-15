@@ -82,6 +82,14 @@ final class DriveSettings
             }
             $ids[$id] = true;
         }
+        $input = $this->id('approved_input_file_id');
+        if (
+            !in_array($this->values['approved_production_enabled'] ?? '0', ['0', '1'], true)
+            || ($input !== '' && (!self::validId($input) || isset($ids[$input])))
+            || ($this->approvedProductionEnabled() && ($this->environment !== 'staging' || $input === ''))
+        ) {
+            throw new DriveFailure('configuration');
+        }
         $this->limit('max_bytes', 33554432, 104857600);
         $this->limit('timeout_seconds', 20, 60);
         $this->limit('run_timeout_seconds', 120, 600);
@@ -96,8 +104,9 @@ final class DriveSettings
         if (($other['environment'] ?? '') !== $expected || ($other['service_account_email'] ?? '') === $this->email()) {
             throw new DriveFailure('environment');
         }
-        foreach ([...self::ID_FIELDS, ...self::QUEUE_IDS, 'results_sheet_id'] as $field) {
-            foreach ([...self::ID_FIELDS, ...self::QUEUE_IDS, 'results_sheet_id'] as $otherField) {
+        $fields = [...self::ID_FIELDS, ...self::QUEUE_IDS, 'results_sheet_id', 'approved_input_file_id'];
+        foreach ($fields as $field) {
+            foreach ($fields as $otherField) {
                 if ($this->id($field) !== '' && ($other[$otherField] ?? '') === $this->id($field)) {
                     throw new DriveFailure('environment');
                 }
@@ -147,6 +156,10 @@ final class DriveSettings
                 'name' => 'results.json', 'mime' => self::JSON,
             ],
             'queue' => $this->queueTarget(),
+            'approved-input' => [
+                'id' => $this->id('approved_input_file_id'), 'parent' => $this->id('request_folder_id'),
+                'name' => 'production-input.zip', 'mime' => self::ZIP,
+            ],
             default => throw new DriveFailure('target'),
         };
     }
@@ -165,8 +178,21 @@ final class DriveSettings
     /** @return list<string> */
     public function writableRoles(): array
     {
-        return $this->environment === 'staging' && ($this->values['queue_enabled'] ?? '0') === '1'
-            ? ['support', 'results', 'queue'] : ['support', 'results'];
+        $roles = ['support', 'results'];
+        if ($this->environment === 'staging' && ($this->values['queue_enabled'] ?? '0') === '1') {
+            $roles[] = 'queue';
+            if ($this->id('approved_input_file_id') !== '') {
+                $roles[] = 'approved-input';
+            }
+        }
+
+        return $roles;
+    }
+
+    /** Require a separate opt-in for the approved production route. */
+    public function approvedProductionEnabled(): bool
+    {
+        return ($this->values['approved_production_enabled'] ?? '0') === '1';
     }
 
     /** Keep configured folder IDs out of file operations. */
