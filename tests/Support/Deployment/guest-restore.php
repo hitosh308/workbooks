@@ -56,7 +56,7 @@ umask(0077);
 try {
     $version = $writer->execute('SELECT VERSION()')->fetchColumn(0);
     $mode = $argv[1];
-    $targets = [16 => 20261206000006, 17 => 20261208000001, 18 => 20261211000001];
+    $targets = [16 => 20261206000006, 17 => 20261208000001, 18 => 20261211000001, 19 => 20261213000001];
     if ($mode === 'migrate-source') {
         $generation = (int)($argv[2] ?? 0);
         $require(isset($targets[$generation]), 'known source generation');
@@ -186,7 +186,9 @@ try {
         $writer->execute("INSERT INTO catalog_import_batches
             (id,request_uuid,certification_id,format,payload_hash,plan_hash,created_by,created)
             VALUES (1,'06bda981-cbbd-445c-9986-ab7abeb083d2',1,'certification-materials-1',
-                UNHEX(REPEAT('a1',32)),UNHEX(REPEAT('b1',32)),1,UTC_TIMESTAMP(6))");
+                UNHEX(REPEAT('a1',32)),UNHEX(REPEAT('b1',32)),1,UTC_TIMESTAMP(6)),
+                (2,'b683ebee-d1dd-4d92-8b32-e5687d0a519f',1,'certification-catalog-1',
+                UNHEX(REPEAT('a2',32)),UNHEX(REPEAT('b2',32)),1,UTC_TIMESTAMP(6))");
         $writer->execute("INSERT INTO catalog_import_items
             (batch_id,item_key,kind,draft_payload,base_hash,status,modified)
             VALUES (1,'draft','MATERIAL',JSON_OBJECT('code','draft-item'),UNHEX(REPEAT('a1',32)),'DRAFT',UTC_TIMESTAMP(6))");
@@ -212,7 +214,7 @@ try {
             $generation = (int)($argv[2] ?? 0);
             $require(isset($targets[$generation]), 'known legacy snapshot generation');
             $dump = "$work/database-$generation.sql";
-            $deny(static fn() => GuestRestoreSql::inspect($dump, 19), 'legacy dump was accepted as current');
+            $deny(static fn() => GuestRestoreSql::inspect($dump, GuestDataInventory::CATALOG_GENERATION), 'legacy dump was accepted as current');
             GuestRestoreSql::import($restore, $dump, $generation);
             GuestSchema::verify($restore, $version, expectedGeneration: $generation);
             GuestDataInventory::check($restore, history: false);
@@ -223,7 +225,7 @@ try {
                 $require($restore->execute('SELECT affiliate_html FROM material_links')->fetchColumn(0)
                     === '<a href="https://example.invalid/book">fixture</a>', 'legacy official HTML preserved');
             }
-            echo "MySQL $version. Generation $generation restored exactly, then migrated to generation 19 PASS.\n";
+            echo "MySQL $version. Generation $generation restored exactly, then migrated to generation 20 PASS.\n";
 
             return;
         }
@@ -231,11 +233,11 @@ try {
         $dump = "$root/database.sql";
         $altered = "$work/altered.sql";
         file_put_contents($altered, file_get_contents($dump) . "USE dev004_sandbox;\n");
-        $deny(static fn() => GuestRestoreSql::import($restore, $altered, 19), 'cross-database SQL accepted');
+        $deny(static fn() => GuestRestoreSql::import($restore, $altered, GuestDataInventory::CATALOG_GENERATION), 'cross-database SQL accepted');
         file_put_contents($altered, file_get_contents($dump) . "INSERT INTO `members` VALUES (1);\n");
-        $deny(static fn() => GuestRestoreSql::import($restore, $altered, 19), 'member SQL accepted');
-        GuestRestoreSql::import($restore, $dump, 19);
-        $require(count(GuestSchema::verify($restore, $version)) === 19, 'restore schema');
+        $deny(static fn() => GuestRestoreSql::import($restore, $altered, GuestDataInventory::CATALOG_GENERATION), 'member SQL accepted');
+        GuestRestoreSql::import($restore, $dump, GuestDataInventory::CATALOG_GENERATION);
+        $require(count(GuestSchema::verify($restore, $version)) === GuestDataInventory::CATALOG_GENERATION, 'restore schema');
         $require((int)$restore->execute('SELECT COUNT(*) FROM admins')->fetchColumn(0) === 1, 'restore owners');
         $require((int)$restore->execute('SELECT COUNT(*) FROM admin_audit_logs')->fetchColumn(0) === 1, 'restore audit');
         $require((int)$restore->execute('SELECT COUNT(*) FROM admin_sessions')->fetchColumn(0) === 0, 'restore sessions');
@@ -248,6 +250,9 @@ try {
         $require(GuestBackupRecord::media("$root/public", "$root/media", "$root/policies", $restore, true) ===
             json_decode(file_get_contents("$root/media.json"), true, flags: JSON_THROW_ON_ERROR), 'restore media');
         $require(GuestBackupRecord::counts($restore)['catalog_import_items'] === '2', 'draft and approval counts');
+        $require($restore->execute('SELECT format FROM catalog_import_batches WHERE request_uuid=?', [
+            'B683EBEE-D1DD-4D92-8B32-E5687D0A519F',
+        ])->fetchColumn(0) === 'certification-catalog-1', 'integrated receipt and case-insensitive lookup');
         $actualItems = $restore->execute('SELECT item_key,status,decided_by FROM catalog_import_items
             ORDER BY id')->fetchAll('num');
         $require($actualItems === [['draft', 'DRAFT', null], ['applied', 'APPLIED', 1]], 'draft and approval rows');
@@ -273,7 +278,7 @@ try {
         );
         $require(is_file($orphan) && is_file($file), 'media inventory preserved both files');
         unlink($orphan);
-        $deny(static fn() => GuestRestoreSql::import($restore, $dump, 19), 'nonempty DB overwritten');
+        $deny(static fn() => GuestRestoreSql::import($restore, $dump, GuestDataInventory::CATALOG_GENERATION), 'nonempty DB overwritten');
         mkdir("$work/guest-release");
         mkdir("$work/tmp");
         mkdir("$work/tmp/sessions");

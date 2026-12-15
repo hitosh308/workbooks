@@ -8,9 +8,10 @@ use RuntimeException;
 
 final class GuestDataInventory
 {
-    private const SCHEMA = 'bfede0152aa0c9761bad2a9c9e9521778df9bd7fc98cd31b43a8bea1b2b1a046';
+    private const SCHEMA = '3429fa7db2bd2d45abb798828473ad6b4643f60a15dee7f7a606c77f71dabced';
     public const CATALOG_MIGRATION = '20261213000001';
-    public const CATALOG_GENERATION = 19;
+    public const CATALOG_RECEIPT_MIGRATION = '20261215000001';
+    public const CATALOG_GENERATION = 20;
     public const CATALOG_COLUMNS = [
         'catalog_import_batches' => 8, 'catalog_import_items' => 13, 'certification_profiles' => 8,
         'exam_occurrences' => 19, 'exam_version_profiles' => 25, 'material_images' => 11,
@@ -54,6 +55,7 @@ final class GuestDataInventory
         '20261208000001' => 'AddMaterialAffiliateHtml',
         '20261211000001' => 'CreateAutRegistration',
         self::CATALOG_MIGRATION => 'ExtendPresentationCatalog',
+        self::CATALOG_RECEIPT_MIGRATION => 'EnableCatalogImportReceipts',
     ];
 
     /** Hash schema metadata only. View replacement, unknown tables and column drift fail closed. */
@@ -90,11 +92,11 @@ final class GuestDataInventory
     public static function history(Mysql $writer, bool $baseline = false, ?int $expectedGeneration = null): array
     {
         $rows = $writer->execute('SELECT /*+ MAX_EXECUTION_TIME(2000) */ version,migration_name,plugin,breakpoint
-            FROM cake_migrations ORDER BY version LIMIT 20')->fetchAll('num');
+            FROM cake_migrations ORDER BY version LIMIT 21')->fetchAll('num');
         $count = count($rows);
         $generation = $expectedGeneration ?? ($baseline ? $count : self::CATALOG_GENERATION);
-        $expected = in_array($generation, [16, 17, 18], true)
-            ? array_slice(self::MIGRATIONS, 0, $generation, true) : self::MIGRATIONS;
+        $expected = in_array($generation, [16, 17, 18, 19, self::CATALOG_GENERATION], true)
+            ? array_slice(self::MIGRATIONS, 0, $generation, true) : [];
         if (
             $count !== $generation || array_column($rows, 1, 0) !== $expected || count($rows) !== count($expected)
             || array_filter($rows, static fn(array $row): bool => $row[2] !== null
@@ -126,7 +128,9 @@ final class GuestDataInventory
         return match ($generation) {
             16, 17 => $base,
             18 => [...$base, ...self::REGISTRATION_TABLES],
-            self::CATALOG_GENERATION => [...$base, ...self::REGISTRATION_TABLES, ...array_keys(self::CATALOG_COLUMNS)],
+            19, self::CATALOG_GENERATION => [
+                ...$base, ...self::REGISTRATION_TABLES, ...array_keys(self::CATALOG_COLUMNS),
+            ],
             default => throw new RuntimeException('Guest migration generation is unapproved.'),
         };
     }

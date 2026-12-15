@@ -813,7 +813,7 @@ final class PracticePhysicalDesignTest extends TestCase
         $this->assertTotals($db, [55, 523]);
         $driver = $db->getWriteDriver();
         self::assertInstanceOf(Mysql::class, $driver);
-        self::assertCount(19, GuestSchema::verify($driver, GuestSchema::mysqlVersion($driver), allowSeedLedger: true));
+        self::assertCount(20, GuestSchema::verify($driver, GuestSchema::mysqlVersion($driver), allowSeedLedger: true));
         foreach ($old as $table => $rows) {
             $actual = $db->execute("SELECT * FROM $table")->fetchAll('assoc');
             if ($table === 'materials') {

@@ -517,7 +517,7 @@ assert spoof.returncode != 0
 print(f'PASS staging coordinator: one command, same SHA, CI, backup, drain, apply failure, '
       f'previous stop, resume approval, encrypted supplement and inherited lock ({time.monotonic()-started_auto:.3f}s)')
 
-# Upgrade the disposable staging identity and verify the generation 19 private image readback.
+# Upgrade the disposable staging identity and verify the generation 20 private image readback.
 sql(b"DROP TABLE content, admin_sessions, member_sessions;")
 sql(b"DROP TABLE content, admin_sessions, member_sessions;", name=restore_db, client="restore")
 shutil.copytree(source / "src", root / "src", dirs_exist_ok=True)
@@ -568,14 +568,14 @@ backup("restore", catalog_id)
 restored_catalog = private / "archive-restores" / catalog_id
 assert (restored_catalog / image.relative_to(sandbox)).read_bytes() == image_bytes
 catalog_manifest = json.loads((restored_catalog / private.name / "backup-archive-work/manifest.json").read_text())
-assert catalog_manifest["migration"].split(",")[-1] == "20261213000001"
-assert len(catalog_manifest["migration"].split(",")) == 19
+assert catalog_manifest["migration"].split(",")[-1] == "20261215000001"
+assert len(catalog_manifest["migration"].split(",")) == 20
 sql((restored_catalog / private.name / "backup-archive-work/database.sql").read_bytes(),
     name=restore_db, client="restore")
 assert sql(b"SELECT COUNT(*) FROM cake_migrations;"
            b"SELECT m.code,i.status FROM materials m JOIN material_images i ON i.id=m.material_image_id;",
-           name=restore_db, client="restore") == b"19\narchive-book\tDRAFT\n"
-print("PASS staging generation 19 archive: draft and image, missing and altered image rejection")
+           name=restore_db, client="restore") == b"20\narchive-book\tDRAFT\n"
+print("PASS staging generation 20 archive: draft and image, missing and altered image rejection")
 
 # An orphan from an interrupted registration must stop both backup and the coordinator.
 orphan = image.parent / ("material-" + "f" * 64 + ".png")

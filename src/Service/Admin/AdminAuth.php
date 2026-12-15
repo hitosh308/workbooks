@@ -116,6 +116,22 @@ final class AdminAuth
         });
     }
 
+    /**
+     * Authenticate catalog previews without changing session metadata or audit records.
+     *
+     * @template T
+     * @param \Closure():T $read Authorized preview.
+     * @return T
+     */
+    public function catalogPreview(string $token, Closure $read): mixed
+    {
+        return $this->operation(function () use ($token, $read) {
+            $this->session($token, 'content-view', false, touch: false, auditDenial: false);
+
+            return $read();
+        });
+    }
+
     /** Authorize the batch and commit its audit with the same writer transaction. */
     public function importOperation(
         string $token,
@@ -336,8 +352,13 @@ final class AdminAuth
     }
 
     /** @return array<string,mixed> */
-    private function session(string $token, string $action, bool $allowPending, bool $touch = true): array
-    {
+    private function session(
+        string $token,
+        string $action,
+        bool $allowPending,
+        bool $touch = true,
+        bool $auditDenial = true,
+    ): array {
         $hash = $this->digest($token);
         $login = $this->db->execute('SELECT a.login_id FROM admins a JOIN admin_sessions s ON a.id=s.admin_id
             WHERE s.token_hash=UNHEX(?)', [$hash])->fetchColumn(0);
@@ -355,9 +376,15 @@ final class AdminAuth
             [$hash],
         )->fetchColumn(0);
         if (!$actor || !$session || !in_array($actor['status'], ['PENDING', 'ACTIVE'], true)) {
+            if (!$auditDenial) {
+                throw new AdminDenied(self::DENIED, 401);
+            }
             $this->deny(null, $action, 401);
         }
         if (!$allowPending && $actor['status'] !== 'ACTIVE') {
+            if (!$auditDenial) {
+                throw new AdminDenied('先に仮パスワードを変更してください。', 403);
+            }
             $this->deny((int)$actor['id'], $action, 403, message: '先に仮パスワードを変更してください。');
         }
         if ($touch) {
