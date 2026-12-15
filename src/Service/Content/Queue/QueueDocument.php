@@ -27,6 +27,12 @@ final class QueueDocument
     /** @return array<string,mixed> */
     public static function read(string $path, int $limit = 1048576): array
     {
+        return self::decode(self::readBytes($path, $limit));
+    }
+
+    /** Read a bounded private file before validating its JSON structure. */
+    public static function readBytes(string $path, int $limit): string
+    {
         try {
             $handle = WorkbooksPrivateJson::open($path);
             try {
@@ -39,7 +45,7 @@ final class QueueDocument
         }
         self::check(is_string($bytes) && strlen($bytes) <= $limit, 'queue_capacity');
 
-        return self::decode($bytes);
+        return $bytes;
     }
 
     /** @param array<string,mixed> $value */

@@ -51,8 +51,7 @@ final readonly class QueueProfile
             && ($data['environment'] ?? null) === AutQualityRule::ENVIRONMENT
             && QueueDocument::code($data['generation'] ?? null)
             && QueueDocument::code($data['worker'] ?? null)
-            && is_string($data['skill_commit'] ?? null)
-            && preg_match('/\A[0-9a-f]{40}\z/', $data['skill_commit']) === 1
+            && AutQualityRule::validSkillCommit($data['skill_commit'] ?? null)
             && QueueDocument::digest($data['official_index_sha256'] ?? null)
             && is_int($data['max_requested'] ?? null) && $data['max_requested'] >= 1 && $data['max_requested'] <= 500
             && is_array($data['allocation'] ?? null) && array_is_list($data['allocation'])

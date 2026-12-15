@@ -1,5 +1,6 @@
 # Codex引継ぎ
 ## 現在の作業状況
+- AUT-016-A（`feature/aut-016-a`、基準main `24abb721`）は資格・試験版別の私有承認設定と照合APIを実装。現行の発行・登録・公開と旧承認履歴を維持。基準CI #375は全17ジョブ成功（4分25秒）。次回はPRの全回帰結果・実測時間とオーナーレビューを確認し、AUT-016-Bの発行接続へ進む。[設計・影響範囲・移行・試験](aut-016.md) · [基準CI #375](https://github.com/hitosh308/workbooks/actions/runs/49463746724)
 - IMP-ADM-002-C（`feature/imp-adm-002-c`、基準main `3ee10ef0`）はA・B統合後の管理画面を実装。2 MiBのファイル／貼り付け、分類別Dry Run、OWNERの再認証付き確定、競合後の再Dry Run、既存の下書き・個別承認へ対応。基準mainの全回帰は17ジョブ成功（4分40秒）。関連PHPUnit 85件、Bの隔離MySQL 8件、S050・既存の表示情報一括登録を含む隔離MySQL・Chromium管理回帰（6分08秒）に成功。次回はPRの最新HEADの全回帰結果・実測時間とレビューを確認する。配備・実データ登録は別工程。[操作手順](imp-adm-002.md#cの管理画面での操作) · [基準CI #373](https://github.com/hitosh308/workbooks/actions/runs/49459827612)
 - IMP-ADM-001-FIX01（`feature/imp-adm-001-fix01`、基準main `d7ce6b09`）：[IMP-ADM-001の統合PR #121](https://github.com/hitosh308/workbooks/pull/121) の試験版管理4タブから、既存の `panel=scope` を別タブで参照する。参照先では管理用4タブと編集操作を表示しない。隔離MySQL・Chromiumの管理回帰（PC幅・スマートフォン幅、6分42秒）と管理PHPUnit 24件に成功。次回は対象PRの最新HEADの全回帰結果・実測時間とレビューを確認する。配備は別承認。基準mainの [CI](https://github.com/hitosh308/workbooks/actions/runs/49436388594) は4分04秒で成功。
 - IMP-VER-001-STEP3は `feature/imp-ver-001`、基準main `353abc5b`。既存の管理指定を通常の新規演習・復習に統一。旧版参照・履歴文脈と既存JSON APIを維持。実装後はPRのCIとPMレビューを確認する。配備は別承認。[設計・試験・リリース前確認](imp-ad-002-rev01.md#imp-ver-001-標準試験版による新規演習)
@@ -41,7 +42,6 @@
 - GAP-017（PR #44）はmainに統合済み。自動ルート、Cookie応答のキャッシュ、Host設定異常、共通エラーログを修正。条件別判定と配備ゲートは[検証記録](gap-017.md)を参照。
 - CI-002（PR #45）はmain統合済み。全回帰とランナー総時間は[CI #162の実測](../README.md#導入時の検証記録)を参照。CI-003は [PR #122](https://github.com/hitosh308/workbooks/pull/122) の `feature/ci-003` を継続。FIX01でUbuntu 24.04の `fonts-noto-cjk` を版・SHA-256ごとにキャッシュし、両経路で完全性と日本語フォントの認識を検証。14試験ランナーと全回帰・マージ・配備ゲートを維持。最新HEADのActionsでキャッシュ復元・フォント準備・全回帰を実測し、オーナーレビューに進む。[CI-003の基準と受入](../README.md#導入時の検証記録)
 - GAP-009・015・019（PR #46）はmain統合済み。GAP-009はChromiumで主要操作を確認し、対象実機と公開動画の字幕確認をDEV-022へ引継ぎ。GAP-015は現行REV-04で充足、GAP-019は現行実測で証跡を補完。[条件別判定](gap-009-015-019.md)
-
 - DEV-015（PR #47）はmain統合済み。管理者独立認証・監査と旧Session失効の[検証記録](dev-015.md)。[統合後の全回帰](https://github.com/hitosh308/workbooks/actions/runs/47614546815)は4分1秒で成功。
 - DEV-016（PR #48）はmain統合済み。[統合後の全回帰](https://github.com/hitosh308/workbooks/actions/runs/47627419660)は3分52秒で成功。S046/S047/S049、TB08/TB16、管理者の再認証付き下書き編集・停止を実装。DEV-016適用時は38表327列。[受入条件別の結果](dev-016.md)
 
