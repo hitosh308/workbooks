@@ -480,7 +480,7 @@ final class DriveClient
         ?array $expectedBase = null,
         ?array $expectedSource = null,
     ): array {
-        if ($role === 'queue' && !$verifyOnly && $expectedBase === null) {
+        if (in_array($role, ['queue', 'approved-input'], true) && !$verifyOnly && $expectedBase === null) {
             throw new DriveFailure('queue_managed');
         }
         $target = $this->settings->writable($role);

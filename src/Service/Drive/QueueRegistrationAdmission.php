@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Drive;
 
+use App\Service\Content\AutRegistration;
 use Cake\Database\Connection;
 use Throwable;
 use WorkbooksStaging;
@@ -11,9 +12,12 @@ use WorkbooksStaging;
 final readonly class QueueRegistrationAdmission
 {
     /** Enforce the separate staging switch and deployed checkout before any DB use. */
-    public function __construct(private DriveSettings $settings)
+    public function __construct(private DriveSettings $settings, private bool $isolated = false)
     {
         $settings->requireQueueRegistration();
+        if ($this->isolated && defined('WORKBOOKS_TEST_BOOTSTRAP')) {
+            return;
+        }
         if (
             PHP_SAPI !== 'cli' || getenv('APP_ENV') !== 'staging' || !defined('WORKBOOKS_STAGING_ROOT')
             || getcwd() !== WORKBOOKS_STAGING_ROOT
@@ -26,6 +30,11 @@ final readonly class QueueRegistrationAdmission
     public function verify(Connection $db): void
     {
         $this->settings->requireQueueRegistration();
+        if ($this->isolated && defined('WORKBOOKS_TEST_BOOTSTRAP')) {
+            AutRegistration::requireIsolatedDatabase($db, stagingFixture: true);
+
+            return;
+        }
         if ($db->inTransaction() || $db->getWriteDriver()->inTransaction()) {
             throw new DriveFailure('database_unconfirmed', retryable: true);
         }

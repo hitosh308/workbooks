@@ -259,7 +259,7 @@ final class StagingDeploy
             self::need(empty($state['outbox']) && empty($state['sheet_error']), 'aut_pending_sheet');
         }
         self::need(!file_exists($this->private . '/drive-work/pending-support.zip'), 'aut_support_unconfirmed');
-        foreach (['queue-publication.json', 'batch-publication.json'] as $name) {
+        foreach (['queue-publication.json', 'batch-publication.json', 'approved-input-publication.json'] as $name) {
             $path = $this->private . '/drive-work/' . $name;
             if (file_exists($path)) {
                 $this->path($path);

@@ -12,6 +12,7 @@ use App\Service\Content\AutRegistrationRequest;
 use App\Service\Content\AutRegistrationResults;
 use App\Service\Content\ImportPackage;
 use App\Service\Content\Queue\ApprovedProduction;
+use App\Service\Content\Queue\ApprovedRegistration;
 use App\Service\Content\Queue\BatchEvidence;
 use App\Service\Content\Queue\BatchQueue;
 use App\Service\Content\Queue\OfficialExampleIndex;
@@ -46,6 +47,7 @@ final class BatchCommands
         private QueueProfile $profile,
         private ?Closure $audit = null,
         private bool $isolatedApprovalPath = false,
+        private bool $isolatedRegistration = false,
     ) {
     }
 
@@ -60,23 +62,30 @@ final class BatchCommands
         $entry = $queue->active();
         $requested = $command === 'queue-state' && isset($input['request_id'])
             ? $queue->state()['entries'][$input['request_id']] ?? null : $entry;
+        $enabled = $this->settings->approvedProductionEnabled();
+        $approved = ($entry['request']['format'] ?? null) === ApprovedProduction::FORMAT;
         if ($requested !== null && ($requested['request']['format'] ?? null) === ApprovedProduction::FORMAT) {
-            ApprovedProduction::restore($this->private, $this->work, $requested);
-            if ($command !== 'queue-state') {
+            if ($command === 'queue-state') {
+                ApprovedProduction::restore($this->private, $this->work, $requested);
+
+                return $requested;
+            }
+            if (!$enabled) {
                 QueueDocument::check(
                     $this->isolatedApprovalPath && $command === 'queue-tick',
                     'approval_path_inactive',
                 );
+                ApprovedProduction::restore($this->private, $this->work, $requested);
                 $this->run->admitQueue();
                 $queue->next(($this->client)()->queueRows(), new DateTimeImmutable(), approvedPath: true);
-            }
 
-            return $requested;
+                return $requested;
+            }
         }
-        if ($command === 'queue-state' && ($entry['request']['format'] ?? null) === ApprovedProduction::FORMAT) {
+        if ($command === 'queue-state' && $approved) {
             return $requested ?? throw new DriveFailure('queue_request');
         }
-        if (isset($entry['production_ref']) || isset($entry['production_snapshot'])) {
+        if (!$approved && (isset($entry['production_ref']) || isset($entry['production_snapshot']))) {
             $this->profile = $this->profile->withProduction(
                 isset($entry['production_ref'])
                     ? ProductionSnapshot::restore($this->private, $entry['production_ref'])
@@ -134,7 +143,8 @@ final class BatchCommands
         if (!$entry && $command === 'queue-tick') {
             $entry = $this->prepare($manualIssue);
             $queue = $this->queue;
-            if ($entry !== null && ($entry['request']['format'] ?? null) === ApprovedProduction::FORMAT) {
+            $approved = ($entry['request']['format'] ?? null) === ApprovedProduction::FORMAT;
+            if ($entry !== null && $approved && !$enabled) {
                 return $entry;
             }
         }
@@ -146,7 +156,18 @@ final class BatchCommands
             return ['state' => 'IDLE'];
         }
         $request = $entry['request'];
-        QueueDocument::check($entry['profile'] === $this->profile->digest, 'queue_profile_changed');
+        $fixed = $approved ? ApprovedProduction::restore($this->private, $this->work, $entry) : null;
+        QueueDocument::check($approved || $entry['profile'] === $this->profile->digest, 'queue_profile_changed');
+        if ($approved) {
+            QueueDocument::check(
+                $request['created_by'] === $this->profile->worker
+                && $request['generation'] === $this->profile->generation
+                && $request['environment'] === $this->settings->environment
+                && $request['completion_folder_id'] === $this->settings->id('pending_folder_id')
+                && $request['evidence_folder_id'] === $this->settings->id('evidence_folder_id'),
+                'queue_profile_changed',
+            );
+        }
         if ($entry['db_resolution_required']) {
             $prior = AutRegistrationResults::previous($this->db, $entry['completion']['sha256Checksum']);
             if ($prior !== null && !$prior['retryable']) {
@@ -156,12 +177,19 @@ final class BatchCommands
                 $this->record($entry, $prior);
             }
         }
+        if ($approved && $entry['state'] === 'PREPARED') {
+            $queue->next($this->drive->queueRows(), new DateTimeImmutable(), approvedPath: true);
+            $this->admitPrepared($entry);
+        }
         if (!in_array($entry['state'], ['DONE', 'HELD'], true)) {
-            $official = (new OfficialExampleIndex($this->private, $this->profile))->population();
+            $official = $fixed['official'] ?? (new OfficialExampleIndex($this->private, $this->profile))->population();
             QueueDocument::check($request['official_sha256'] === ImportPackage::digest($official), 'official_index');
             if ($entry['published']) {
                 $this->publish($entry, $official);
             } else {
+                if ($fixed !== null) {
+                    $this->publishApprovedInput($request, $fixed['approval'], $fixed['index']);
+                }
                 $entry['publication'] = $this->publish(['state' => 'READY'] + $entry, $official);
                 $entry['state'] = 'READY';
                 $entry['published'] = true;
@@ -170,7 +198,7 @@ final class BatchCommands
             if ($command === 'queue-register') {
                 $this->settings->requireQueueRegistration();
                 $queue->next($this->drive->queueRows(), new DateTimeImmutable());
-                $this->receive($entry, $official);
+                $this->receive($entry, $official, $fixed['production'] ?? null);
             }
         }
         if ($entry['results_pending']) {
@@ -181,7 +209,15 @@ final class BatchCommands
         }
         $terminal = in_array($entry['state'], ['DONE', 'HELD'], true);
         if ($terminal) {
+            if ($approved) {
+                $this->run->admitQueue();
+                $this->approvedInput()->closePending($this->profile);
+            }
             $this->publish($entry, null);
+            if ($approved && !$entry['published']) {
+                $entry['published'] = true;
+                $queue->put($entry);
+            }
         }
         try {
             $queue->sync($this->drive);
@@ -220,7 +256,9 @@ final class BatchCommands
         $this->run->admitQueue();
 
         return (new QueuePublication($this->work, $this->drive))->sync([
-            'format' => 'aut-drive-queue-2', 'generation' => $this->profile->generation,
+            'format' => $entry['request']['format'] === ApprovedProduction::FORMAT
+                ? ApprovedProduction::QUEUE_FORMAT : 'aut-drive-queue-2',
+            'generation' => $this->profile->generation,
             'previous_generation' => $this->queue->state()['previous_generation'],
             'environment' => $this->profile->environment, 'state' => $entry['state'],
             'request' => $entry['request'], 'official_examples' => $official,
@@ -231,14 +269,21 @@ final class BatchCommands
     private function prepare(bool $manualIssue): ?array
     {
         $sheet = $this->drive->queueSnapshot();
-        $input = $this->queue->next($sheet['rows'], new DateTimeImmutable(), $manualIssue, $this->isolatedApprovalPath);
+        $enabled = $this->settings->approvedProductionEnabled();
+        $input = $this->queue->next(
+            $sheet['rows'],
+            new DateTimeImmutable(),
+            $manualIssue,
+            approvedPath: $this->isolatedApprovalPath || $enabled,
+            preserveLegacyScope: $enabled,
+        );
         if ($input === null) {
             return null;
         }
         $source = $this->profile->productionSource();
         $approved = null;
         $official = [];
-        if ($this->isolatedApprovalPath) {
+        if ($this->queue->hasApprovedSelection()) {
             QueueDocument::check($source === 'sheets', 'queue_configuration');
             $approved = ApprovedProduction::select(
                 $this->private,
@@ -294,15 +339,72 @@ final class BatchCommands
         return $this->queue->stage($input, $receipt, $data['coverage'], $official, $this->settings);
     }
 
+    /** @param array<string,mixed> $entry */
+    private function admitPrepared(array &$entry): void
+    {
+        try {
+            ApprovedProduction::requireActive($this->private, $entry['request']);
+        } catch (DriveFailure $failure) {
+            if ($failure->category === 'queue_stopped') {
+                throw $failure;
+            }
+            $this->hold($entry, 'approval_inactive');
+
+            return;
+        }
+        $acquired = AutContentPackage::instant($entry['request']['support']['manifest']['acquired_at']);
+        if ($acquired->modify('+36 hours') < new DateTimeImmutable()) {
+            $this->hold($entry, 'support_stale');
+        }
+    }
+
+    /**
+     * @param array<string,mixed> $request
+     * @param array<string,mixed> $approval
+     * @param array<string,mixed> $index
+     */
+    private function publishApprovedInput(array $request, array $approval, array $index): void
+    {
+        $this->run->admitQueue();
+        $this->approvedInput()->sync($this->profile, $request, $approval, $index);
+        ApprovedProduction::requireActive($this->private, $request);
+    }
+
+    /** Use the verified Drive connection and shared deployment lock for the input outbox. */
+    private function approvedInput(): ApprovedInputPublication
+    {
+        return new ApprovedInputPublication($this->private, $this->work, $this->drive, $this->settings->maxBytes());
+    }
+
     /**
      * @param array<string,mixed> $entry
      * @param array<string,mixed> $official
+     * @param array<string,mixed>|null $production Restored v3 production inputs.
      */
-    private function receive(array &$entry, array $official): void
+    private function receive(array &$entry, array $official, ?array $production = null): void
     {
         $request = $entry['request'];
         $run = $request['run_id'];
-        $support = $this->files->support($request['support']);
+        if ($production !== null) {
+            $receipt = SupportReceipts::readIssuance($this->work, $request['support']['manifest']['snapshot_id']);
+            QueueDocument::check(
+                ImportPackage::digest($receipt) === ImportPackage::digest($request['support']),
+                'support_integrity',
+            );
+            $support = BatchFiles::readSupport(
+                ProductionSnapshot::supportPath($this->work, $request['support']),
+                $request['support'],
+                $this->settings->maxBytes(),
+            );
+            $plan = $this->profile->withProduction($production, $this->settings->queueScope())
+                ->plan(50, $support['coverage'], $request);
+            QueueDocument::check(
+                ImportPackage::digest($plan) === ImportPackage::digest($request['plan']),
+                'queue_plan_scope',
+            );
+        } else {
+            $support = $this->files->support($request['support']);
+        }
         $current = $this->files->projection($this->queue, $this->db);
         if (
             $support['projection']['rows'] !== $current['rows']
@@ -451,7 +553,7 @@ final class BatchCommands
     {
         $request = $entry['request'];
         $file = $entry['completion'];
-        $admission = new QueueRegistrationAdmission($this->settings);
+        $admission = new QueueRegistrationAdmission($this->settings, $this->isolatedRegistration);
         $admission->verify($this->db);
         $this->ledger();
         $run = $request['run_id'];
@@ -476,6 +578,8 @@ final class BatchCommands
             $file['sha256Checksum'],
             $request['support']['manifest']['snapshot_id'],
             evidenceVerification: $proof,
+            approved: $request['format'] === ApprovedProduction::FORMAT
+                ? new ApprovedRegistration($this->private, $entry) : null,
         );
         $entry['db_resolution_required'] = true;
         $this->queue->put($entry);

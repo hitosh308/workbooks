@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace App\Service\Content;
 
 use App\Service\Admin\AdminDenied;
+use App\Service\Content\Queue\ApprovedProduction;
+use App\Service\Content\Queue\ApprovedRegistration;
 use App\Service\Deletion\MemberAdmission;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveFiles;
@@ -24,12 +26,12 @@ final class AutRegistration
      * Check the isolated runner's actual write server before accepting the candidate contract.
      * AUT-008 must provide the trusted queue and a separately admitted environment route.
      */
-    public static function requireIsolatedDatabase(Connection $db): void
+    public static function requireIsolatedDatabase(Connection $db, bool $stagingFixture = false): void
     {
         $driver = $db->getWriteDriver();
         $socket = getenv('DEV004_MYSQL_SOCKET');
         if (
-            PHP_SAPI !== 'cli' || !MemberAdmission::isolatedDatabase($db) || !$driver instanceof Mysql
+            PHP_SAPI !== 'cli' || !MemberAdmission::isolatedDatabase($db, $stagingFixture) || !$driver instanceof Mysql
             || $db->inTransaction() || $driver->inTransaction()
             || !is_string($socket) || !preg_match('~\A/tmp/dev008-ci\.[A-Za-z0-9]+/socket/mysql\.sock\z~', $socket)
         ) {
@@ -104,6 +106,17 @@ final class AutRegistration
         $output = new Stream((new DriveFiles($work))->scratch());
         try {
             $admit();
+            $approved = $trusted?->approved;
+            if ($approved !== null) {
+                try {
+                    $approved->admit();
+                } catch (DriveFailure $error) {
+                    if ($error->category !== 'approval_inactive') {
+                        throw $error;
+                    }
+                    $failure = $error;
+                }
+            }
             SupportSnapshot::requireInnoDb($db);
             $driver = $db->getWriteDriver();
             $connectionId = $driver->execute('SELECT CONNECTION_ID()')->fetchColumn(0);
@@ -125,6 +138,7 @@ final class AutRegistration
                 $failure,
                 $prior,
                 $started,
+                $approved,
             );
             if (!$db->commit()) {
                 throw new DriveFailure('database_retry', retryable: true);
@@ -201,6 +215,7 @@ final class AutRegistration
                 $request->exam,
                 $support,
                 rule: $request->rule,
+                issuedFormat: $request->approved === null ? null : ApprovedProduction::FORMAT,
             );
         } catch (AdminDenied) {
             throw new DriveFailure('package_invalid');
@@ -218,14 +233,8 @@ final class AutRegistration
             if (!$request->evidenceVerification?->matches($request, $pkg)) {
                 throw new DriveFailure('external_evidence', retryable: true);
             }
-            try {
-                AutQualityRule::requireActive(
-                    $manifest,
-                    AutContentPackage::instant($manifest['created_at']),
-                    $environment,
-                );
-            } catch (AdminDenied) {
-                throw new DriveFailure('rule_inactive', retryable: true);
+            if ($request->approved === null) {
+                self::requireRule($manifest, $environment);
             }
         }
 
@@ -247,22 +256,16 @@ final class AutRegistration
         ?DriveFailure $failure,
         ?array $prior,
         int $started,
+        ?ApprovedRegistration $approved,
     ): array {
         $manifest = $pkg?->manifest;
         $reviews = [];
-        if ($pkg !== null) {
+        if ($pkg !== null && $failure === null) {
             try {
-                if ($pkg->manifest['rule_version'] !== AutContentPackage::RULE_VERSION) {
-                    $manifest = $pkg->manifest;
-                    try {
-                        AutQualityRule::requireActive(
-                            $manifest,
-                            AutContentPackage::instant($manifest['created_at']),
-                            $environment,
-                        );
-                    } catch (AdminDenied) {
-                        throw new DriveFailure('rule_inactive', retryable: true);
-                    }
+                if ($approved !== null) {
+                    $approved->admit();
+                } elseif ($pkg->manifest['rule_version'] !== AutContentPackage::RULE_VERSION) {
+                    self::requireRule($pkg->manifest, $environment);
                 }
                 self::requireUnregistered($db, $pkg);
                 SupportSnapshot::lockForRegistration($db);
@@ -275,11 +278,22 @@ final class AutRegistration
                 $db->createSavePoint('aut_drafts');
                 try {
                     $reviews = self::apply($db, $plan, $pkg);
+                    $approved?->admit();
+                } catch (DriveFailure $error) {
+                    $db->rollbackSavepoint('aut_drafts');
+                    $reviews = [];
+                    throw $error;
                 } catch (AdminDenied) {
                     $db->rollbackSavepoint('aut_drafts');
                     throw new DriveFailure('draft_scope');
                 }
             } catch (DriveFailure $error) {
+                if (
+                    $approved !== null
+                    && in_array($error->category, ['queue_stopped', 'queue_selection', 'approval_history'], true)
+                ) {
+                    throw $error;
+                }
                 $failure = $error;
             }
         }
@@ -316,8 +330,21 @@ final class AutRegistration
             'error' => $failure?->category,
             'retryable' => $failure->retryable ?? false,
         ];
+        if ($approved !== null && $pkg !== null) {
+            $result['approved_production'] = $approved->receipt($pkg);
+        }
 
         return AutRegistrationResults::save($db, $result, $reviews, $pkg, $started);
+    }
+
+    /** @param array<string,mixed> $manifest */
+    private static function requireRule(array $manifest, string $environment): void
+    {
+        try {
+            AutQualityRule::requireActive($manifest, AutContentPackage::instant($manifest['created_at']), $environment);
+        } catch (AdminDenied) {
+            throw new DriveFailure('rule_inactive', retryable: true);
+        }
     }
 
     /** Lock both identities before the first consistent content read. */

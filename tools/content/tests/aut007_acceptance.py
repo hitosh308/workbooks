@@ -829,11 +829,14 @@ def batch_fixture(directory, raw, common=False, original=None, scenario="default
     ref = {"code": source["code"], "reference_location": "fictional section", "purpose": "ANSWER"}
     drafts = {key: {"author": agent, "question": {"local_id": key, "version_no": 1, "question_type": "SINGLE",
               "required_selection_count": None, "knowledge": slot["knowledge"], "difficulty": slot["difficulty"],
-              "shuffle_enabled": False, "body": "架空標本" + c.sha(key.encode())[:18], "explanation": "架空解説" + key,
+              "shuffle_enabled": False, "body": "架空標本" + c.sha(
+                  (request["request_id"] + key if approved_input else key).encode())[:18], "explanation": "架空解説" + key,
               "media": [], "sources": [ref], "choices": [{"code": f"CH-{i}", "is_correct": i == 1,
               "body": key + str(i), "explanation": "理由" + str(i)} for i in range(4)]}} for key, slot in request["plan"].items()}
     if common:
         drafts = dict(list(drafts.items())[:3])
+    if scenario == "one_pass":
+        drafts = {"P0001": drafts["P0001"]}
     if source_mismatch:
         drafts["P0025"]["question"]["sources"] = [ref, ref | {"reference_location": "second fictional section"}]
     if approved_input:
@@ -846,7 +849,7 @@ def batch_fixture(directory, raw, common=False, original=None, scenario="default
     groups = batch.freeze(directory, 1, drafts)
     rights = {"status": "PERMITTED", "terms": "fixture terms", "basis": "synthetic"}
     contexts = {}
-    revised_id = None if scenario == "full" else "P0025" if source_mismatch else "P0004"
+    revised_id = None if scenario in {"full", "all_fail", "one_pass"} else "P0025" if source_mismatch else "P0004"
     for group, bundle in groups.items():
         context = f"context-{group}"
         event = {"reviewer": agent | {"id": "reviewer", "context_id": context},
@@ -867,8 +870,8 @@ def batch_fixture(directory, raw, common=False, original=None, scenario="default
                                 "checked_at": c.now()} for reference in drafts[key]["question"]["sources"]]}}
             if key == revised_id:
                 out["checks"][0]["result"] = "NOT_CHECKED"
-            if scenario != "full" and (key == "P0001" or (not common and key == "P0002")
-                                       or (source_mismatch and key == "P0003")):
+            if scenario == "all_fail" or (scenario not in {"full", "one_pass"} and (
+                    key == "P0001" or (not common and key == "P0002") or (source_mismatch and key == "P0003"))):
                 out["checks"][0]["result"] = "FAIL"
                 out["major_defects"].append({"scope": "BATCH" if common else "ITEM", "id": "defect-" + key, "reason": "fictional error",
                                              "stage": "B", "at": c.now()})
@@ -922,7 +925,7 @@ def batch_fixture(directory, raw, common=False, original=None, scenario="default
     checks = {ident: {key: {"result": "CLEAR", "context_id": contexts[ident], "goal": "synthetic",
               "conditions": "fixture", "basis": "fixture", "distractors": "fixture"} for key in pairs}
               for ident, pairs in machine["pairs"].items() if ident in contexts}
-    reasons = {key: "fixture exception" for key in request["plan"] if key not in contexts or
+    reasons = {key: "fixture exception" for key in request["plan"] if scenario == "all_fail" or key not in contexts or
                (scenario != "full" and (key == "P0001" or (key == "P0002" and not common)
                                         or (source_mismatch and key == "P0003")))}
     comparison = {"machine": machine, "checked_at": c.now(), "semantic": checks, "reasons": reasons}
@@ -964,7 +967,13 @@ def batch_fixture(directory, raw, common=False, original=None, scenario="default
         assert not (directory / "completion.zip").exists()
         batch.evidence(directory)
         return
-    expected_passed = {"full": 50, "legacy_mismatch": 47, "review_guard": 46, "finish_guard": 46}.get(scenario, 48)
+    if scenario == "all_fail":
+        assert result["counts"] == {"requested": 50, "passed": 0, "produced": 50, "held": 0, "failed": 50}
+        assert not (directory / "completion.zip").exists()
+        batch.evidence(directory)
+        return
+    expected_passed = {"full": 50, "one_pass": 1, "legacy_mismatch": 47, "review_guard": 46,
+                       "finish_guard": 46}.get(scenario, 48)
     assert result["counts"]["passed"] == expected_passed
     if scenario in {"review_guard", "finish_guard"}:
         dispositions = p.load(directory / "dispositions.json")
@@ -974,7 +983,8 @@ def batch_fixture(directory, raw, common=False, original=None, scenario="default
         with zipfile.ZipFile(directory / "completion.zip") as package:
             assert "P0025" not in {row["target"]["production_id"] for row in
                                    c.parse(package.read("reviews.json"))["reviews"]}
-    batch.evidence(directory, "alternate" if original else "completion", (directory / "completion.zip").read_bytes())
+    completion_id = "completion-" + request["request_id"] if approved_input else "alternate" if original else "completion"
+    batch.evidence(directory, completion_id, (directory / "completion.zip").read_bytes())
 
 
 
@@ -1048,10 +1058,28 @@ def approved_batch_fixture(directory, raw):
     queue = p.load(directory / "queue.json")
     request = queue["request"]
     originals = directory.parent
-    production = (originals / ("aut-production-" + request["production_ref"]["sha256"] + ".json")).read_bytes()
-    inputs = {"queue": queue, "launch": c.fields(request, batch.approved.LAUNCH),
-              "production": production, "originals": originals}
-    batch_fixture(directory, raw, scenario="full", approved_input=inputs)
+    name = "aut-production-" + request["production_ref"]["sha256"] + ".json"
+    handoff = directory / "production-input.zip"
+    launch = c.fields(request, batch.approved.LAUNCH)
+    if handoff.exists():
+        originals = directory / "server-originals"
+        originals.mkdir(mode=0o700)
+        with zipfile.ZipFile(handoff) as archive:
+            launch = c.parse(archive.read("launch.json"))
+            assert c.parse(archive.read("request.json")) == request
+            production = archive.read("production-original.json")
+            official = c.parse(archive.read("official-index.json"))
+            assert c.parse(production)["official_index"] == official
+            for source in official["sources"]:
+                if "sha256" in source:
+                    member = "aut-official-original-" + source["sha256"]
+                    (originals / member).write_bytes(archive.read(member))
+        (originals / name).write_bytes(production)
+    else:
+        production = (originals / name).read_bytes()
+    inputs = {"queue": queue, "launch": launch, "production": production, "originals": originals}
+    scenario = (directory / "scenario").read_text() if (directory / "scenario").exists() else "full"
+    batch_fixture(directory, raw, scenario=scenario, approved_input=inputs)
     schema = p.load(HERE.parents[2] / "resources" / "content" / "aut-content.schema.json")
     validator = jsonschema.Draft202012Validator(schema, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER)
     run = p.load(directory / "run.json")
@@ -1059,6 +1087,43 @@ def approved_batch_fixture(directory, raw):
     assert identity == c.fields(request, c.BATCH_IDENTITY + ("approval_sha256", "created_by")) | {
         "attempt_id": identity["attempt_id"], "package_id": identity["package_id"]}
     completion = directory / "completion.zip"
+    if completion.exists():
+        verify_approved_completion(directory, completion, request, identity, validator, scenario)
+    with zipfile.ZipFile(directory / "evidence.zip") as archive:
+        submission = c.parse(archive.read("submission.json"))
+        validator.validate(submission)
+        assert submission["format"] == "aut-drive-submission-3"
+        assert c.fields(submission, identity) == identity
+        expected = {"id": "completion-" + request["request_id"], **c.file_record(completion.read_bytes())} if completion.exists() else None
+        assert submission["completion"] == expected
+        for name, info in submission["files"].items():
+            assert c.file_record(archive.read(name)) == info
+        external = c.parse(archive.read("external-evidence.json"))
+        dispositions = c.parse(archive.read("dispositions.json"))
+        for document in (external, dispositions):
+            validator.validate(document)
+        assert external["binding"] == identity and external["production_ref"] == request["production_ref"]
+        assert len(submission["slots"]) == 50 and dispositions["slots"] == submission["slots"]
+        for name in archive.namelist():
+            if name.startswith("objects/"):
+                assert name == "objects/sha-" + c.sha(archive.read(name))
+    machine, rows = batch.candidates(directory)
+    _, authoring, _, projection = c.read_support(raw, "staging", batch=True)
+    assert [row for key, row in rows.items() if key.startswith("registered/")] == authoring["questions"]
+    assert [row for key, row in rows.items() if key.startswith("prior/")] == projection["rows"]
+    assert machine["count"] == (1 if scenario == "one_pass" else 50) + len(authoring["questions"]) + len(projection["rows"]) + len(
+        queue["official_examples"].get("rows", []))
+    path = directory / "run.json"
+    saved = path.read_bytes()
+    try:
+        path.write_bytes(c.json_bytes(run | {"official": run["official"] | {"basis": "modified"}}))
+        with unittest.TestCase().assertRaisesRegex(ValueError, "fixed official comparison changed"):
+            batch.candidates(directory)
+    finally:
+        path.write_bytes(saved)
+
+
+def verify_approved_completion(directory, completion, request, identity, validator, scenario):
     with zipfile.ZipFile(completion) as archive:
         documents = {name: c.parse(archive.read(name)) for name in archive.namelist()}
         manifest = documents["manifest.json"]
@@ -1070,7 +1135,10 @@ def approved_batch_fixture(directory, raw):
             assert not validator.is_valid(documents[name] | {"format": tag[:-1] + "2"})
         for name, info in manifest["files"].items():
             assert info == c.file_record(archive.read(name))
-        assert manifest["counts"] == {"requested": 50, "produced": 50, "passed": 50, "held": 0, "failed": 0}
+        produced = 1 if scenario == "one_pass" else 50
+        failed = 2 if scenario == "default" else 0
+        assert manifest["counts"] == {"requested": 50, "produced": produced, "passed": produced - failed,
+                                      "held": 0, "failed": failed}
         content = documents["content.json"]
         for question, inclusion, review in zip(content["questions"], content["exam_questions"],
                                                documents["reviews.json"]["reviews"], strict=True):
@@ -1081,39 +1149,8 @@ def approved_batch_fixture(directory, raw):
         # The old formal verifier must keep rejecting v3 even for a known batch rule.
         legacy = php("batch-receive", {}, directory, directory / "support.zip")
         assert legacy.returncode != 0 and b"aut-content-2" in legacy.stderr, legacy.stderr
-    with zipfile.ZipFile(directory / "evidence.zip") as archive:
-        submission = c.parse(archive.read("submission.json"))
-        validator.validate(submission)
-        assert submission["format"] == "aut-drive-submission-3"
-        assert c.fields(submission, identity) == identity
-        assert submission["completion"] == {"id": "completion", **c.file_record(completion.read_bytes())}
-        for name, info in submission["files"].items():
-            assert c.file_record(archive.read(name)) == info
-        external = c.parse(archive.read("external-evidence.json"))
-        dispositions = c.parse(archive.read("dispositions.json"))
-        for document in (external, dispositions):
-            validator.validate(document)
-        assert external["binding"] == identity and external["production_ref"] == request["production_ref"]
-        assert set(submission["slots"].values()) == {"PASS"} and dispositions["slots"] == submission["slots"]
-        for name in archive.namelist():
-            if name.startswith("objects/"):
-                assert name == "objects/sha-" + c.sha(archive.read(name))
-    machine, rows = batch.candidates(directory)
-    _, authoring, _, projection = c.read_support(raw, "staging", batch=True)
-    assert [row for key, row in rows.items() if key.startswith("registered/")] == authoring["questions"]
-    assert [row for key, row in rows.items() if key.startswith("prior/")] == projection["rows"]
-    assert machine["count"] == 50 + len(authoring["questions"]) + len(projection["rows"]) + len(
-        queue["official_examples"].get("rows", []))
     with unittest.TestCase().assertRaisesRegex(ValueError, "completion read-back"):
         batch.evidence(directory, "completion", completion.read_bytes() + b" ")
-    path = directory / "run.json"
-    saved = path.read_bytes()
-    try:
-        path.write_bytes(c.json_bytes(run | {"official": run["official"] | {"basis": "modified"}}))
-        with unittest.TestCase().assertRaisesRegex(ValueError, "fixed official comparison changed"):
-            batch.candidates(directory)
-    finally:
-        path.write_bytes(saved)
 
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--batch-fixture":

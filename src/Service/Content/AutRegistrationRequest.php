@@ -23,6 +23,7 @@ final readonly class AutRegistrationRequest
         public string $snapshotId,
         public bool $externalEvidenceVerified = false,
         public AutEvidenceVerification|Queue\BatchEvidence|null $evidenceVerification = null,
+        public ?Queue\ApprovedRegistration $approved = null,
     ) {
     }
 }

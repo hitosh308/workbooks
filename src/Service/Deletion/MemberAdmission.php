@@ -59,13 +59,14 @@ final class MemberAdmission
     }
 
     /** Verify the socket-only synthetic test environment instead of trusting APP_ENV alone. */
-    public static function isolatedDatabase(Connection $db): bool
+    public static function isolatedDatabase(Connection $db, bool $stagingFixture = false): bool
     {
         $config = $db->config();
         $socket = $config['unix_socket'] ?? null;
 
+        $environment = $stagingFixture && defined('WORKBOOKS_TEST_BOOTSTRAP') ? 'staging' : 'dev004-isolated';
         if (
-            getenv('APP_ENV') !== 'dev004-isolated' || ($config['database'] ?? null) !== 'dev004_sandbox'
+            getenv('APP_ENV') !== $environment || ($config['database'] ?? null) !== 'dev004_sandbox'
             || !is_string($socket) || $socket === '' || $socket !== getenv('DEV004_MYSQL_SOCKET')
             || @filetype($socket) !== 'socket'
         ) {
