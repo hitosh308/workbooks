@@ -1,0 +1,615 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "certification-catalog-1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "format": {
+      "const": "certification-catalog-1"
+    },
+    "request_id": {
+      "$ref": "certification-presentation-1.schema.json#/properties/request_id",
+      "maxLength": 36
+    },
+    "certification_code": {
+      "$ref": "#/$defs/code",
+      "not": {
+        "const": "search"
+      }
+    },
+    "certification": {
+      "$ref": "#/$defs/certification"
+    },
+    "categories": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/category"
+      },
+      "maxItems": 500
+    },
+    "exam_versions": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/exam_version"
+      },
+      "maxItems": 500
+    },
+    "exam_domains": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/exam_domain"
+      },
+      "maxItems": 500
+    },
+    "knowledge_items": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/knowledge_item"
+      },
+      "maxItems": 500
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/source"
+      },
+      "maxItems": 500
+    },
+    "profile": {
+      "$ref": "certification-presentation-1.schema.json#/$defs/profile"
+    },
+    "exam_profiles": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/exam_profile"
+      },
+      "maxItems": 100
+    },
+    "occurrences": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/occurrence"
+      },
+      "maxItems": 100
+    },
+    "materials": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/material"
+      },
+      "maxItems": 100
+    },
+    "default_exam_version_code": {
+      "$ref": "#/$defs/code"
+    }
+  },
+  "required": [
+    "format",
+    "request_id",
+    "certification_code"
+  ],
+  "$defs": {
+    "code": {
+      "$ref": "../content/import.schema.json#/$defs/code"
+    },
+    "https_url": {
+      "$ref": "certification-presentation-1.schema.json#/$defs/url"
+    },
+    "certification": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "$ref": "../content/import.schema.json#/$defs/certification/properties/name"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "$ref": "../content/import.schema.json#/$defs/certification/properties/description"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "organization": {
+          "anyOf": [
+            {
+              "$ref": "../content/import.schema.json#/$defs/certification/properties/organization"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "official_url": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/https_url"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "categories": {
+          "$ref": "../content/import.schema.json#/$defs/certification/properties/categories"
+        },
+        "aliases": {
+          "$ref": "../content/import.schema.json#/$defs/certification/properties/aliases"
+        }
+      }
+    },
+    "category": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "$ref": "../content/import.schema.json#/$defs/category/properties/code"
+        },
+        "name": {
+          "$ref": "../content/import.schema.json#/$defs/category/properties/name"
+        },
+        "parent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/code"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sort_order": {
+          "$ref": "../content/import.schema.json#/$defs/category/properties/sort_order"
+        }
+      },
+      "required": [
+        "code"
+      ]
+    },
+    "exam_version": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "exam_version_code": {
+          "$ref": "#/$defs/code"
+        },
+        "name": {
+          "$ref": "../content/import.schema.json#/$defs/exam/properties/name"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reference"
+          },
+          "maxItems": 500,
+          "uniqueItems": true
+        },
+        "valid_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/date"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "valid_to": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/date"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "test_enabled": {
+          "$ref": "../content/import.schema.json#/$defs/flag"
+        },
+        "default_test_count": {
+          "type": "integer",
+          "enum": [
+            10,
+            20,
+            50
+          ]
+        }
+      },
+      "required": [
+        "exam_version_code"
+      ]
+    },
+    "exam_domain": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "exam_version_code": {
+          "$ref": "#/$defs/code"
+        },
+        "code": {
+          "$ref": "../content/import.schema.json#/$defs/domain/properties/code"
+        },
+        "name": {
+          "$ref": "../content/import.schema.json#/$defs/domain/properties/name"
+        },
+        "parent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/code"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sort_order": {
+          "$ref": "../content/import.schema.json#/$defs/domain/properties/sort_order"
+        },
+        "knowledge": {
+          "$ref": "../content/import.schema.json#/$defs/domain/properties/knowledge"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reference"
+          },
+          "maxItems": 500,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "exam_version_code",
+        "code"
+      ]
+    },
+    "knowledge_item": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "$ref": "../content/import.schema.json#/$defs/knowledge/properties/code"
+        },
+        "name": {
+          "$ref": "../content/import.schema.json#/$defs/knowledge/properties/name"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "$ref": "../content/import.schema.json#/$defs/knowledge/properties/description"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "code"
+      ]
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "$ref": "../content/import.schema.json#/$defs/source/properties/code"
+        },
+        "title": {
+          "$ref": "../content/import.schema.json#/$defs/source/properties/title"
+        },
+        "source_type": {
+          "$ref": "../content/import.schema.json#/$defs/source/properties/source_type"
+        },
+        "publisher": {
+          "$ref": "../content/import.schema.json#/$defs/source/properties/publisher"
+        },
+        "url": {
+          "$ref": "#/$defs/https_url"
+        },
+        "edition": {
+          "anyOf": [
+            {
+              "$ref": "../content/import.schema.json#/$defs/source/properties/edition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "published_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/date"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "code"
+      ]
+    },
+    "reference": {
+      "$ref": "../content/import.schema.json#/$defs/reference"
+    },
+    "exam_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "exam_version_code": {
+          "$ref": "#/$defs/code"
+        },
+        "difficulty_level": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/difficulty_level"
+        },
+        "difficulty_basis": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/difficulty_basis"
+        },
+        "difficulty_source_url": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/difficulty_source_url"
+        },
+        "difficulty_checked_on": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/difficulty_checked_on"
+        },
+        "difficulty_conditions": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/difficulty_conditions"
+        },
+        "study_hours_min": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/study_hours_min"
+        },
+        "study_hours_max": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/study_hours_max"
+        },
+        "study_basis": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/study_basis"
+        },
+        "study_source_url": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/study_source_url"
+        },
+        "study_checked_on": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/study_checked_on"
+        },
+        "study_conditions": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/study_conditions"
+        },
+        "pass_rate_pct": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/pass_rate_pct",
+          "multipleOf": 0.01
+        },
+        "pass_exam_year": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/pass_exam_year"
+        },
+        "pass_exam_session": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/pass_exam_session"
+        },
+        "pass_source_url": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/pass_source_url"
+        },
+        "pass_checked_on": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/pass_checked_on"
+        },
+        "pass_conditions": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/pass_conditions"
+        },
+        "fee_jpy": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/fee_jpy"
+        },
+        "fee_source_url": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/fee_source_url"
+        },
+        "fee_checked_on": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/fee_checked_on"
+        },
+        "fee_conditions": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/fee_conditions"
+        }
+      },
+      "required": [
+        "exam_version_code"
+      ],
+      "minProperties": 2
+    },
+    "occurrence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "exam_version_code": {
+          "$ref": "#/$defs/code"
+        },
+        "code": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/occurrence/properties/code"
+        },
+        "kind": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/occurrence/properties/kind"
+        },
+        "official_url": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/occurrence/properties/official_url"
+        },
+        "checked_on": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/occurrence/properties/checked_on"
+        },
+        "title": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/occurrence/properties/title"
+        },
+        "rolling": {
+          "$ref": "certification-presentation-1.schema.json#/$defs/occurrence/properties/rolling"
+        },
+        "exam_starts": {
+          "$ref": "#/$defs/boundary"
+        },
+        "exam_ends": {
+          "$ref": "#/$defs/boundary"
+        },
+        "apply_starts": {
+          "$ref": "#/$defs/boundary"
+        },
+        "apply_deadline": {
+          "$ref": "#/$defs/boundary"
+        }
+      },
+      "required": [
+        "exam_version_code",
+        "code"
+      ]
+    },
+    "material": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "$ref": "certification-materials-1.schema.json#/$defs/material/properties/code"
+        },
+        "type": {
+          "$ref": "certification-materials-1.schema.json#/$defs/material/properties/type"
+        },
+        "title": {
+          "$ref": "certification-materials-1.schema.json#/$defs/material/properties/title"
+        },
+        "canonical_url": {
+          "$ref": "certification-materials-1.schema.json#/$defs/material/properties/canonical_url"
+        },
+        "source_url": {
+          "$ref": "certification-materials-1.schema.json#/$defs/material/properties/source_url"
+        },
+        "checked_on": {
+          "$ref": "certification-materials-1.schema.json#/$defs/material/properties/checked_on"
+        },
+        "description": {
+          "$ref": "certification-materials-1.schema.json#/$defs/material/properties/description"
+        },
+        "publisher": {
+          "$ref": "certification-materials-1.schema.json#/$defs/material/properties/publisher"
+        },
+        "edition": {
+          "$ref": "certification-materials-1.schema.json#/$defs/material/properties/edition"
+        },
+        "isbn": {
+          "$ref": "certification-materials-1.schema.json#/$defs/material/properties/isbn"
+        },
+        "presenter_name": {
+          "$ref": "certification-materials-1.schema.json#/$defs/material/properties/presenter_name"
+        },
+        "duration_seconds": {
+          "$ref": "certification-materials-1.schema.json#/$defs/material/properties/duration_seconds"
+        },
+        "provider_item_key": {
+          "$ref": "certification-materials-1.schema.json#/$defs/material/properties/provider_item_key"
+        },
+        "image_code": {
+          "$ref": "certification-materials-1.schema.json#/$defs/material/properties/image_code"
+        },
+        "editions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/edition"
+          },
+          "maxItems": 100
+        },
+        "offers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/offer"
+          },
+          "maxItems": 20
+        }
+      },
+      "required": [
+        "code"
+      ]
+    },
+    "edition": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "exam_version_code": {
+          "$ref": "#/$defs/code"
+        },
+        "sort_order": {
+          "$ref": "certification-materials-1.schema.json#/$defs/edition/properties/sort_order"
+        },
+        "learning_purpose": {
+          "$ref": "certification-materials-1.schema.json#/$defs/edition/properties/learning_purpose"
+        }
+      },
+      "required": [
+        "exam_version_code"
+      ]
+    },
+    "offer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "provider": {
+          "$ref": "certification-materials-1.schema.json#/$defs/offer/properties/provider"
+        },
+        "affiliate_url": {
+          "$ref": "certification-materials-1.schema.json#/$defs/offer/properties/affiliate_url"
+        },
+        "affiliate_html": {
+          "$ref": "certification-materials-1.schema.json#/$defs/offer/properties/affiliate_html"
+        },
+        "previous_url": {
+          "$ref": "#/$defs/https_url"
+        },
+        "checked_at": {
+          "$ref": "certification-materials-1.schema.json#/$defs/offer/properties/checked_at"
+        },
+        "sort_order": {
+          "$ref": "certification-materials-1.schema.json#/$defs/offer/properties/sort_order"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "affiliate_url",
+              "affiliate_html"
+            ]
+          }
+        },
+        {
+          "anyOf": [
+            {
+              "required": [
+                "affiliate_url"
+              ]
+            },
+            {
+              "required": [
+                "affiliate_html"
+              ]
+            },
+            {
+              "required": [
+                "previous_url"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "date": {
+      "$ref": "certification-presentation-1.schema.json#/$defs/date",
+      "pattern": "^[1-9][0-9]{3}-"
+    },
+    "boundary": {
+      "$ref": "certification-presentation-1.schema.json#/$defs/boundary",
+      "properties": {
+        "date": {
+          "$ref": "#/$defs/date"
+        },
+        "at": {
+          "pattern": "^[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
+        }
+      }
+    }
+  }
+}

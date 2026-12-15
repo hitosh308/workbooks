@@ -1,0 +1,23 @@
+{
+  "format": "certification-catalog-1",
+  "request_id": "ac915110-942e-4d10-baa7-8935ab585298",
+  "certification_code": "example-sky-observation",
+  "certification": {
+    "organization": null
+  },
+  "exam_versions": [
+    {"exam_version_code": "example-2027", "test_enabled": false}
+  ],
+  "exam_profiles": [
+    {"exam_version_code": "example-2027", "fee_jpy": 0}
+  ],
+  "materials": [
+    {
+      "code": "example-sky-book",
+      "editions": [
+        {"exam_version_code": "example-2027", "sort_order": 0}
+      ]
+    }
+  ],
+  "default_exam_version_code": "example-2027"
+}

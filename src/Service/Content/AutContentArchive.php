@@ -153,20 +153,26 @@ final class AutContentArchive
     /**
      * Reject ambiguous duplicate keys and excessive JSON tokens before standard decoding.
      * Strings are skipped as units so braces, commas and colons within values are ignored.
+     *
+     * @param (callable(int): void)|null $onDuplicate Optional diagnostic at the repeated key's byte offset.
      */
-    public static function decode(string $json, bool $associative = false): mixed
+    public static function decode(string $json, bool $associative = false, ?callable $onDuplicate = null): mixed
     {
         try {
-            self::checkJsonTokens($json);
+            self::checkJsonTokens($json, $onDuplicate);
 
             return json_decode($json, $associative, 64, JSON_THROW_ON_ERROR);
-        } catch (JsonException) {
-            throw new AdminDenied('完成ZIPのJSONを読み取れません。', 422);
+        } catch (JsonException $error) {
+            throw new AdminDenied('完成ZIPのJSONを読み取れません。', 422, $error);
         }
     }
 
-    /** Scan structural tokens and object keys before allocating the decoded document. */
-    private static function checkJsonTokens(string $json): void
+    /**
+     * Scan structural tokens and object keys before allocating the decoded document.
+     *
+     * @param (callable(int): void)|null $onDuplicate Optional diagnostic at the repeated key's byte offset.
+     */
+    private static function checkJsonTokens(string $json, ?callable $onDuplicate): void
     {
         $objects = [];
         $tokens = 0;
@@ -200,6 +206,9 @@ final class AutContentArchive
                         $key = json_decode(substr($json, $start, $offset - $start), true, 64, JSON_THROW_ON_ERROR);
                         $current = array_key_last($objects);
                         if (isset($objects[$current][$key])) {
+                            if ($onDuplicate !== null) {
+                                $onDuplicate($start);
+                            }
                             throw new AdminDenied('完成ZIPのJSONに重複するキーがあります。', 422);
                         }
                         $objects[$current][$key] = true;
