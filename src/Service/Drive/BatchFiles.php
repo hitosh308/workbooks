@@ -668,8 +668,16 @@ final readonly class BatchFiles
      */
     public function support(array $receipt): array
     {
-        $path = $this->work . '/support.zip';
-        QueueDocument::check(SupportArchive::verify($path, 'staging', $this->limit) === $receipt['manifest']
+        return self::readSupport($this->work . '/support.zip', $receipt, $this->limit);
+    }
+
+    /**
+     * @param array<string,mixed> $receipt
+     * @return array{authoring:array<string,mixed>,coverage:array<string,mixed>,projection:array<string,mixed>}
+     */
+    public static function readSupport(string $path, array $receipt, int $limit): array
+    {
+        QueueDocument::check(SupportArchive::verify($path, 'staging', $limit) === $receipt['manifest']
             && hash_file('sha256', $path) === $receipt['zip_sha256']
             && $receipt['manifest']['format'] === SupportArchive::BATCH, 'support_integrity');
         $zip = new ZipArchive();

@@ -170,21 +170,27 @@ final readonly class QueueProfile
      * Weighted allocation with stable ties in the approved order.
      *
      * @param array<string,mixed> $coverage
+     * @param array<string,string>|null $scope Approved request identity for the versioned queue
      * @return array<string,array<string,mixed>>
      */
-    public function plan(int $requested, array $coverage): array
+    public function plan(int $requested, array $coverage, ?array $scope = null): array
     {
         QueueDocument::check(!$this->batch || $requested === 50, 'queue_counts');
         $allocation = $this->data['allocation'];
+        $identity = $scope ?? $this->identity();
+        $certification = $identity['certification'];
+        $exam = $identity['exam'];
+        $pair = static fn(array $row): bool => ($row['certification'] ?? null) === $certification
+            && ($row['exam'] ?? null) === $exam;
         $byKnowledge = [];
         foreach ($coverage['exam_knowledge'] ?? [] as $row) {
-            if ($row['certification'] === AutQualityRule::CERTIFICATION && $row['exam'] === AutQualityRule::EXAM) {
+            if ($pair($row)) {
                 $byKnowledge[$row['knowledge']] = $row['active_inclusions'];
             }
         }
         $links = [];
         foreach ($coverage['domain_knowledge'] ?? [] as $row) {
-            if ($row['certification'] === AutQualityRule::CERTIFICATION && $row['exam'] === AutQualityRule::EXAM) {
+            if ($pair($row)) {
                 $links[$row['knowledge']][$row['domain']] = true;
             }
         }
@@ -193,13 +199,18 @@ final readonly class QueueProfile
                 && !array_diff($slot['domains'], array_keys($links[$slot['knowledge']] ?? [])), 'queue_plan_scope');
         }
         if ($this->batch) {
-            $active = static fn(array $row): bool => in_array($row['status'], ['DRAFT', 'PUBLISHED'], true)
-                && ($row['certification'] ?? AutQualityRule::CERTIFICATION) === AutQualityRule::CERTIFICATION
-                && ($row['exam'] ?? AutQualityRule::EXAM) === AutQualityRule::EXAM;
-            QueueDocument::check(array_filter($coverage['certifications'] ?? [], $active)
-                && array_filter($coverage['exam_versions'] ?? [], $active), 'queue_plan_scope');
-            $domains = array_column(array_filter($coverage['exam_domains'] ?? [], $active), 'domain');
-            $knowledge = array_column(array_filter($coverage['knowledge_items'] ?? [], $active), 'knowledge');
+            $active = static fn(array $row): bool => in_array($row['status'] ?? null, ['DRAFT', 'PUBLISHED'], true);
+            $activePair = static fn(array $row): bool => $active($row) && $pair($row);
+            $activeCertification = static fn(array $row): bool => $active($row)
+                && ($row['certification'] ?? null) === $certification;
+            // Knowledge masters are global. The links above must establish membership in this exact exam version.
+            $activeKnowledge = static fn(array $row): bool => $active($row)
+                && ($row['certification'] ?? $certification) === $certification
+                && ($row['exam'] ?? $exam) === $exam;
+            QueueDocument::check(array_filter($coverage['certifications'] ?? [], $activeCertification)
+                && array_filter($coverage['exam_versions'] ?? [], $activePair), 'queue_plan_scope');
+            $domains = array_column(array_filter($coverage['exam_domains'] ?? [], $activePair), 'domain');
+            $knowledge = array_column(array_filter($coverage['knowledge_items'] ?? [], $activeKnowledge), 'knowledge');
             foreach ($allocation as $slot) {
                 QueueDocument::check(in_array($slot['knowledge'], $knowledge, true)
                     && !array_diff($slot['domains'], $domains), 'queue_plan_scope');

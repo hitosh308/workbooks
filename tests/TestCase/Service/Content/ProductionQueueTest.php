@@ -88,6 +88,20 @@ final class ProductionQueueTest extends TestCase
             'allocations' => [ProductionProfiles::ALLOCATIONS,
                 ['passport', 'FIRST', '["DOMAIN"]', 'STANDARD', 'Learning goal', '["S1"]', 3]]];
         $snapshot = ProductionProfiles::snapshot($raw);
+        $multiple = $raw;
+        $multiple['profiles'][] = array_replace($raw['profiles'][1], [0 => 'other', 1 => 'OTHER', 2 => '2028']);
+        $multiple['profiles'][] = array_replace($raw['profiles'][1], [0 => 'newer', 2 => '2028']);
+        $multiple['allocations'][] = array_replace($raw['allocations'][1], [0 => 'other', 1 => 'OTHER-KNOWLEDGE']);
+        $multiple['allocations'][] = array_replace($raw['allocations'][1], [0 => 'newer', 1 => 'NEWER-KNOWLEDGE']);
+        self::assertSame('passport', ProductionProfiles::snapshot($multiple)['profile_id']);
+        self::assertSame('newer', ProductionProfiles::snapshot($multiple, exam: '2028')['profile_id']);
+        self::assertSame('OTHER-KNOWLEDGE', ProductionProfiles::snapshot(
+            $multiple,
+            certification: 'OTHER',
+            exam: '2028',
+        )['allocation'][0]['knowledge']);
+        $this->failure('queue_plan_scope', fn() => ProductionProfiles::snapshot($multiple, 'other', exam: '2028'));
+        $this->failure('queue_configuration', fn() => ProductionProfiles::snapshot($multiple, certification: 'OTHER'));
         $invalid = $raw;
         $invalid['profiles'][1][5] = false;
         $this->failure('queue_configuration', fn() => ProductionProfiles::snapshot($invalid));

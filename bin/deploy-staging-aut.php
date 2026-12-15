@@ -1,6 +1,9 @@
 <?php
 declare(strict_types=1);
 
+use App\Service\Content\Queue\ApprovedProduction;
+use App\Service\Content\Queue\ProductionApprovals;
+use App\Service\Content\Queue\QueueDocument;
 use App\Service\Drive\DriveFiles;
 use App\Service\Drive\DriveHttp;
 use App\Service\Drive\DriveSettings;
@@ -56,8 +59,9 @@ final class StagingAutPreservation
     {
         $paths = [];
         // Fixed state and evidence roles only. Credentials, scripts and backup trees stay in their separate stores.
-        foreach (['aut-queue-state.json', 'aut-batch-state.json', 'aut-queue-profile.json', 'aut-official/index.json',
+        foreach (['aut-queue-state.json', 'aut-batch-state.json', 'aut-queue-profile.json', ProductionApprovals::FILE,
             'aut-production-' . str_repeat('[0-9a-f]', 64) . '.json',
+            'aut-official-original-' . str_repeat('[0-9a-f]', 64),
             'verification.json', 'verification-*.json', 'sakura-shared-mysql.json', 'success.json',
             'drive-work/queue-publication.json', 'drive-work/batch-publication.json', 'drive-work/support-publication.json',
             'drive-work/registration-results.json', 'drive-work/support.zip',
@@ -73,14 +77,37 @@ final class StagingAutPreservation
                 $paths[$path] = true;
             }
         }
-        $indexPath = $this->private . '/aut-official/index.json';
-        if (file_exists($indexPath)) {
+        $journal = $this->private . '/aut-batch-state.json';
+        if (isset($paths[$journal])) {
+            $this->sourceFile($journal);
+            $bytes = file_get_contents($journal, length: 8388609);
+            self::need(is_string($bytes) && strlen($bytes) <= 8388608);
+            foreach (QueueDocument::decode($bytes)['entries'] ?? [] as $entry) {
+                if (($entry['request']['format'] ?? null) === ApprovedProduction::FORMAT) {
+                    ApprovedProduction::restore($this->private, $this->private . '/drive-work', $entry);
+                }
+            }
+        }
+        $official = $this->private . '/aut-official';
+        $indexes = [];
+        foreach (glob($official . '/*/*/index.json') as $path) {
+            $exam = dirname($path);
+            self::need(QueueDocument::code(basename(dirname($exam))) && QueueDocument::examCode(basename($exam)));
+            $indexes[] = $path;
+        }
+        if (file_exists($official . '/index.json')) {
+            $indexes[] = $official . '/index.json';
+        }
+        foreach ($indexes as $indexPath) {
+            $this->sourceFile($indexPath);
+            $paths[$indexPath] = true;
             $index = json_decode(file_get_contents($indexPath), true, flags: JSON_THROW_ON_ERROR);
             if (($index['format'] ?? '') === 'aut-official-example-index-1') {
                 foreach ($index['sources'] as $source) {
                     self::need(preg_match('/\A[0-9a-f]{64}\z/', $source['sha256'] ?? '') === 1
                         && ($source['original'] ?? '') === 'sha-' . $source['sha256']);
                     $path = dirname($indexPath) . '/' . $source['original'];
+                    $this->sourceFile($path);
                     self::need(hash_file('sha256', $path) === $source['sha256']);
                     $paths[$path] = true;
                 }
@@ -116,6 +143,20 @@ final class StagingAutPreservation
             && ($stat['mode'] & 0022) === 0
             && ($stat['mode'] & 0170000) === ($directory ? 0040000 : 0100000)
             && ($directory || $stat['nlink'] === 1));
+    }
+
+    private function captureLocal(array $sources): array
+    {
+        $local = [];
+        foreach ($sources as $path => $digest) {
+            $name = 'blob-' . $digest;
+            if (!file_exists($this->output . '/' . $name)) {
+                self::need(copy($path, $this->output . '/' . $name));
+            }
+            self::need(hash_file('sha256', $this->output . '/' . $name) === $digest);
+            $local[$name] = ['path' => $path, 'sha256' => $digest];
+        }
+        return $local;
     }
 
     private function admitted(): void
@@ -276,15 +317,7 @@ final class StagingAutPreservation
         if ($capture) {
             self::need(!file_exists($this->output) && !is_link($this->output) && mkdir($this->output, 0700));
             $sources = $this->sources();
-            $local = [];
-            foreach ($sources as $path => $digest) {
-                $name = 'blob-' . $digest;
-                if (!file_exists($this->output . '/' . $name)) {
-                    self::need(copy($path, $this->output . '/' . $name));
-                }
-                self::need(hash_file('sha256', $this->output . '/' . $name) === $digest);
-                $local[$name] = ['path' => $path, 'sha256' => $digest];
-            }
+            $local = $this->captureLocal($sources);
             $environment = json_decode(file_get_contents($this->private . '/environment.json'), true, flags: JSON_THROW_ON_ERROR);
             $rules = array_intersect_key($environment, array_flip(['AUT_QUALITY_APPROVED_RULE', 'AUT_QUALITY_APPROVED_RULE_V2']));
             self::put($this->output . '/quality-rules.json', self::encode($rules));

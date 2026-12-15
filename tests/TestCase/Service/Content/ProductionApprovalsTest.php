@@ -57,11 +57,9 @@ final class ProductionApprovalsTest extends TestCase
         $this->failure('approval_scope', fn() => $catalog->requireActive('cert-a', '2028'));
         $this->failure('approval_scope', fn() => $catalog->requireActive('CERT-A:2027-02', '2028'));
 
-        // Catalog approvals have no authority to admit the existing ZIP contract.
-        $this->failure(
-            'queue_sheet',
-            fn() => ProductionQueue::parseInput(['fixture', 0, 'CERT-A', '2028', 50, '', true], 50),
-        );
+        // The queue can parse the pair while the existing ZIP contract still has its own scope gate.
+        $input = ProductionQueue::parseInput(['fixture', 0, 'CERT-A', '2028', 50, '', true], 50);
+        self::assertSame(['CERT-A', '2028'], [$input['certification'], $input['exam']]);
         $this->expectException(AdminDenied::class);
         AutQualityRule::requireScope($catalog->requireActive('CERT-A', '2028'));
     }

@@ -60,6 +60,31 @@ final class ProductionSnapshot
         return $snapshot;
     }
 
+    /** @param array<string,mixed> $receipt */
+    public static function supportPath(string $work, array $receipt): string
+    {
+        $id = $receipt['manifest']['snapshot_id'] ?? null;
+        $size = $receipt['zip_size'] ?? null;
+        QueueDocument::check(is_string($id) && preg_match('/\A[0-9a-f]{32}\z/', $id) === 1
+            && is_int($size) && $size > 0 && $size <= 104857600
+            && QueueDocument::digest($receipt['zip_sha256'] ?? null), 'support_integrity');
+        $path = $work . '/support-' . $id . '.zip';
+        try {
+            $file = WorkbooksPrivateJson::open($path);
+            try {
+                $hash = hash_init('sha256');
+                $read = hash_update_stream($hash, $file, $size + 1);
+            } finally {
+                fclose($file);
+            }
+        } catch (Throwable) {
+            throw new DriveFailure('support_integrity');
+        }
+        QueueDocument::check($read === $size && hash_final($hash) === $receipt['zip_sha256'], 'support_integrity');
+
+        return $path;
+    }
+
     /** Only validated SHA names are used inside the existing private directory. */
     private static function path(string $private, string $sha): string
     {
