@@ -155,11 +155,16 @@ final class AutContentArchive
      * Strings are skipped as units so braces, commas and colons within values are ignored.
      *
      * @param (callable(int): void)|null $onDuplicate Optional diagnostic at the repeated key's byte offset.
+     * @param (callable(string, int): void)|null $onObjectKey Optional observer of a key and the offset after its colon.
      */
-    public static function decode(string $json, bool $associative = false, ?callable $onDuplicate = null): mixed
-    {
+    public static function decode(
+        string $json,
+        bool $associative = false,
+        ?callable $onDuplicate = null,
+        ?callable $onObjectKey = null,
+    ): mixed {
         try {
-            self::checkJsonTokens($json, $onDuplicate);
+            self::checkJsonTokens($json, $onDuplicate, $onObjectKey);
 
             return json_decode($json, $associative, 64, JSON_THROW_ON_ERROR);
         } catch (JsonException $error) {
@@ -171,8 +176,9 @@ final class AutContentArchive
      * Scan structural tokens and object keys before allocating the decoded document.
      *
      * @param (callable(int): void)|null $onDuplicate Optional diagnostic at the repeated key's byte offset.
+     * @param (callable(string, int): void)|null $onObjectKey Optional observer of a key and the offset after its colon.
      */
-    private static function checkJsonTokens(string $json, ?callable $onDuplicate): void
+    private static function checkJsonTokens(string $json, ?callable $onDuplicate, ?callable $onObjectKey): void
     {
         $objects = [];
         $tokens = 0;
@@ -212,6 +218,9 @@ final class AutContentArchive
                             throw new AdminDenied('完成ZIPのJSONに重複するキーがあります。', 422);
                         }
                         $objects[$current][$key] = true;
+                        if ($onObjectKey !== null) {
+                            $onObjectKey($key, $next + 1);
+                        }
                     }
                 }
             }

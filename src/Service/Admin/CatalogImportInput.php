@@ -45,13 +45,22 @@ final class CatalogImportInput
         if (strlen($json) > self::MAX_BYTES) {
             self::invalid('', 'size', 'JSONは2 MiBまでです。', 413);
         }
+        $passRateOffsets = [];
         try {
-            $document = AutContentArchive::decode($json, onDuplicate: static function (int $offset): never {
-                throw new CatalogImportInputError([[
-                    'path' => '', 'rule' => 'duplicate_key', 'reason' => 'JSONキーが重複しています。',
-                    'byte_offset' => $offset,
-                ]]);
-            });
+            $document = AutContentArchive::decode(
+                $json,
+                onDuplicate: static function (int $offset): never {
+                    throw new CatalogImportInputError([[
+                        'path' => '', 'rule' => 'duplicate_key', 'reason' => 'JSONキーが重複しています。',
+                        'byte_offset' => $offset,
+                    ]]);
+                },
+                onObjectKey: static function (string $key, int $offset) use (&$passRateOffsets): void {
+                    if ($key === 'pass_rate_pct' && count($passRateOffsets) < self::MAX_PRESENTATION_ROWS) {
+                        $passRateOffsets[] = $offset;
+                    }
+                },
+            );
         } catch (AdminDenied $error) {
             match ($error->getPrevious()?->getCode()) {
                 JSON_ERROR_UTF8 => self::invalid('', 'encoding', 'UTF-8のJSONを指定してください。'),
@@ -68,6 +77,7 @@ final class CatalogImportInput
         self::validateSchema($document);
         self::checkTotal($document, 'certification', self::MASTER_ROWS, self::MAX_MASTER_ROWS, 'マスター');
         self::checkTotal($document, 'profile', self::PRESENTATION_ROWS, self::MAX_PRESENTATION_ROWS, '表示情報');
+        self::validatePassRates($document->exam_profiles ?? [], $json, $passRateOffsets);
 
         foreach (['certification', 'profile'] as $section) {
             if (isset($document->$section)) {
@@ -96,6 +106,53 @@ final class CatalogImportInput
         self::validateMaterials($document->materials ?? []);
 
         return $document;
+    }
+
+    /**
+     * Validate the decimal tokens in profile order. Only exam_profiles can contain this key after schema validation.
+     *
+     * @param list<\stdClass> $profiles Validated exam profiles.
+     * @param list<int> $offsets Value offsets, including explicit nulls.
+     */
+    private static function validatePassRates(array $profiles, string $json, array $offsets): void
+    {
+        $position = 0;
+        foreach ($profiles as $index => $profile) {
+            if (!property_exists($profile, 'pass_rate_pct')) {
+                continue;
+            }
+            $offset = $offsets[$position++];
+            if ($profile->pass_rate_pct !== null && !self::isPassRate($json, $offset)) {
+                self::invalid("/exam_profiles/$index/pass_rate_pct", 'pass_rate_precision', '合格率は0〜100%、小数第2位までです。');
+            }
+        }
+    }
+
+    /** Check the exact decimal value before float rounding, including JSON exponent notation. */
+    private static function isPassRate(string $json, int $offset): bool
+    {
+        if (!preg_match('/\G[ \t\r\n]*(-?)([0-9]+)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?/', $json, $parts, 0, $offset)) {
+            return false;
+        }
+        $fraction = $parts[3] ?? '';
+        $digits = ltrim($parts[2] . $fraction, '0');
+        if ($digits === '') {
+            return true;
+        }
+
+        // Trailing zeroes change the decimal scale without changing the value.
+        $significant = rtrim($digits, '0');
+        $places = strlen($fraction) - (strlen($digits) - strlen($significant));
+        $exponent = (int)($parts[4] ?? 0);
+        // Bound the shift before subtracting so even a huge exponent cannot overflow.
+        if ($parts[1] === '-' || $exponent < $places - 2 || $exponent > $places + 2) {
+            return false;
+        }
+
+        $integerDigits = strlen($significant) - ($places - $exponent);
+
+        // With three integer digits, only 100 is allowed.
+        return $integerDigits < 3 || ($integerDigits === 3 && $significant === '1');
     }
 
     /** Use the repository's Draft 2020-12 schemas without any network resolution. */

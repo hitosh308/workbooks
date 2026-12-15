@@ -379,7 +379,7 @@
         },
         "pass_rate_pct": {
           "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/pass_rate_pct",
-          "multipleOf": 0.01
+          "description": "The catalog input validator checks the original decimal value for at most two decimal places."
         },
         "pass_exam_year": {
           "$ref": "certification-presentation-1.schema.json#/$defs/exam_profile/properties/pass_exam_year"

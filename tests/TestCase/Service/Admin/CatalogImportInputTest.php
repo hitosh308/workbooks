@@ -143,9 +143,6 @@ final class CatalogImportInputTest extends TestCase
             ['exam_versions' => [['exam_version_code' => 'V', 'sources' => [['code' => 'S', 'purpose' => 'SYLLABUS']]]]],
             '/exam_versions/0/sources/0/reference_location', 'required',
         ];
-        yield 'pass rate precision' => [
-            ['exam_profiles' => [['exam_version_code' => 'V', 'pass_rate_pct' => 1.023]]], '/exam_profiles/0/pass_rate_pct', 'multipleOf',
-        ];
         yield 'offer needs an identity' => [
             ['materials' => [['code' => 'M', 'offers' => [['provider' => 'shop', 'sort_order' => 1]]]]],
             '/materials/0/offers/0/previous_url', 'required',
@@ -199,6 +196,79 @@ final class CatalogImportInputTest extends TestCase
             self::assertCount(12, $error->issues);
             self::assertSame('/1', $error->issues[0]['path']);
         }
+    }
+
+    #[DataProvider('validPassRates')]
+    public function testPassRatePreservesValidNumbers(string $token, ?string $expected): void
+    {
+        $document = CatalogImportInput::parse(self::passRateJson($token));
+        $rate = $document->exam_profiles[0]->pass_rate_pct;
+        self::assertSame(json_decode($token, flags: JSON_THROW_ON_ERROR), $rate);
+
+        $evidence = $rate === null ? [] : [
+            'pass_exam_year' => 2026,
+            'pass_source_url' => 'https://exam.example.invalid/results',
+            'pass_checked_on' => '2026-12-01',
+        ];
+        self::assertSame($expected, PresentationInput::metrics(['pass_rate_pct' => $rate] + $evidence)['pass_rate_pct']);
+    }
+
+    /** @return iterable<string,array{string, ?string}> */
+    public static function validPassRates(): iterable
+    {
+        yield 'integer zero' => ['0', '0.00'];
+        yield 'one hundredth' => ['0.01', '0.01'];
+        yield '29 hundredths' => ['0.29', '0.29'];
+        yield '12.34 percent' => ['12.34', '12.34'];
+        yield 'create example' => ['67.25', '67.25'];
+        yield 'just below 100' => ['99.99', '99.99'];
+        yield 'upper limit' => ['100', '100.00'];
+        yield 'explicit null' => ['null', null];
+        yield 'trailing zeroes' => ['67.2500', '67.25'];
+        yield 'positive exponent' => ['6.725E+1', '67.25'];
+        yield 'negative exponent' => ['29e-2', '0.29'];
+    }
+
+    #[DataProvider('invalidPassRates')]
+    public function testPassRateRejectsInvalidNumbers(string $token, string $rule): void
+    {
+        self::reject(self::passRateJson($token), '/exam_profiles/0/pass_rate_pct', $rule);
+    }
+
+    /** @return iterable<string,array{string,string}> */
+    public static function invalidPassRates(): iterable
+    {
+        yield 'below zero' => ['-0.01', 'minimum'];
+        yield 'above 100' => ['100.01', 'maximum'];
+        yield '67.251 percent' => ['67.251', 'pass_rate_precision'];
+        yield '1.023 percent' => ['1.023', 'pass_rate_precision'];
+        yield 'invalid string' => ['"不正"', 'type'];
+        yield 'numeric string' => ['"67.25"', 'type'];
+        yield 'precision hidden by float rounding' => ['67.25000000000000001', 'pass_rate_precision'];
+        yield 'upper bound hidden by float rounding' => ['100.00000000000000001', 'pass_rate_precision'];
+        yield 'underflow to zero' => ['1e-400', 'pass_rate_precision'];
+    }
+
+    public function testPassRateErrorPointsToTheCorrectProfile(): void
+    {
+        $json = self::json([
+            'certification' => ['description' => '"pass_rate_pct": 1.023'],
+            'exam_profiles' => [
+                ['exam_version_code' => 'V1', 'fee_jpy' => 0],
+                ['exam_version_code' => 'V2', 'pass_rate_pct' => null],
+                ['exam_version_code' => 'V3', 'pass_rate_pct' => 67.251],
+            ],
+        ]);
+        $json = str_replace('"pass_rate_pct":67.251', '"pass_rate_\\u0070ct": 67.251', $json);
+        self::reject($json, '/exam_profiles/2/pass_rate_pct', 'pass_rate_precision');
+    }
+
+    /** Build JSON with the supplied number token so float conversion cannot alter the test input. */
+    private static function passRateJson(string $token): string
+    {
+        $json = self::json(['exam_profiles' => [['exam_version_code' => 'V', 'pass_rate_pct' => null]]]);
+
+        return str_replace('"pass_rate_pct":null', '"pass_rate_pct":' . $token, $json);
     }
 
     public function testRejectsRepeatedIdentitiesWithinTheirScope(): void
