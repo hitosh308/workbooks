@@ -78,19 +78,61 @@ def verify(origin, container, directory, manager, password, learner, second, sec
     expect(manager.get_by_role("heading", name="出題範囲・知識項目")).to_have_count(0)
     expect(form("edit-exam")).to_be_hidden()
     assert form("edit-exam").locator('input[name="code"]').count() == 0
-    manager.get_by_role("link", name="出題範囲を参照").click()
-    expect(manager.get_by_role("heading", name="出題範囲・知識項目")).to_be_visible()
-    expect(manager.locator('form[action$="/actions/edit-exam"]')).to_have_count(0)
+
+    query(f"""
+        INSERT INTO exam_domains (exam_version_id,code,name,status,created,modified)
+        VALUES ({old_exam},'scope-fixture','検証専用の架空分野','PUBLISHED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+        SET @scope_domain = LAST_INSERT_ID();
+        INSERT INTO exam_domain_knowledge_items (exam_domain_id,knowledge_item_id)
+        SELECT @scope_domain,id FROM knowledge_items WHERE code='dev004-example-knowledge';
+        INSERT INTO exam_version_sources
+            (exam_version_id,exam_domain_id,source_id,reference_location,purpose,created,modified)
+        SELECT {old_exam},@scope_domain,id,'第1節','SCOPE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)
+        FROM sources WHERE code='dev004-example-source';
+    """)
+    scope_url = origin + detail_url + "&panel=scope"
+    assert learner.request.get(scope_url).status == 401
     assert manager.request.get(origin + f"/admin/exam-versions?cert={empty_cert}&id={old_exam}&panel=scope").status == 404
-    manager.get_by_role("link", name="基本情報へ戻る").click()
-    for label in ("指標", "試験日程", "教材"):
-        tabs.get_by_role("link", name=label, exact=True).click()
-        expect(tabs.get_by_role("link", name=label, exact=True)).to_have_attribute("aria-current", "page")
-        editor = manager.locator("#catalog-editor")
-        expect(editor).to_be_hidden()
-        manager.locator("details:has(#catalog-editor) > summary").click()
-        expect(editor).to_be_visible()
+    original_viewport = manager.viewport_size
+    for width in (1280, 320):
+        manager.set_viewport_size({"width": width, "height": 740})
+        for label in ("基本情報", "指標", "試験日程", "教材"):
+            tab = tabs.get_by_role("link", name=label, exact=True)
+            if label != "基本情報":
+                tab.click()
+                editor = manager.locator("#catalog-editor")
+                expect(editor).to_be_hidden()
+                manager.locator("details:has(#catalog-editor) > summary").click()
+                expect(editor).to_be_visible()
+            expect(tab).to_have_attribute("aria-current", "page")
+            original_url = manager.url
+            original_document = manager.evaluate("performance.timeOrigin")
+            link = manager.get_by_role("link", name="出題範囲を参照")
+            expect(link).to_have_attribute("target", "_blank")
+            expect(link).to_have_attribute("rel", "noopener noreferrer")
+            with manager.expect_popup() as popup:
+                link.click()
+            reference = popup.value
+            expect(reference).to_have_url(scope_url)
+            assert reference.evaluate("window.opener === null")
+            expect(reference.get_by_role("heading", name="2025年度版", exact=True)).to_be_visible()
+            expect(reference.get_by_text("sample-ai", exact=False)).to_be_visible()
+            expect(reference.get_by_role("heading", name="出題範囲・知識項目")).to_be_visible()
+            expect(reference.get_by_role("heading", name="検証専用の架空分野")).to_be_visible()
+            expect(reference.get_by_text("検証専用の架空知識項目", exact=True)).to_be_visible()
+            expect(reference.get_by_role("heading", name="出題範囲の根拠資料")).to_be_visible()
+            expect(reference.get_by_role("navigation", name="試験版の管理項目")).to_have_count(0)
+            expect(reference.locator("main form")).to_have_count(0)
+            source = reference.get_by_role("link", name="検証専用の架空根拠資料")
+            check_external_popup(reference, source, "https://example.invalid/dev004", rel="noopener noreferrer")
+            reference.close()
+            expect(manager).to_have_url(original_url)
+            assert manager.evaluate("performance.timeOrigin") == original_document
+            expect(tab).to_have_attribute("aria-current", "page")
+            if label != "基本情報":
+                expect(editor).to_be_visible()
         tabs.get_by_role("link", name="基本情報", exact=True).click()
+    manager.set_viewport_size(original_viewport)
 
     basics = fields(form("edit-exam"))
     send("edit-exam", basics, 422, name="")
