@@ -1,16 +1,19 @@
 """AUT-013 local batch stages. Drive reads and final uploads use the Work connector."""
 import argparse
 import fcntl
+import io
 import ipaddress
 import json
 import os
 import re
 import subprocess
 import uuid
+import zipfile
 from collections import Counter
 from pathlib import Path
 from urllib.parse import unquote_to_bytes, urlsplit
 
+import approved_request as approved
 import contract as c
 import produce as p
 import work_queue as w
@@ -23,6 +26,8 @@ METHOD = "nfkc-casefold-bigram-jaccard-55-v1"
 REFERENCE_FIELDS = ("code", "reference_location", "purpose")
 RIGHTS_FIELDS = {"sources", "authorship_rights", "rights_checked_at"}
 REVIEW_FIELDS = ("checks", "recommendations", "major_defects", "suitability_evidence")
+OBSERVATION = {"generation", "file_id", "parent_id", "worker", "started_at", "downloaded_at"}
+VERSIONS = ("version", "after_version")
 
 
 def allowed_source_url(url):
@@ -107,16 +112,20 @@ def support_observation(request, raw, observation):
               and observation.get("file_id") == pinned["drive_file_id"]
               and observation.get("parent_id") == pinned["drive_parent_id"]
               and digest == pinned["zip_sha256"] and len(raw) == pinned["zip_size"], "support observation")
-    floor = pinned["drive_version"]
+    measured = {key: observation.get(key) for key in VERSIONS}
+    require_support_versions(pinned["drive_version"], measured)
+    return observation | measured | {"zip_size": len(raw), "zip_sha256": digest}
+
+
+def require_support_versions(floor, measured):
     c.require(isinstance(floor, str) and re.fullmatch("[1-9][0-9]*", floor), "support issuance")
     # A connector may omit either reading. Never copy the issued version into a Work observation.
-    measured = {key: observation.get(key) for key in ("version", "after_version")}
-    for value in measured.values():
+    for key in VERSIONS:
+        value = measured[key]
         if value is not None:
             c.require(isinstance(value, str) and re.fullmatch("[1-9][0-9]*", value)
                       and (len(value), value) >= (len(floor), floor), "support version")
             floor = value
-    return observation | measured | {"zip_size": len(raw), "zip_sha256": digest}
 
 
 def require_empty_submissions(queue, inventory):
@@ -136,15 +145,15 @@ def require_empty_submissions(queue, inventory):
         c.require(not listing["names"], "existing submission: leave this run for receipt")
 
 
-def start(root, queue, raw, observation, commit, inventory):
+def start(root, queue, raw, observation, commit, inventory, *, launch=None, production=None, originals=None):
     request = queue["request"]
     pinned = request["support"]
     official = queue["official_examples"]
     policy = request["evidence_policy"]
-    c.require(queue["format"] == "aut-drive-queue-2" and queue["state"] == "READY"
-              and request["format"] == "aut-production-request-2" and w.RUN.fullmatch(request["run_id"])
-              and c.fields(request, RULE) == RULE and request["skill_commit"] == commit
-              and queue["environment"] == request["environment"]
+    is_approved = request.get("format") == approved.FORMAT
+    c.require(queue["state"] == "READY" and w.RUN.fullmatch(request["run_id"])
+              and request["skill_commit"] == commit and re.fullmatch(r"[a-f0-9]{40}", commit)
+              and queue["environment"] == request["environment"] == "staging"
               and request["generation"] == queue["generation"] == observation["generation"]
               and request["requested"] == 50 and set(request["plan"]) == {f"P{i:04}" for i in range(1, 51)}
               and all(slot["choice_count"] == 4 for slot in request["plan"].values())
@@ -154,27 +163,79 @@ def start(root, queue, raw, observation, commit, inventory):
               and request["official_sha256"] == c.digest(official)
               and (policy["official_mode"] != c.PUBLIC_REFERENCE or c.digest(official) == policy["official_index_sha256"]),
               "request, generation, rule, official inventory or skill mismatch")
+    if is_approved:
+        c.require(queue["format"] == approved.QUEUE and production is not None
+                  and not {"attempt_id", "package_id"} & request.keys()
+                  and OBSERVATION <= observation.keys() <= OBSERVATION | set(VERSIONS), "approved input format")
+        approved.verify_request(request, launch)
+        snapshot = approved.verify_original(request, production, CHECKS)
+        derived = approved.official_population(request, snapshot["official_index"], originals)
+        c.require(official == derived, "official comparison differs from fixed index")
+        c.require(pinned["mime_type"] == "application/zip"
+                  and all(w.DRIVE_ID.fullmatch(pinned[key]) for key in ("drive_file_id", "drive_parent_id")),
+                  "support issuance")
+    else:
+        c.require(queue["format"] == "aut-drive-queue-2" and request["format"] == "aut-production-request-2"
+                  and c.fields(request, RULE) == RULE and launch is None and production is None and originals is None,
+                  "legacy input format or scope")
     require_empty_submissions(queue, inventory)
     manifest, authoring, coverage, projection = c.read_support(raw, "staging", batch=True)
     verified = c.now()
     observation = support_observation(request, raw, observation)
     c.require(pinned["manifest"] == manifest
               and c.instant(manifest["generated_at"]) <= c.instant(request["prepared_at"])
-              <= c.instant(observation["started_at"]) <= c.instant(observation["downloaded_at"]) <= c.instant(verified), "support observation")
-    support = c.fields(manifest, ("format", "snapshot_id", "comparison_digest", "acquired_at", "generated_at")) | {
-        "projection_sha256": manifest["files"]["comparison-content.json"]["sha256"],
-        "verified_at": verified, "use_started_at": c.now()}
+              <= c.instant(observation["started_at"]) <= c.instant(observation["downloaded_at"]) <= c.instant(verified),
+              "support observation")
+    support = support_identity(manifest) | {"verified_at": verified, "use_started_at": c.now()}
     c.require(c.freshness(*[support[k] for k in ("acquired_at", "generated_at", "verified_at", "use_started_at")]),
               "support stale")
     p.validate_plan(request, authoring, coverage)
+    if is_approved:
+        approved.verify_plan(request, snapshot, authoring, coverage)
     request = request | {"attempt_id": str(uuid.uuid4()), "package_id": str(uuid.uuid4())}
     (root / "objects").mkdir(mode=0o700)
     (root / "questions").mkdir(mode=0o700)
     p.atomic(root / "support.zip", raw)
-    p.save(root / "run.json", {"request": request, "support": support, "observation": observation, "official": official})
+    run = {"request": request, "support": support, "observation": observation, "official": official}
+    if is_approved:
+        run["launch"] = launch
+    p.save(root / "run.json", run)
     return {"prefix": request["run_id"] + "-" + request["attempt_id"],
             "incomplete": projection.get("incomplete", []), "groups": [
         {key: request["plan"][key] for key in sorted(request["plan"])[i:i+10]} for i in range(0, 50, 10)]}
+
+
+def support_identity(manifest):
+    return c.fields(manifest, ("format", "snapshot_id", "comparison_digest", "acquired_at", "generated_at")) | {
+        "projection_sha256": manifest["files"]["comparison-content.json"]["sha256"]}
+
+
+def load_run(root):
+    run = p.load(root / "run.json")
+    request = run["request"]
+    if request.get("format") == approved.FORMAT or "launch" in run:
+        approved.verify_request(request, run.get("launch"))
+        c.require(request["official_sha256"] == c.digest(run["official"]), "fixed official comparison changed")
+        support, observation = run["support"], run["observation"]
+        pinned = request["support"]
+        expected = support_identity(pinned["manifest"])
+        c.require(c.fields(support, expected) == expected
+                  and c.freshness(*[support[k] for k in ("acquired_at", "generated_at", "verified_at", "use_started_at")])
+                  and observation["generation"] == request["generation"]
+                  and observation["worker"] == request["created_by"]
+                  and observation["file_id"] == pinned["drive_file_id"]
+                  and observation["parent_id"] == pinned["drive_parent_id"]
+                  and c.fields(observation, ("zip_sha256", "zip_size")) == c.fields(pinned, ("zip_sha256", "zip_size"))
+                  and c.instant(support["generated_at"]) <= c.instant(request["prepared_at"])
+                  <= c.instant(observation["started_at"]) <= c.instant(observation["downloaded_at"])
+                  <= c.instant(support["verified_at"]), "fixed support observation changed")
+        require_support_versions(pinned["drive_version"], observation)
+    return run
+
+
+def submission_identity(request):
+    keys = c.APPROVED_IDENTITY if request.get("format") == approved.FORMAT else c.BATCH_IDENTITY
+    return c.fields(request, keys)
 
 
 def catalogs(root, request):
@@ -184,7 +245,7 @@ def catalogs(root, request):
 
 
 def freeze(root, revision, drafts):
-    request = p.load(root / "run.json")["request"]
+    request = load_run(root)["request"]
     c.require(revision in (1, 2) and drafts and drafts.keys() <= request["plan"].keys(), "revision or slots")
     support = catalogs(root, request)[:2]
     for ident, data in drafts.items():
@@ -204,6 +265,7 @@ def freeze(root, revision, drafts):
 def seal(root, revision, group, event):
     """Only return the release after every received answer in the bundle is durable."""
     c.require(revision in (1, 2) and group in range(5), "group")
+    load_run(root)
     bundle = p.load(root / f"blind-{revision}-{group}.json")
     answers = {v["question_id"]: v for v in event["responses"]}
     c.require(len(answers) == len(event["responses"]) and answers.keys() <= {v["question_id"] for v in bundle}
@@ -237,7 +299,7 @@ def seal(root, revision, group, event):
 
 def review(root, revision, reports):
     c.require(revision in (1, 2), "revision limit")
-    request = p.load(root / "run.json")["request"]
+    request = load_run(root)["request"]
     authoring, _, _ = catalogs(root, request)
     catalog = {row["code"]: row["url"] for row in authoring["sources"]}
     c.require(reports.keys() <= request["plan"].keys(), "review target outside issued plan")
@@ -302,7 +364,7 @@ def similar(left, right):
 
 
 def candidates(root, *, run=None, support=None):
-    run = run or p.load(root / "run.json")
+    run = run or load_run(root)
     request = run["request"]
     authoring, _, projection = support if support is not None else catalogs(root, request)
     targets = p.batch_targets(root, request)
@@ -420,7 +482,7 @@ def verify_blind(fixed):
 
 
 def finish(root, comparison):
-    run = p.load(root / "run.json")
+    run = load_run(root)
     req, support = run["request"], run["support"]
     manifest = req["support"]["manifest"]
     authoring, coverage, projection = catalogs(root, req)
@@ -432,7 +494,9 @@ def finish(root, comparison):
     c.require(comparison["machine"] == machine
               and c.instant(comparison["checked_at"]) <= c.instant(c.now()), "stale comparison")
     log = p.preserve(root, c.json_bytes(comparison), "work")
-    identity = c.fields(req, c.BATCH_IDENTITY)
+    identity = submission_identity(req)
+    is_approved = req["format"] == approved.FORMAT
+    version = 3 if is_approved else 2
     reasons = dict(comparison.get("reasons", {}))
     items, reviews, questions, inclusions, slots, finals, records, defects = [], [], [], [], {}, {}, {}, {}
     delivery_files = {path.stem: path for path in root.glob("delivery-*.json")}
@@ -464,6 +528,11 @@ def finish(root, comparison):
                       and fixed["history"]["support_sha256"] == c.digest(support)
                       and fixed["history"]["author_context_id"].lower() not in contexts,
                       "frozen content, plan or author context changed")
+            if is_approved:
+                expected_target = c.fields(req, ("environment", "certification", "exam")) | {
+                    "import_id": inclusion["question"], "import_version_no": inclusion["version_no"],
+                    "knowledge": question["knowledge"], "domains": sorted(inclusion["domains"])}
+                c.require(c.fields(frozen, expected_target) == expected_target, "review target outside issued scope")
             verify_blind(fixed)
             group = f"delivery-{revision}-{(int(ident[1:]) - 1) // 10}"
             bundles.setdefault(group, []).append(fixed["blind"])
@@ -567,10 +636,10 @@ def finish(root, comparison):
                     "created_by": req["created_by"], "created_at": created, "files": ["content.json"],
                     "expected_counts": {"questions": len(items), "exam_questions": len(items)}},
                     "questions": questions, "exam_questions": inclusions},
-                    "reviews.json": identity | {"format": "aut-reviews-2", "reviews": reviews, "created_at": created},
-                    "evidence.json": identity | {"format": "aut-evidence-2", "items": items, "created_at": created, "support": proof,
+                    "reviews.json": identity | {"format": f"aut-reviews-{version}", "reviews": reviews, "created_at": created},
+                    "evidence.json": identity | {"format": f"aut-evidence-{version}", "items": items, "created_at": created, "support": proof,
                                       "quality_summary": result["quality_summary"]}}
-        header = identity | {"format": "aut-content-2", "created_at": created, "support": support, "counts": totals,
+        header = identity | {"format": f"aut-content-{version}", "created_at": created, "support": support, "counts": totals,
                              "files": {k: c.file_record(c.json_bytes(v)) for k, v in payloads.items()}}
         raw = p.completion_zip({"manifest.json": header} | payloads)
         p.atomic(root / "completion.zip", raw)
@@ -578,15 +647,19 @@ def finish(root, comparison):
     result["batch_hold"] = bool(common)
     result["unproduced"] = counts["UNPRODUCED"]
     p.save(root / "result.json", result)
-    p.save(root / "dispositions.json", {"format": "aut-dispositions-2", "slots": slots, "defects": defects, "reasons": reasons})
-    p.save(root / "external-evidence.json", {"format": "aut-external-evidence-2", "binding": identity,
-           "method": c.WORK_PROCESS, "comparison": log, "items": records, "final_records": finals,
-           "support": support, "observation": run["observation"], "deliveries": deliveries})
+    p.save(root / "dispositions.json", {"format": f"aut-dispositions-{version}",
+           "slots": slots, "defects": defects, "reasons": reasons})
+    external = {"format": f"aut-external-evidence-{version}", "binding": identity,
+                "method": c.WORK_PROCESS, "comparison": log, "items": records, "final_records": finals,
+                "support": support, "observation": run["observation"], "deliveries": deliveries}
+    if is_approved:
+        external["production_ref"] = req["production_ref"]
+    p.save(root / "external-evidence.json", external)
     return result
 
 
 def evidence(root, completion_id=None, readback=None):
-    request = p.load(root / "run.json")["request"]
+    request = load_run(root)["request"]
     result = p.load(root / "result.json")
     completion = None
     if result["counts"]["passed"]:
@@ -595,11 +668,25 @@ def evidence(root, completion_id=None, readback=None):
         completion = {"id": completion_id, **c.file_record(readback)}
     else:
         c.require(completion_id is None and readback is None, "zero passes")
-    submission = c.fields(request, c.BATCH_IDENTITY) | {"format": "aut-drive-submission-2", "completion": completion,
+    is_approved = request.get("format") == approved.FORMAT
+    version = 3 if is_approved else 2
+    binding = submission_identity(request)
+    submission = binding | {"format": f"aut-drive-submission-{version}", "completion": completion,
                   "slots": p.load(root / "dispositions.json")["slots"], "fixed_at": c.now()}
-    files = {"submission.json": c.json_bytes(submission)}
-    for name, limit in (("result.json", 262144), ("dispositions.json", 4*c.MIB), ("external-evidence.json", 4*c.MIB)):
-        files[name] = w.read_file(root / name, limit)
+    files = {name: w.read_file(root / name, limit) for name, limit in (
+        ("result.json", 262144), ("dispositions.json", 4*c.MIB), ("external-evidence.json", 4*c.MIB))}
+    if is_approved:
+        if completion:
+            with zipfile.ZipFile(io.BytesIO(readback)) as archive:
+                header = c.parse(archive.read("manifest.json"))
+            c.require(header["format"] == "aut-content-3" and c.fields(header, binding) == binding
+                      and header["counts"] == result["counts"], "completion binding")
+        external = c.parse(files["external-evidence.json"])
+        c.require(external["format"] == "aut-external-evidence-3"
+                  and external["binding"] == binding
+                  and external["production_ref"] == request["production_ref"], "evidence binding")
+        submission["files"] = {name: c.file_record(raw) for name, raw in files.items()}
+    files["submission.json"] = c.json_bytes(submission)
     c.require(len(files["submission.json"]) <= 16384, "submission size")
     for path in (root / "objects").iterdir():
         raw = w.read_file(path)
@@ -612,6 +699,15 @@ def evidence(root, completion_id=None, readback=None):
     return c.file_record(raw)
 
 
+def checked_commit(*, require_clean):
+    directory = Path(__file__).parent
+    if require_clean:
+        status = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all", "--", "."],
+                                         cwd=directory)
+        c.require(not status, "fixed skill checkout changed")
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=directory, text=True).strip()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("root", type=Path)
@@ -620,17 +716,27 @@ def main():
     parser.add_argument("--revision", type=int, default=1)
     parser.add_argument("--group", type=int)
     parser.add_argument("--completion-id")
+    parser.add_argument("--launch", type=Path)
+    parser.add_argument("--production-original", type=Path)
+    parser.add_argument("--official-originals", type=Path)
     args = parser.parse_args()
     os.umask(0o077)
     root = args.root
     root.mkdir(parents=True, exist_ok=True)
     with (root / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.step != "start":
+            request = load_run(root)["request"]
+            if request.get("format") == approved.FORMAT:
+                c.require(checked_commit(require_clean=True) == request["skill_commit"], "fixed skill mismatch")
         if args.step == "start":
             data = p.load(args.input)
-            commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, text=True).strip()
+            commit = checked_commit(require_clean=data["queue"]["request"].get("format") == approved.FORMAT)
             return start(root, data["queue"], w.read_file(Path(data["support_path"])), data["observation"],
-                         commit, data.get("submission_inventory"))
+                         commit, data.get("submission_inventory"),
+                         launch=p.load(args.launch) if args.launch else None,
+                         production=w.read_file(args.production_original, 8*c.MIB) if args.production_original else None,
+                         originals=args.official_originals)
         if args.step == "freeze":
             return freeze(root, args.revision, p.load(args.input))
         if args.step == "seal":

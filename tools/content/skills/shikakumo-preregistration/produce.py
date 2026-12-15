@@ -170,6 +170,11 @@ def project(request, prod_id, draft, authoring, coverage):
               and all(row.keys() == {"code", "reference_location", "purpose"} and row["code"] in sources
                       and c.text(row["reference_location"]) and c.text(row["purpose"]) for row in refs),
               "existing sources with precise anchors required")
+    if request.get("format") == c.APPROVED_REQUEST:
+        scope = {row["source"] for row in authoring["exam_sources"]
+                 if (row["certification"], row["exam"]) == (request["certification"], request["exam"])
+                 and (row["domain"] is None or row["domain"] in slot["domains"])}
+        c.require(all(row["code"] in scope for row in refs), "source outside issued exam or domains")
     cert = request["certification"]
     import_id = c.code(draft.get("local_id", draft.get("code")))
     version = draft["version_no"]

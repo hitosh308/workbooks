@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Test\Support\Dev008;
 
+use App\Service\Content\AutContentArchive;
 use App\Service\Content\AutQualityRule;
 use App\Service\Content\ContentExport;
 use App\Service\Content\ImportPackage;
@@ -101,20 +102,71 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
                     SELECT d.id,k.id FROM exam_domains d JOIN knowledge_items k ON k.code=? WHERE d.code=?",
                     [$topic, $domain],
                 );
+                $source = 'aut016c-source-' . $i;
+                $db->execute(
+                    "INSERT INTO sources (code,title,source_type,publisher,url,status,created,modified)
+                    VALUES (?,?,'DOCUMENT','fixture',?,'ACTIVE',UTC_TIMESTAMP(),UTC_TIMESTAMP())",
+                    [$source, $source, "https://example.invalid/$source"],
+                );
+                $db->execute(
+                    "INSERT INTO exam_version_sources
+                        (exam_version_id,exam_domain_id,source_id,reference_location,purpose,created,modified)
+                    SELECT d.exam_version_id,d.id,s.id,'fixture section','SYLLABUS',UTC_TIMESTAMP(),UTC_TIMESTAMP()
+                    FROM exam_domains d JOIN sources s ON s.code=? WHERE d.code=?",
+                    [$source, $domain],
+                );
                 $rows[] = [$id, min($i, 1), $certification, $exam, 50, $id, true];
                 $profiles[] = [$id, $certification, $exam, 'SINGLE_CHOICE', 4, true, 50];
                 $allocations[] = [$id, $topic, json_encode([$domain]), 'STANDARD', $id, '["S1"]', 4];
                 $approvals[] = $this->approvedIndex($certification, $exam, $i);
             }
+            $profiles[] = [];
+            $allocations[] = array_fill(0, count(ProductionProfiles::ALLOCATIONS), '');
+            $allocations[] = ['fixture-0', 'aut016b-topic-0', '["aut016b-domain-0"]',
+                'STANDARD', 'weighted fixture', '["2","10"]', 2];
             $this->exerciseApprovedQueue($rows, $profiles, $allocations, $approvals, $entries);
             $this->restoreApprovedQueue($entries);
         } finally {
             putenv('APP_ENV=dev004-isolated');
+            $db->execute("DELETE FROM exam_version_sources WHERE source_id IN
+                (SELECT id FROM sources WHERE code LIKE 'aut016c-source-%')");
+            $db->execute("DELETE FROM sources WHERE code LIKE 'aut016c-source-%'");
             $db->execute("DELETE FROM exam_domain_knowledge_items WHERE exam_domain_id IN
                 (SELECT id FROM exam_domains WHERE code LIKE 'aut016b-domain-%')");
             $db->execute("DELETE FROM exam_domains WHERE code LIKE 'aut016b-domain-%'");
             $db->execute("DELETE FROM knowledge_items WHERE code LIKE 'aut016b-topic-%'");
         }
+    }
+
+    /**
+     * Pass the actual PHP-issued bytes to the shared production stages in the isolated Work fixture.
+     *
+     * @param array<string,mixed> $request
+     * @param array<string,mixed> $official
+     */
+    private function exerciseApprovedSkill(array $request, array $official): void
+    {
+        $fixture = $this->private . '/fixture-work-' . $request['request_id'];
+        self::assertTrue(mkdir($fixture, 0700));
+        $this->write("$fixture/queue.json", json_encode([
+            'format' => 'aut-drive-queue-3', 'state' => 'READY', 'number' => 1,
+            'generation' => $request['generation'], 'environment' => $request['environment'],
+            'request' => $request, 'official_examples' => $official,
+        ], JSON_THROW_ON_ERROR));
+        $support = ProductionSnapshot::supportPath($this->work, $request['support']);
+        $script = ROOT . '/tools/content/tests/aut007_acceptance.py';
+        exec(
+            'python3 -B ' . escapeshellarg($script) . ' --approved-batch-fixture '
+            . escapeshellarg($support) . ' ' . escapeshellarg($fixture) . ' 2>&1',
+            $output,
+            $status,
+        );
+        self::assertSame(0, $status, implode("\n", $output));
+        $package = AutContentArchive::read("$fixture/completion.zip");
+        $manifest = AutContentArchive::document($package['files']['manifest.json'], 'aut-content-3');
+        self::assertSame($request['request_sha256'], $manifest['request_sha256']);
+        self::assertSame($request['approval_sha256'], $manifest['approval_sha256']);
+        self::assertSame(50, $manifest['counts']['passed']);
     }
 
     private function approvedIndex(string $certification, string $exam, int $number): array
@@ -123,7 +175,12 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
         self::assertTrue(mkdir($home, 0700, true));
         $public = $number !== 1;
         $source = ['id' => 'official', 'url' => 'https://example.invalid/test', 'terms' => 'fixture rights',
-            'edition' => 'fixture-' . $number, 'count' => 0, 'examples' => []];
+            'edition' => 'fixture-' . $number, 'count' => 1, 'examples' => []];
+        $example = ['id' => 'example', 'example_number' => '1', 'location' => 'fixture section'];
+        if (!$public) {
+            $example += ['revision' => 1, 'body' => 'Retained fictional example', 'choices' => ['row']];
+        }
+        $source['examples'][] = $example;
         if ($public) {
             $source += ['scope' => 'fixture', 'checked_at' => '2020-01-01T00:00:00Z', 'checked_by' => 'fixture',
                 'result' => 'REFERENCE_PERMITTED'];
@@ -136,7 +193,7 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
         }
         $index = ['format' => $public ? 'aut-official-public-reference-1' : 'aut-official-example-index-1',
             'status' => 'VERIFIED', 'certification' => $certification, 'exam' => $exam, 'basis' => 'fixture-' . $number,
-            'acquired_at' => '2020-01-01T00:00:00Z', 'count' => 0, 'sources' => [$source]];
+            'acquired_at' => '2020-01-01T00:00:00Z', 'count' => 1, 'sources' => [$source]];
         QueueDocument::save($home . '/index.json', $index);
 
         return ['certification' => $certification, 'exam' => $exam, 'enabled' => true,
@@ -251,6 +308,7 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
                 $settings->maxBytes(),
             );
             self::assertContains('sample-ai', array_column($support['authoring']['questions'], 'certification'));
+            $this->exerciseApprovedSkill($request, $frozen['official']);
             $configure([]);
             $version = (string)((int)$version + 1);
             $rows = [$originalRows[0], ...array_reverse(array_slice($originalRows, 1))];
