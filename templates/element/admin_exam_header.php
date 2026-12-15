@@ -21,10 +21,12 @@ $tabs = [
     <span class="text-body-secondary"><?= h($examVersion['code']) ?></span>
     <?= $this->element('admin_status', ['status' => $examVersion['status']]) ?>
     <a class="btn btn-outline-primary btn-sm ms-md-auto"
-        href="<?= h($basicUrl . ($reference ? '' : '&panel=scope')) ?>">
+        href="<?= h($basicUrl . ($reference ? '' : '&panel=scope')) ?>"
+        <?php if (!$reference) : ?>target="_blank" rel="noopener noreferrer"<?php endif; ?>>
         <?= $reference ? '基本情報へ戻る' : '出題範囲を参照' ?>
     </a>
 </div>
+<?php if (!$reference) : ?>
 <nav aria-label="試験版の管理項目" class="mb-4">
     <ul class="nav nav-tabs flex-wrap">
     <?php foreach ($tabs as $key => [$label, $url]) : ?>
@@ -35,3 +37,4 @@ $tabs = [
     <?php endforeach; ?>
     </ul>
 </nav>
+<?php endif; ?>

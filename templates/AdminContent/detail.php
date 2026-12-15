@@ -31,6 +31,7 @@ $form = fn($action, $target, $label, $exam = 0) => $this->element('admin_content
     ]);
     ?>
     <?php if ($reference) : ?>
+        <?php $this->assign('title', '出題範囲・知識項目'); ?>
         <h3>出題範囲・知識項目</h3>
         <?php
         $domains = [];
