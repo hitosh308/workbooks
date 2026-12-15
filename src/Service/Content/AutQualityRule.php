@@ -66,7 +66,7 @@ final class AutQualityRule
                 AutContentPackage::require(
                     count($matches) === 1 && is_string($old['starts_at'] ?? null)
                     && is_string($old['stops_at'] ?? null) && is_string($config['starts_at'] ?? null)
-                    && self::validSkill($config['skill_commit'] ?? null)
+                    && self::validSkillCommit($config['skill_commit'] ?? null)
                     && AutContentPackage::instant($old['stops_at']) <= AutContentPackage::instant($config['starts_at']),
                     '旧スキルの承認期間を確認してください。',
                 );
@@ -77,12 +77,11 @@ final class AutQualityRule
             AutContentPackage::require(
                 is_array($holds) && array_is_list($holds)
                 && (!$reading || !in_array($identity['package_id'], $holds, true))
-                && self::validSkill($config['skill_commit'] ?? null)
+                && self::validSkillCommit($config['skill_commit'] ?? null)
                 && $config['skill_commit'] === $identity['skill_commit'],
                 '固定スキル・公開前抽出結果または全体保留を確認してください。',
             );
         }
-        $checks = $config['required_checks'] ?? null;
         $now = new DateTimeImmutable();
         if (
             ($verifiedEnvironment ?? getenv('APP_ENV')) !== self::ENVIRONMENT
@@ -91,10 +90,7 @@ final class AutQualityRule
             || ($config['approval_ref'] ?? null) !== $identity['approval_ref']
             || ($config['environment'] ?? null) !== self::ENVIRONMENT
             || ($config['certification'] ?? null) !== self::CERTIFICATION || ($config['exam'] ?? null) !== self::EXAM
-            || ($config['media'] ?? null) !== 'NONE' || ($config['masters'] ?? null) !== 'EXISTING_ONLY'
-            || !is_array($checks) || !array_is_list($checks) || count($checks) !== count($required)
-            || array_filter($checks, static fn($code) => !is_string($code))
-            || array_diff($required, $checks)
+            || !self::matchesPolicy($config, $required)
             || !is_string($config['starts_at'] ?? null)
             || $created > $now || $created < AutContentPackage::instant($config['starts_at'])
             || (array_key_exists('stops_at', $config) && (!is_string($config['stops_at'])
@@ -104,8 +100,23 @@ final class AutQualityRule
         }
     }
 
+    /**
+     * Require the complete check set and the existing limits on media and master data.
+     *
+     * @param array<string,mixed> $config
+     * @param list<string> $required
+     */
+    public static function matchesPolicy(array $config, array $required): bool
+    {
+        $checks = $config['required_checks'] ?? null;
+
+        return ($config['media'] ?? null) === 'NONE' && ($config['masters'] ?? null) === 'EXISTING_ONLY'
+            && is_array($checks) && array_is_list($checks) && count($checks) === count($required)
+            && !array_filter($checks, static fn($code) => !is_string($code)) && !array_diff($required, $checks);
+    }
+
     /** Accept only full commit identifiers from the approved profile. */
-    private static function validSkill(mixed $sha): bool
+    public static function validSkillCommit(mixed $sha): bool
     {
         return is_string($sha) && preg_match('/\A[0-9a-f]{40}\z/', $sha) === 1;
     }
