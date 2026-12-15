@@ -2,8 +2,6 @@
 declare(strict_types=1);
 
 use App\Service\Content\Queue\ApprovedProduction;
-use App\Service\Content\Queue\ProductionApprovals;
-use App\Service\Content\Queue\QueueDocument;
 use App\Service\Drive\DriveFiles;
 use App\Service\Drive\DriveHttp;
 use App\Service\Drive\DriveSettings;
@@ -59,7 +57,7 @@ final class StagingAutPreservation
     {
         $paths = [];
         // Fixed state and evidence roles only. Credentials, scripts and backup trees stay in their separate stores.
-        foreach (['aut-queue-state.json', 'aut-batch-state.json', 'aut-queue-profile.json', ProductionApprovals::FILE,
+        foreach (['aut-queue-state.json', 'aut-batch-state.json', 'aut-queue-profile.json', 'aut-production-approvals.json',
             'aut-production-' . str_repeat('[0-9a-f]', 64) . '.json',
             'aut-official-original-' . str_repeat('[0-9a-f]', 64),
             'verification.json', 'verification-*.json', 'sakura-shared-mysql.json', 'success.json',
@@ -82,8 +80,11 @@ final class StagingAutPreservation
             $this->sourceFile($journal);
             $bytes = file_get_contents($journal, length: 8388609);
             self::need(is_string($bytes) && strlen($bytes) <= 8388608);
-            foreach (QueueDocument::decode($bytes)['entries'] ?? [] as $entry) {
-                if (($entry['request']['format'] ?? null) === ApprovedProduction::FORMAT) {
+            $state = json_decode($bytes, true, flags: JSON_THROW_ON_ERROR);
+            self::need(is_array($state) && is_array($state['entries'] ?? null));
+            foreach ($state['entries'] as $entry) {
+                // The old checkout is still live during capture. Only a v3 journal requires the v3 verifier.
+                if (($entry['request']['format'] ?? null) === 'aut-production-request-3') {
                     ApprovedProduction::restore($this->private, $this->private . '/drive-work', $entry);
                 }
             }
@@ -92,7 +93,8 @@ final class StagingAutPreservation
         $indexes = [];
         foreach (glob($official . '/*/*/index.json') as $path) {
             $exam = dirname($path);
-            self::need(QueueDocument::code(basename(dirname($exam))) && QueueDocument::examCode(basename($exam)));
+            self::need(preg_match('/\A[A-Za-z][A-Za-z0-9_-]{0,63}\z/', basename(dirname($exam))) === 1
+                && preg_match('/\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z/', basename($exam)) === 1);
             $indexes[] = $path;
         }
         if (file_exists($official . '/index.json')) {

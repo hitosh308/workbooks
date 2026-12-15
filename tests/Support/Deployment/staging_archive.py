@@ -435,7 +435,8 @@ assert (private / 'write-window').exists() and (private / 'aut-queue.stop').exis
 clear_test_stops()
 # Backup failure must never reach apply; preserve the captured originals for investigation.
 key_path.rename(private / 'fixture-key')
-assert automatic(target)['failed_step'] == 'backup-readback'
+result = automatic(target)
+assert result['failed_step'] == 'backup-readback', result
 assert not (private / 'deployment.json').exists()
 assert (private / 'deploy-aut/inventory.json').exists()
 shutil.rmtree(private / 'deploy-aut')  # disposable fixture, never a production recovery shortcut
