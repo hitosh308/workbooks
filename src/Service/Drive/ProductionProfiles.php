@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Drive;
 
 use App\Service\Content\AutQualityRule;
+use App\Service\Content\ImportPackage;
 use App\Service\Content\Queue\QueueDocument;
 
 /** Untrusted production inputs only. No quality, credentials or permission fields are accepted. */
@@ -65,6 +66,16 @@ final class ProductionProfiles
         $selected = $enabled[0];
 
         return ['profile_id' => $selected, 'allocation' => $slots[$selected], 'original' => $raw];
+    }
+
+    /**
+     * Hash the chosen profile and allocation, irrespective of other pairs or where rows are placed.
+     *
+     * @param array<string,mixed> $snapshot
+     */
+    public static function digest(array $snapshot): string
+    {
+        return ImportPackage::digest(array_intersect_key($snapshot, ['profile_id' => true, 'allocation' => true]));
     }
 
     /**

@@ -55,6 +55,8 @@ final class StagingAutPreservation
 
     private function sources(): array
     {
+        $pending = $this->private . '/aut-production-config.pending.json';
+        self::need(!file_exists($pending) && !is_link($pending));
         $paths = [];
         // Fixed state and evidence roles only. Credentials, scripts and backup trees stay in their separate stores.
         foreach (['aut-queue-state.json', 'aut-batch-state.json', 'aut-queue-profile.json', 'aut-production-approvals.json',

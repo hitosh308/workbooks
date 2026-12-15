@@ -34,14 +34,28 @@ final readonly class ProductionApprovals
     /** Load one snapshot from the application's private directory and bind it to the runtime environment. */
     public static function load(string $private): self
     {
+        return self::fromDocument($private, self::document($private));
+    }
+
+    /** Read the complete approval document so a scoped change can preserve other rows. */
+    public static function document(string $private): stdClass
+    {
         try {
             WorkbooksPrivateJson::directory($private, writable: false);
             $document = AutContentArchive::decode(QueueDocument::readBytes($private . '/' . self::FILE, 1048576));
+            QueueDocument::check($document instanceof stdClass, 'approval_configuration');
+
+            return $document;
         } catch (RuntimeException) {
             throw new DriveFailure('approval_configuration');
         }
+    }
+
+    /** Validate a proposed document before publishing it to private storage. */
+    public static function fromDocument(string $private, stdClass $document): self
+    {
         $environment = getenv('APP_ENV');
-        QueueDocument::check($document instanceof stdClass && count((array)$document) === 3
+        QueueDocument::check(count((array)$document) === 3
             && ($document->format ?? null) === 'aut-production-approvals-1'
             && is_array($document->approvals ?? null), 'approval_configuration');
         QueueDocument::check(in_array($environment, ['staging', 'production'], true)
@@ -50,7 +64,18 @@ final readonly class ProductionApprovals
         foreach ($document->approvals as $item) {
             QueueDocument::check($item instanceof stdClass, 'approval_configuration');
             $row = (array)$item;
-            QueueDocument::check(!array_diff(self::FIELDS, array_keys($row)) && count($row) === count(self::FIELDS)
+            $fields = self::FIELDS;
+            foreach (['production_input_sha256', 'config_review_sha256'] as $pin) {
+                if (array_key_exists($pin, $row)) {
+                    QueueDocument::check(QueueDocument::digest($row[$pin]), 'approval_configuration');
+                    $fields[] = $pin;
+                }
+            }
+            QueueDocument::check(
+                isset($row['production_input_sha256']) === isset($row['config_review_sha256']),
+                'approval_configuration',
+            );
+            QueueDocument::check(!array_diff($fields, array_keys($row)) && count($row) === count($fields)
                 && QueueDocument::code($row['certification']) && QueueDocument::examCode($row['exam'])
                 && is_bool($row['enabled']) && QueueDocument::code($row['approval_ref'])
                 && $row['rule_version'] === AutQualityRule::BATCH
@@ -80,6 +105,12 @@ final readonly class ProductionApprovals
         }
 
         return new self($private, $entries);
+    }
+
+    /** @return array<string,mixed>|null The exact row, including disabled and expired approvals. */
+    public function configured(string $certification, string $exam): ?array
+    {
+        return $this->entries[$certification . ':' . $exam]['approval'] ?? null;
     }
 
     /** @return list<array<string,mixed>> Active approvals in configuration order. */
@@ -136,7 +167,8 @@ final readonly class ProductionApprovals
     /** Use server time and the same stop marker as the current queue. */
     private function admissionTime(): DateTimeImmutable
     {
-        QueueDocument::check(!DriveSettings::exists($this->private . '/aut-queue.stop'), 'queue_stopped');
+        QueueDocument::check(!DriveSettings::exists($this->private . '/aut-queue.stop')
+            && !DriveSettings::exists($this->private . '/' . ProductionConfigStore::PENDING), 'queue_stopped');
 
         return new DateTimeImmutable();
     }

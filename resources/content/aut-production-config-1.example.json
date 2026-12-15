@@ -1,0 +1,41 @@
+{
+  "format": "aut-production-config-1",
+  "certification": "CLOUD-GARDEN-FIXTURE",
+  "exam": "2027-A",
+  "profile": {
+    "id": "CLOUD-GARDEN-2027-A",
+    "requested": 50,
+    "question_type": "SINGLE_CHOICE",
+    "choice_count": 4,
+    "rule_version": "AUT012-PRE-1.0",
+    "masters": "EXISTING_ONLY",
+    "media": "NONE"
+  },
+  "allocations": [
+    {
+      "knowledge": "CLOUD-WATER",
+      "domains": ["GARDEN-BASICS"],
+      "difficulty": "BASIC",
+      "learning_goal": "架空の雲上庭園で植物に適した給水方法を説明する。",
+      "syllabus_ids": ["CG-1.1"],
+      "weight": 60,
+      "evidence": [{"source": "CLOUD-GARDEN-SYLLABUS", "domain": null, "location": "第1章 給水"}]
+    },
+    {
+      "knowledge": "CLOUD-WIND",
+      "domains": ["GARDEN-MAINTENANCE"],
+      "difficulty": "STANDARD",
+      "learning_goal": "架空の雲上庭園で風から植物を保護する方法を選ぶ。",
+      "syllabus_ids": ["CG-2.1"],
+      "weight": 40,
+      "evidence": [{"source": "CLOUD-GARDEN-SYLLABUS", "domain": "GARDEN-MAINTENANCE", "location": "第2章 風対策"}]
+    }
+  ],
+  "official": {"mode": "UNVERIFIED", "sha256": null, "index": null},
+  "approval_candidate": {
+    "approval_ref": "CLOUD-GARDEN-OWNER-FIXTURE",
+    "skill_commit": "0000000000000000000000000000000000000000",
+    "starts_at": "2027-01-01T00:00:00Z",
+    "stops_at": "2028-01-01T00:00:00Z"
+  }
+}

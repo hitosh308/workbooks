@@ -2,6 +2,10 @@
 <?php
 declare(strict_types=1);
 
+use App\Service\Admin\AdminDenied;
+use App\Service\Content\ImportPackage;
+use App\Service\Content\Queue\ProductionConfigInput;
+use App\Service\Content\Queue\ProductionConfigStore;
 use App\Service\Content\Queue\QueueDocument;
 use App\Service\Drive\DriveClient;
 use App\Service\Drive\DriveFailure;
@@ -10,6 +14,7 @@ use App\Service\Drive\DriveHttp;
 use App\Service\Drive\DriveRun;
 use App\Service\Drive\DriveSettings;
 use App\Service\Drive\DriveTokens;
+use App\Service\Drive\ProductionConfigCommands;
 use App\Service\Drive\QueueCommands;
 use App\Service\Drive\RegistrationDrive;
 use App\Service\Drive\SupportRefresh;
@@ -17,6 +22,7 @@ use App\Service\Release\GuestDatabase;
 use App\Service\Release\ProductionGuest;
 use Cake\Database\Connection;
 use Cake\Datasource\ConnectionManager;
+use Psr\Http\Message\StreamInterface;
 
 if (PHP_SAPI !== 'cli') {
     http_response_code(404);
@@ -30,11 +36,19 @@ umask(0077);
 $command = $argv[1] ?? '';
 $id = $argv[2] ?? '';
 if ($command === '--help' && $argc === 2) {
-    echo "Usage: php bin/content-drive {list|metadata ID|download ID LOCAL_NAME|update ROLE|verify ROLE|refresh-support|register-package ID|resend-results}\n";
+    echo 'Usage: php bin/content-drive {list|metadata ID|download ID LOCAL_NAME|update ROLE|verify ROLE|'
+        . "refresh-support|register-package ID|resend-results}\n";
     echo "Fixed file roles: support, results (queue.json is managed by queue commands)\n";
     echo "Staging queue commands: queue-initialize, queue-state, queue-tick, queue-register,\n";
     echo "  queue-hold, queue-resume, queue-official\n";
     echo "Owner issuance: queue-tick --manual-issue (bypass only the JST daily limit)\n";
+    echo "Staging production configuration (requires the private CLI account):\n";
+    echo "  production-config-master CERT EXAM\n";
+    echo "  production-config-dry-run CANDIDATE\n";
+    echo "  production-config-apply CANDIDATE DRY_RUN CERT EXAM APPROVAL_REF STARTS STOPS_OR_DASH SKILL_SHA\n";
+    echo "  production-config-rollback\n";
+    echo "  production-config-queue CANDIDATE REQUEST_ID PRIORITY\n";
+    echo "Offline: production-config-index-sha < official-index.json\n";
     exit(0);
 }
 $expected = [
@@ -42,6 +56,8 @@ $expected = [
     'register-package' => 3, 'resend-results' => 2,
     'queue-initialize' => 2, 'queue-state' => 2, 'queue-tick' => 2, 'queue-register' => 2,
     'queue-hold' => 2, 'queue-resume' => 2, 'queue-official' => 2,
+    'production-config-master' => 4, 'production-config-dry-run' => 3, 'production-config-apply' => 10,
+    'production-config-rollback' => 2, 'production-config-queue' => 5, 'production-config-index-sha' => 2,
 ];
 $manualIssue = $command === 'queue-tick' && $argc === 3 && $id === '--manual-issue';
 if (!isset($expected[$command]) || ($argc !== $expected[$command] && !$manualIssue)) {
@@ -55,7 +71,9 @@ $snapshotId = null;
 $acquiredAt = null;
 $registrationResult = null;
 $queueOperation = str_starts_with($command, 'queue-');
-$automation = $queueOperation || in_array($command, ['refresh-support', 'register-package', 'resend-results'], true);
+$configOperation = str_starts_with($command, 'production-config-');
+$automation = $configOperation || $queueOperation
+    || in_array($command, ['refresh-support', 'register-package', 'resend-results'], true);
 $target = match ($command) {
     'list' => 'pending',
     'queue-register' => 'queue',
@@ -116,6 +134,15 @@ ob_start(static fn(string $buffer): string => '');
 try {
     $root = dirname(__DIR__);
     require_once $root . '/vendor/autoload.php';
+    if ($command === 'production-config-index-sha') {
+        $bytes = stream_get_contents(STDIN, ProductionConfigInput::LIMIT + 1);
+        QueueDocument::check(is_string($bytes) && strlen($bytes) <= ProductionConfigInput::LIMIT, 'config_capacity');
+        $digest = ImportPackage::digest(QueueDocument::decode($bytes));
+        ob_end_clean();
+        fwrite(STDOUT, $digest . "\n");
+        $finished = true;
+        exit(0);
+    }
     require_once $root . '/config/environment.php';
     $environment = match ($root) {
         WORKBOOKS_STAGING_ROOT => 'staging',
@@ -125,6 +152,7 @@ try {
     if (getcwd() !== $root || realpath($root) !== $root || getenv('APP_ENV') !== $environment) {
         throw new DriveFailure('environment');
     }
+    QueueDocument::check(!$configOperation || $environment === 'staging', 'environment');
     $private = dirname($root) . '/.' . basename($root) . '-private';
     $other = dirname($root) . ($environment === 'staging' ? '/.workbooks-private' : '/.staging.workbooks-private');
     $audit('started');
@@ -136,6 +164,7 @@ try {
         $run,
         $command,
         $queueOperation,
+        $configOperation,
         $manualIssue,
         $id,
         $argv,
@@ -146,20 +175,6 @@ try {
         &$registrationResult,
         $audit,
     ): array {
-        $settings = DriveSettings::load($private, $environment, $other);
-        $work = $private . '/drive-work';
-        $drive = static function () use ($settings, $work, $run, $private): DriveClient {
-            $files = new DriveFiles($work);
-            $http = new DriveHttp($settings, $files, $run->admit(...));
-
-            return new DriveClient(
-                $settings,
-                $http,
-                new DriveTokens($settings->credentials($private), $http),
-                $files,
-                $run->admit(...),
-            );
-        };
         $db = static function () use ($root, $environment): Connection {
             require_once $root . '/config/bootstrap.php';
             $connection = ConnectionManager::get('default');
@@ -178,6 +193,32 @@ try {
 
             return $connection;
         };
+        if ($command === 'production-config-master') {
+            return ProductionConfigCommands::master($db(), $argv[2], $argv[3]);
+        }
+        if ($command === 'production-config-rollback') {
+            (new ProductionConfigStore($private))->rollback();
+
+            return ['operation' => 'ROLLED_BACK'];
+        }
+        $settings = DriveSettings::load($private, $environment, $other);
+        $work = $private . '/drive-work';
+        $drive = static function () use ($settings, $work, $run, $private): DriveClient {
+            $files = new DriveFiles($work);
+            $http = new DriveHttp($settings, $files, $run->admit(...));
+
+            return new DriveClient(
+                $settings,
+                $http,
+                new DriveTokens($settings->credentials($private), $http),
+                $files,
+                $run->admit(...),
+            );
+        };
+        if ($configOperation) {
+            return (new ProductionConfigCommands($private, $root, $settings, $drive, $db))
+                ->execute($command, array_slice($argv, 2));
+        }
         if ($queueOperation) {
             $input = [];
             if (!in_array($command, ['queue-initialize', 'queue-register', 'queue-tick', 'queue-official'], true)) {
@@ -229,12 +270,14 @@ try {
             return SupportRefresh::run($settings, $run, $work, $db, $drive, $prepared);
         }
 
-        if ($command === 'update' && $id === 'support' && DriveSettings::exists($work . '/' . SupportRefresh::PENDING)) {
+        if (
+            $command === 'update' && $id === 'support' && DriveSettings::exists($work . '/' . SupportRefresh::PENDING)
+        ) {
             throw new DriveFailure('support_pending', updateUnconfirmed: true);
         }
         $client = $drive();
         if ($command === 'update' && $id === 'results') {
-            return $client->update('results', checkCurrent: static function (\Psr\Http\Message\StreamInterface $body): void {
+            return $client->update('results', checkCurrent: static function (StreamInterface $body): void {
                 $current = json_decode((string)$body, true);
                 if (is_array($current) && ($current['format'] ?? null) === 'aut-registration-results-1') {
                     throw new DriveFailure('results_managed');
@@ -253,9 +296,25 @@ try {
     $body = json_encode($result, JSON_THROW_ON_ERROR) . "\n";
 } catch (Throwable $failure) {
     ob_end_clean();
+    if ($configOperation) {
+        $reason = match (true) {
+            $failure instanceof DriveFailure => $failure->category,
+            $failure instanceof InvalidArgumentException => 'config_schema',
+            $failure instanceof AdminDenied => 'config_document',
+            default => 'private_configuration',
+        };
+        $issue = ['reason' => $reason];
+        if ($reason === 'config_schema' && $failure instanceof InvalidArgumentException) {
+            $issue['paths'] = $failure->getMessage();
+        }
+        fwrite(STDOUT, json_encode(
+            ['operation' => 'ERROR', 'issues' => [$issue]],
+            JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR,
+        ) . "\n");
+    }
     $audit(
         'failed',
-        $failure instanceof DriveFailure ? $failure->category : 'private_configuration',
+        $reason ?? ($failure instanceof DriveFailure ? $failure->category : 'private_configuration'),
         $failure instanceof DriveFailure && $failure->updateUnconfirmed,
         in_array($command, ['queue-tick', 'queue-register'], true) ? [
             'outcome' => $failure instanceof DriveFailure && $failure->retryable ? 'retry_pending' : 'needs_attention',
@@ -283,8 +342,18 @@ if (in_array($command, ['queue-tick', 'queue-register'], true)) {
         'results_pending' => $result['results_pending'] ?? null,
         'sheet_pending' => $result['sheet_pending'] ?? null,
     ]);
+} elseif ($configOperation) {
+    if (($result['operation'] ?? null) === 'ERROR') {
+        $audit('failed', 'config_validation');
+    } else {
+        $audit('succeeded', details: array_intersect_key($result, ['pair' => true, 'sheet_version' => true])
+            + ['change' => $result['operation'] ?? null, 'approval_ref' => $result['approval']['approval_ref'] ?? null]);
+    }
 } else {
     $audit('succeeded');
 }
 fwrite(STDOUT, $body);
 $finished = true;
+if ($configOperation && ($result['operation'] ?? null) === 'ERROR') {
+    exit(1);
+}
