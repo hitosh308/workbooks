@@ -134,6 +134,8 @@ final class PresentationCatalog
      * @param array<string,mixed> $fields Candidate fields. Omitted keys preserve current values.
      * @param array<string,mixed>|null $offer Optional additional/changed offer.
      * @param array<string,mixed>|null $materialGroup Additional edition and offer inputs.
+     * @param array<int,array{cert:array<string,mixed>,exam:?array<string,mixed>}>|null $catalogScopes
+     *   Completed scopes for a catalog patch, including editions planned in the same file.
      * @return array<string,mixed>
      */
     public function plan(
@@ -149,6 +151,7 @@ final class PresentationCatalog
         ?string $revision = null,
         ?string $sourceHash = null,
         ?array $materialGroup = null,
+        ?array $catalogScopes = null,
     ): array {
         if ($kind === 'images' || (in_array($kind, ['schedule', 'materials'], true) && $code === null)) {
             throw new AdminDenied('登録する対象コードを入力してください。', 422);
@@ -161,8 +164,10 @@ final class PresentationCatalog
             ksort($group['editions'], SORT_NUMERIC);
         }
         $editionScopes = [];
-        foreach ($group['editions'] ?? [] as $id => $edition) {
-            $editionScopes[$id] = $this->scope('materials', (int)$scope['cert']['id'], $id, $lock);
+        foreach (array_keys($group['editions'] ?? []) as $editionId) {
+            $id = (int)$editionId;
+            $editionScopes[$id] = $catalogScopes[$id]
+                ?? $this->scope('materials', (int)$scope['cert']['id'], $id, $lock);
         }
         $baseHash = $group === null ? $state['base_hash'] : self::digest([$state['base_hash'], $editionScopes]);
         if (
@@ -205,11 +210,14 @@ final class PresentationCatalog
         if ($kind === 'materials' && empty($state['row']['image_asset_id'])) {
             $data['clear_legacy_image'] = 0;
         }
+        if ($catalogScopes !== null && $state['row'] === null) {
+            $this->requireCatalogCreationFields($kind, $data, $fields);
+        }
         $values = $kind === 'schedule' ? PresentationInput::occurrenceForInput($data) : $data;
         if (array_diff_key($fields, $values)) {
             throw new AdminDenied('管理項目を確認してください。', 422);
         }
-        $holds = $offerChanges = $eligibleOffers = $offers = $editions = $warnings = [];
+        $holds = $offerChanges = $offerDetails = $eligibleOffers = $offers = $editions = $warnings = [];
         $impact = $state['impact'];
         $image = null;
         if ($kind === 'materials') {
@@ -217,9 +225,17 @@ final class PresentationCatalog
             if ($offer !== null) {
                 $offerInputs[] = $offer;
             }
-            [$holds, $offers, $image, $offerChanges, $eligibleOffers] =
-                $this->materialPlan($code ?? '', $data, $offerInputs, $state, $lock);
+            [$holds, $offers, $image, $offerChanges, $eligibleOffers, $offerDetails] =
+                $this->materialPlan($code ?? '', $data, $offerInputs, $state, $lock, $catalogScopes !== null);
             $editions = $this->editionPlan($scope, $editionScopes, $group['editions'] ?? [], $data, $state);
+            if ($catalogScopes !== null) {
+                $submitted = [(int)($scope['exam']['id'] ?? 0) => $fields] + ($group['editions'] ?? []);
+                foreach ($editions as $id => $edition) {
+                    if ($edition['before'] === null && !isset($submitted[$id]['sort_order'])) {
+                        throw new AdminDenied('新規の教材と試験版の関連には表示順が必要です。', 422);
+                    }
+                }
+            }
             $currentImpact = array_column($impact, null, 'exam_version_id');
             $impact = array_values($currentImpact + array_column($editions, 'scope', 'id'));
             if ($group !== null) {
@@ -227,13 +243,18 @@ final class PresentationCatalog
                     static fn(array $row): array => $row['after'],
                     array_slice($editions, 1, null, true),
                 );
-                $group['offers'] = array_map(self::offerForInput(...), $offers);
+                $draftOffers = $catalogScopes === null ? $offers : array_filter(
+                    $offers,
+                    static fn(int $i): bool => $offerDetails[$i]['changed'],
+                    ARRAY_FILTER_USE_KEY,
+                );
+                $group['offers'] = array_values(array_map(self::offerForInput(...), $draftOffers));
                 $offer = null;
             }
             if ($data['isbn'] !== '') {
                 $matches = $this->db->execute(
                     "SELECT code FROM materials WHERE isbn=? AND COALESCE(edition,'')=? AND code<>?
-                     ORDER BY code LIMIT 20",
+                     ORDER BY code LIMIT 20" . ($lock && $catalogScopes !== null ? ' FOR UPDATE' : ''),
                     [$data['isbn'], $data['edition'], $code],
                 )->fetchAll('assoc');
                 if ($matches) {
@@ -267,7 +288,12 @@ final class PresentationCatalog
             if ($kind === 'materials' && in_array($field, ['sort_order', 'learning_purpose'], true)) {
                 continue;
             }
-            if (self::compareValue($before[$field] ?? null) !== self::compareValue($value)) {
+            $old = $before[$field] ?? null;
+            $same = self::compareValue($old) === self::compareValue($value);
+            if ($catalogScopes !== null && $field === 'pass_rate_pct' && $old !== null && $value !== null) {
+                $same = (float)$old === (float)$value;
+            }
+            if (!$same) {
                 $changes[$field] = [$before[$field] ?? null, $value];
             }
         }
@@ -279,7 +305,8 @@ final class PresentationCatalog
         $classification = match (true) {
             $state['row'] === null => 'NEW',
             (bool)$changes || (bool)$offerChanges || $editionChanged
-                || $status !== 'PUBLISHED' || ($image['status'] ?? null) === 'DRAFT' => 'UPDATE',
+                || ($catalogScopes === null && ($status !== 'PUBLISHED' || ($image['status'] ?? null) === 'DRAFT'))
+                => 'UPDATE',
             default => 'UNCHANGED',
         };
         $missing = $this->missing($kind, $data);
@@ -309,6 +336,7 @@ final class PresentationCatalog
             'offers',
             'adScreens',
             'offerChanges',
+            'offerDetails',
             'impact',
             'scope',
             'classification',
@@ -319,6 +347,23 @@ final class PresentationCatalog
             'planHash' => $planHash,
             'targetId' => $state['row'][self::KINDS[$kind][3]] ?? null,
         ];
+    }
+
+    /**
+     * @param array<string,mixed> $data Validated completed presentation fields.
+     * @param array<string,mixed> $fields Supplied keys.
+     */
+    private function requireCatalogCreationFields(string $kind, array $data, array $fields): void
+    {
+        $missing = match ($kind) {
+            'profile' => $data['category'] === null,
+            'metrics' => array_filter($data, static fn(mixed $value): bool => $value !== null) === [],
+            'materials' => !isset($fields['canonical_url'], $fields['source_url']),
+            default => false,
+        };
+        if ($missing) {
+            throw new AdminDenied('新規登録の必須項目と対応する根拠を入力してください。', 422);
+        }
     }
 
     /**
@@ -685,10 +730,17 @@ final class PresentationCatalog
      * @param array<string,mixed> $data Normalized material.
      * @param list<array<string,mixed>> $offerInputs Candidate offer forms.
      * @param array<string,mixed> $state Current material and associations.
-     * @return array{list<string>,list<array<string,mixed>>,?array<string,mixed>,list<array<string,mixed>>,array<int,list<string>>}
+     * @return array{list<string>,list<array<string,mixed>>,?array<string,mixed>,list<array<string,mixed>>,
+     *     array<int,list<string>>,list<array<string,mixed>>}
      */
-    private function materialPlan(string $code, array $data, array $offerInputs, array $state, bool $lock): array
-    {
+    private function materialPlan(
+        string $code,
+        array $data,
+        array $offerInputs,
+        array $state,
+        bool $lock,
+        bool $catalogPatch,
+    ): array {
         $holds = [];
         $canonical = $data['canonical_url'];
         if ($canonical === null || $data['source_url'] === null || $data['checked_on'] === null) {
@@ -720,7 +772,7 @@ final class PresentationCatalog
                 throw new AdminDenied('YouTubeの無料動画には広告・案件リンクを設定できません。', 422);
             }
 
-            return [$holds, [], $image, [], []];
+            return [$holds, [], $image, [], [], []];
         }
         if ($canonical !== null && MaterialCanonicalUrl::registeredOffers($this->db, [$canonical])) {
             throw new AdminDenied('正規URLには登録済みのアフィリエイトURLを使用できません。', 422);
@@ -734,7 +786,7 @@ final class PresentationCatalog
         foreach ($current as $id => $link) {
             $byUrl[$link['affiliate_url']][] = $id;
         }
-        $offers = $selectedIds = $selectedUrls = $changes = $eligibleOffers = [];
+        $offers = $selectedIds = $selectedUrls = $changes = $eligibleOffers = $details = [];
         foreach ($offerInputs as $input) {
             if (!isset($input['id']) && isset($input['previous_url'])) {
                 $ids = is_string($input['previous_url']) ? ($byUrl[$input['previous_url']] ?? []) : [];
@@ -742,6 +794,14 @@ final class PresentationCatalog
                     throw new AdminDenied('差し替え前のURLと販売先を一意に確認してください。', 409);
                 }
                 $input['id'] = $ids[0];
+                if ($catalogPatch && !isset($input['affiliate_url']) && !isset($input['affiliate_html'])) {
+                    $saved = $current[$input['id']];
+                    if ($saved['provider'] !== $input['provider']) {
+                        throw new AdminDenied('販売先の変更には候補URLまたは公式HTMLが必要です。', 422);
+                    }
+                    $input += $saved['affiliate_html'] === null ? ['affiliate_url' => $saved['affiliate_url']]
+                        : ['affiliate_html' => $saved['affiliate_html']];
+                }
             }
             $candidate = PresentationInput::offer($input);
             $url = $candidate['affiliate_url'];
@@ -783,15 +843,20 @@ final class PresentationCatalog
                 $code,
                 $candidate['affiliate_html'],
             );
-            if (!$candidate['approved_screens'] || $candidate['checked_at'] === null) {
-                $holds[] = '販売先 ' . $candidate['provider'] . ' の案件掲載承認またはリンク確認日が未確認です。';
-            }
             $after = [
                 'provider' => $candidate['provider'], 'affiliate_url' => $url,
                 'affiliate_html' => $candidate['affiliate_html'], 'sort_order' => $candidate['sort_order'],
                 'checked_at' => $candidate['checked_at'], 'status' => 'PUBLISHED',
             ];
-            if ($before !== $after) {
+            $comparison = $catalogPatch ? array_diff_key($after, ['status' => true]) : $after;
+            $changed = $before === null || array_intersect_key($before, $comparison) !== $comparison;
+            $details[] = ['before' => $before, 'after' => $after, 'changed' => $changed];
+            if (!$catalogPatch || $changed) {
+                if (!$candidate['approved_screens'] || $candidate['checked_at'] === null) {
+                    $holds[] = '販売先 ' . $candidate['provider'] . ' の案件掲載承認またはリンク確認日が未確認です。';
+                }
+            }
+            if ($changed) {
                 $unchangedCheck = $previous !== null && $before['checked_at'] === $after['checked_at'];
                 $changes[] = compact('before', 'after') + [
                     'id' => $id, 'existing_checked_at' => $unchangedCheck ? $previous['checked_at'] : null,
@@ -810,7 +875,7 @@ final class PresentationCatalog
             }
         }
 
-        return [array_values(array_unique($holds)), $offers, $image, $changes, $eligibleOffers];
+        return [array_values(array_unique($holds)), $offers, $image, $changes, $eligibleOffers, $details];
     }
 
     /**

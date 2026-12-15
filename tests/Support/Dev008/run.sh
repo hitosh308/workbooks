@@ -139,10 +139,16 @@ if [[ "${AUT003_SUPPORT:-0}" == 1 ||
     fi
 fi
 
+if [[ "${IMP_ADM_002_B:-0}" == 1 ]]; then
+    vendor/bin/phpunit tests/Support/Dev008/CatalogImportMysqlTest.php --fail-on-skipped --fail-on-empty-test-suite
+    exit
+fi
+
 if [[ "${AUT005_REGISTRATION:-0}" == 1 ||
     ( "${DEV014_SETTINGS:-0}" == 1 && "${DEV014_BROWSER_ONLY:-0}" != 1 ) ]]; then
     vendor/bin/phpunit tests/Support/Dev008/AutRegistrationMysqlTest.php --fail-on-skipped --fail-on-empty-test-suite
     if [[ "${AUT005_REGISTRATION:-0}" == 1 ]]; then
+        vendor/bin/phpunit tests/Support/Dev008/CatalogImportMysqlTest.php --fail-on-skipped --fail-on-empty-test-suite
         exit
     fi
 fi
