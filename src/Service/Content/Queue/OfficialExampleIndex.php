@@ -3,9 +3,13 @@ declare(strict_types=1);
 
 namespace App\Service\Content\Queue;
 
+use App\Poc07\AtomicFile;
 use App\Service\Content\AutContentPackage;
 use App\Service\Content\ImportPackage;
+use App\Service\Drive\DriveFailure;
+use App\Service\Drive\DriveSettings;
 use DateTimeImmutable;
+use RuntimeException;
 use WorkbooksPrivateJson;
 
 /** Verify the independently approved inventory and bind the matching comparison projection. */
@@ -15,16 +19,46 @@ final readonly class OfficialExampleIndex
      * @var array<string,mixed>
      */
     private array $population;
+    /**
+     * @var array<string,mixed>
+     */
+    private array $index;
+    private string $home;
 
-    /** Read only the approved local inventory and the original bytes it identifies. */
-    public function __construct(string $private, QueueProfile $profile)
+    /**
+     * Read the legacy index, a pair-specific index, or the original already sealed at issuance.
+     *
+     * @param \App\Service\Content\Queue\QueueProfile|array<string,mixed> $profile
+     * @param array<string,mixed>|null $frozen
+     */
+    public function __construct(string $private, QueueProfile|array $profile, ?array $frozen = null)
     {
         $home = $private . '/aut-official';
-        WorkbooksPrivateJson::directory($home, writable: false);
-        $index = QueueDocument::read($home . '/index.json');
-        $identity = $profile->identity();
-        $public = $profile->officialMode === QueueProfile::PUBLIC_REFERENCE;
-        QueueDocument::check(ImportPackage::digest($index) === $profile->officialIndex
+        $identity = $profile instanceof QueueProfile ? $profile->identity() : $profile;
+        $mode = $profile instanceof QueueProfile ? $profile->officialMode : ($profile['official_mode'] ?? null);
+        $sha = $profile instanceof QueueProfile ? $profile->officialIndex : ($profile['official_index_sha256'] ?? null);
+        QueueDocument::check(
+            QueueDocument::code($identity['certification'] ?? null)
+            && QueueDocument::examCode($identity['exam'] ?? null) && QueueDocument::digest($sha)
+            && in_array($mode, [QueueProfile::PUBLIC_REFERENCE, QueueProfile::RETAINED_ORIGINAL], true),
+            'official_index',
+        );
+        if (is_array($profile)) {
+            $home .= '/' . $identity['certification'] . '/' . $identity['exam'];
+        }
+        $this->home = $home;
+        if ($frozen === null) {
+            try {
+                WorkbooksPrivateJson::directory($home, writable: false);
+                $index = QueueDocument::read($home . '/index.json');
+            } catch (RuntimeException) {
+                throw new DriveFailure('official_index');
+            }
+        } else {
+            $index = $frozen;
+        }
+        $public = $mode === QueueProfile::PUBLIC_REFERENCE;
+        QueueDocument::check(ImportPackage::digest($index) === $sha
             && ($index['format'] ?? null) === ($public
                 ? 'aut-official-public-reference-1' : 'aut-official-example-index-1')
             && ($index['status'] ?? null) === 'VERIFIED'
@@ -35,6 +69,7 @@ final readonly class OfficialExampleIndex
             && AutContentPackage::instant($index['acquired_at']) <= new DateTimeImmutable()
             && is_array($index['sources'] ?? null) && array_is_list($index['sources']) && $index['sources'] !== []
             && is_int($index['count'] ?? null) && $index['count'] >= 0 && $index['count'] <= 500, 'official_index');
+        $this->index = $index;
 
         if ($public) {
             self::checkPublicIndex($index);
@@ -46,7 +81,9 @@ final readonly class OfficialExampleIndex
         $rows = [];
         foreach ($index['sources'] as $source) {
             QueueDocument::check(is_array($source), 'official_index');
-            $this->checkSource($home, $source);
+            self::checkSource($source);
+            self::original($source, $frozen === null ? $home . '/' . $source['original']
+                : $private . '/aut-official-original-' . $source['sha256']);
             foreach ($source['examples'] as $entry) {
                 QueueDocument::check(is_array($entry) && QueueDocument::code($entry['id'] ?? null)
                     && !isset($rows[$entry['id']])
@@ -78,6 +115,28 @@ final readonly class OfficialExampleIndex
     public function population(): array
     {
         return $this->population;
+    }
+
+    /** @return array<string,mixed> The verified index whose logical digest was approved. */
+    public function preserve(string $private): array
+    {
+        if ($this->index['format'] === 'aut-official-example-index-1') {
+            foreach ($this->index['sources'] as $source) {
+                $path = $private . '/aut-official-original-' . $source['sha256'];
+                if (DriveSettings::exists($path)) {
+                    self::original($source, $path);
+                } else {
+                    $bytes = self::original($source, $this->home . '/' . $source['original']);
+                    try {
+                        AtomicFile::replace($path, $bytes);
+                    } catch (RuntimeException) {
+                        throw new DriveFailure('queue_storage', retryable: true);
+                    }
+                }
+            }
+        }
+
+        return $this->index;
     }
 
     /**
@@ -134,7 +193,7 @@ final readonly class OfficialExampleIndex
     }
 
     /** @param array<string,mixed> $source */
-    private function checkSource(string $home, array $source): void
+    private static function checkSource(array $source): void
     {
         $url = is_string($source['url'] ?? null) ? parse_url($source['url']) : false;
         QueueDocument::check(is_array($url) && ($url['scheme'] ?? null) === 'https' && !empty($url['host'])
@@ -148,16 +207,21 @@ final readonly class OfficialExampleIndex
             && is_int($source['size'] ?? null) && $source['size'] > 0 && $source['size'] <= 33554432
             && is_array($source['examples'] ?? null) && array_is_list($source['examples'])
             && ($source['count'] ?? null) === count($source['examples']), 'official_index');
-        $original = WorkbooksPrivateJson::open($home . '/' . $source['original']);
+    }
+
+    /** @param array<string,mixed> $source */
+    private static function original(array $source, string $path): string
+    {
         try {
-            $hash = hash_init('sha256');
-            $size = hash_update_stream($hash, $original, $source['size'] + 1);
-            QueueDocument::check(
-                $size === $source['size'] && hash_final($hash) === $source['sha256'],
-                'official_original',
-            );
-        } finally {
-            fclose($original);
+            $bytes = QueueDocument::readBytes($path, $source['size']);
+        } catch (RuntimeException) {
+            throw new DriveFailure('official_original');
         }
+        QueueDocument::check(
+            strlen($bytes) === $source['size'] && hash('sha256', $bytes) === $source['sha256'],
+            'official_original',
+        );
+
+        return $bytes;
     }
 }

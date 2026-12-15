@@ -18,17 +18,20 @@ final class ProductionProfiles
      * @param array<string,mixed> $raw
      * @return array<string,mixed>
      */
-    public static function snapshot(array $raw, ?string $selected = null): array
-    {
+    public static function snapshot(
+        array $raw,
+        ?string $selected = null,
+        string $certification = AutQualityRule::CERTIFICATION,
+        string $exam = AutQualityRule::EXAM,
+    ): array {
         QueueDocument::check(strlen(json_encode($raw, JSON_THROW_ON_ERROR)) <= 1048576, 'queue_capacity');
         $profiles = self::rows($raw['profiles'] ?? null, self::PROFILES, 100);
         $allocations = self::rows($raw['allocations'] ?? null, self::ALLOCATIONS, 10000);
         $byId = $slots = $seen = [];
         foreach ($profiles as $row) {
-            [$id, $certification, $exam, $type, $choices, $enabled, $requested] = $row;
+            [$id, $certCode, $examCode, $type, $choices, $enabled, $requested] = $row;
             QueueDocument::check(QueueDocument::code($id) && !isset($byId[$id])
-                && QueueDocument::code($certification) && is_string($exam)
-                && preg_match('/\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z/', $exam) === 1
+                && QueueDocument::code($certCode) && QueueDocument::examCode($examCode)
                 && $type === 'SINGLE_CHOICE' && $choices === 4 && is_bool($enabled)
                 && $requested === 50, 'queue_configuration');
             $byId[$id] = $row;
@@ -52,17 +55,14 @@ final class ProductionProfiles
         foreach ($byId as $id => $row) {
             QueueDocument::check(isset($slots[$id]), 'queue_configuration');
         }
-        if ($selected === null) {
-            $enabled = array_keys(array_filter($byId, static fn(array $row): bool => $row[5]));
-            QueueDocument::check(count($enabled) === 1, 'queue_configuration');
-            $selected = $enabled[0];
-        }
-        $profile = $byId[$selected] ?? null;
+        $enabled = array_keys(array_filter($byId, static fn(array $row): bool => $row[5]
+            && $row[1] === $certification && $row[2] === $exam));
+        QueueDocument::check(count($enabled) <= 1, 'queue_configuration');
         QueueDocument::check(
-            $profile !== null && $profile[5] === true
-            && $profile[1] === AutQualityRule::CERTIFICATION && $profile[2] === AutQualityRule::EXAM,
-            'queue_plan_scope',
+            $enabled && ($selected === null || $selected === $enabled[0]),
+            $selected === null ? 'queue_configuration' : 'queue_plan_scope',
         );
+        $selected = $enabled[0];
 
         return ['profile_id' => $selected, 'allocation' => $slots[$selected], 'original' => $raw];
     }

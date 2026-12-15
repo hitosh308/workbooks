@@ -11,6 +11,7 @@ use App\Service\Content\AutRegistration;
 use App\Service\Content\AutRegistrationRequest;
 use App\Service\Content\AutRegistrationResults;
 use App\Service\Content\ImportPackage;
+use App\Service\Content\Queue\ApprovedProduction;
 use App\Service\Content\Queue\BatchEvidence;
 use App\Service\Content\Queue\BatchQueue;
 use App\Service\Content\Queue\OfficialExampleIndex;
@@ -44,6 +45,7 @@ final class BatchCommands
         private Closure $database,
         private QueueProfile $profile,
         private ?Closure $audit = null,
+        private bool $isolatedApprovalPath = false,
     ) {
     }
 
@@ -56,6 +58,24 @@ final class BatchCommands
         $this->settings->resultsSheetUrl();
         $queue = $this->queue = new BatchQueue($this->private, $this->profile, $command === 'queue-initialize');
         $entry = $queue->active();
+        $requested = $command === 'queue-state' && isset($input['request_id'])
+            ? $queue->state()['entries'][$input['request_id']] ?? null : $entry;
+        if ($requested !== null && ($requested['request']['format'] ?? null) === ApprovedProduction::FORMAT) {
+            ApprovedProduction::restore($this->private, $this->work, $requested);
+            if ($command !== 'queue-state') {
+                QueueDocument::check(
+                    $this->isolatedApprovalPath && $command === 'queue-tick',
+                    'approval_path_inactive',
+                );
+                $this->run->admitQueue();
+                $queue->next(($this->client)()->queueRows(), new DateTimeImmutable(), approvedPath: true);
+            }
+
+            return $requested;
+        }
+        if ($command === 'queue-state' && ($entry['request']['format'] ?? null) === ApprovedProduction::FORMAT) {
+            return $requested ?? throw new DriveFailure('queue_request');
+        }
         if (isset($entry['production_ref']) || isset($entry['production_snapshot'])) {
             $this->profile = $this->profile->withProduction(
                 isset($entry['production_ref'])
@@ -114,6 +134,9 @@ final class BatchCommands
         if (!$entry && $command === 'queue-tick') {
             $entry = $this->prepare($manualIssue);
             $queue = $this->queue;
+            if ($entry !== null && ($entry['request']['format'] ?? null) === ApprovedProduction::FORMAT) {
+                return $entry;
+            }
         }
         if (!$entry) {
             if ($queue->state()['waiting']) {
@@ -208,17 +231,28 @@ final class BatchCommands
     private function prepare(bool $manualIssue): ?array
     {
         $sheet = $this->drive->queueSnapshot();
-        $input = $this->queue->next($sheet['rows'], new DateTimeImmutable(), $manualIssue);
+        $input = $this->queue->next($sheet['rows'], new DateTimeImmutable(), $manualIssue, $this->isolatedApprovalPath);
         if ($input === null) {
             return null;
         }
         $source = $this->profile->productionSource();
-        $snapshot = $source === 'sheets'
-            ? ProductionProfiles::snapshot($this->drive->productionRows($sheet['version']))
-            : $this->profile->production();
-        $this->profile = $this->profile->withProduction($snapshot, $this->settings->queueScope());
-        $this->queue = new BatchQueue($this->private, $this->profile);
-        $official = (new OfficialExampleIndex($this->private, $this->profile))->population();
+        $approved = null;
+        $official = [];
+        if ($this->isolatedApprovalPath) {
+            QueueDocument::check($source === 'sheets', 'queue_configuration');
+            $approved = ApprovedProduction::select(
+                $this->private,
+                $input,
+                fn() => $this->drive->productionRows($sheet['version']),
+            );
+        } else {
+            $snapshot = $source === 'sheets'
+                ? ProductionProfiles::snapshot($this->drive->productionRows($sheet['version']))
+                : $this->profile->production();
+            $this->profile = $this->profile->withProduction($snapshot, $this->settings->queueScope());
+            $this->queue = new BatchQueue($this->private, $this->profile);
+            $official = (new OfficialExampleIndex($this->private, $this->profile))->population();
+        }
         $projection = $this->files->projection($this->queue, $this->db);
         $update = SupportRefresh::run(
             $this->settings,
@@ -244,7 +278,18 @@ final class BatchCommands
         $archive = $this->work . '/support-' . $update['snapshot_id'] . '.zip';
         $raw = file_get_contents($this->work . '/support.zip');
         QueueDocument::check(is_string($raw) && hash('sha256', $raw) === $receipt['zip_sha256'], 'queue_storage');
-        AtomicFile::replace($archive, $raw);
+        if (DriveSettings::exists($archive)) {
+            ProductionSnapshot::supportPath($this->work, $receipt);
+        } else {
+            AtomicFile::replace($archive, $raw);
+        }
+
+        if ($approved !== null) {
+            QueueDocument::check($this->drive->queueSnapshot() === $sheet, 'queue_request_changed');
+            $this->run->admitQueue();
+
+            return $this->queue->stageApproved($input, $receipt, $this->work, $approved, $this->settings);
+        }
 
         return $this->queue->stage($input, $receipt, $data['coverage'], $official, $this->settings);
     }

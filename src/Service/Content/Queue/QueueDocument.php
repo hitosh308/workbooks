@@ -74,6 +74,12 @@ final class QueueDocument
         return is_string($value) && preg_match('/\A[A-Za-z][A-Za-z0-9_-]{0,63}\z/', $value) === 1;
     }
 
+    /** Exam version codes may start with a digit. */
+    public static function examCode(mixed $value): bool
+    {
+        return is_string($value) && preg_match('/\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z/', $value) === 1;
+    }
+
     /** Recognize a canonical SHA-256 digest. */
     public static function digest(mixed $value): bool
     {

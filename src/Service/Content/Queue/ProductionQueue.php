@@ -108,6 +108,8 @@ final class ProductionQueue
         $id = $pending[0][2];
         $entry = $this->state['entries'][$id];
         $identity = $this->profile->identity();
+        QueueDocument::check($entry['input']['certification'] === $identity['certification']
+            && $entry['input']['exam'] === $identity['exam'], 'queue_plan_scope');
         AutQualityRule::requireActive($identity, $now, $this->profile->environment);
         $uuid = random_bytes(16);
         $uuid[6] = chr((ord($uuid[6]) & 0x0f) | 0x40);
@@ -493,7 +495,7 @@ final class ProductionQueue
     {
         QueueDocument::check(array_is_list($row) && count($row) === 7
             && QueueDocument::code($row[0]) && is_int($row[1]) && $row[1] >= 0 && $row[1] <= 999999
-            && $row[2] === AutQualityRule::CERTIFICATION && $row[3] === AutQualityRule::EXAM
+            && QueueDocument::code($row[2]) && QueueDocument::examCode($row[3])
             && is_int($row[4]) && $row[4] >= 1 && $row[4] <= $maximum
             && is_string($row[5]) && strlen($row[5]) <= 4096 && !str_starts_with(ltrim($row[5]), '=')
             && is_bool($row[6]), 'queue_sheet');

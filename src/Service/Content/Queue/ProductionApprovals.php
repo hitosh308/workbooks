@@ -51,7 +51,7 @@ final readonly class ProductionApprovals
             QueueDocument::check($item instanceof stdClass, 'approval_configuration');
             $row = (array)$item;
             QueueDocument::check(!array_diff(self::FIELDS, array_keys($row)) && count($row) === count(self::FIELDS)
-                && QueueDocument::code($row['certification']) && self::examCode($row['exam'])
+                && QueueDocument::code($row['certification']) && QueueDocument::examCode($row['exam'])
                 && is_bool($row['enabled']) && QueueDocument::code($row['approval_ref'])
                 && $row['rule_version'] === AutQualityRule::BATCH
                 && AutQualityRule::validSkillCommit($row['skill_commit'])
@@ -100,7 +100,7 @@ final readonly class ProductionApprovals
     public function requireActive(string $certification, string $exam): array
     {
         $now = $this->admissionTime();
-        QueueDocument::check(QueueDocument::code($certification) && self::examCode($exam), 'approval_scope');
+        QueueDocument::check(QueueDocument::code($certification) && QueueDocument::examCode($exam), 'approval_scope');
         $entry = $this->entries[$certification . ':' . $exam] ?? null;
         QueueDocument::check($entry !== null && self::allowsAt($entry, $now), 'approval_scope');
 
@@ -150,11 +150,5 @@ final readonly class ProductionApprovals
     {
         return $entry['approval']['enabled'] === true && $entry['starts'] <= $now
             && ($entry['stops'] === null || $now < $entry['stops']);
-    }
-
-    /** Exam versions may begin with a digit, as in the existing request and ZIP contracts. */
-    private static function examCode(mixed $value): bool
-    {
-        return is_string($value) && preg_match('/\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z/', $value) === 1;
     }
 }

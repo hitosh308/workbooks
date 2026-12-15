@@ -3,13 +3,23 @@ declare(strict_types=1);
 
 namespace App\Test\Support\Dev008;
 
+use App\Service\Content\AutQualityRule;
 use App\Service\Content\ContentExport;
+use App\Service\Content\ImportPackage;
+use App\Service\Content\Queue\ApprovedProduction;
 use App\Service\Content\Queue\BatchQueue;
+use App\Service\Content\Queue\ProductionApprovals;
+use App\Service\Content\Queue\ProductionQueue;
+use App\Service\Content\Queue\ProductionSnapshot;
 use App\Service\Content\Queue\QueueDocument;
+use App\Service\Content\Queue\QueueProfile;
 use App\Service\Content\SupportSnapshot;
+use App\Service\Drive\BatchCommands;
+use App\Service\Drive\BatchFiles;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveRun;
 use App\Service\Drive\DriveSettings;
+use App\Service\Drive\ProductionProfiles;
 use App\Service\Drive\SupportArchive;
 use App\Service\Drive\SupportReceipts;
 use App\Service\Drive\SupportRefresh;
@@ -19,11 +29,14 @@ use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Database\Exception\QueryException;
 use Closure;
+use DateTimeImmutable;
 use FilesystemIterator;
 use Laminas\Diactoros\Stream;
 use PHPUnit\Framework\Attributes\TestWith;
 use Psr\Http\Message\RequestInterface;
+use ReflectionClass;
 use RuntimeException;
+use StagingAutPreservation;
 use ZipArchive;
 
 final class SupportSnapshotMysqlTest extends DriveClientTest
@@ -52,6 +65,357 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
     public function testRefreshStagesMysqlArchiveAndReconcilesLostPatchResponse(): void
     {
         $this->assertMysqlArchiveUpdate($this->reader);
+    }
+
+    public function testApprovedQueueFreezesExactPairsAndRestoresOriginals(): void
+    {
+        $this->profile([
+            'support_enabled' => '1', 'queue_enabled' => '1', 'queue_file_id' => 'fixed-queue',
+            'queue_sheet_id' => 'owner-sheet', 'queue_owner_email' => 'owner@example.invalid',
+            'queue_worker_email' => 'worker@example.invalid', 'request_folder_id' => 'requests',
+            'processed_folder_id' => 'processed', 'evidence_folder_id' => 'evidence',
+            'results_sheet_id' => 'display', 'results_tab_id' => '42',
+        ]);
+        $scopes = [['sample-ai', '2026'], ['sample-ai', '2025'], ['sample-empty', '2026']];
+        $rows = [ProductionQueue::INPUTS];
+        $profiles = [ProductionProfiles::PROFILES];
+        $allocations = [ProductionProfiles::ALLOCATIONS];
+        $approvals = [];
+        $entries = [];
+        $db = $this->writer;
+        try {
+            foreach ($scopes as $i => [$certification, $exam]) {
+                $id = 'fixture-' . $i;
+                $topic = 'aut016b-topic-' . $i;
+                $domain = 'aut016b-domain-' . $i;
+                $db->execute("INSERT INTO knowledge_items (code,name,status,created,modified)
+                    VALUES (?,?,'PUBLISHED',UTC_TIMESTAMP(),UTC_TIMESTAMP())", [$topic, $topic]);
+                $db->execute(
+                    "INSERT INTO exam_domains (exam_version_id,code,name,sort_order,status,created,modified)
+                    SELECT e.id,?,?,99,'PUBLISHED',UTC_TIMESTAMP(),UTC_TIMESTAMP() FROM exam_versions e
+                    JOIN certifications c ON c.id=e.certification_id WHERE c.code=? AND e.code=?",
+                    [$domain, $domain, $certification, $exam],
+                );
+                $db->execute(
+                    "INSERT INTO exam_domain_knowledge_items (exam_domain_id,knowledge_item_id)
+                    SELECT d.id,k.id FROM exam_domains d JOIN knowledge_items k ON k.code=? WHERE d.code=?",
+                    [$topic, $domain],
+                );
+                $rows[] = [$id, min($i, 1), $certification, $exam, 50, $id, true];
+                $profiles[] = [$id, $certification, $exam, 'SINGLE_CHOICE', 4, true, 50];
+                $allocations[] = [$id, $topic, json_encode([$domain]), 'STANDARD', $id, '["S1"]', 4];
+                $approvals[] = $this->approvedIndex($certification, $exam, $i);
+            }
+            $this->exerciseApprovedQueue($rows, $profiles, $allocations, $approvals, $entries);
+            $this->restoreApprovedQueue($entries);
+        } finally {
+            putenv('APP_ENV=dev004-isolated');
+            $db->execute("DELETE FROM exam_domain_knowledge_items WHERE exam_domain_id IN
+                (SELECT id FROM exam_domains WHERE code LIKE 'aut016b-domain-%')");
+            $db->execute("DELETE FROM exam_domains WHERE code LIKE 'aut016b-domain-%'");
+            $db->execute("DELETE FROM knowledge_items WHERE code LIKE 'aut016b-topic-%'");
+        }
+    }
+
+    private function approvedIndex(string $certification, string $exam, int $number): array
+    {
+        $home = "$this->private/aut-official/$certification/$exam";
+        self::assertTrue(mkdir($home, 0700, true));
+        $public = $number !== 1;
+        $source = ['id' => 'official', 'url' => 'https://example.invalid/test', 'terms' => 'fixture rights',
+            'edition' => 'fixture-' . $number, 'count' => 0, 'examples' => []];
+        if ($public) {
+            $source += ['scope' => 'fixture', 'checked_at' => '2020-01-01T00:00:00Z', 'checked_by' => 'fixture',
+                'result' => 'REFERENCE_PERMITTED'];
+        } else {
+            $bytes = 'Synthetic retained original';
+            $sha = hash('sha256', $bytes);
+            $source += ['acquired_at' => '2020-01-01T00:00:00Z', 'sha256' => $sha, 'size' => strlen($bytes),
+                'original' => 'sha-' . $sha];
+            $this->write($home . '/' . $source['original'], $bytes);
+        }
+        $index = ['format' => $public ? 'aut-official-public-reference-1' : 'aut-official-example-index-1',
+            'status' => 'VERIFIED', 'certification' => $certification, 'exam' => $exam, 'basis' => 'fixture-' . $number,
+            'acquired_at' => '2020-01-01T00:00:00Z', 'count' => 0, 'sources' => [$source]];
+        QueueDocument::save($home . '/index.json', $index);
+
+        return ['certification' => $certification, 'exam' => $exam, 'enabled' => true,
+            'approval_ref' => 'APPROVED-' . $number, 'rule_version' => AutQualityRule::BATCH,
+            'skill_commit' => str_repeat((string)$number, 40), 'starts_at' => '2020-01-01T00:00:00Z', 'stops_at' => null,
+            'required_checks' => AutQualityRule::REQUIRED, 'media' => 'NONE', 'masters' => 'EXISTING_ONLY',
+            'official_mode' => $public ? QueueProfile::PUBLIC_REFERENCE : QueueProfile::RETAINED_ORIGINAL,
+            'official_index_sha256' => ImportPackage::digest($index)];
+    }
+
+    private function exerciseApprovedQueue(
+        array $rows,
+        array $profiles,
+        array $allocations,
+        array $approvals,
+        array &$entries,
+    ): void {
+        $private = $this->private;
+        $path = "$private/aut-batch-state.json";
+        $approvalFile = "$private/" . ProductionApprovals::FILE;
+        $configure = static fn(array $rows) => QueueDocument::save($approvalFile, [
+            'format' => 'aut-production-approvals-1', 'environment' => 'staging', 'approvals' => $rows,
+        ]);
+        $configure($approvals);
+        QueueDocument::save("$private/aut-queue-state.json", [
+            'format' => 'aut-production-queue-1', 'environment' => 'staging', 'generation' => 'old-generation',
+            'active' => null, 'last_day' => null, 'entries' => ['used' => ['state' => 'HELD',
+                'request' => ['run_id' => 'run-' . str_repeat('f', 32)]]],
+        ]);
+        $profileData = ['format' => 'aut-queue-profile-3', 'environment' => 'staging', 'generation' => 'new-generation',
+            'worker' => 'fixture-worker', 'method' => QueueProfile::WORK_PROCESS,
+            'evidence_rule' => QueueProfile::EVIDENCE_RULE, 'production_source' => 'sheets',
+            'rule_version' => AutQualityRule::BATCH, 'approval_ref' => AutQualityRule::BATCH_APPROVAL,
+            'skill_commit' => str_repeat('f', 40), 'max_requested' => 50,
+            'official_mode' => QueueProfile::PUBLIC_REFERENCE, 'official_index_sha256' => str_repeat('f', 64),
+            'allocation' => [['knowledge' => 'unused', 'domains' => ['unused'], 'difficulty' => 'STANDARD',
+                'choice_count' => 4, 'learning_goal' => 'legacy fixture', 'syllabus_ids' => ['S1'], 'weight' => 1]]];
+        QueueDocument::save("$private/aut-queue-profile.json", $profileData);
+        $settings = DriveSettings::load($private, 'staging');
+        $profile = QueueProfile::load($private, $settings);
+        $run = new DriveRun($private, 'staging');
+        $run->exclusive(fn() => new BatchQueue($private, $profile, true));
+        $version = '7';
+        $rows[] = ['used', 0, 'sample-ai', '2026', 50, 'terminal', true];
+        $originalRows = $rows;
+        $this->useApprovedSheets($rows, $profiles, $allocations, $version);
+        putenv('APP_ENV=staging');
+        $command = fn(string $name = 'queue-tick', array $input = [], bool $isolated = true) => $run->exclusive(fn() => (new BatchCommands(
+            $private,
+            $this->work,
+            $settings,
+            $run,
+            $this->client(...),
+            fn() => $this->reader,
+            $profile,
+            isolatedApprovalPath: $isolated,
+        ))->execute($name, $input));
+        $this->failure('queue_plan_scope', fn() => $command(isolated: false));
+        foreach (
+            [[], [['enabled' => false]], [['starts_at' => '2999-01-01T00:00:00Z']],
+            [['stops_at' => '2020-01-02T00:00:00Z']]] as $override
+        ) {
+            $configure($override ? [$override[0] + $approvals[0], $approvals[1], $approvals[2]]
+                : array_slice($approvals, 1));
+            $this->failure('approval_scope', $command);
+            self::assertNull(QueueDocument::read($path)['active']);
+        }
+        $configure($approvals);
+        QueueDocument::save("$private/aut-queue.stop", ['test' => true]);
+        $this->failure('queue_stopped', $command);
+        unlink("$private/aut-queue.stop");
+        $index = "$private/aut-official/sample-ai/2026/index.json";
+        $original = QueueDocument::read($index);
+        $other = QueueDocument::read("$private/aut-official/sample-empty/2026/index.json");
+        QueueDocument::save($index, $other);
+        $configure([['official_index_sha256' => ImportPackage::digest($other)] + $approvals[0],
+            $approvals[1], $approvals[2]]);
+        $this->failure('official_index', $command);
+        $unconfirmed = ['status' => 'PENDING'] + $original;
+        QueueDocument::save($index, $unconfirmed);
+        $configure([['official_index_sha256' => ImportPackage::digest($unconfirmed)] + $approvals[0],
+            $approvals[1], $approvals[2]]);
+        $this->failure('official_index', $command);
+        $configure($approvals);
+        QueueDocument::save($index, ['basis' => 'modified'] + $original);
+        $this->failure('official_index', $command);
+        QueueDocument::save($index, $original);
+        $legacyBytes = file_get_contents("$private/aut-queue-state.json");
+        $topic = $allocations[1][1];
+        $allocations[1][1] = $allocations[3][1];
+        $this->failure('queue_plan_scope', $command);
+        $allocations[1][1] = $topic;
+        foreach ($approvals as $i => $approval) {
+            $entry = $command();
+            $request = $entry['request'];
+            self::assertSame('PREPARED', $entry['state']);
+            self::assertFalse($entry['published']);
+            self::assertSame('fixture-' . $i, $request['request_id']);
+            self::assertSame($approval['certification'], $request['certification']);
+            self::assertSame($approval['exam'], $request['exam']);
+            self::assertSame($approval['skill_commit'], $request['skill_commit']);
+            self::assertSame($approval['approval_ref'], $request['approval_ref']);
+            self::assertSame($approval['official_index_sha256'], $request['evidence_policy']['official_index_sha256']);
+            self::assertSame(array_fill(0, 50, 'aut016b-topic-' . $i), array_column($request['plan'], 'knowledge'));
+            $frozen = ApprovedProduction::restore($private, $this->work, $entry);
+            self::assertSame($approval + ['environment' => 'staging'], $frozen['approval']);
+            self::assertSame($version, $frozen['production']['original']['version']);
+            self::assertSame('fixture-' . $i, $frozen['official']['basis']);
+            $support = BatchFiles::readSupport(
+                ProductionSnapshot::supportPath($this->work, $request['support']),
+                $request['support'],
+                $settings->maxBytes(),
+            );
+            self::assertContains('sample-ai', array_column($support['authoring']['questions'], 'certification'));
+            $configure([]);
+            $version = (string)((int)$version + 1);
+            $rows = [$originalRows[0], ...array_reverse(array_slice($originalRows, 1))];
+            self::assertSame($entry, $command());
+            self::assertSame($entry, $command('queue-state', ['request_id' => $request['request_id']], false));
+            $this->failure('approval_path_inactive', fn() => $command('queue-register'));
+            $rows = $originalRows;
+            $rows[$i + 1][5] = 'changed condition';
+            $this->failure('queue_request_changed', $command);
+            $rows = [$originalRows[0], ...array_reverse(array_slice($originalRows, 1))];
+            $entries[] = $entry;
+            $configure($approvals);
+            // Advance the isolated journal after terminal delivery without changing the process clock.
+            $run->exclusive(function () use ($path, $private, $profile, $entry, $rows): void {
+                $queue = new BatchQueue($private, $profile);
+                $held = array_replace($entry, ['state' => 'HELD', 'sheet_pending' => false]);
+                $queue->put($held);
+                $queue->delivered($held);
+                self::assertNull($queue->next($rows, new DateTimeImmutable(), true, true));
+                $state = $queue->state();
+                $state['last_day'] = '2020-01-01';
+                QueueDocument::save($path, $state);
+                $this->failure('queue_request_used', fn() => $queue->stage(
+                    $entry['input'],
+                    [],
+                    [],
+                    [],
+                    DriveSettings::load($private, 'staging'),
+                ));
+            });
+        }
+        self::assertSame($legacyBytes, file_get_contents("$private/aut-queue-state.json"));
+        self::assertSame(['used'], QueueDocument::read($path)['used']);
+        self::assertSame(0, (int)$this->reader->execute('SELECT COUNT(*) FROM aut_registration_results')->fetchColumn(0));
+    }
+
+    private function useApprovedSheets(
+        array &$rows,
+        array &$profiles,
+        array &$allocations,
+        string &$version,
+    ): void {
+        $this->override = static function (RequestInterface $request) use (&$rows, &$profiles, &$allocations, &$version) {
+            if ($request->getMethod() !== 'GET') {
+                return null;
+            }
+            $uri = $request->getUri();
+            if ($uri->getHost() === 'sheets.googleapis.com') {
+                return str_ends_with($uri->getPath(), '/values:batchGet')
+                    ? [200, ['valueRanges' => [['range' => 'Profiles!A1:G4', 'values' => $profiles],
+                        ['range' => 'Allocations!A1:G4', 'values' => $allocations]]]]
+                    : [200, ['values' => $rows]];
+            }
+            $id = basename($uri->getPath());
+
+            return match ($id) {
+                'owner-sheet' => [200, ['id' => $id, 'trashed' => false, 'parents' => ['requests'],
+                    'mimeType' => 'application/vnd.google-apps.spreadsheet', 'version' => $version,
+                    'owners' => [['emailAddress' => 'owner@example.invalid']], 'capabilities' => ['canEdit' => false]]],
+                'requests', 'evidence' => [200, ['id' => $id, 'trashed' => false, 'parents' => ['exchange'],
+                    'mimeType' => DriveSettings::FOLDER]],
+                'files' => [200, ['files' => []]],
+                'results' => str_contains($uri->getQuery(), 'alt=media') ? [200, '{}']
+                    : [200, ['id' => $id, 'trashed' => false, 'parents' => ['results-folder'], 'size' => '2',
+                        'sha256Checksum' => hash('sha256', '{}'), 'mimeType' => DriveSettings::JSON, 'version' => '1',
+                        'name' => 'results.json']],
+                default => null,
+            };
+        };
+    }
+
+    private function restoreApprovedQueue(array $entries): void
+    {
+        require_once ROOT . '/bin/deploy-staging-aut.php';
+        $private = $this->private;
+        $capture = "$private/deploy-aut";
+        $restored = "$private/restored";
+        self::assertTrue(mkdir($capture, 0700));
+        self::assertTrue(mkdir("$restored/drive-work", 0700, true));
+        $reflection = new ReflectionClass(StagingAutPreservation::class);
+        $backup = $reflection->newInstanceWithoutConstructor();
+        foreach (['root' => "$private/app", 'private' => $private, 'output' => $capture] as $key => $value) {
+            $reflection->getProperty($key)->setValue($backup, $value);
+        }
+        $sources = $reflection->getMethod('sources')->invoke($backup);
+        self::assertArrayHasKey("$private/" . ProductionApprovals::FILE, $sources);
+        self::assertArrayHasKey("$private/aut-official/sample-ai/2025/index.json", $sources);
+        self::assertCount(1, glob("$private/aut-official-original-*"));
+        $reflection->getMethod('captureLocal')->invoke($backup, $sources);
+        $archive = $capture;
+        $restic = getenv('AUT016B_RESTIC');
+        if ($restic !== false) {
+            $pass = "$private/restic-password";
+            $this->write($pass, bin2hex(random_bytes(32)));
+            $command = [$restic, '--no-cache', '--repo', "$private/restic-repo", '--password-file', $pass];
+            $this->restic([...$command, 'init']);
+            $this->restic([...$command, 'backup', $capture]);
+            $readback = "$private/readback";
+            $this->restic([...$command, 'restore', 'latest:' . $capture, '--verify', '--target', $readback]);
+            $archive = $readback;
+        }
+        foreach ($sources as $from => $sha) {
+            $relative = substr($from, strlen($private));
+            $to = $restored . $relative;
+            if (!is_dir(dirname($to))) {
+                self::assertTrue(mkdir(dirname($to), 0700, true));
+            }
+            $body = file_get_contents("$archive/blob-$sha");
+            self::assertIsString($body);
+            self::assertSame($sha, hash('sha256', $body));
+            $this->write($to, $body);
+        }
+        $restoredJournal = QueueDocument::read("$restored/aut-batch-state.json");
+        foreach ($entries as $entry) {
+            $id = $entry['request']['request_id'];
+            $historical = $restoredJournal['entries'][$id];
+            self::assertSame('HELD', $historical['state']);
+            self::assertSame(
+                ApprovedProduction::restore($private, $this->work, $entry),
+                ApprovedProduction::restore($restored, "$restored/drive-work", $historical),
+            );
+        }
+        // Restoring historical requests does not depend on the live approval or live per-pair index.
+        unlink("$restored/" . ProductionApprovals::FILE);
+        unlink("$restored/aut-official/sample-ai/2025/index.json");
+        $entry = $restoredJournal['entries']['fixture-1'];
+        $restore = fn() => ApprovedProduction::restore($restored, "$restored/drive-work", $entry);
+        self::assertSame('fixture-1', $restore()['official']['basis']);
+        $retained = glob("$restored/aut-official-original-*")[0];
+        $bytes = file_get_contents($retained);
+        $this->write($retained, 'modified');
+        $this->failure('official_original', $restore);
+        unlink($retained);
+        $this->failure('official_original', $restore);
+        $this->write($retained, $bytes);
+        $receipt = $entry['request']['support'];
+        $support = ProductionSnapshot::supportPath("$restored/drive-work", $receipt);
+        $bytes = file_get_contents($support);
+        $this->write($support, 'modified');
+        $this->failure('support_integrity', $restore);
+        unlink($support);
+        $this->failure('support_integrity', $restore);
+        $this->write($support, $bytes);
+        $sha = $entry['production_ref']['sha256'];
+        $fixed = "$restored/aut-production-$sha.json";
+        $bytes = file_get_contents($fixed);
+        $this->write($fixed, '{}');
+        $this->failure('queue_storage', $restore);
+        unlink($fixed);
+        $this->failure('queue_storage', $restore);
+        $this->write($fixed, $bytes);
+        $entry['request']['approval_ref'] = 'OTHER-APPROVAL';
+        $this->failure('queue_request_changed', fn() => ApprovedProduction::restore($restored, "$restored/drive-work", $entry));
+        unset($entry['request']['request_sha256']);
+        $entry['request']['request_sha256'] = ImportPackage::digest($entry['request']);
+        $this->failure('approval_identity', fn() => ApprovedProduction::restore($restored, "$restored/drive-work", $entry));
+    }
+
+    private function restic(array $arguments): void
+    {
+        $process = proc_open($arguments, [1 => ['pipe', 'w'], 2 => ['redirect', 1]], $pipes);
+        self::assertIsResource($process);
+        $output = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        self::assertSame(0, proc_close($process), $output);
     }
 
     #[TestWith(['before_patch', false, 0])]

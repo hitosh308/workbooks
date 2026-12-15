@@ -6,6 +6,7 @@ namespace App\Service\Content\Queue;
 use App\Service\Content\AutContentPackage;
 use App\Service\Content\AutQualityRule;
 use App\Service\Content\ImportPackage;
+use App\Service\Drive\BatchFiles;
 use App\Service\Drive\DriveClient;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveSettings;
@@ -26,6 +27,10 @@ final class BatchQueue
      */
     private array $state;
     private string $file;
+    /**
+     * @var array<string,mixed>|null
+     */
+    private ?array $approvedInput = null;
 
     /** Migrate only a drained journal. Retain the old journal and its publication bytes verbatim. */
     public function __construct(private string $private, private QueueProfile $profile, bool $initialize = false)
@@ -88,8 +93,13 @@ final class BatchQueue
      * @param list<list<mixed>> $rows
      * @return array<string,mixed>|null
      */
-    public function next(array $rows, DateTimeImmutable $now, bool $manualIssue = false): ?array
-    {
+    public function next(
+        array $rows,
+        DateTimeImmutable $now,
+        bool $manualIssue = false,
+        bool $approvedPath = false,
+    ): ?array {
+        $this->approvedInput = null;
         QueueDocument::check(array_shift($rows) === ProductionQueue::INPUTS && count($rows) <= 500, 'queue_sheet');
         $day = $now->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d');
         QueueDocument::check($day >= $this->state['last_day'], 'queue_clock');
@@ -114,18 +124,26 @@ final class BatchQueue
         $active = $this->active();
         if ($active !== null) {
             QueueDocument::check(($incoming[$this->state['active']] ?? null) === $active['input']
-                && $active['profile'] === $this->profile->digest, 'queue_request_changed');
+                && ($active['request']['format'] === ApprovedProduction::FORMAT
+                    || $active['profile'] === $this->profile->digest), 'queue_request_changed');
 
             return null;
         }
         $this->save();
-        if (!$pending || ($day === $this->state['last_day'] && !$manualIssue)) {
+        if (!$pending || ($day === $this->state['last_day'] && (!$manualIssue || $approvedPath))) {
             return null;
         }
         sort($pending);
-        AutQualityRule::requireActive($this->profile->identity(), $now, $this->profile->environment);
+        $input = $incoming[$pending[0][2]];
+        if ($approvedPath) {
+            $this->approvedInput = $input;
+        } else {
+            $identity = $this->profile->identity();
+            self::requireScope($input, $identity);
+            AutQualityRule::requireActive($identity, $now, $this->profile->environment);
+        }
 
-        return $incoming[$pending[0][2]];
+        return $input;
     }
 
     /**
@@ -142,28 +160,127 @@ final class BatchQueue
         array $official,
         DriveSettings $settings,
     ): array {
-        $id = $input['request_id'];
-        $request = $this->profile->identity() + [
-            'format' => 'aut-production-request-2', 'request_id' => $id, 'generation' => $this->profile->generation,
-            'run_id' => 'run-' . bin2hex(random_bytes(16)), 'created_by' => $this->profile->worker,
-            'requested' => 50, 'conditions' => $input['conditions'], 'plan' => $this->profile->plan(50, $coverage),
+        $identity = $this->profile->identity();
+        $this->requireNew($input);
+        self::requireScope($input, $identity);
+        AutQualityRule::requireActive($identity, new DateTimeImmutable(), $this->profile->environment);
+        $request = $identity + [
+            'format' => 'aut-production-request-2', 'plan' => $this->profile->plan(50, $coverage),
             'approvals' => ['AUT010-J15', 'AUT010-J16', 'AUT010-J17', 'AUT010-J18', 'AUT010-J19', 'AUT010-J20',
                 'AUT010-J21', 'AUT-012-REV01'],
-            'evidence_policy' => $this->profile->evidencePolicy(), 'support' => $receipt,
-            'official_sha256' => ImportPackage::digest($official), 'prepared_at' => self::now(),
+            'evidence_policy' => $this->profile->evidencePolicy(),
+            'official_sha256' => ImportPackage::digest($official),
+        ];
+
+        return $this->issue(
+            $input,
+            $receipt,
+            $request,
+            $settings,
+            ProductionSnapshot::preserve($this->private, $this->profile->production()),
+        );
+    }
+
+    /**
+     * Freeze an isolated version-3 request locally. The existing Work and receiver consume version 2.
+     *
+     * @param array<string,mixed> $input
+     * @param array<string,mixed> $receipt
+     * @return array<string,mixed>
+     */
+    public function stageApproved(
+        array $input,
+        array $receipt,
+        string $work,
+        ApprovedProduction $approved,
+        DriveSettings $settings,
+    ): array {
+        $this->requireNew($input);
+        QueueDocument::check($input === $this->approvedInput, 'queue_request_changed');
+        $identity = $approved->identity();
+        self::requireScope($input, $identity);
+        QueueDocument::check($identity['environment'] === $this->profile->environment, 'approval_environment');
+        $path = ProductionSnapshot::supportPath($work, $receipt);
+        $support = BatchFiles::readSupport($path, $receipt, $settings->maxBytes());
+        $approved->requireAuthoring($support['authoring']);
+        $profile = $this->profile->withProduction($approved->production, $settings->queueScope());
+        $request = $identity + [
+            'format' => ApprovedProduction::FORMAT, 'plan' => $profile->plan(50, $support['coverage'], $identity),
+            'evidence_policy' => $approved->policy(),
+            'official_sha256' => ImportPackage::digest($approved->population()),
+        ];
+        $sealed = $approved->seal();
+        $now = AutContentPackage::instant($sealed['prepared_at']);
+        $acquired = AutContentPackage::instant($receipt['manifest']['acquired_at']);
+        QueueDocument::check($acquired <= $now && $now <= $acquired->modify('+36 hours'), 'support_stale');
+
+        return $this->issue($input, $receipt, $request + $sealed, $settings, $sealed['production_ref']);
+    }
+
+    /**
+     * @param array<string,mixed> $input
+     * @param array<string,mixed> $receipt
+     * @param array<string,mixed> $request
+     * @param array<string,mixed> $productionRef
+     * @return array<string,mixed>
+     */
+    private function issue(
+        array $input,
+        array $receipt,
+        array $request,
+        DriveSettings $settings,
+        array $productionRef,
+    ): array {
+        $id = $input['request_id'];
+        $prepared = $request['prepared_at'] ?? self::now();
+        $day = AutContentPackage::instant($prepared)->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d');
+        $approved = $request['format'] === ApprovedProduction::FORMAT;
+        QueueDocument::check($day >= $this->state['last_day'], 'queue_clock');
+        QueueDocument::check(!$approved || $day !== $this->state['last_day'], 'queue_daily_limit');
+        $request += [
+            'request_id' => $id, 'generation' => $this->profile->generation,
+            'run_id' => 'run-' . bin2hex(random_bytes(16)), 'created_by' => $this->profile->worker,
+            'requested' => 50, 'conditions' => $input['conditions'], 'support' => $receipt,
+            'prepared_at' => $prepared,
             'completion_folder_id' => $settings->id('pending_folder_id'),
             'evidence_folder_id' => $settings->id('evidence_folder_id'),
         ];
         $request['request_sha256'] = ImportPackage::digest($request);
         $entry = ['request' => $request, 'input' => $input, 'profile' => $this->profile->digest,
-            'attempts' => [], 'state' => null, 'published' => false, 'results_pending' => false,
+            'attempts' => [], 'state' => $approved ? 'PREPARED' : null,
+            'published' => false, 'results_pending' => false,
             'sheet_pending' => true, 'db_resolution_required' => false,
-            'production_ref' => ProductionSnapshot::preserve($this->private, $this->profile->production())];
+            'production_ref' => $productionRef];
         $this->state['active'] = $id;
-        $this->state['last_day'] = (new DateTimeImmutable('now', new DateTimeZone('Asia/Tokyo')))->format('Y-m-d');
+        $this->state['last_day'] = $day;
         $this->put($entry);
 
         return $entry;
+    }
+
+    /** @param array<string,mixed> $input */
+    private function requireNew(array $input): void
+    {
+        $id = $input['request_id'];
+        QueueDocument::check($this->active() === null, 'queue_active');
+        QueueDocument::check(
+            !isset($this->state['entries'][$id]) && !in_array($id, $this->state['used'], true),
+            'queue_request_used',
+        );
+        QueueDocument::check(isset($this->state['waiting'][$id]) && $input['enabled'] === true
+            && $input['requested'] === 50, 'queue_counts');
+    }
+
+    /**
+     * @param array<string,mixed> $input
+     * @param array<string,string> $identity
+     */
+    private static function requireScope(array $input, array $identity): void
+    {
+        QueueDocument::check(
+            $input['certification'] === $identity['certification'] && $input['exam'] === $identity['exam'],
+            'queue_plan_scope',
+        );
     }
 
     /** @param array<string,mixed> $entry */
@@ -172,6 +289,14 @@ final class BatchQueue
         $id = $entry['request']['request_id'];
         QueueDocument::check($id === $this->state['active'], 'queue_transition');
         $previous = $this->active();
+        if ($previous !== null && ($previous['request']['format'] ?? null) === ApprovedProduction::FORMAT) {
+            foreach (['request', 'input', 'production_ref'] as $field) {
+                QueueDocument::check(
+                    isset($previous[$field]) && ($entry[$field] ?? null) === $previous[$field],
+                    'queue_request_changed',
+                );
+            }
+        }
         if ($previous !== null && isset($previous['attempt_id'])) {
             foreach (['attempt_id', 'completion', 'evidence', 'package_id'] as $field) {
                 QueueDocument::check($entry[$field] === $previous[$field], 'queue_selection');
