@@ -33,6 +33,22 @@ final class PresentationInputTest extends TestCase
         self::assertSame($stored, PresentationInput::occurrence(PresentationInput::occurrenceForInput($stored), $version));
     }
 
+    /** Inclusive, optional version dates use the same calendar rules as schedules. */
+    public function testVersionPeriodAndScheduleBoundaries(): void
+    {
+        self::assertSame(['valid_from' => null, 'valid_to' => null], PresentationInput::examPeriod('', ''));
+        $period = PresentationInput::examPeriod('2028-02-29', '2028-02-29');
+        self::assertTrue(PresentationInput::occurrenceFitsVersion(
+            '2028-02-28 15:00:00',
+            '2028-02-29 15:00:00',
+            $period,
+        ));
+        self::assertFalse(PresentationInput::occurrenceFitsVersion('2028-02-29 15:00:00', null, $period));
+        $this->expectException(AdminDenied::class);
+        $this->expectExceptionCode(422);
+        PresentationInput::examPeriod('2028-03-01', '2028-02-29');
+    }
+
     /** The editor rejects non-calendar dates before converting them to UTC. */
     public function testImpossibleCalendarDateIsRejected(): void
     {

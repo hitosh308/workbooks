@@ -1,5 +1,6 @@
 # Codex引継ぎ
 ## 現在の作業状況
+- IMP-ADM-001（`feature/imp-adm-001`、基準main `2a48cf03`）：S047を基本情報・指標・試験日程・教材の4タブに整理し、分野・知識項目・根拠資料は参照専用画面に移動する。試験版コードは参照のみ、名称・適用期間は既存再認証・競合・監査経路で編集可能。公開日程との期間整合を照合し、教材画像・関連付け・明細承認を既存経路から利用する。DBスキーマ変更なし。作問マスターの名称・期間変更で制作支援の比較値も変更されるため既存AUT照合を維持。関連回帰を追加。[初回CI #357](https://github.com/hitosh308/workbooks/actions/runs/49424826131) はPHPStan・PHPUnit・全隔離試験ジョブ成功、PHPCSのみ1行の121文字警告で失敗。SQLの改行位置を修正し再CIへ。ローカルPHP/MySQL/Chromium未実施。次回は最新CI・公開済みCloud環境での関連試験・PMレビュー。配備は別承認。
 - IMP-VER-001-STEP3は `feature/imp-ver-001`、基準main `353abc5b`。既存の管理指定を通常の新規演習・復習に統一。旧版参照・履歴文脈と既存JSON APIを維持。実装後はPRのCIとPMレビューを確認する。配備は別承認。[設計・試験・リリース前確認](imp-ad-002-rev01.md#imp-ver-001-標準試験版による新規演習)
 - AUT-011-ERR02-STEP7-C01-FIX01は `fix/aut-011-err02-step7-c01-fix01`。基準main `7691e461` は [PR #118](https://github.com/hitosh308/workbooks/pull/118) 統合後で [CI #346](https://github.com/hitosh308/workbooks/actions/runs/49219096946) 成功、検証配備済み（オーナー報告）。`queue-hold partial:inspect` で未定義ROOTとなる原因を独立CLIで再現し、完成ZIP・S050・独立レビューのSchema参照をクラスの配置基準へ修正。次回はドラフトPRと最新CIのPMレビュー後、別承認で検証配備とAUT-REQ-004全50問の比較範囲確認を再開する。46問の登録復旧は見送り。
 - IMP-AD-009は `feature/imp-ad-009`。基準main `2e8c43ab` の [CI](https://github.com/hitosh308/workbooks/actions/runs/49093795169) は成功。S005・S006・S011・S014で、書籍・Udemyは広告販売先がなくても正規URLで公開できる。既存の検証環境では第19世代への移行・紹介／日程7件承認・教材9件下書き登録まで完了済み（オーナー報告）。次回は最新PR HEADのCIとレビューを確認し、別承認の配備後に既存9件を個別確認する。発売前教材の公開時期はOWNERが判断する。[設計・画面・隔離受入](imp-ad-002-rev01.md#16-imp-ad-009-教材公開と広告掲載条件の分離) · [登録手順](catalog-import.md) · [制作標準](catalog-production.md)
@@ -31,7 +32,6 @@
 - CNT-112-I01（PR #78）はmainに統合済み。共通解説画面に保存済みの選択状態と選択肢ごとの正誤を表示する。回答確定前・実力テスト提出前の開示条件は既存の判定に従う。[PCの複数選択](ui-design/cnt-112-i01/desktop-multiple-1280.png) · [スマートフォンの単一選択](ui-design/cnt-112-i01/mobile-single-320.png) · [実力テストの未回答](ui-design/cnt-112-i01/mobile-mock-unanswered-390.png)
 - CNT-122（PR #77）はGENAI-PASSPORT／2027-02の正式版を `CNT122-1.0` として整備。REV01で未公開の最新版を初公開できるようにした。Workの最終再評価には資格横断の重複照合証跡が必要。Q006・Q015は既存のWARN受容手続きへ引き継ぐ。 [設定・検証・操作手順](cnt-122.md)
 - CNT-104-FIX03はPR #71でR04重点再レビュー待ち。台帳v4の6工程、実配布時刻、復元手順は[制作CLIのREADME](../tools/content/README.md)を参照。
-
 - OPT-001（PR #39）とCI-001（PR #40）は `main` に統合済み。公開済みCodex Cloud環境を再利用する。[環境の使い方](../README.md#codex-cloud) · [CI運用](../README.md#github-actions)
 - OPT-002〜004（PR #41）は `main` に統合済み。開発ルール、試験の分担、計測の報告項目は [AGENTS.md](../AGENTS.md) を参照する。
 - GAP-005・011は対応媒体と既存機能の範囲で隔離実装完了。78件は隔離PASS 65、PARTIAL 11、BLOCKED 2で、実配備判定は全件未判定。WDR-01〜07は隔離PASS、WDR-08はPARTIAL。[最終判定と検証記録](gap-005-011.md#step6-最終統合検証)

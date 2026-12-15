@@ -115,8 +115,7 @@ final class PresentationInput
                 || $boundaries['apply_starts_at'] !== null || $boundaries['apply_deadline_exclusive_at'] !== null))
             || ($rolling && ($kind !== 'CBT' || $boundaries['apply_starts_at'] !== null
                 || $boundaries['apply_deadline_exclusive_at'] !== null))
-            || ($start !== null && !self::inVersion($start, $exam))
-            || ($end !== null && !self::inVersion($end, $exam, true))
+            || !self::occurrenceFitsVersion($start, $end, $exam)
         ) {
             self::invalid('開催方式、日程と試験版の適用期間');
         }
@@ -370,6 +369,26 @@ final class PresentationInput
         return $date;
     }
 
+    /**
+     * Validate inclusive, nullable calendar bounds for an exam version.
+     *
+     * @return array{valid_from:?string,valid_to:?string}
+     */
+    public static function examPeriod(mixed $from, mixed $to): array
+    {
+        $start = self::text($from, 10, '適用開始日');
+        $end = self::text($to, 10, '適用終了日');
+        if (
+            ($start !== null && !self::validDate($start))
+            || ($end !== null && !self::validDate($end))
+            || ($start !== null && $end !== null && $start > $end)
+        ) {
+            self::invalid('試験版の適用期間');
+        }
+
+        return ['valid_from' => $start, 'valid_to' => $end];
+    }
+
     /** Verify a MySQL-compatible calendar date. */
     private static function validDate(string $date): bool
     {
@@ -408,6 +427,13 @@ final class PresentationInput
         }
 
         return [$utc, $precision];
+    }
+
+    /** @param array<string,mixed> $exam Target version validity dates. */
+    public static function occurrenceFitsVersion(?string $start, ?string $end, array $exam): bool
+    {
+        return ($start === null || self::inVersion($start, $exam))
+            && ($end === null || self::inVersion($end, $exam, true));
     }
 
     /** @param array<string,mixed> $exam Target version validity dates. */

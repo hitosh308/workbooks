@@ -156,7 +156,8 @@ final class AdminContentController extends AdminController
             $this->auth->changeContent($this->token, $this->changes, $section, $operation, $input);
 
             return $this->response->withStatus(303)->withLocation('/admin/' . $section . '?' .
-                http_build_query(['id' => $input['id'], 'cert' => $input['cert']]));
+                http_build_query(['id' => $input['id'], 'cert' => $input['cert']]
+                    + ($operation === 'detach-material' ? ['panel' => 'materials'] : [])));
         } catch (AdminDenied $error) {
             return $this->rejected($error);
         }
