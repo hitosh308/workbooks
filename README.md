@@ -85,14 +85,14 @@ Googleへの実接続や外部保管・キャッシュとの統合確認はCIの
 
 ### GitHub Actions
 
-ドラフトPRの開始・再開・更新時は、ベースとHEADの共通祖先からHEADまでの累積差分でプロファイルを選ぶ。文書のみ（`docs/` 配下のMarkdown、`README.md`、`AGENTS.md`）は `docs` で空白エラーを検査する。指定されたUI、資格カタログ、学習統計の変更は関連試験を実行し、Composer検証、PHPCS、PHPStanも実行する。認証、DB、共通基盤、未登録パス、複数の機能分類、アプリファイルの追加・削除、判定不能は `full` とする。[分類の詳細](.github/ci/classify.py)
+ドラフトPRの開始・再開・更新時は、ベースとHEADの共通祖先からHEADまでの累積差分でプロファイルを選ぶ。文書のみ（`docs/` 配下のMarkdown、`README.md`、`AGENTS.md`）は `docs` で空白エラーを検査する。指定されたUI、資格カタログ、学習統計の変更は関連試験を実行し、Composer検証、PHPCS、PHPStanも実行する。資格紹介・日程・教材管理の既存4テンプレート（AdminPresentation）の変更のみは `admin-ui` とし、ゲスト公開モード・管理者とアカウントの隔離ブラウザ試験を実行する。認証、DB、共通基盤、未登録パス、複数の機能分類、アプリファイルの追加・削除、判定不能は `full` とする。[分類の詳細](.github/ci/classify.py)
 
 - 作業途中はドラフトでPRを作成する。実装・自己レビューが完了しローカル関連試験が成功した場合は、最初から **Ready for review** で作成できる。
 - レビュー可能なPRの開始・再開・更新、**Ready for review** への切り替え、`main` へのPush、手動実行は全回帰を実施する。PR実行のサマリーにはテストマージコミットと `Source HEAD` が表示される。
 - 選択試験に成功したドラフトでは `checks` が成功し、全回帰を要求する `Full regression` は失敗で終了する。文書のみのPRを含め、マージ前に最新ベースを取り込んだ `pull_request` 実行の `Source HEAD` とPRの最新HEADを照合し、`full` の `checks` と `Full regression` の成功を確認する。手動実行と `main` の実行はマージ判定に使わない。
 - `main` の保護ではPR経由、最新ベース、`checks` と `Full regression` を必須にし、通常のマージでバイパスしない。オーナー承認後にマージする。
 
-全回帰は静的解析・PHPUnit、DB基盤・カタログ、学習機能、認証・認可、GAP-011 admission（partition 1〜4に各1台）、削除・正式退会、その他PoCの計10ランナーで並列実行する。各ランナーは担当する必須ステップの結果を照合し、`checks` が選択と全グループの成否を集約する。PRではテストマージコミットの親が対象のbase・HEADと一致することを確認し、全回帰ゲートの終了時にもGitHub上のPRのbaseとHEADを照合する。[プロファイル別の試験一覧](.github/ci/plan.py)
+全回帰は静的解析・PHPUnit、DB基盤・カタログ、バックアップ・復元、学習機能、GUEST02ゲスト公開、DEV-008/009演習・会員認証、管理者・アカウント・操作文脈、自動作問の隔離MySQL、GAP-011 admission（partition 1〜4に各1台）、削除・正式退会、その他PoCの計14試験ランナーで並列実行する。CI-003ではGUEST02と演習・会員認証を異なる必須ステップとし、自動作問の支援・登録PHPUnitを別々の必須ステップで実行する。DEV-014の通常ローカルランナーは従来どおり自動作問も実行し、CIでのみ `DEV014_BROWSER_ONLY=1` を指定する。自動作問のMySQL専用ジョブはPython依存を準備するが、Chromiumの日本語フォントは不要。MySQL 8.0.46／8.4.13の両版復元、隔離条件、全回帰ゲートは維持する。各ランナーは担当する必須ステップの結果を照合し、`checks` が選択と全グループの成否を集約する。PRではテストマージコミットの親が対象のbase・HEADと一致することを確認し、全回帰ゲートの終了時にもGitHub上のPRのbaseとHEADを照合する。[プロファイル別の試験一覧](.github/ci/plan.py)
 
 各開発タスク完了時にGitHub Actionsの実行画面で経過時間を確認する。実行中ならURLと状態を引き継ぎ、次回開始時に実測を確認する。DEVタスク5件完了ごとと大規模機能追加時に試験構成を見直す。全回帰が10分を超えた場合は各ジョブの所要時間と待ち時間から改善を検討する。サービスインまではPublicを維持して開発サイクルの短縮を優先する。Private化前にジョブの合計利用時間、利用枠、コストを再評価する。通常の計測にはActionsの実測値を使う。
 
@@ -101,6 +101,7 @@ Googleへの実接続や外部保管・キャッシュとの統合確認はCIの
 - **OPT-001** はCloudの新規チェックアウトで初回 `setup` 41.4秒、同一環境の再実行11.5秒、準備済み `check` 8.9秒を実測した。通常PHPUnitは291件中235件成功・専用ランナー対象56件スキップ、隔離MySQLの物理DB試験は5件・471アサーション成功。ゲスト演習・復習とGAP-007のChromium試験も成功した。[詳細記録](https://github.com/hitosh308/workbooks/blob/44989da3e1ed0a95593b96b0fe96f1bd9347df99/docs/handoff.md#opt-001の検証)
 - **CI-001** は公開済み環境の `check` を6.94秒と実測した。基準CIは経過9分22秒、合計ランナー稼働17分15秒、スクリーンショット1,722,420バイト。変更後のランナー稼働と保存容量の見積もり、分類・ゲート検証とローカル回帰の実績は導入時の記録を参照する。[基準CI](https://github.com/hitosh308/workbooks/actions/runs/47582961716) · [詳細記録](https://github.com/hitosh308/workbooks/blob/10b15bba7bcc80b0fdc2f409d706dabc8dbf2669/docs/handoff.md#計測と検証)
 - **CI-002 完了**。PR #45 の CI #162 は全13ジョブ成功。全回帰の経過時間は3分59秒（#159 は16分15秒、#160 は19分20秒）、ランナー総時間は24分20秒。経過時間は目標の5〜8分を下回った。[CI #162](https://github.com/hitosh308/workbooks/actions/runs/47608890753)
+- **CI-003（2026-12-15、PR検証待ち）**。基準main `2a48cf03` の [CI #356](https://github.com/hitosh308/workbooks/actions/runs/49298735957) は初回8分09秒（退会試験失敗、認証7分44秒）、再実行を含め11分15秒で成功。直前の単回成功 [CI #346](https://github.com/hitosh308/workbooks/actions/runs/49219096946) は10分12秒、[直前のCI](https://github.com/hitosh308/workbooks/actions/runs/49226558518) は9分42秒。全回帰4〜6分を目標に、既存の標準Linuxランナーと現行の必須チェックを維持して分割する。最新PR HEADの全必須試験成功、経過時間、各ジョブ時間、ランナー総稼働時間、再実行有無を旧構成と比較して受入を判断する。Private化前の利用枠・費用再評価は継続する。Composerキャッシュは既存のまま、Pythonの追加キャッシュは導入しない（直近ログでpip導入は数秒、キャッシュの追加効果は未確認）。
 
 ## 資格カタログ（DEV-006）
 

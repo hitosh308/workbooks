@@ -183,29 +183,52 @@ jobs:
             echo '::endgroup::'
           done
 
-      - name: Set up Chromium test dependencies
-        id: browser_setup
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && contains(matrix.required, 'browser_setup') }}
+      - name: Set up Python test dependencies
+        id: python_setup
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && contains(matrix.required, 'python_setup') }}
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
           python3 -m venv "$RUNNER_TEMP/dev008-python"
           source "$RUNNER_TEMP/dev008-python/bin/activate"
           python3 -m pip install 'playwright==1.58.0' 'PyYAML==6.0.3' 'jsonschema==4.26.0'
           echo "$RUNNER_TEMP/dev008-python/bin" >> "$GITHUB_PATH"
 
-      - name: DEV-008 and GUEST02 guest practice and DEV-009 Google fixtures (isolated MySQL and Chromium)
+      - name: Set up Chromium test dependencies
+        id: browser_setup
+        if: ${{ !cancelled() && steps.python_setup.outcome == 'success' && contains(matrix.required, 'browser_setup') }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+
+      - name: GUEST02 guest release (isolated MySQL and Chromium)
+        id: guest_release
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && contains(matrix.required, 'guest_release') }}
+        env:
+          DEV009_AUTH: '0'
+          DEV021_GUEST_RELEASE: '1'
+          DEV008_SCREENSHOTS: ${{ runner.temp }}/ci-screenshots/guest02
+        run: bash tests/Support/Dev008/run.sh
+
+      - name: DEV-008 guest practice and DEV-009 Google fixtures (isolated MySQL and Chromium)
         id: guest_practice
         if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && contains(matrix.required, 'guest_practice') }}
         env:
           DEV009_AUTH: ${{ needs.select.outputs.profile == 'full' && '1' || '0' }}
           DEV008_SCREENSHOTS: ${{ runner.temp }}/ci-screenshots/dev008
-        run: |
-          if [[ "$DEV009_AUTH" == '1' ]]; then
-            DEV009_AUTH=0 DEV021_GUEST_RELEASE=1 DEV008_SCREENSHOTS="$RUNNER_TEMP/ci-screenshots/guest02" \
-              bash tests/Support/Dev008/run.sh
-          fi
-          bash tests/Support/Dev008/run.sh
+        run: bash tests/Support/Dev008/run.sh
+
+      - name: AUT-003 support snapshot (isolated MySQL)
+        id: aut_support
+        if: ${{ !cancelled() && steps.python_setup.outcome == 'success' && contains(matrix.required, 'aut_support') }}
+        env:
+          AUT003_SUPPORT: '1'
+        run: bash tests/Support/Dev008/run.sh
+
+      - name: AUT-005 and later batch registration (isolated MySQL)
+        id: aut_registration
+        if: ${{ !cancelled() && steps.python_setup.outcome == 'success' && contains(matrix.required, 'aut_registration') }}
+        env:
+          AUT005_REGISTRATION: '1'
+        run: bash tests/Support/Dev008/run.sh
 
       - name: DEV-012 bookmark review (isolated MySQL and Chromium)
         id: bookmark_review
@@ -228,6 +251,7 @@ jobs:
         if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && contains(matrix.required, 'account_settings') }}
         env:
           DEV014_SETTINGS: '1'
+          DEV014_BROWSER_ONLY: '1'
           DEV008_SCREENSHOTS: ${{ runner.temp }}/ci-screenshots/dev014
         run: bash tests/Support/Dev008/run.sh
 
@@ -343,7 +367,7 @@ jobs:
           [[ "$SELECTION" == success ]]
           case "$PROFILE" in
             docs) [[ "$SUITES" == skipped ]] ;;
-            full|ui|catalog|statistics) [[ "$SUITES" == success ]] ;;
+            full|ui|catalog|statistics|admin-ui) [[ "$SUITES" == success ]] ;;
             *) exit 1 ;;
           esac
 
