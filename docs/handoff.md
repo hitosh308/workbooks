@@ -1,5 +1,6 @@
 # Codex引継ぎ
 ## 現在の作業状況
+- IMP-ADM-002-A／R01（`feature/imp-adm-002`、基準main `79653049`）は統合JSONのSchema・架空サンプル・入力検証を追加。R01でCI #368の合格率の誤検出を修正し、十進精度の検証をPHPに移した。次回はPR最新HEADのCI・レビューを確認し、後続BはDB照合、Dry Run、OWNER確定登録から再開する。[PR #124](https://github.com/hitosh308/workbooks/pull/124) · [仕様・後続契約](imp-adm-002.md)
 - IMP-ADM-001-FIX01（`feature/imp-adm-001-fix01`、基準main `d7ce6b09`）：[IMP-ADM-001の統合PR #121](https://github.com/hitosh308/workbooks/pull/121) の試験版管理4タブから、既存の `panel=scope` を別タブで参照する。参照先では管理用4タブと編集操作を表示しない。隔離MySQL・Chromiumの管理回帰（PC幅・スマートフォン幅、6分42秒）と管理PHPUnit 24件に成功。次回は対象PRの最新HEADの全回帰結果・実測時間とレビューを確認する。配備は別承認。基準mainの [CI](https://github.com/hitosh308/workbooks/actions/runs/49436388594) は4分04秒で成功。
 - IMP-VER-001-STEP3は `feature/imp-ver-001`、基準main `353abc5b`。既存の管理指定を通常の新規演習・復習に統一。旧版参照・履歴文脈と既存JSON APIを維持。実装後はPRのCIとPMレビューを確認する。配備は別承認。[設計・試験・リリース前確認](imp-ad-002-rev01.md#imp-ver-001-標準試験版による新規演習)
 - AUT-011-ERR02-STEP7-C01-FIX01は `fix/aut-011-err02-step7-c01-fix01`。基準main `7691e461` は [PR #118](https://github.com/hitosh308/workbooks/pull/118) 統合後で [CI #346](https://github.com/hitosh308/workbooks/actions/runs/49219096946) 成功、検証配備済み（オーナー報告）。`queue-hold partial:inspect` で未定義ROOTとなる原因を独立CLIで再現し、完成ZIP・S050・独立レビューのSchema参照をクラスの配置基準へ修正。次回はドラフトPRと最新CIのPMレビュー後、別承認で検証配備とAUT-REQ-004全50問の比較範囲確認を再開する。46問の登録復旧は見送り。
@@ -76,7 +77,6 @@
 - オーナーが2026年12月7日にSTG-J05〜J07を正式承認。検証初回配備ではBasic認証・書込み停止を維持。架空データ投入後、Basic認証を維持した検証環境でオーナーに限り書込みを解禁した。Argon2id非対応時はbcrypt（cost 12）を使用し、管理者パスワードは15〜128文字かつUTF-8で72バイト以内。Argon2id対応時は従来方式を維持する。[正式承認](dev-021.md#stg-j05j07の正式承認)
 - DEV-021-STG05は実機受入合格・完了。検証初回配備と架空データ投入は成功し、`6a225714` でゲスト14項目がPASS。初期OWNER登録の失敗はPR #68で修正し、差分配備後の `ada5193e` で登録成功と管理者15項目のPASSを確認した。29項目は各SHAでの基本動作確認で、DEV-022の総合テストと全受入条件の判定は残る。[実機配備・動作確認](deployment.md#検証環境の実機配備動作確認) · [main CI #215](https://github.com/hitosh308/workbooks/actions/runs/47799368776)
 - 2026年12月8日時点で検証環境はBasic認証下でオーナー限定稼働中（オーナー報告 `7df6f039`、47表412列、AFF01適用済み）。本番は閉鎖中（`d19d512`）。DEV-021全体は継続中。[現在の環境と次回作業](dev-021.md#現在の環境と次回作業)
-
 ## 次回の再開位置
 
 D21-01でさくらのレンタルサーバ スタンダードをMVPの正式な本番として承認。D21-02P（2026年12月8日）でゲスト先行・会員第2段階とする。PR #74でGUEST01の設計レビュー合格。GUEST02で公開モード・会員経路遮断と隔離入場を実装。GUEST03で本番ゲスト運用のコードと隔離試験を追加。GUEST04は二重閉鎖と初回記録の照合、専用DB・上位制御の実機受入から再開する。本番の閉鎖を維持し、公開判断はDEV-024で行う。[実機受入手順](dev-021-guest04-runbook.md) · [設計・受入・依存関係](dev-021-guest-release.md)

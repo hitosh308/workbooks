@@ -1,0 +1,148 @@
+{
+  "format": "certification-catalog-1",
+  "request_id": "50c168d8-764c-448d-b063-2889335d63e5",
+  "certification_code": "example-sky-observation",
+  "certification": {
+    "name": "空の観測技能認定（架空）",
+    "description": "雲と気象の基本を観測・記録する架空の資格です。",
+    "organization": "架空の空の観測協会",
+    "official_url": "https://sky.example.invalid/certification",
+    "categories": ["example-natural-sciences", "example-weather"],
+    "aliases": ["空の観測認定"]
+  },
+  "categories": [
+    {"code": "example-natural-sciences", "name": "自然観測", "sort_order": 0},
+    {"code": "example-weather", "name": "気象観測", "parent": "example-natural-sciences", "sort_order": 10}
+  ],
+  "exam_versions": [
+    {
+      "exam_version_code": "example-2026",
+      "name": "2026年版",
+      "valid_from": "2026-01-01",
+      "valid_to": "2026-12-31",
+      "test_enabled": false,
+      "default_test_count": 20,
+      "sources": [{"code": "example-sky-syllabus", "purpose": "SYLLABUS", "reference_location": "2026年版の出題範囲"}]
+    },
+    {
+      "exam_version_code": "example-2027",
+      "name": "2027年版",
+      "valid_from": "2027-01-01",
+      "test_enabled": true,
+      "default_test_count": 10,
+      "sources": [{"code": "example-sky-syllabus", "purpose": "SYLLABUS", "reference_location": "2027年版の出題範囲"}]
+    }
+  ],
+  "exam_domains": [
+    {
+      "exam_version_code": "example-2026",
+      "code": "clouds",
+      "name": "雲の観測",
+      "sort_order": 0,
+      "knowledge": ["example-cloud-types"],
+      "sources": [{"code": "example-sky-syllabus", "purpose": "SYLLABUS", "reference_location": "第1章 雲の分類"}]
+    },
+    {
+      "exam_version_code": "example-2027",
+      "code": "clouds",
+      "name": "雲の観測と記録",
+      "sort_order": 0,
+      "knowledge": ["example-cloud-types"]
+    }
+  ],
+  "knowledge_items": [
+    {"code": "example-cloud-types", "name": "雲の分類", "description": "高度と見た目から雲の種類を見分ける。"}
+  ],
+  "sources": [
+    {
+      "code": "example-sky-syllabus",
+      "title": "空の観測技能認定 試験要項",
+      "source_type": "OFFICIAL",
+      "publisher": "架空の空の観測協会",
+      "url": "https://sky.example.invalid/syllabus",
+      "edition": "2026年11月版",
+      "published_at": "2026-11-16"
+    }
+  ],
+  "profile": {
+    "category": "PRIVATE",
+    "category_source_url": "https://sky.example.invalid/certification",
+    "category_checked_on": "2026-12-01"
+  },
+  "exam_profiles": [
+    {
+      "exam_version_code": "example-2026",
+      "difficulty_level": 2,
+      "difficulty_basis": "ESTIMATE",
+      "difficulty_checked_on": "2026-12-01",
+      "difficulty_conditions": "公式例題と出題範囲から推定",
+      "study_hours_min": 12,
+      "study_hours_max": 24,
+      "study_basis": "OFFICIAL",
+      "study_source_url": "https://sky.example.invalid/study",
+      "study_checked_on": "2026-12-01",
+      "pass_rate_pct": 67.25,
+      "pass_exam_year": 2026,
+      "pass_exam_session": "第1回",
+      "pass_source_url": "https://sky.example.invalid/results",
+      "pass_checked_on": "2026-12-01",
+      "fee_jpy": 0,
+      "fee_source_url": "https://sky.example.invalid/fees",
+      "fee_checked_on": "2026-12-01"
+    },
+    {
+      "exam_version_code": "example-2027",
+      "fee_jpy": 3500,
+      "fee_source_url": "https://sky.example.invalid/fees-2027",
+      "fee_checked_on": "2026-12-01"
+    }
+  ],
+  "occurrences": [
+    {
+      "exam_version_code": "example-2026",
+      "code": "second",
+      "title": "第2回 空の観測技能認定",
+      "kind": "FIXED",
+      "rolling": 0,
+      "official_url": "https://sky.example.invalid/calendar",
+      "checked_on": "2026-12-01",
+      "exam_starts": {"date": "2026-12-20"},
+      "exam_ends": {"date": "2026-12-20"},
+      "apply_starts": {"date": "2026-11-20"},
+      "apply_deadline": {"at": "2026-12-17T17:00:00+09:00"}
+    },
+    {
+      "exam_version_code": "example-2027",
+      "code": "cbt",
+      "title": "通年CBT",
+      "kind": "CBT",
+      "rolling": 1,
+      "official_url": "https://sky.example.invalid/cbt",
+      "checked_on": "2026-12-01"
+    }
+  ],
+  "materials": [
+    {
+      "code": "example-sky-book",
+      "type": "REFERENCE",
+      "title": "はじめての雲の観測（架空）",
+      "canonical_url": "https://publisher.example.invalid/sky-book",
+      "source_url": "https://publisher.example.invalid/catalog/sky-book",
+      "checked_on": "2026-12-01",
+      "publisher": "架空の観測出版",
+      "description": "観測記録の付け方を実例で解説する。",
+      "editions": [
+        {"exam_version_code": "example-2026", "sort_order": 10, "learning_purpose": "観測の基礎を学ぶ"},
+        {"exam_version_code": "example-2027", "sort_order": 10, "learning_purpose": "観測記録の練習"}
+      ],
+      "offers": [
+        {
+          "provider": "example-asp",
+          "affiliate_url": "https://store.example.invalid/sky-book?ref=example",
+          "checked_at": "2026-12-01",
+          "sort_order": 10
+        }
+      ]
+    }
+  ]
+}
