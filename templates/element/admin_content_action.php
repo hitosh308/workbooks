@@ -16,7 +16,21 @@ if ($action === 'stop-version' && $detail['versions'][$target]['status'] === 'SU
 <?php foreach (compact('cert', 'id', 'target', 'exam', 'revision') as $key => $value) : ?>
     <input type="hidden" name="<?= h($key) ?>" value="<?= h((string)$value) ?>">
 <?php endforeach; ?>
-<?php if ($action === 'test-settings') : ?>
+<?php if ($action === 'edit-exam') : ?>
+    <?php $version = $detail['exam']; ?>
+    <label class="d-block">試験版名称
+        <input class="form-control" name="name" required maxlength="255" value="<?= h($version['name']) ?>">
+    </label>
+    <div class="row g-3">
+        <label class="col-md-6">適用開始日
+            <input class="form-control" type="date" name="valid_from" value="<?= h($version['valid_from'] ?? '') ?>">
+        </label>
+        <label class="col-md-6">適用終了日
+            <input class="form-control" type="date" name="valid_to" value="<?= h($version['valid_to'] ?? '') ?>">
+        </label>
+    </div>
+    <p class="small text-body-secondary">適用期間は両端の日付を含みます。空欄は期限の指定なしです。</p>
+<?php elseif ($action === 'test-settings') : ?>
     <label>実力テストの提供 <select name="enabled">
     <?php foreach ([0 => '停止', 1 => '提供'] as $value => $text) : ?>
         <option value="<?= $value ?>" <?= (int)$detail['exam']['test_enabled'] === $value ? 'selected' : '' ?>><?= $text ?></option>

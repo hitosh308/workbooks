@@ -15,6 +15,8 @@ foreach ($links as $key => $label) {
     $items[] = [
         'url' => $url, 'label' => $label,
         'active' => $path === $url || ($key !== '' && str_starts_with($path, $url . '/'))
+            || ($key === 'exam-versions' && preg_match('~^/admin/catalog/[0-9]+/[1-9][0-9]*/(?:metrics|schedule|materials|images)$~', $path))
+            || ($key === 'certifications' && preg_match('~^/admin/catalog/[0-9]+/0/profile$~', $path))
             || ($key === 'catalog/imports' && str_starts_with($path, '/admin/catalog/drafts')),
     ];
 }

@@ -71,7 +71,41 @@ def verify(origin, container, directory, manager, password, learner, second, sec
     show(question_url)
     assert manager.request.get(origin + f"/admin/questions?cert={empty_cert}&id={question}").status == 404
     assert manager.request.post(origin + "/admin/questions/actions/publish").status in (403, 404)
-    show(f"/admin/exam-versions?cert={cert}&id={old_exam}")
+    detail_url = f"/admin/exam-versions?cert={cert}&id={old_exam}"
+    show(detail_url)
+    tabs = manager.get_by_role("navigation", name="試験版の管理項目")
+    expect(tabs.get_by_role("link", name="基本情報", exact=True)).to_have_attribute("aria-current", "page")
+    expect(manager.get_by_role("heading", name="出題範囲・知識項目")).to_have_count(0)
+    expect(form("edit-exam")).to_be_hidden()
+    assert form("edit-exam").locator('input[name="code"]').count() == 0
+    manager.get_by_role("link", name="出題範囲を参照").click()
+    expect(manager.get_by_role("heading", name="出題範囲・知識項目")).to_be_visible()
+    expect(manager.locator('form[action$="/actions/edit-exam"]')).to_have_count(0)
+    assert manager.request.get(origin + f"/admin/exam-versions?cert={empty_cert}&id={old_exam}&panel=scope").status == 404
+    manager.get_by_role("link", name="基本情報へ戻る").click()
+    for label in ("指標", "試験日程", "教材"):
+        tabs.get_by_role("link", name=label, exact=True).click()
+        expect(tabs.get_by_role("link", name=label, exact=True)).to_have_attribute("aria-current", "page")
+        editor = manager.locator("#catalog-editor")
+        expect(editor).to_be_hidden()
+        manager.locator("details:has(#catalog-editor) > summary").click()
+        expect(editor).to_be_visible()
+        tabs.get_by_role("link", name="基本情報", exact=True).click()
+
+    basics = fields(form("edit-exam"))
+    send("edit-exam", basics, 422, name="")
+    send("edit-exam", basics, 422, valid_from="2025-02-29")
+    send("edit-exam", basics, 422, valid_from="2025-12-31", valid_to="2025-01-01")
+    send("edit-exam", basics, 303, name="隔離確認版", valid_from="2025-02-01", valid_to="2025-12-31", code="tampered")
+    assert query(f"SELECT CONCAT_WS(':',code,name,valid_from,valid_to) FROM exam_versions WHERE id={old_exam}") == (
+        "2025:隔離確認版:2025-02-01:2025-12-31"
+    )
+    send("edit-exam", basics, 409, name="古いフォーム")
+    show(detail_url)
+    apply("edit-exam", name=basics["name"], valid_from=basics["valid_from"], valid_to=basics["valid_to"])
+    show(detail_url)
+    assert query(f"SELECT COUNT(*) FROM admin_audit_logs WHERE action='edit-exam' AND result='OK' "
+                 f"AND target_type='exam_versions' AND target_id={old_exam}") == "2"
     apply("default-exam")
     show(f"/admin/exam-versions?cert={cert}&id={old_exam}")
     settings = fields(form("test-settings"))

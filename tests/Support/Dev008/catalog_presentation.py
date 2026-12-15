@@ -389,6 +389,14 @@ def verify_bulk(origin, container, manager, manager_password, owner, owner_passw
     catalog_post(owner, drafts + "/" + pres_id, decision_form(owner, drafts + "/" + pres_id, owner_password), 303)
     assert sql(container, f"SELECT exam_starts_at FROM exam_occurrences WHERE exam_version_id={exam} AND code='bulk-first'").strip().startswith("2026-04-17 15:00:00")
     assert sql(container, f"SELECT COUNT(*) FROM catalog_import_items WHERE batch_id={pres_batch} AND status='DRAFT'").strip() == "3"
+    assert manager.goto(origin + f"/admin/exam-versions?cert={cert}&id={exam}").ok
+    basics = manager.locator('form[action$="/actions/edit-exam"]')
+    fields = basics.evaluate("f => Object.fromEntries(new FormData(f))")
+    before_period = sql(container, f"SELECT CONCAT_WS(':',name,valid_from,valid_to) FROM exam_versions WHERE id={exam}")
+    catalog_post(manager, origin + basics.get_attribute("action"), fields | {
+        "valid_from": "2026-04-19", "reason": "correction", "current": manager_password,
+    }, 409)
+    assert sql(container, f"SELECT CONCAT_WS(':',name,valid_from,valid_to) FROM exam_versions WHERE id={exam}") == before_period
     metrics_path = drafts + "/" + item(f"EXAM_PROFILE:{exam}", pres_batch)
     catalog_post(owner, metrics_path, decision_form(owner, metrics_path, owner_password), 303)
     assert sql(container, f"SELECT fee_jpy FROM exam_version_profiles WHERE exam_version_id={exam}").strip() == "0"

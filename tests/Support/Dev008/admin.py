@@ -342,6 +342,14 @@ def verify_guest(origin, container, executable, directory, pin):
         assert commit.ok and commit.json()["data"]["status"] == "COMMITTED", commit.text()
         exam, cert = sql(container, "SELECT e.id,c.id FROM exam_versions e JOIN certifications c ON c.id=e.certification_id "
                          "WHERE c.code='sample-ai' AND e.code='2026'").split()
+        assert owner.goto(origin + f"/admin/exam-versions?cert={cert}&id={exam}").ok
+        basic_form = owner.locator('form[action$="/actions/edit-exam"]')
+        basic_fields = basic_form.evaluate("f => Object.fromEntries(new FormData(f))")
+        assert owner.request.post(origin + basic_form.get_attribute("action"), form=basic_fields | {
+            "reason": "correction", "current": password,
+        }, max_redirects=0).status == 303
+        assert sql(container, f"SELECT COUNT(*) FROM admin_audit_logs WHERE action='edit-exam' AND result='OK' "
+                              f"AND target_type='exam_versions' AND target_id={exam}").strip() == "1"
         path = f"/admin/catalog/{cert}/{exam}/materials"
         saved = edit_catalog(owner, origin, path, {
             "code": "guest-release-book", "fields[title]": "ゲスト公開の隔離教材", "fields[material_type]": "REFERENCE",

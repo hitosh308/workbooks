@@ -11,7 +11,8 @@ final class ContentChanges
 {
     public const ACTIONS = [
         'certifications' => ['stop-certification' => 'certifications'],
-        'exam-versions' => ['default-exam' => 'exam_versions', 'test-settings' => 'exam_versions',
+        'exam-versions' => ['edit-exam' => 'exam_versions', 'default-exam' => 'exam_versions',
+            'test-settings' => 'exam_versions',
             'detach-material' => 'materials', 'stop-exam' => 'exam_versions'],
         'questions' => ['stop-question' => 'questions', 'edit-draft' => 'question_versions',
             'stop-version' => 'question_versions', 'new-version' => 'exam_questions',
@@ -76,6 +77,9 @@ final class ContentChanges
         }
         $certification = $state['certification'];
         switch ($action) {
+            case 'edit-exam':
+                $this->editExam($row, $input);
+                break;
             case 'default-exam':
                 if (
                     $row['status'] !== 'PUBLISHED' || $certification['status'] !== 'PUBLISHED'
@@ -139,6 +143,44 @@ final class ContentChanges
         }
 
         return $target;
+    }
+
+    /**
+     * Edit the display name and validity dates while preserving the exam version's identity.
+     *
+     * @param array<string,mixed> $row Locked exam version.
+     * @param array<string,mixed> $input Submitted form.
+     */
+    private function editExam(array $row, array $input): void
+    {
+        $name = PresentationInput::text($input['name'] ?? null, 255, '試験版名称');
+        if ($name === null || !array_key_exists('valid_from', $input) || !array_key_exists('valid_to', $input)) {
+            throw new AdminDenied('試験版名称と適用期間を確認してください。', 422);
+        }
+        $period = PresentationInput::examPeriod($input['valid_from'], $input['valid_to']);
+        $target = (int)$row['id'];
+        if ($period['valid_from'] !== $row['valid_from'] || $period['valid_to'] !== $row['valid_to']) {
+            $occurrences = $this->db->execute(
+                "SELECT exam_starts_at,exam_ends_exclusive_at FROM exam_occurrences
+                 WHERE exam_version_id=? AND status='PUBLISHED' FOR UPDATE",
+                [$target],
+            )->fetchAll('assoc');
+            foreach ($occurrences as $occurrence) {
+                if (
+                    !PresentationInput::occurrenceFitsVersion(
+                        $occurrence['exam_starts_at'],
+                        $occurrence['exam_ends_exclusive_at'],
+                        $period,
+                    )
+                ) {
+                    throw new AdminDenied('公開中の試験日程が新しい適用期間の外になります。日程を確認してください。', 409);
+                }
+            }
+        }
+        $this->db->execute(
+            'UPDATE exam_versions SET name=?,valid_from=?,valid_to=?,modified=UTC_TIMESTAMP(6) WHERE id=?',
+            [$name, $period['valid_from'], $period['valid_to'], $target],
+        );
     }
 
     /**

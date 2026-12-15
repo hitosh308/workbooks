@@ -176,6 +176,9 @@ final class GuestDataInventory
                     AND BINARY action IN ('default-exam','test-settings','new-version','edit-draft','stop-exam',
                         'stop-question','stop-version','stop-inclusion','stop-certification','save-material',
                         'attach-material','detach-material','save-link')
+                OR (target_type IS NULL AND target_id IS NULL
+                    OR BINARY target_type='exam_versions' AND target_id IS NOT NULL)
+                    AND BINARY action='edit-exam'
                 OR (target_type IS NULL AND target_id IS NULL AND BINARY result='DENIED'
                     AND BINARY action IN ('catalog-draft-save','catalog-image-store',
                         'catalog-stop','catalog-stop-offer','catalog-batch-save',
