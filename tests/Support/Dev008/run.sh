@@ -2,6 +2,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 umask 077
+# CI runs the AUT MySQL suites as separate required steps. The default local
+# DEV014_SETTINGS invocation keeps the existing combined regression.
+if [[ "${DEV014_BROWSER_ONLY:-0}" == 1 && "${DEV014_SETTINGS:-0}" != 1 ]]; then
+    echo "DEV014_BROWSER_ONLY requires DEV014_SETTINGS=1" >&2
+    exit 1
+fi
 if [[ "${GAP011_FINALIZE:-0}" == 1 ]]; then
     export GAP011_DELETE=1 WITHDRAWAL_FINALIZATION=isolated
 fi
@@ -125,15 +131,17 @@ if [[ "${DEV021_GUEST_RELEASE:-0}" != 1 ]]; then
     '
 fi
 
-if [[ "${AUT003_SUPPORT:-0}" == 1 || "${DEV014_SETTINGS:-0}" == 1 ]]; then
-    vendor/bin/phpunit tests/Support/Dev008/SupportSnapshotMysqlTest.php --fail-on-skipped
+if [[ "${AUT003_SUPPORT:-0}" == 1 ||
+    ( "${DEV014_SETTINGS:-0}" == 1 && "${DEV014_BROWSER_ONLY:-0}" != 1 ) ]]; then
+    vendor/bin/phpunit tests/Support/Dev008/SupportSnapshotMysqlTest.php --fail-on-skipped --fail-on-empty-test-suite
     if [[ "${AUT003_SUPPORT:-0}" == 1 ]]; then
         exit
     fi
 fi
 
-if [[ "${AUT005_REGISTRATION:-0}" == 1 || "${DEV014_SETTINGS:-0}" == 1 ]]; then
-    vendor/bin/phpunit tests/Support/Dev008/AutRegistrationMysqlTest.php --fail-on-skipped
+if [[ "${AUT005_REGISTRATION:-0}" == 1 ||
+    ( "${DEV014_SETTINGS:-0}" == 1 && "${DEV014_BROWSER_ONLY:-0}" != 1 ) ]]; then
+    vendor/bin/phpunit tests/Support/Dev008/AutRegistrationMysqlTest.php --fail-on-skipped --fail-on-empty-test-suite
     if [[ "${AUT005_REGISTRATION:-0}" == 1 ]]; then
         exit
     fi

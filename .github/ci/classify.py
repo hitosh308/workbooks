@@ -21,6 +21,12 @@ CATALOG_PATHS = {
     "templates/Catalog/listing.php",
     "templates/Catalog/seo.php",
 }
+ADMIN_UI_PATHS = {
+    "templates/AdminPresentation/draft.php",
+    "templates/AdminPresentation/drafts.php",
+    "templates/AdminPresentation/imports.php",
+    "templates/AdminPresentation/manage.php",
+}
 STATISTICS_PATHS = {
     "src/Service/Practice/LearningStatistics.php",
     "templates/Practice/statistics.php",
@@ -47,6 +53,8 @@ def classify(changes):
             profiles.add("ui")
         elif path in CATALOG_PATHS:
             profiles.add("catalog")
+        elif path in ADMIN_UI_PATHS:
+            profiles.add("admin-ui")
         elif path in STATISTICS_PATHS:
             profiles.add("statistics")
         else:

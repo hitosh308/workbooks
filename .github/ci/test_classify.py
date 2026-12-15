@@ -14,6 +14,12 @@ class ClassifyTest(unittest.TestCase):
             ("ui", ["webroot/css/ui.css", "templates/Dev/UiPreview/standard.php"]),
             ("catalog", ["src/Controller/CatalogController.php", "docs/catalog.md"]),
             ("statistics", ["src/Service/Practice/LearningStatistics.php"]),
+            ("admin-ui", ["templates/AdminPresentation/manage.php", "templates/AdminPresentation/draft.php"]),
+            ("admin-ui", ["templates/AdminPresentation/imports.php", "templates/AdminPresentation/drafts.php"]),
+            ("full", ["templates/AdminPresentation/new.php"]),
+            ("full", ["templates/AdminAuth/login.php"]),
+            ("full", ["templates/AdminPresentation/manage.php", "webroot/css/ui.css"]),
+            ("full", ["templates/AdminPresentation/manage.php", "src/Controller/AdminPresentationController.php"]),
             ("full", ["src/Service/Account/MemberAuthentication.php"]),
             ("full", ["config/Migrations/example.php"]),
             ("full", ["templates/layout/default.php"]),
@@ -36,6 +42,8 @@ class ClassifyTest(unittest.TestCase):
             (":000000 120000 000 123 A", "docs/link.md"),
             (":100644 100755 123 123 M", "webroot/css/ui.css"),
             (":000000 100644 000 123 A", "templates/Practice/statistics.php"),
+            (":000000 100644 000 123 A", "templates/AdminPresentation/manage.php"),
+            (":100644 000000 123 000 D", "templates/AdminPresentation/draft.php"),
         ]
         for change in cases:
             with self.subTest(change=change):

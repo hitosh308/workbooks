@@ -80,6 +80,9 @@ jobs:
     timeout-minutes: 25
     env:
       DEV008_CHROMIUM: /usr/bin/google-chrome
+      # Ubuntu 24.04 (noble), main/binary-amd64/Packages
+      CI_FONT_VERSION: '1:20230817+repack1-3'
+      CI_FONT_SHA256: 7d64b985f6fe128c99eae5610d5c047338e572bdcfb2bb09736be01b824a7f6c
     steps:
       - uses: actions/checkout@v7
         with:
@@ -183,29 +186,96 @@ jobs:
             echo '::endgroup::'
           done
 
-      - name: Set up Chromium test dependencies
-        id: browser_setup
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && contains(matrix.required, 'browser_setup') }}
+      - name: Set up Python test dependencies
+        id: python_setup
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && contains(matrix.required, 'python_setup') }}
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
           python3 -m venv "$RUNNER_TEMP/dev008-python"
           source "$RUNNER_TEMP/dev008-python/bin/activate"
           python3 -m pip install 'playwright==1.58.0' 'PyYAML==6.0.3' 'jsonschema==4.26.0'
           echo "$RUNNER_TEMP/dev008-python/bin" >> "$GITHUB_PATH"
 
-      - name: DEV-008 and GUEST02 guest practice and DEV-009 Google fixtures (isolated MySQL and Chromium)
+      - name: Start Japanese font preparation timer
+        id: font_setup_start
+        if: ${{ !cancelled() && steps.python_setup.outcome == 'success' && contains(matrix.required, 'browser_setup') }}
+        run: echo "ms=$(date +%s%3N)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Japanese font package cache
+        id: font_cache
+        if: ${{ !cancelled() && steps.font_setup_start.outcome == 'success' }}
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        continue-on-error: true
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: '1'
+        with:
+          path: ${{ runner.temp }}/fonts-noto-cjk.deb
+          key: fonts-noto-cjk-ubuntu-24.04-${{ runner.arch }}-${{ env.CI_FONT_VERSION }}-${{ env.CI_FONT_SHA256 }}
+
+      - name: Set up Chromium test dependencies
+        id: browser_setup
+        if: ${{ !cancelled() && steps.font_setup_start.outcome == 'success' }}
+        env:
+          FONT_CACHE_HIT: ${{ steps.font_cache.outputs.cache-hit }}
+          FONT_SETUP_START_MS: ${{ steps.font_setup_start.outputs.ms }}
+        run: |
+          cache_elapsed_ms=$(( $(date +%s%3N) - FONT_SETUP_START_MS ))
+          package="$RUNNER_TEMP/fonts-noto-cjk.deb"
+          cache_result=hit
+          if [[ "$FONT_CACHE_HIT" != true ]]; then
+            cache_result=miss
+            download=$(mktemp "$RUNNER_TEMP/fonts-noto-cjk.XXXXXX")
+            trap 'rm -f -- "$download"' EXIT
+            url="https://archive.ubuntu.com/ubuntu/pool/main/f/fonts-noto-cjk/fonts-noto-cjk_${CI_FONT_VERSION#*:}_all.deb"
+            timeout 105s curl --fail --silent --show-error --location \
+              --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 45 \
+              --retry 2 --retry-connrefused --retry-delay 2 --retry-max-time 95 \
+              --output "$download" "$url"
+            mv -T -- "$download" "$package"
+          fi
+
+          [[ -f "$package" && ! -L "$package" ]]
+          printf '%s  %s\n' "$CI_FONT_SHA256" "$package" | sha256sum --check --strict
+          sudo dpkg --install "$package"
+          [[ $(dpkg-query -W -f='${Status} ${Version}' fonts-noto-cjk) == "install ok installed $CI_FONT_VERSION" ]]
+          fc-list ':family=Noto Sans CJK JP:lang=ja' --format '%{file}\n' |
+            grep -Fx /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc
+          fc-list ':family=Noto Serif CJK JP:lang=ja' --format '%{file}\n' |
+            grep -Fx /usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc
+
+          prep_elapsed_ms=$(( $(date +%s%3N) - FONT_SETUP_START_MS ))
+          printf 'Japanese fonts verified: cache=%s cache_restore_ms=%s font_prepare_ms=%s\n' \
+            "$cache_result" "$cache_elapsed_ms" "$prep_elapsed_ms" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: GUEST02 guest release (isolated MySQL and Chromium)
+        id: guest_release
+        if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && contains(matrix.required, 'guest_release') }}
+        env:
+          DEV009_AUTH: '0'
+          DEV021_GUEST_RELEASE: '1'
+          DEV008_SCREENSHOTS: ${{ runner.temp }}/ci-screenshots/guest02
+        run: bash tests/Support/Dev008/run.sh
+
+      - name: DEV-008 guest practice and DEV-009 Google fixtures (isolated MySQL and Chromium)
         id: guest_practice
         if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && contains(matrix.required, 'guest_practice') }}
         env:
           DEV009_AUTH: ${{ needs.select.outputs.profile == 'full' && '1' || '0' }}
           DEV008_SCREENSHOTS: ${{ runner.temp }}/ci-screenshots/dev008
-        run: |
-          if [[ "$DEV009_AUTH" == '1' ]]; then
-            DEV009_AUTH=0 DEV021_GUEST_RELEASE=1 DEV008_SCREENSHOTS="$RUNNER_TEMP/ci-screenshots/guest02" \
-              bash tests/Support/Dev008/run.sh
-          fi
-          bash tests/Support/Dev008/run.sh
+        run: bash tests/Support/Dev008/run.sh
+
+      - name: AUT-003 support snapshot (isolated MySQL)
+        id: aut_support
+        if: ${{ !cancelled() && steps.python_setup.outcome == 'success' && contains(matrix.required, 'aut_support') }}
+        env:
+          AUT003_SUPPORT: '1'
+        run: bash tests/Support/Dev008/run.sh
+
+      - name: AUT-005 and later batch registration (isolated MySQL)
+        id: aut_registration
+        if: ${{ !cancelled() && steps.python_setup.outcome == 'success' && contains(matrix.required, 'aut_registration') }}
+        env:
+          AUT005_REGISTRATION: '1'
+        run: bash tests/Support/Dev008/run.sh
 
       - name: DEV-012 bookmark review (isolated MySQL and Chromium)
         id: bookmark_review
@@ -228,6 +298,7 @@ jobs:
         if: ${{ !cancelled() && steps.browser_setup.outcome == 'success' && contains(matrix.required, 'account_settings') }}
         env:
           DEV014_SETTINGS: '1'
+          DEV014_BROWSER_ONLY: '1'
           DEV008_SCREENSHOTS: ${{ runner.temp }}/ci-screenshots/dev014
         run: bash tests/Support/Dev008/run.sh
 
@@ -343,7 +414,7 @@ jobs:
           [[ "$SELECTION" == success ]]
           case "$PROFILE" in
             docs) [[ "$SUITES" == skipped ]] ;;
-            full|ui|catalog|statistics) [[ "$SUITES" == success ]] ;;
+            full|ui|catalog|statistics|admin-ui) [[ "$SUITES" == success ]] ;;
             *) exit 1 ;;
           esac
 
