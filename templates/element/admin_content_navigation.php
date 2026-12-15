@@ -2,7 +2,8 @@
 use App\Service\Admin\ContentCatalog;
 
 $links = ['' => 'ダッシュボード'] + ContentCatalog::SCREENS + [
-    'imports' => 'コンテンツ一括登録', 'catalog/imports' => '表示情報の一括登録', 'quality' => '品質・公開管理', 'question-reports' => '誤り報告管理',
+    'imports' => 'コンテンツ一括登録', 'catalog/integrated-imports' => '資格情報の一括登録',
+    'catalog/imports' => '表示情報の一括登録', 'quality' => '品質・公開管理', 'question-reports' => '誤り報告管理',
     'members' => '会員管理', 'accounts' => '管理者アカウント管理',
 ];
 if (\App\Service\Release\ReleaseMode::guest()) {
