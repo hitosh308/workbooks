@@ -152,6 +152,10 @@ return function (RouteBuilder $routes): void {
 
         $builder->get('/admin/questions/media/{version}/{code}', 'AdminContent::media')
             ->setPatterns(['version' => '[1-9][0-9]*', 'code' => '[A-Za-z0-9_-]{1,64}'])->setPass(['version', 'code']);
+        $builder->connect('/admin/catalog/integrated-imports', 'AdminCatalogImport::index')
+            ->setMethods(['GET', 'HEAD', 'POST']);
+        $builder->get('/admin/catalog/integrated-imports/examples/{kind}', 'AdminCatalogImport::example')
+            ->setPatterns(['kind' => 'create|patch'])->setPass(['kind']);
         $builder->connect('/admin/catalog/imports', 'AdminPresentation::imports')->setMethods(['GET', 'HEAD', 'POST']);
         $builder->get('/admin/catalog/drafts', 'AdminPresentation::drafts');
         $builder->connect('/admin/catalog/drafts/{item}', 'AdminPresentation::draft')

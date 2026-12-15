@@ -38,7 +38,16 @@ final class Poc02AccessMiddleware implements MiddlewareInterface
     public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
     {
         $controller = $request->getAttribute('params')['controller'] ?? null;
-        if (in_array($controller, ['AdminAuth', 'AdminContent', 'AdminImports', 'AdminOperations'], true)) {
+        if ($controller === 'AdminCatalogImport' && $request->getMethod() === 'POST') {
+            // PHP discards the entire form, including the CSRF token, when post_max_size is exceeded.
+            $limit = ini_parse_quantity((string)ini_get('post_max_size'));
+            if ($limit > 0 && (int)$request->getHeaderLine('Content-Length') > $limit) {
+                return (new Response())->withStatus(413)->withType('text')
+                    ->withStringBody('送信サイズが上限を超えました。JSONは2 MiBまでです。');
+            }
+        }
+        $adminControllers = ['AdminAuth', 'AdminCatalogImport', 'AdminContent', 'AdminImports', 'AdminOperations'];
+        if (in_array($controller, $adminControllers, true)) {
             return (new CsrfProtectionMiddleware([
                 'cookieName' => '__Host-workbooks-admin-csrf',
                 'secure' => true,

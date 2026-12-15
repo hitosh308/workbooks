@@ -10,6 +10,8 @@ use stdClass;
 
 final class CatalogImport
 {
+    public const REQUEST_ID_CONFLICT = 'catalog_request_id_conflict';
+
     private const CONFLICT = '対象の状態が変更されています。Dry Runからやり直してください。';
 
     private readonly AdminAuth $auth;
@@ -126,7 +128,11 @@ final class CatalogImport
                 $existing['format'] !== CatalogImportInput::FORMAT || (int)$existing['created_by'] !== $actor
                 || !hash_equals($existing['payload_hash'], $hash)
             ) {
-                throw new AdminDenied('同じ受付IDで異なる入力または操作者は登録できません。', 409);
+                throw new AdminDenied(
+                    '同じ受付IDで異なる入力または操作者は登録できません。',
+                    409,
+                    validationCondition: self::REQUEST_ID_CONFLICT,
+                );
             }
             $id = (int)$existing['id'];
             $drafts = $this->db->execute(
