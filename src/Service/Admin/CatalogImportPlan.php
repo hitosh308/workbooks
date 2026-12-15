@@ -48,6 +48,7 @@ final class CatalogImportPlan
      * @param list<array<string,mixed>> $impact Affected certification or edition codes and names.
      * @param list<string> $warnings Non-blocking issues.
      * @param list<string> $holds Conditions for individual publication.
+     * @param array<string,mixed>|null $relationOwner Code, name and status of each owning master.
      */
     public function detail(
         string $path,
@@ -60,6 +61,7 @@ final class CatalogImportPlan
         array $impact = [],
         array $warnings = [],
         array $holds = [],
+        ?array $relationOwner = null,
     ): void {
         $changes = [];
         foreach ($after as $field => $value) {
@@ -79,7 +81,7 @@ final class CatalogImportPlan
             'impact',
             'warnings',
             'holds',
-        ) + ['errors' => []];
+        ) + ['errors' => []] + ($relationOwner === null ? [] : ['relation_owner' => $relationOwner]);
     }
 
     /** Attach a validation failure to the input row. */

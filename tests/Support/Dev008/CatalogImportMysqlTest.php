@@ -57,6 +57,12 @@ final class CatalogImportMysqlTest extends TestCase
         self::assertSame('67.25', $rows['/exam_profiles/0']['changes']['pass_rate_pct']['after']);
         self::assertSame(0, $rows['/exam_profiles/0']['changes']['fee_jpy']['after']);
         self::assertSame('MASTER', $rows['/exam_domains/0/knowledge/0']['destination']);
+        $owner = $rows['/exam_domains/0/knowledge/0']['relation_owner'];
+        self::assertSame('DRAFT', $owner['certification_status']);
+        self::assertSame('DRAFT', $owner['exam_version_status']);
+        self::assertSame('DRAFT', $owner['exam_domain_status']);
+        self::assertSame($this->prefix . '2026', $owner['exam_version_code']);
+        self::assertSame([], $rows['/exam_domains/0/knowledge/0']['impact']);
         self::assertSame('DRAFT', $rows['/materials/0/editions/1']['destination']);
         self::assertContains('公開には正規URL・情報出典・確認日が必要です。', $rows['/materials/0']['holds']);
 
@@ -122,6 +128,129 @@ final class CatalogImportMysqlTest extends TestCase
             self::PASSWORD,
             'correction',
         ));
+    }
+
+    public function testRelationPreviewReportsOwningMastersAndTheirActualUse(): void
+    {
+        $document = $this->example();
+        $patch = $this->patch([
+            'certification' => [
+                'categories' => $document['certification']['categories'],
+                'aliases' => ['Fixture Alias', 'Additional Alias'],
+            ],
+            'exam_versions' => array_map(
+                static fn(array $row): array => array_intersect_key($row, ['exam_version_code' => true, 'sources' => true]),
+                $document['exam_versions'],
+            ),
+            'exam_domains' => array_map(
+                static fn(array $row): array => array_intersect_key($row, [
+                    'exam_version_code' => true, 'code' => true, 'knowledge' => true, 'sources' => true,
+                ]),
+                $document['exam_domains'],
+            ),
+        ]);
+        $document['certification']['aliases'] = ['fixture alias'];
+        unset($document['certification']['categories'], $document['exam_versions'][0]['sources']);
+        unset($document['exam_versions'][1]['sources'], $document['exam_domains'][0]['sources']);
+        unset($document['exam_domains'][0]['knowledge'], $document['exam_domains'][1]['knowledge']);
+        $cert = $this->save($document)['certification_id'];
+        $examCode = $this->prefix . '2026';
+        $category = $this->prefix . 'natural-sciences';
+        $this->db->execute("UPDATE certifications SET status='PUBLISHED' WHERE id=?", [$cert]);
+        $this->db->execute("UPDATE exam_versions SET status='PUBLISHED' WHERE certification_id=? AND code=?", [
+            $cert,
+            $examCode,
+        ]);
+        $this->db->execute("UPDATE exam_domains d JOIN exam_versions e ON e.id=d.exam_version_id
+            SET d.status='PUBLISHED' WHERE e.certification_id=? AND e.code=? AND d.code='clouds'", [$cert, $examCode]);
+        $this->db->execute("UPDATE categories SET status='PUBLISHED' WHERE code=?", [$category]);
+
+        $before = $this->snapshot();
+        $preview = $this->service->dryRun($this->token, $this->json($patch));
+        self::assertSame(200, $preview['status'], json_encode($preview, JSON_UNESCAPED_UNICODE));
+        self::assertSame($before, $this->snapshot());
+        $rows = array_column($preview['details'], null, 'path');
+        $certOwner = [
+            'certification_code' => $document['certification_code'],
+            'certification_name' => $document['certification']['name'],
+            'certification_status' => 'PUBLISHED',
+        ];
+        $examOwner = $certOwner + [
+            'exam_version_code' => $examCode,
+            'exam_version_name' => $document['exam_versions'][0]['name'],
+            'exam_version_status' => 'PUBLISHED',
+        ];
+        $domainOwner = $examOwner + [
+            'exam_domain_code' => 'clouds',
+            'exam_domain_name' => $document['exam_domains'][0]['name'],
+            'exam_domain_status' => 'PUBLISHED',
+        ];
+        $expected = [
+            '/certification/categories/0' => [$certOwner, 'NEW', [
+                'CERTIFICATION_DETAIL', 'CERTIFICATION_LISTING', 'CATEGORY_FILTER', 'RELATED_CERTIFICATIONS',
+            ]],
+            '/certification/categories/1' => [$certOwner, 'NEW', []],
+            '/certification/aliases/0' => [$certOwner, 'UPDATE', ['CERTIFICATION_DETAIL', 'CERTIFICATION_LISTING']],
+            '/certification/aliases/1' => [$certOwner, 'NEW', [
+                'CERTIFICATION_DETAIL', 'CERTIFICATION_LISTING', 'CERTIFICATION_SEARCH',
+            ]],
+            '/exam_versions/0/sources/0' => [$examOwner, 'NEW', ['EXAM_REVIEW_EVIDENCE']],
+            '/exam_domains/0/knowledge/0' => [$domainOwner, 'NEW', ['DOMAIN_REVIEW_EVIDENCE']],
+            '/exam_domains/0/sources/0' => [$domainOwner, 'NEW', ['DOMAIN_REVIEW_EVIDENCE']],
+        ];
+        foreach ($expected as $path => [$owner, $operation, $uses]) {
+            self::assertSame($owner, $rows[$path]['relation_owner'], $path);
+            self::assertSame($operation, $rows[$path]['operation'], $path);
+            self::assertSame('MASTER', $rows[$path]['destination'], $path);
+            self::assertSame($uses ? [$owner + ['uses' => $uses]] : [], $rows[$path]['impact'], $path);
+            self::assertSame(['関連情報は確定時にマスターへ直接反映されます。'], $rows[$path]['warnings'], $path);
+        }
+        self::assertSame(
+            ['before' => 'fixture alias', 'after' => 'Fixture Alias'],
+            $rows['/certification/aliases/0']['changes']['alias'],
+        );
+        foreach (['/exam_versions/1/sources/0', '/exam_domains/1/knowledge/0'] as $path) {
+            self::assertSame('DRAFT', $rows[$path]['relation_owner']['exam_version_status']);
+            self::assertSame([], $rows[$path]['impact']);
+            self::assertSame([], $rows[$path]['warnings']);
+        }
+
+        $this->db->execute("UPDATE categories SET status='DRAFT' WHERE code=?", [$category]);
+        $this->denied(409, fn() => $this->confirm($patch, $preview['confirmation']));
+        $countCategories = 'SELECT COUNT(*) FROM certification_categories WHERE certification_id=?';
+        self::assertEquals(0, $this->scalar($countCategories, [$cert]));
+        $this->db->execute("UPDATE categories SET status='PUBLISHED' WHERE code=?", [$category]);
+
+        $this->db->execute("UPDATE certifications SET status='SUSPENDED' WHERE id=?", [$cert]);
+        $suspended = $this->service->dryRun($this->token, $this->json($patch));
+        $rows = array_column($suspended['details'], null, 'path');
+        foreach (['/certification/categories/0', '/certification/aliases/1'] as $path) {
+            self::assertSame('SUSPENDED', $rows[$path]['relation_owner']['certification_status']);
+            self::assertSame(['CERTIFICATION_DETAIL'], $rows[$path]['impact'][0]['uses']);
+        }
+        self::assertSame([], $rows['/exam_versions/0/sources/0']['impact']);
+        self::assertSame([], $rows['/exam_domains/0/knowledge/0']['impact']);
+        $this->db->execute("UPDATE certifications SET status='PUBLISHED' WHERE id=?", [$cert]);
+
+        $receipt = $this->save($patch);
+        self::assertSame([], $receipt['draft_ids']);
+        self::assertEquals(2, $this->scalar($countCategories, [$cert]));
+        self::assertSame('Fixture Alias', $this->scalar(
+            "SELECT alias FROM certification_aliases WHERE certification_id=? AND normalized_alias='fixture alias'",
+            [$cert],
+        ));
+
+        $patch['request_id'] = Text::uuid();
+        $before = $this->snapshot();
+        $unchanged = $this->service->dryRun($this->token, $this->json($patch));
+        self::assertSame($before, $this->snapshot());
+        self::assertSame(0, $unchanged['counts']['warnings']);
+        $rows = array_column($unchanged['details'], null, 'path');
+        foreach (['/certification/categories/0', '/certification/aliases/0', '/exam_domains/0/sources/0'] as $path) {
+            self::assertSame('UNCHANGED', $rows[$path]['operation']);
+            self::assertSame([], $rows[$path]['impact']);
+            self::assertSame([], $rows[$path]['warnings']);
+        }
     }
 
     public function testPatchPreservesOmissionsPublicationAndNumericValues(): void

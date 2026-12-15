@@ -404,11 +404,13 @@ final class CatalogImportMaster
         foreach ($this->entities as $entities) {
             foreach ($entities as ['path' => $path, 'fields' => $fields, 'after' => $row]) {
                 $id = (int)$row['id'];
+                $owner = null;
                 foreach (['categories', 'aliases', 'knowledge', 'sources'] as $group) {
                     foreach ($fields[$group] ?? [] as $i => $item) {
                         $pointer = "$path/$group/$i";
                         try {
-                            $this->relation($pointer, $group, $id, $row, $item);
+                            $owner ??= $this->relationOwner($row, $fields['exam_version_code'] ?? null);
+                            $this->relation($pointer, $group, $id, $row, $item, $owner);
                         } catch (AdminDenied $error) {
                             $this->plan->error($pointer, $group, $item['code'] ?? $item, $error->getMessage());
                         }
@@ -419,10 +421,34 @@ final class CatalogImportMaster
     }
 
     /**
+     * Resolve owning codes and statuses from the same master snapshot as the relation.
+     *
+     * @param array<string,mixed> $row Owning row, including any staged changes.
+     * @return array<string,mixed>
+     */
+    private function relationOwner(array $row, ?string $examCode): array
+    {
+        $owner = [];
+        $domain = isset($row['exam_version_id']) ? $row : null;
+        $exam = $examCode === null ? null : ($domain === null ? $row : $this->exam($examCode));
+        $masters = ['certification' => $this->certification(), 'exam_version' => $exam, 'exam_domain' => $domain];
+        foreach ($masters as $key => $master) {
+            if ($master !== null) {
+                foreach (['code', 'name', 'status'] as $field) {
+                    $owner[$key . '_' . $field] = $master[$field];
+                }
+            }
+        }
+
+        return $owner;
+    }
+
+    /**
      * @param array<string,mixed> $row Owning row.
      * @param array{code:string,purpose:string,reference_location:string}|string $item Association.
+     * @param array<string,mixed> $owner Owning codes, names and statuses.
      */
-    private function relation(string $path, string $group, int $id, array $row, array|string $item): void
+    private function relation(string $path, string $group, int $id, array $row, array|string $item, array $owner): void
     {
         $target = match ($group) {
             'categories' => $this->required('categories', ['code' => $item]),
@@ -448,15 +474,19 @@ final class CatalogImportMaster
         if (is_array($item) && $old !== null && $old['reference_location'] !== $item['reference_location']) {
             throw new AdminDenied('参照箇所が既存の資料関連と重複しています。', 422);
         }
+        $updatedAlias = isset($values['alias']) && $old !== null && $old['alias'] !== $values['alias'];
         if ($old === null) {
             if (is_array($item)) {
                 $this->reserveReference($key, $item['reference_location']);
                 $display += ['verification_notes' => null, 'verified_at' => null];
             }
             $this->writes[] = [$table, 0, $key + $values, true];
-        } elseif (isset($values['alias']) && $old['alias'] !== $values['alias']) {
+        } elseif ($updatedAlias) {
             $this->writes[] = [$table, (int)$old['id'], $values, false];
         }
+        $changed = $old === null || $updatedAlias;
+        $uses = $changed ? $this->relationUses($group, $owner, $target['status'] ?? null, $old === null) : [];
+        $warn = $changed && ($row['status'] === 'PUBLISHED' || $uses);
         $this->plan->detail(
             $path,
             $table,
@@ -465,7 +495,48 @@ final class CatalogImportMaster
             'MASTER',
             $old === null ? null : $display + array_intersect_key($old, $values),
             $display + $values,
+            impact: $uses ? [$owner + ['uses' => $uses]] : [],
+            warnings: $warn ? ['関連情報は確定時にマスターへ直接反映されます。'] : [],
+            relationOwner: $owner,
         );
+    }
+
+    /**
+     * Identify catalog surfaces and review evidence that use the changed relationship.
+     *
+     * @param array<string,mixed> $owner Owning codes, names and statuses.
+     * @return list<string>
+     */
+    private function relationUses(string $group, array $owner, ?string $targetStatus, bool $new): array
+    {
+        $certStatus = $owner['certification_status'];
+        if ($group === 'categories' || $group === 'aliases') {
+            if (
+                !in_array($certStatus, ['PUBLISHED', 'SUSPENDED'], true)
+                || ($group === 'categories' && $targetStatus !== 'PUBLISHED')
+            ) {
+                return [];
+            }
+            $uses = ['CERTIFICATION_DETAIL'];
+            if ($certStatus === 'PUBLISHED') {
+                $uses[] = 'CERTIFICATION_LISTING';
+                if ($group === 'categories') {
+                    array_push($uses, 'CATEGORY_FILTER', 'RELATED_CERTIFICATIONS');
+                } elseif ($new) {
+                    $uses[] = 'CERTIFICATION_SEARCH';
+                }
+            }
+
+            return $uses;
+        }
+        if (
+            $certStatus !== 'PUBLISHED' || $owner['exam_version_status'] !== 'PUBLISHED'
+            || ($owner['exam_domain_status'] ?? 'PUBLISHED') !== 'PUBLISHED'
+        ) {
+            return [];
+        }
+
+        return [isset($owner['exam_domain_status']) ? 'DOMAIN_REVIEW_EVIDENCE' : 'EXAM_REVIEW_EVIDENCE'];
     }
 
     /**
