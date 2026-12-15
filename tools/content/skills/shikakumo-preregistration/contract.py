@@ -20,6 +20,8 @@ CONTENT_FIELDS = ("knowledge", "question_type", "difficulty", "required_selectio
 IDENTITY = ("package_id", "request_id", "run_id", "environment", "certification", "exam", "rule_version",
             "approval_ref", "skill_commit")
 BATCH_IDENTITY = IDENTITY + ("attempt_id", "generation", "request_sha256")
+APPROVED_REQUEST = "aut-production-request-3"
+APPROVED_IDENTITY = BATCH_IDENTITY + ("approval_sha256", "created_by")
 RULE = {"environment": "staging", "certification": "GENAI-PASSPORT", "exam": "2027-02",
         "rule_version": "CNT122-PRE-1.0", "approval_ref": "AUT007-J01"}
 CHECKS = ("ANSWER_ACCURACY", "ANSWER_UNIQUENESS", "EXPLANATION_ACCURACY", "SOURCE_VALIDITY",
@@ -147,8 +149,12 @@ def scope_digest(question, inclusion, manifest):
     registration = fields(question, ("local_id", "code", "version_no", "knowledge", "update", "change_type",
                                      "change_reason"))
     master = digest({section: [] for section in MASTER_SECTIONS})
+    keys = IDENTITY
+    if manifest["rule_version"] == "AUT012-PRE-1.0":
+        approved = manifest.get("format") in (APPROVED_REQUEST, "aut-content-3")
+        keys = APPROVED_IDENTITY if approved else BATCH_IDENTITY
     return digest({"inclusion": inclusion | {"domains": sorted(inclusion["domains"])}, "registration": registration,
-                   "master_sha256": master, "support": manifest["support"], "identity": fields(manifest, BATCH_IDENTITY if manifest["rule_version"] == "AUT012-PRE-1.0" else IDENTITY)})
+                   "master_sha256": master, "support": manifest["support"], "identity": fields(manifest, keys)})
 
 
 def answer_digest(review, item, revision):
