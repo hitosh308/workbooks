@@ -43,7 +43,23 @@ final readonly class ApprovedProduction
         $approval = ProductionApprovals::load($private)->requireActive($certification, $exam);
         $production = ProductionProfiles::snapshot($readProfiles(), certification: $certification, exam: $exam);
 
+        self::requireProductionInput($approval, $production);
+
         return new self($private, $approval, $production, new OfficialExampleIndex($private, $approval));
+    }
+
+    /**
+     * @param array<string,mixed> $approval
+     * @param array<string,mixed> $production
+     */
+    private static function requireProductionInput(array $approval, array $production): void
+    {
+        if (isset($approval['production_input_sha256'])) {
+            QueueDocument::check(
+                $approval['production_input_sha256'] === ProductionProfiles::digest($production),
+                'approval_production_input',
+            );
+        }
     }
 
     /** @return array<string,string> */
@@ -147,10 +163,19 @@ final readonly class ApprovedProduction
         foreach (array_filter($authoring['domain_knowledge'] ?? [], $pair) as $row) {
             $links[$row['knowledge']][$row['domain']] = true;
         }
+        $managed = isset($this->approval['production_input_sha256']);
+        $sourceDomains = [];
+        if ($managed) {
+            foreach (array_filter($authoring['exam_sources'] ?? [], $pair) as $source) {
+                $sourceDomains[$source['domain'] ?? ''] = true;
+            }
+        }
         foreach ($this->production['allocation'] as $slot) {
             QueueDocument::check(in_array($slot['knowledge'], $knowledge, true)
                 && !array_diff($slot['domains'], $domains)
                 && !array_diff($slot['domains'], array_keys($links[$slot['knowledge']] ?? [])), 'queue_plan_scope');
+            QueueDocument::check(!$managed || isset($sourceDomains[''])
+                || !array_diff($slot['domains'], array_keys($sourceDomains)), 'queue_plan_evidence');
         }
     }
 
@@ -214,6 +239,7 @@ final readonly class ApprovedProduction
             $approval['exam'],
         );
         QueueDocument::check($matched === $snapshot, 'queue_plan_scope');
+        self::requireProductionInput($approval, $matched);
 
         return ['approval' => $approval, 'production' => $snapshot, 'official' => $official, 'index' => $index];
     }

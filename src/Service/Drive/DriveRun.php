@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Drive;
 
+use App\Service\Content\Queue\ProductionConfigStore;
 use App\Service\Deletion\MemberAdmission;
 use App\Service\Release\ProductionGuest;
 use Closure;
@@ -69,7 +70,10 @@ final class DriveRun
     public function admitQueue(): void
     {
         $this->admit();
-        if (DriveSettings::exists($this->private . '/aut-queue.stop')) {
+        if (
+            DriveSettings::exists($this->private . '/aut-queue.stop')
+            || DriveSettings::exists($this->private . '/' . ProductionConfigStore::PENDING)
+        ) {
             throw new DriveFailure('queue_stopped');
         }
     }

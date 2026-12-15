@@ -31,8 +31,12 @@ final readonly class OfficialExampleIndex
      * @param \App\Service\Content\Queue\QueueProfile|array<string,mixed> $profile
      * @param array<string,mixed>|null $frozen
      */
-    public function __construct(string $private, QueueProfile|array $profile, ?array $frozen = null)
-    {
+    public function __construct(
+        string $private,
+        QueueProfile|array $profile,
+        ?array $frozen = null,
+        ?string $candidateOriginals = null,
+    ) {
         $home = $private . '/aut-official';
         $identity = $profile instanceof QueueProfile ? $profile->identity() : $profile;
         $mode = $profile instanceof QueueProfile ? $profile->officialMode : ($profile['official_mode'] ?? null);
@@ -82,8 +86,12 @@ final readonly class OfficialExampleIndex
         foreach ($index['sources'] as $source) {
             QueueDocument::check(is_array($source), 'official_index');
             self::checkSource($source);
-            self::original($source, $frozen === null ? $home . '/' . $source['original']
-                : $private . '/aut-official-original-' . $source['sha256']);
+            $path = match (true) {
+                $candidateOriginals !== null => $candidateOriginals . '/' . $source['original'],
+                $frozen === null => $home . '/' . $source['original'],
+                default => $private . '/aut-official-original-' . $source['sha256'],
+            };
+            self::original($source, $path);
             foreach ($source['examples'] as $entry) {
                 QueueDocument::check(is_array($entry) && QueueDocument::code($entry['id'] ?? null)
                     && !isset($rows[$entry['id']])
@@ -210,7 +218,7 @@ final readonly class OfficialExampleIndex
     }
 
     /** @param array<string,mixed> $source */
-    private static function original(array $source, string $path): string
+    public static function original(array $source, string $path): string
     {
         try {
             $bytes = QueueDocument::readBytes($path, $source['size']);
