@@ -19,6 +19,28 @@ final class QuestionTree
     {
     }
 
+    /** @return array{expanded:int,page:int,exam?:int,examPage?:int} Pages containing the verified folders. */
+    public function folderLocation(QuestionScope $scope): array
+    {
+        $offset = $this->db->execute(
+            'SELECT COUNT(*) FROM certifications c JOIN certifications selected ON selected.id=?
+             WHERE (c.name,c.id)<(selected.name,selected.id)',
+            [$scope->certification],
+        )->fetchColumn(0);
+        $query = ['expanded' => $scope->certification, 'page' => intdiv((int)$offset, self::PAGE_SIZE) + 1];
+        if ($scope->exam !== null) {
+            $offset = $this->db->execute(
+                'SELECT COUNT(*) FROM exam_versions e JOIN exam_versions selected
+                 ON selected.id=? AND selected.certification_id=e.certification_id
+                 WHERE e.name>selected.name OR (e.name=selected.name AND e.id<selected.id)',
+                [$scope->exam],
+            )->fetchColumn(0);
+            $query += ['exam' => $scope->exam, 'examPage' => intdiv((int)$offset, self::PAGE_SIZE) + 1];
+        }
+
+        return $query;
+    }
+
     /**
      * @param list<string> $statuses Validated latest-version statuses.
      * @return array<string,mixed>

@@ -1,5 +1,8 @@
-<h2>問題版別レビュー</h2>
-<?= $this->Form->create(null, ['url' => '/admin/quality/actions/approve']) ?>
+<h2 id="manual-reviews">問題版別レビュー</h2>
+<?php if (!$reviews) : ?>
+    <p>表示できるレビューはありません。</p>
+<?php else : ?>
+<?= $this->Form->create(null, ['url' => $url('/actions/approve')]) ?>
 <?php foreach ($reviews as $r) :
     $id = (int)$r['id'];
     $record = $r['record'];
@@ -58,20 +61,24 @@
         <legend><?= h($groupLabel) ?></legend>
         <?php foreach ($actions as $op => $label) : ?>
             <button class="btn <?= in_array($op, ['archive', 'draft'], true) ? 'btn-outline-danger' : 'btn-outline-primary' ?>"
-                formaction="/admin/quality/actions/<?= h($op) ?>"><?= h($label) ?></button>
+                formaction="<?= h($url('/actions/' . $op)) ?>"><?= h($label) ?></button>
         <?php endforeach; ?>
     </fieldset>
 <?php endforeach; ?>
 <?= $this->Form->end() ?>
-<?php if (count($reviews) === 100) : ?>
-<?= $this->Html->link('以前のレビュー', '/admin/quality?before_review=' . (int)end($reviews)['id']) ?>
 <?php endif; ?>
-<h2>承認セットの公開</h2>
-<?= $this->Form->create(null, ['url' => '/admin/quality', 'type' => 'get']) ?>
+<?php if (count($reviews) === 100) : ?>
+<?= $this->Html->link('以前のレビュー', $url(changes: ['before_review' => (int)end($reviews)['id']], anchor: '#manual-reviews')) ?>
+<?php endif; ?>
+<h2 id="approval-sets">承認セットの公開</h2>
+<?= $this->Form->create(null, ['url' => '/admin/quality#approval-sets', 'type' => 'get']) ?>
+<?php foreach (array_diff_key($context, ['group' => true]) as $name => $value) : ?>
+    <?= $this->Form->hidden($name, ['value' => $value]) ?>
+<?php endforeach; ?>
 <?= $this->Form->control('group', ['label' => '承認セットID', 'value' => $group, 'required' => true]) ?>
 <button class="btn btn-outline-primary">承認した内訳を表示</button>
 <?= $this->Form->end() ?>
-<?php if ($group && !$members) : ?><p>このIDの承認セットは見つかりません。</p><?php endif; ?>
+<?php if ($group && !$members) : ?><p>表示対象にこの承認セットはありません。</p><?php endif; ?>
 <?php if ($members) : ?>
 <ul><?php foreach ($members as $member) :
     $decision = json_decode($member['reason'], true);
@@ -88,7 +95,7 @@
 <?php if ($initialBlocked) : ?>
 <p class="alert alert-warning">承認後に問題の最新版または公開履歴が変わったため、このセットは公開できません。</p>
 <?php else : ?>
-<?= $this->Form->create(null, ['url' => '/admin/quality/actions/publish']) ?>
+<?= $this->Form->create(null, ['url' => $url('/actions/publish')]) ?>
 <?= $this->Form->hidden('group', ['value' => $group]) ?>
 <?= $this->Form->control('reason', ['label' => '公開理由', 'required' => true, 'maxlength' => 500]) ?>
 <?= $this->Form->control('current', ['label' => '本人のパスワード', 'type' => 'password', 'required' => true]) ?>
@@ -96,19 +103,18 @@
 <?= $this->Form->end() ?>
 <?php endif; ?>
 <?php endif; ?>
-<h2>公開操作の監査履歴</h2>
+<h2 id="publication-history">公開操作の監査履歴<?= $scope === null ? '' : '（全対象）' ?></h2>
 <ul><?php foreach ($events as $event) :
     $details = json_decode((string)$event['reason'], true);
     $reason = is_array($details) ? ($details['reason'] ?? '') : $event['reason'];
     $groupUrl = $event['aut_group']
         ? '/admin/quality?aut_group=' . $event['approval_group_uuid'] . '#aut-publication'
-        : '/admin/quality?group=' . $event['approval_group_uuid'];
+        : '/admin/quality?group=' . $event['approval_group_uuid'] . '#approval-sets';
     ?>
 <li><?= h(gmdate('Y-m-d H:i:s', strtotime($event['created'] . ' UTC') + 32400)) ?> JST ·
 <?= h($event['action'] . ' · ' . $event['target_type'] . ' #' . $event['target_id'] . ' · ' . $event['previous_status'] . ' → ' . $event['new_status']) ?> ·
 管理者 #<?= (int)$event['admin_id'] ?> <?php if ($event['approval_group_uuid']) : ?><?= $this->Html->link('承認セット ' . $event['approval_group_uuid'], $groupUrl) ?><?php endif; ?> <?= h($reason) ?></li>
 <?php endforeach; ?></ul>
 <?php if (count($events) === 100) : ?>
-<?= $this->Html->link('以前の監査履歴', '/admin/quality?before_event=' . (int)end($events)['id']) ?>
+<?= $this->Html->link('以前の監査履歴', $url(changes: ['before_event' => (int)end($events)['id']], anchor: '#publication-history')) ?>
 <?php endif; ?>
-<?= $this->Html->link('問題・収録を停止', '/admin/questions') ?>

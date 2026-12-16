@@ -4,6 +4,7 @@ $qualification = $detail['certification'];
 $edition = $detail['exam'];
 $reference = $panel === 'scope';
 $examUrl = '/admin/exam-versions?' . http_build_query(['cert' => $cert, 'id' => $id]);
+$questionScope = http_build_query(['cert' => $cert, 'exam' => $id]);
 $qualificationUrl = '/admin/certifications?' . http_build_query(['cert' => $cert, 'id' => $cert, 'exam' => $id]);
 $form = fn(string $action, string $label) => $this->element('admin_content_action', compact(
     'action',
@@ -41,7 +42,7 @@ $form = fn(string $action, string $label) => $this->element('admin_content_actio
             <li class="list-inline-item">
                 <a href="<?= h($examUrl . '&panel=scope') ?>" target="_blank" rel="noopener noreferrer">出題範囲を別タブで参照</a>
             </li>
-            <li class="list-inline-item"><a href="/admin/imports">コンテンツ一括登録（S050）へ</a></li>
+            <li class="list-inline-item"><a href="<?= h('/admin/imports?' . $questionScope) ?>">問題管理の一括登録へ</a></li>
         </ul>
     <?php endif; ?>
 <?php elseif ($examTab === 'practice') : ?>
@@ -71,5 +72,5 @@ $form = fn(string $action, string $label) => $this->element('admin_content_actio
         <?php endif; ?>
         <?= $form('stop-exam', '試験版を停止') ?>
     <?php endif; ?>
-    <p class="mt-3 mb-0">初回公開・再公開は <a href="/admin/quality">品質・公開管理（S051）</a> から行います。</p>
+    <p class="mt-3 mb-0"><a href="<?= h('/admin/quality?' . $questionScope) ?>">問題管理の品質・公開管理へ</a></p>
 <?php endif; ?>

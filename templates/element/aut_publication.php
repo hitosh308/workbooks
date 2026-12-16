@@ -13,12 +13,12 @@ $counts = $aut['counts'];
 $page = $aut['page'];
 $owner = $aut['owner'];
 $base = '/admin/quality';
-$url = static fn(array $query): string => $base . '?' . http_build_query($query) . '#aut-publication';
+$jump = static fn(array $query): string => $url(changes: $query, anchor: '#aut-publication');
 $jst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTimeZone('UTC')))
     ->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d H:i:s T');
 ?>
 <section class="my-4" id="aut-publication" aria-labelledby="aut-publication-title">
-<h2 id="aut-publication-title">自動制作問題の承認・公開</h2>
+<h2 id="aut-publication-title">自動作問の登録結果・承認</h2>
 <?php if ($autApproval !== null) : ?>
     <div class="alert alert-success" role="status">
         <?= count($autApproval['members']) ?>件を公開しました。承認セット <code><?= h($autApproval['group']) ?></code>
@@ -33,6 +33,9 @@ $jst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTi
 <?php endif; ?>
 <?php if ($receipts) : ?>
     <?= $this->Form->create(null, ['url' => $base . '#aut-publication', 'type' => 'get']) ?>
+    <?php foreach (array_diff_key($context, ['aut_result' => true, 'aut_page' => true, 'aut_group' => true]) as $name => $value) : ?>
+        <?= $this->Form->hidden($name, ['value' => $value]) ?>
+    <?php endforeach; ?>
     <?= $this->Form->control('aut_result', [
         'type' => 'select', 'label' => '制作依頼・登録パッケージ', 'value' => $package['id'] ?? null,
         'options' => array_column(array_map(static fn($r) => $r + ['label' =>
@@ -40,13 +43,13 @@ $jst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTi
             . ' · ' . $jst($r['processed_at'])], $receipts), 'label', 'id'),
         ]) ?>
     <?php if ($this->request->getQuery('aut_before')) : ?>
-        <?= $this->Form->hidden('aut_before', ['value' => $this->request->getQuery('aut_before')]) ?>
-        <?= $this->Html->link('最新の登録結果へ', $base . '#aut-publication') ?>
+        <?= $this->Html->link('最新の登録結果へ', $jump(['aut_before' => null, 'aut_result' => null,
+            'aut_page' => null, 'aut_group' => null])) ?>
     <?php endif; ?>
     <button class="btn btn-outline-primary btn-sm my-2">登録結果を表示</button>
     <?= $this->Form->end() ?>
     <?php if ($aut['older']) : ?>
-        <?= $this->Html->link('以前の登録結果', $url(['aut_before' => $aut['older']])) ?>
+        <?= $this->Html->link('以前の登録結果', $jump(['aut_before' => $aut['older'], 'aut_result' => null, 'aut_page' => null, 'aut_group' => null])) ?>
     <?php endif; ?>
 <?php endif; ?>
 <?php if ($package === null) : ?>
@@ -79,7 +82,7 @@ $jst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTi
     $canSelect = $owner && in_array('pending', array_column($rows, 'state'), true);
     if ($canSelect) :
         $this->Html->script('aut-publication', ['block' => true, 'defer' => true]);
-        echo $this->Form->create(null, ['url' => $base . '/aut/publish', 'id' => 'aut-approve-form']);
+        echo $this->Form->create(null, ['url' => $url('/aut/publish'), 'id' => 'aut-approve-form']);
         echo $this->Form->hidden('result', ['value' => $package['id']]);
         ?>
         <label data-aut-select-all hidden><input type="checkbox"> このページの公開承認待ちをすべて選択</label>
@@ -197,7 +200,7 @@ $jst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTi
         ?>
         <details class="mb-3">
             <summary><?= h($row['question_code']) ?> 第<?= (int)$row['version_no'] ?>版の停止後の管理</summary>
-            <?= $this->Form->create(null, ['url' => $base . '/aut/republish']) ?>
+            <?= $this->Form->create(null, ['url' => $url('/aut/republish')]) ?>
             <?= $this->Form->hidden('result', ['value' => $package['id']]) ?>
             <input type="hidden" name="selected[]" value="<?= $maintenance['id'] ?>">
             <input type="hidden" name="revision[<?= $maintenance['id'] ?>]" value="<?= h($maintenance['revision']) ?>">
@@ -207,17 +210,17 @@ $jst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTi
                 'id' => 'aut-current-' . $maintenance['id']]) ?>
             <button class="btn btn-outline-primary my-2">再公開</button>
             <?php if ($row['status'] === 'SUSPENDED') : ?>
-                <button class="btn btn-outline-danger my-2" formaction="<?= h($base . '/aut/archive') ?>">アーカイブ</button>
+                <button class="btn btn-outline-danger my-2" formaction="<?= h($url('/aut/archive')) ?>">アーカイブ</button>
             <?php endif; ?>
             <?= $this->Form->end() ?>
         </details>
     <?php endforeach; ?>
     <?php $paging = ['aut_result' => $package['id'], 'aut_before' => $this->request->getQuery('aut_before')]; ?>
     <?php if ($page > 1) : ?>
-        <?= $this->Html->link('前の問題ページ', $url($paging + ['aut_page' => $page - 1])) ?>
+        <?= $this->Html->link('前の問題ページ', $jump($paging + ['aut_page' => $page - 1])) ?>
     <?php endif; ?>
     <?php if ($page * AutPublication::PAGE_SIZE < array_sum($counts)) : ?>
-        <?= $this->Html->link('次の問題ページ', $url($paging + ['aut_page' => $page + 1])) ?>
+        <?= $this->Html->link('次の問題ページ', $jump($paging + ['aut_page' => $page + 1])) ?>
     <?php endif; ?>
 <?php endif; ?>
 </section>

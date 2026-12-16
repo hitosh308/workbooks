@@ -3,7 +3,7 @@ use App\Service\Admin\ContentCatalog;
 
 $links = ['' => 'ダッシュボード'] + ContentCatalog::SCREENS + [
     'categories' => !empty($useFieldLabel) ? '分野管理' : 'カテゴリ管理',
-    'imports' => 'コンテンツ一括登録', 'quality' => '品質・公開管理', 'question-reports' => '誤り報告管理',
+    'question-reports' => '誤り報告管理',
     'members' => '会員管理', 'accounts' => '管理者アカウント管理',
 ];
 if (\App\Service\Release\ReleaseMode::guest()) {
@@ -16,13 +16,15 @@ $certificationPage = str_starts_with($path, '/admin/catalog/')
 if ($certificationPage) {
     $links['categories'] = '分野管理';
 }
+$questionPage = preg_match('~^/admin/(imports|quality)(/|$)~', $path) === 1;
 $items = [];
 foreach ($links as $key => $label) {
     $url = $key === '' ? '/admin' : '/admin/' . $key;
     $items[] = [
         'url' => $url, 'label' => $label,
         'active' => $certificationPage ? $key === 'certifications'
-            : ($path === $url || ($key !== '' && str_starts_with($path, $url . '/'))),
+            : ($path === $url || ($key === 'questions' && $questionPage)
+                || ($key !== '' && str_starts_with($path, $url . '/'))),
     ];
 }
 $this->set('adminNavigation', $items);

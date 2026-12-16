@@ -16,6 +16,8 @@ from pathlib import Path
 from uuid import uuid4
 import zipfile
 
+from playwright.sync_api import expect
+
 from browser import sql
 
 
@@ -291,7 +293,23 @@ def verify(origin, container, directory, manager, other):
     assert issue["severity"] == "WARN" and issue["path"] == "questions/0" and code + "/1" in issue["message"]
     manager.goto(origin + "/admin/imports/" + warned["batch_id"])
     assert issue["message"] in manager.locator("main").inner_text()
-    saved = commit(warned)
+    cert, exam = query("SELECT c.id,e.id FROM certifications c JOIN exam_versions e ON e.certification_id=c.id "
+                       "WHERE c.code='genai-example' ORDER BY e.id LIMIT 1").split()
+    context = f"cert={cert}&exam={exam}"
+    assert manager.goto(origin + f"/admin/imports?{context}").ok
+    manager.locator('input[type="file"]').set_input_files({
+        "name": "content.json", "mimeType": "application/json", "buffer": json.dumps(similar_package).encode(),
+    })
+    manager.get_by_role("button", name="Dry Run", exact=True).click()
+    expect(manager).to_have_url(origin + f"/admin/imports/validate?{context}")
+    expect(manager.get_by_role("heading", name="検証・登録結果")).to_be_visible()
+    manager.get_by_role("button", name="再検証して全件登録").click()
+    expect(manager).to_have_url(origin + f"/admin/imports/{warned['batch_id']}/commit?{context}")
+    expect(manager.get_by_role("navigation", name="問題の管理項目").locator("[aria-current=page]")).to_have_text("一括登録")
+    manager.get_by_role("link", name="登録履歴へ").click()
+    manager.get_by_role("link", name=similar_package["manifest"]["package_id"], exact=True).click()
+    expect(manager).to_have_url(origin + f"/admin/imports/{warned['batch_id']}?{context}")
+    saved = manager.request.get(base + "/" + warned["batch_id"]).json()["data"]
     assert saved["status"] == "COMMITTED" and saved["issues"] == warned["issues"]
     seed = similar_package["manifest"]["package_id"] + "/similar"
     similar_code = "Q-" + hashlib.sha256(seed.encode()).hexdigest()[:32]

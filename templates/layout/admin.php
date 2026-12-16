@@ -1,7 +1,7 @@
 <?php
 $items = $adminNavigation ?? array_map(static fn ($label) => ['label' => $label], [
-    'ダッシュボード', '資格管理', '試験版管理', '問題管理', 'コンテンツ一括登録',
-    '品質・公開管理', '誤り報告管理', '会員管理', '管理者アカウント管理',
+    'ダッシュボード', '資格管理', '試験版管理', '問題管理',
+    '誤り報告管理', '会員管理', '管理者アカウント管理',
 ]);
 $showSidebar = empty($adminAuthentication) || !empty($adminNavigation);
 ?>

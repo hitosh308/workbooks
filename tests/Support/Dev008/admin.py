@@ -111,15 +111,20 @@ def verify(origin, container, executable, directory, pin):
 
         def check_menu(p):
             paths = ["/admin" + suffix for suffix in ("", "/certifications", "/exam-versions", "/questions",
-                     "/categories", "/imports", "/quality", "/question-reports", "/members", "/accounts")]
+                     "/categories", "/question-reports", "/members", "/accounts")]
             catalog = ["/admin/catalog/" + suffix for suffix in ("integrated-imports", "imports", "drafts")]
-            for path in paths + catalog:
+            questions = ["/admin/imports", "/admin/quality"]
+            for path in paths + catalog + questions:
                 assert show(p, path) == 200
                 menus = p.locator('aside nav[aria-label="管理メニュー"]')
                 assert menus.count() == 2
                 for menu in menus.all():
                     assert menu.locator("a").evaluate_all("links => links.map(a => a.pathname)") == paths
-                    expected = "/admin/certifications" if path in catalog else path
+                    expected = path
+                    if path in catalog:
+                        expected = "/admin/certifications"
+                    elif path in questions:
+                        expected = "/admin/questions"
                     assert menu.locator('[aria-current="page"]').get_attribute("href") == expected
 
         def activate(p, name, temporary, new):

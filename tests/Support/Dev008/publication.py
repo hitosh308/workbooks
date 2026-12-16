@@ -6,6 +6,7 @@ import os
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 from zipfile import ZipFile
 
@@ -33,10 +34,11 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
         if response.ok:
             assert response.json()["data"]["status"] == "COMMITTED", response.text()
 
-    def action(name, data, status=303):
-        response = manager.request.post(origin + "/admin/quality/actions/" + name, headers=headers, max_redirects=0,
+    def action(name, data, status=303, context=""):
+        response = manager.request.post(origin + "/admin/quality/actions/" + name + context, headers=headers, max_redirects=0,
             data={"reason": "隔離試験の確認", "current": password} | data)
         assert response.status == status, (name, response.status, response.text()[-1400:])
+        return response
 
     def selection(review_id):
         response = manager.goto(origin + "/admin/quality")
@@ -190,10 +192,24 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
     assert query(f"SELECT status FROM question_versions WHERE id={version}") == "VERIFIED"
     action("approve", both, 409)
     both["parents"] = {good: "1", other_review: "1"}
-    action("approve", both)
+    cert_id, exam_id = query("SELECT c.id,e.id FROM certifications c JOIN exam_versions e ON e.certification_id=c.id "
+                             "WHERE c.code='publication-test' AND e.code='first'").split()
+    context = f"cert={cert_id}&exam={exam_id}"
+    result = action("approve", both, context="?" + context)
     group = query(f"SELECT approval_group_uuid FROM publication_events WHERE target_id={version} AND action='approve'")
+    location = urlsplit(result.headers["location"])
+    assert location.path == "/admin/quality" and location.fragment == "approval-sets"
+    assert parse_qs(location.query) == {"cert": [cert_id], "exam": [exam_id], "group": [group]}
+    assert manager.goto(origin + result.headers["location"]).ok
+    assert manager.locator(f'input[name="revision[{good}]"]').count() == 1
+    assert manager.locator(f'input[name="revision[{other_review}]"]').count() == 1
+    assert manager.locator('#approval-sets ~ ul').first.locator("li").count() == 2
+    other_cert = query("SELECT id FROM certifications WHERE code='sample-ai'")
+    assert manager.goto(origin + f"/admin/quality?cert={other_cert}&group={group}").ok
+    assert manager.locator(f'input[name="revision[{good}]"]').count() == 0
+    assert manager.locator('form[action^="/admin/quality/actions/publish"]').count() == 0
     assert manager.goto(origin + "/admin/quality?group=" + group).ok
-    report = manager.locator('form[action="/admin/quality/actions/publish"]')
+    report = manager.locator('form[action^="/admin/quality/actions/publish?"]')
     assert report.locator('input[name="group"]').input_value() == group
     assert manager.get_by_text(f"レビュー #{good} · 初公開", exact=False).count() == 1
     media = directory / "media" / query("SELECT storage_path FROM media_assets WHERE code='import-figure'")
@@ -460,7 +476,7 @@ def verify_revised_first_publication(origin, query, preview, commit, action, sel
     group, decision = approval(v2)
     assert manager.goto(origin + "/admin/quality?group=" + group).ok
     assert manager.get_by_text(f"レビュー #{review_id} · 初公開 · 履歴継承なし", exact=False).is_visible()
-    publish = manager.locator('form[action="/admin/quality/actions/publish"]')
+    publish = manager.locator('form[action^="/admin/quality/actions/publish?"]')
     publish.locator('[name="reason"]').fill("隔離問題の公開")
     publish.locator('[name="current"]').fill(password)
     publish.get_by_role("button", name="承認セットを公開").click()
@@ -671,6 +687,30 @@ def verify_aut(origin, container, executable, directory, pin):
         form, choices, result = selection(owner)
         assert len(choices) == 2
         ids = [item.split(":")[0] for item in choices]
+        cert, exam = query(f"SELECT e.certification_id,e.id FROM aut_preregistration_reviews m "
+                           f"JOIN exam_questions i ON i.id=m.exam_question_id "
+                           f"JOIN exam_versions e ON e.id=i.exam_version_id WHERE m.result_id={result} LIMIT 1").split()
+        scope = f"cert={cert}&exam={exam}&aut_result={result}"
+        assert owner.goto(origin + quality + "?" + scope + "#aut-publication").ok
+        assert selection(owner)[1] == choices
+        captures = os.environ.get("IMP_ADM_003_E_SCREENSHOTS")
+        if captures:
+            Path(captures).mkdir(parents=True, exist_ok=True)
+            viewport = owner.viewport_size
+            for width in (320, 390, 1280):
+                owner.set_viewport_size({"width": width, "height": 800})
+                owner.evaluate("window.scrollTo(0, 0)")
+                assert owner.evaluate("document.documentElement.scrollWidth <= innerWidth"), ("aut-quality", width)
+                owner.screenshot(path=Path(captures) / f"aut-quality-{width}.png", animations="disabled")
+            owner.set_viewport_size(viewport)
+        wrong_cert, wrong_exam = query(
+            f"SELECT certification_id,id FROM exam_versions WHERE certification_id<>{cert} ORDER BY id LIMIT 1"
+        ).split()
+        assert owner.goto(origin + quality + f"?cert={wrong_cert}&exam={wrong_exam}&aut_result={result}").ok
+        assert owner.locator("#aut-approve-form").count() == 0
+        assert owner.goto(origin + quality).ok
+        form, _, _ = selection(owner)
+
         single = {"result": result, "selected": [choices[0]], "parents": {ids[0]: "1"}, "current": password}
         assert post(manager, endpoint, single).status == 403
         assert post(owner, endpoint, single, token=False).status == 403
@@ -722,7 +762,7 @@ def verify_aut(origin, container, executable, directory, pin):
             try:
                 headers = fixture_header | {"Cookie": cookie, "X-CSRF-Token": token, "Content-Type": "application/json"}
                 barrier.wait(timeout=10)
-                connection.request("POST", endpoint, json.dumps(single), headers)
+                connection.request("POST", endpoint + "?" + scope + "&aut_page=1", json.dumps(single), headers)
                 response = connection.getresponse()
                 return response.status, response.getheader("Location")
             finally:
@@ -732,6 +772,11 @@ def verify_aut(origin, container, executable, directory, pin):
             replies = list(pool.map(submit, sessions))
         assert sorted(status for status, _ in replies) == [303, 409], replies
         location = next(location for status, location in replies if status == 303)
+        parsed = urlsplit(location)
+        params = parse_qs(parsed.query)
+        assert parsed.path == quality and parsed.fragment == "aut-publication"
+        assert params["cert"] == [cert] and params["exam"] == [exam]
+        assert params["aut_result"] == [result] and params["aut_page"] == ["1"] and params["aut_group"]
         assert owner.goto(origin + location).ok
         expect(owner.locator("#aut-publication").get_by_role("status")).to_contain_text("1件を公開しました")
         owner.locator("#aut-publication").screenshot(path=shot_dir / "published-desktop.png")
@@ -780,7 +825,7 @@ def verify_aut(origin, container, executable, directory, pin):
 
         def maintenance_fields(result_id):
             assert owner.goto(origin + quality + "?aut_result=" + result_id).ok
-            form = owner.locator('form[action="/admin/quality/aut/republish"]')
+            form = owner.locator('form[action^="/admin/quality/aut/republish?"]')
             fields = form.evaluate("el => Object.fromEntries(new FormData(el))")
             review = fields["selected[]"]
             return {"selected": [review], "current": password, "revision": {review: fields[f"revision[{review}]"]}}

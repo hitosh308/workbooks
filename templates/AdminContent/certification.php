@@ -7,6 +7,7 @@ $exam = (int)($edition['id'] ?? 0);
 $catalog = '/admin/catalog/' . $cert . '/' . $exam;
 $examUrl = '/admin/exam-versions?' . http_build_query(['cert' => $cert, 'id' => $exam]);
 $history = '/admin/catalog/drafts?cert=' . $cert;
+$questionScope = http_build_query(['cert' => $cert, 'exam' => $edition['id'] ?? null]);
 ?>
 <?= $this->element('admin_certification_header', ['qualification' => $certification] + compact('tab', 'edition')) ?>
 <?php if ($tab === 'exam' || $tab === 'materials') : ?>
@@ -52,6 +53,7 @@ $history = '/admin/catalog/drafts?cert=' . $cert;
     <ul class="list-inline">
         <li class="list-inline-item"><a href="<?= h($examUrl) ?>">試験版管理へ</a></li>
         <li class="list-inline-item"><a href="<?= h($examUrl . '&tab=scope') ?>">出題分野・知識項目を参照</a></li>
+        <li class="list-inline-item"><a href="<?= h('/admin/imports?' . $questionScope) ?>">問題管理の一括登録へ</a></li>
     </ul>
     <h2 class="h4">試験版別の指標</h2>
     <?php if ($metrics !== null) : ?>
@@ -87,7 +89,10 @@ $history = '/admin/catalog/drafts?cert=' . $cert;
             'cert' => $cert, 'id' => $cert, 'detail' => $detail, 'section' => 'certifications',
         ]) ?>
     <?php endif; ?>
-    <p>資格・試験版・問題の公開は <a href="/admin/quality">品質・公開管理（S051）</a> から行います。</p>
+    <ul class="list-inline mt-3">
+        <li class="list-inline-item"><a href="<?= h('/admin/imports?' . $questionScope) ?>">問題管理の一括登録へ</a></li>
+        <li class="list-inline-item"><a href="<?= h('/admin/quality?' . $questionScope) ?>">問題管理の品質・公開管理へ</a></li>
+    </ul>
     <h2 class="h4">表示情報の承認待ち・下書き</h2>
     <?php if ($pending === []) : ?>
         <p>この資格の下書きはありません。</p>
