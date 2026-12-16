@@ -166,6 +166,12 @@ return function (RouteBuilder $routes): void {
             ->setPass(['cert', 'exam', 'kind']);
         $builder->get('/admin/catalog/images/{code}', 'AdminPresentation::image')
             ->setPatterns(['code' => '[A-Za-z0-9_-]{1,64}'])->setPass(['code']);
+        $builder->get('/admin/categories', 'AdminCategories::index');
+        $builder->connect('/admin/categories/{operation}', 'AdminCategories::manage')
+            ->setMethods(['GET', 'HEAD', 'POST'])->setPatterns(['operation' => 'create'])->setPass(['operation']);
+        $builder->connect('/admin/categories/{operation}/{id}', 'AdminCategories::manage')
+            ->setMethods(['GET', 'HEAD', 'POST'])
+            ->setPatterns(['operation' => 'edit|delete', 'id' => '[1-9][0-9]{0,17}'])->setPass(['operation', 'id']);
         $sections = 'certifications|exam-versions|questions';
         $builder->get('/admin/{section}', 'AdminContent::index')
             ->setPatterns(['section' => $sections])->setPass(['section']);

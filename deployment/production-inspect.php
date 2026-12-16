@@ -45,7 +45,7 @@ try {
     $baseline = in_array($mode, ['migrate', 'inspect'], true);
     [, , $history] = ProductionGuest::validate($db, baseline: $baseline);
     if ($mode === 'migrate' && count($history) < GuestDataInventory::CATALOG_GENERATION) {
-        if (!(new Migrations())->migrate(['target' => (int)GuestDataInventory::CATALOG_MIGRATION])) {
+        if (!(new Migrations())->migrate(['target' => (int)GuestDataInventory::CATEGORY_ICON_MIGRATION])) {
             throw new RuntimeException();
         }
         [, , $history] = ProductionGuest::validate($db);

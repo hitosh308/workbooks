@@ -13,7 +13,8 @@ final class GuestRestoreSql
         17 => 'e04ca3b09eb608c106da75028b33c24a27e5510c5f7de9f8cfc22349be0fe261',
         18 => 'e5d6bc7b1881ff80b5ba7bd7a9ec18acbb5e24f947602077c84f8941ba4f124a',
         19 => '4ee9ad20fe9084beac8a3eef28a6d3c1c42bdca729f27d6cfdea09b05df2e61e',
-        20 => '2a0a53ec0b467c8a31fab70fb8f1aa48ea43384508a830d06362ec66683b7458'];
+        20 => '2a0a53ec0b467c8a31fab70fb8f1aa48ea43384508a830d06362ec66683b7458',
+        21 => 'a6156e914354cf018446e80e321b9bf59e9b96054f4a21c7a5e2bbe6ddd80f3e'];
 
     // mysqldump emits an explicit list of writable columns for tables with generated columns.
     private const INSERT_COLUMNS = [

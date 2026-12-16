@@ -22,6 +22,7 @@ from browser import sql, uuid4
 from materials import RAKUTEN_HTML, verify as verify_materials
 from catalog_presentation import edit as edit_catalog, verify as verify_catalog, verify_bulk, verify_guest_bulk
 from catalog_integrated import verify as verify_integrated
+from categories import verify as verify_categories
 from content import verify as verify_content
 from content_import import verify as verify_import
 from publication import verify as verify_publication, verify_aut
@@ -109,7 +110,7 @@ def verify(origin, container, executable, directory, pin):
 
         def check_menu(p):
             paths = ["/admin" + suffix for suffix in ("", "/certifications", "/exam-versions", "/questions",
-                     "/imports", "/catalog/integrated-imports", "/catalog/imports", "/quality",
+                     "/categories", "/imports", "/catalog/integrated-imports", "/catalog/imports", "/quality",
                      "/question-reports", "/members", "/accounts")]
             for path in paths:
                 assert show(p, path) == 200
@@ -214,6 +215,8 @@ def verify(origin, container, executable, directory, pin):
         check_dashboard_link(worker, 390, 844)
         check_menu(owner)
         check_menu(worker)
+        verify_categories(origin, container, owner, root_pw, worker, page())
+        assert show(owner, "/admin/accounts") == 200
         catalog_manager, catalog_pw = page(), token_hex(24)
         activate(catalog_manager, "catalog-manager", issued(action(owner, "add", root_pw, "catalog-manager")), catalog_pw)
         verify_catalog(origin, container, catalog_manager, catalog_pw, page())
@@ -328,10 +331,10 @@ def verify_guest(origin, container, executable, directory, pin):
             args=["--no-sandbox", "--ignore-certificate-errors-spki-list=" + pin])
         owner = browser.new_context(ignore_https_errors=True).new_page()
 
-        def submit(path, status, **fields):
+        def submit(path, expected_status, **fields):
             csrf = owner.locator("input[name=_csrfToken]").first.input_value()
             response = owner.request.post(origin + path, form=fields | {"_csrfToken": csrf}, max_redirects=0)
-            assert response.status == status, (path, response.status, response.text()[:300])
+            assert response.status == expected_status, (path, response.status, response.text()[:300])
 
         assert owner.goto(origin + "/admin/login").ok
         submit("/admin/login", 303, login_id="release-owner", password=temporary)
@@ -355,10 +358,16 @@ def verify_guest(origin, container, executable, directory, pin):
         assert owner.goto(origin + "/admin").ok
         assert "未対応報告" not in owner.locator("main").inner_text()
         assert sql(container, "SELECT COUNT(*) FROM admin_audit_logs WHERE action='add' AND result='OK'").strip() == "1"
+        base = origin + "/admin/api/v1/imports"
+        assert owner.goto(origin + "/admin/categories/create").ok
+        submit("/admin/categories/create", 422, code="ai-example", name="AI（例）", status="DRAFT",
+               sort_order="0", icon_key="unknown", reason="correction", current=password)
+        assert owner.goto(origin + "/admin/categories/create").ok
+        submit("/admin/categories/create", 303, code="ai-example", name="AI（例）", status="DRAFT",
+               sort_order="0", icon_key="ai", reason="correction", current=password)
         assert owner.goto(origin + "/admin/imports").ok
         csrf = owner.locator("input[name=_csrfToken]").first.input_value()
         headers = {"X-CSRF-Token": csrf}
-        base = origin + "/admin/api/v1/imports"
         sample = json.loads(Path("resources/content/genai-example.json").read_text())
         image = "images/fixture.png"
         sample["manifest"]["files"].append(image)

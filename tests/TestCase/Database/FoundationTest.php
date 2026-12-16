@@ -269,8 +269,21 @@ final class FoundationTest extends TestCase
             $db->rollback();
         }
 
+        self::assertTrue($migrations->migrate($options + ['target' => 20261215000001]));
+        $before = $db->execute('SELECT * FROM categories ORDER BY id')->fetchAll('assoc');
+        $relations = $db->execute('SELECT * FROM certification_categories ORDER BY certification_id,category_id')
+            ->fetchAll('assoc');
         self::assertTrue($migrations->migrate($options));
-        self::assertSame(array_fill(0, 20, 'up'), array_column($migrations->status($options), 'status'));
+        self::assertSame(array_fill(0, 21, 'up'), array_column($migrations->status($options), 'status'));
+        self::assertSame(
+            array_map(static fn(array $row): array => $row + ['icon_key' => null], $before),
+            $db->execute('SELECT * FROM categories ORDER BY id')->fetchAll('assoc'),
+        );
+        self::assertSame(
+            $relations,
+            $db->execute('SELECT * FROM certification_categories ORDER BY certification_id,category_id')->fetchAll('assoc'),
+        );
+        $db->execute("UPDATE categories SET icon_key='it' WHERE code='sample-it'");
         ConnectionManager::alias(self::CONNECTION, 'default');
         try {
             $this->get('/');
@@ -278,6 +291,8 @@ final class FoundationTest extends TestCase
             $this->assertResponseContains('無料で学べる');
             $this->assertResponseContains('資格問題集『シカクモ』');
             $this->assertResponseContains('分野から資格を探す');
+            $this->assertResponseContains('data-category-icon="it"');
+            $this->assertResponseContains('data-category-icon="default"');
             $this->assertResponseNotContains('中断中の演習');
             $this->get('/certifications');
             $this->assertResponseOk();
@@ -312,8 +327,15 @@ final class FoundationTest extends TestCase
                 $this->assertResponseNotContains('<script>');
             }
 
+            $db->execute(
+                "INSERT INTO certification_categories (certification_id, category_id)
+                 SELECT c.id, cat.id FROM certifications c CROSS JOIN categories cat
+                 WHERE c.code = 'sample-empty' AND cat.code = 'sample-it'",
+            );
             $this->get('/certifications/sample-ai');
             $this->assertResponseOk();
+            $this->assertResponseContains('関連資格');
+            $this->assertResponseContains('href="/certifications/sample-empty"');
             $this->assertResponseContains('対応試験版　2026年度版');
             $this->assertResponseContains('収録問題 1問');
             $this->assertResponseContains('/mock-test/setup?certification_code=sample-ai&amp;exam_version_code=2026');
@@ -414,15 +436,15 @@ final class FoundationTest extends TestCase
         self::assertSame([], $db->getSchemaCollection()->listTables());
 
         self::assertTrue($migrations->migrate($options + ['target' => 20261130000003]));
-        self::assertSame([...array_fill(0, 3, 'up'), ...array_fill(0, 17, 'down')], array_column($migrations->status($options), 'status'));
+        self::assertSame([...array_fill(0, 3, 'up'), ...array_fill(0, 18, 'down')], array_column($migrations->status($options), 'status'));
         self::assertTrue($migrations->rollback($options + ['target' => 0]));
-        self::assertSame(array_fill(0, 20, 'down'), array_column($migrations->status($options), 'status'));
+        self::assertSame(array_fill(0, 21, 'down'), array_column($migrations->status($options), 'status'));
         self::assertSame([], array_intersect(self::TABLES, $db->getSchemaCollection()->listTables()));
 
         $db->execute('CREATE TABLE existing_data (id INT PRIMARY KEY, label VARCHAR(32)) ENGINE=InnoDB');
         $db->execute("INSERT INTO existing_data VALUES (1, 'preserve me')");
         self::assertTrue($migrations->migrate($options + ['target' => 20261130000003]));
-        self::assertSame([...array_fill(0, 3, 'up'), ...array_fill(0, 17, 'down')], array_column($migrations->status($options), 'status'));
+        self::assertSame([...array_fill(0, 3, 'up'), ...array_fill(0, 18, 'down')], array_column($migrations->status($options), 'status'));
         self::assertSame('preserve me', $db->execute('SELECT label FROM existing_data')->fetchColumn(0));
         $db->execute('DROP TABLE existing_data');
 

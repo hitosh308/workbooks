@@ -7,12 +7,12 @@
 - [JSON Schema](../resources/catalog/certification-catalog-1.schema.json)
 - [新規登録例](../resources/catalog/certification-catalog-1.create.example.json) · [差分更新例](../resources/catalog/certification-catalog-1.patch.example.json)
 
-ルート必須キーは `format`、`request_id`（UUID）、`certification_code`。入力には正式コードを用いる。試験版を識別するキーは `exam_versions` 自身を含めて `exam_version_code` に統一し、所属資格はルートから解決する。数値DB ID、子の資格指定、S050の `update`、公開状態・削除操作、問題・作問プロファイル・自動作問スケジュールは受け付けない。資格区分の `profile` と試験版別指標の `exam_profiles` は表示情報を指す。既存のS050と表示情報2書式は、従来の画面・制約で利用する。[S050 Schema](../resources/content/import.schema.json) · [表示情報の登録手順](catalog-import.md) · [調査・制作標準](catalog-production.md) · [表示情報の既存設計](imp-ad-002-rev01.md)
+ルート必須キーは `format`、`request_id`（UUID）、`certification_code`。入力には正式コードを用いる。試験版を識別するキーは `exam_versions` 自身を含めて `exam_version_code` に統一し、所属資格はルートから解決する。数値DB ID、子の資格指定、S050の `update`、公開状態・削除操作、問題・作問プロファイル・自動作問スケジュールは受け付けない。資格区分の `profile` と試験版別指標の `exam_profiles` は表示情報を指す。S050にもカテゴリマスターの事前登録が必要。表示情報2書式は従来の画面・制約で利用する。[S050 Schema](../resources/content/import.schema.json) · [表示情報の登録手順](catalog-import.md) · [調査・制作標準](catalog-production.md) · [表示情報の既存設計](imp-ad-002-rev01.md)
 
-| 任意のルートキー | 明細の識別子 | 新規のときにBで確認する主な入力 |
+| 任意のルートキー | 明細の識別子 | 新規の入力、または既存値との照合 |
 | --- | --- | --- |
 | `certification` | ルートの資格コード | `name` |
-| `categories` | 行の `code` | `name` |
+| `categories` | 登録済みの `code` | 指定した `name`・`parent`・`sort_order` を既存値と照合 |
 | `exam_versions` | `exam_version_code` | `name` |
 | `exam_domains` | `exam_version_code` + `code` | `name` |
 | `knowledge_items` | 行の `code` | `name` |
@@ -26,8 +26,9 @@
 ### 差分の意味
 
 - 省略したキーや明細は既存値を維持する。空配列は明細の追加・更新が0件という指定。キーがある場合だけ処理し、`false` と `0` は各項目の制約内で有効な値とする。文字列項目の空文字は入力エラーになる。
-- 許可項目の `null` は値の明示解除。資格の概要・主催者・公式URL、カテゴリ／分野の親、試験版適用期間の各境界、知識項目の説明、資料の版・発行日、表示情報の解除可能項目が該当する。教材の `image_code: null` は既存画像の解除指定。標準試験版の `null` は受け付けない。各項目の許容値はSchemaを参照する。
+- 許可項目の `null` は値の明示解除。資格の概要・主催者・公式URL、分野の親、試験版適用期間の各境界、知識項目の説明、資料の版・発行日、表示情報の解除可能項目が該当する。教材の `image_code: null` は既存画像の解除指定。標準試験版の `null` は受け付けない。各項目の許容値はSchemaを参照する。
 - 下位配列も明細単位で扱う。資格のカテゴリ関連と分野の知識関連はコード、別名は既存検索正規化後の文字列、出典関連は親明細内の `code`・`purpose`・`reference_location` の組、教材の版関連は教材内の `exam_version_code` を使う。日付・時刻の境界オブジェクトは境界1項目の値として扱う。
+- カテゴリは管理メニューの「カテゴリ管理」で事前に登録する。資格との関連付けは従来どおり `certification.categories` に登録済みコードを指定する。ルートの `categories` は省略できる。指定する場合は照合だけを行い、既存値と一致する明細を「変更なし」とする。明示的な `parent: null` は、既存の親が未設定の場合に一致する。サンプルの架空カテゴリコードを試す場合も事前登録が必要。未登録や既存値との矛盾はDry Runでエラーになり、確定時にも照合する。[カテゴリ管理の設計・操作](imp-adm-003-a.md)
 - 販売先は教材内で現在のURL（`previous_url`）または候補URLで特定する。楽天の候補URLは公式 `affiliate_html` のhrefから読む。候補を追加する場合は `provider` と `affiliate_url`／`affiliate_html` のいずれか一方を指定する。現在のURLによる差分では、候補URLを省略して確認日・表示順だけを更新できる。候補URLも与えた場合は差し替え候補とする。現在のURLで照合しない場合は `previous_url` を省略する。
 - `exam_versions` の `test_enabled` は真偽値、`default_test_count` は10・20・50。各項目を単独で指定できる。登録時の省略値はBの作成規則で扱う。標準版の新規指定・変更は同一資格の公開済み試験版に限り、資格も公開済みであることを要する。新規資格・公開前の版を作るファイルでは標準版指定を省略し、既存の公開手続後に別の差分で指定する。差分例は2027年版が公開済みの状態を想定する。[標準版の既存制約](imp-ad-002-rev01.md#imp-ver-001-標準試験版による新規演習)
 

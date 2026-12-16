@@ -11,7 +11,6 @@ final class CatalogImportMaster
 {
     private const FIELDS = [
         'certifications' => ['name', 'description', 'organization', 'official_url'],
-        'categories' => ['name', 'sort_order'],
         'exam_versions' => ['name', 'valid_from', 'valid_to', 'test_enabled', 'default_test_count'],
         'exam_domains' => ['name', 'sort_order'],
         'knowledge_items' => ['name', 'description'],
@@ -20,7 +19,6 @@ final class CatalogImportMaster
     private const DEFAULTS = [
         'certifications' => ['description' => null, 'organization' => null, 'official_url' => null,
             'default_exam_version_id' => null],
-        'categories' => ['sort_order' => 0, 'parent_id' => null],
         'exam_versions' => [
             'valid_from' => null, 'valid_to' => null, 'test_enabled' => false, 'default_test_count' => 20,
         ],
@@ -67,7 +65,20 @@ final class CatalogImportMaster
             $this->stage('certifications', '/certification', $code, $this->input['certification'] ?? []);
         }
         $this->cert = (int)($this->find('certifications', ['code' => $code])['id'] ?? 0);
-        foreach (['categories', 'exam_versions', 'exam_domains', 'knowledge_items', 'sources'] as $table) {
+        foreach ($this->input['categories'] ?? [] as $i => $definition) {
+            $path = "/categories/$i";
+            $code = $definition['code'];
+            try {
+                $row = $this->category($code, $definition);
+                $values = [
+                    'name' => $row['name'], 'parent_id' => $row['parent_id'], 'sort_order' => (int)$row['sort_order'],
+                ];
+                $this->plan->detail($path, 'categories', $code, $row['name'], 'MASTER', $values, $values);
+            } catch (AdminDenied $error) {
+                $this->plan->error($path, 'categories', $code, $error->getMessage());
+            }
+        }
+        foreach (['exam_versions', 'exam_domains', 'knowledge_items', 'sources'] as $table) {
             foreach ($this->input[$table] ?? [] as $i => $fields) {
                 $key = $fields['code'] ?? $fields['exam_version_code'];
                 $this->stage($table, "/$table/$i", $key, $fields);
@@ -135,6 +146,19 @@ final class CatalogImportMaster
             throw new AdminDenied('参照先が見つかりません。正式コードと所属を確認してください。', 422);
     }
 
+    /**
+     * @param array<string,mixed> $definition Optional input fields to verify.
+     * @return array<string,mixed>
+     */
+    private function category(string $code, array $definition = []): array
+    {
+        return CategoryReference::resolve(
+            $code,
+            fn(string $key) => $this->find('categories', ['code' => $key]),
+            $definition,
+        );
+    }
+
     /** @param array<string,mixed> $fields Validated input fields. */
     private function stage(string $table, string $path, string $code, array $fields): void
     {
@@ -172,20 +196,18 @@ final class CatalogImportMaster
     /** Resolve parent edges before checking the final graph. */
     private function parents(): void
     {
-        foreach (['categories', 'exam_domains'] as $table) {
-            foreach ($this->entities[$table] ?? [] as $id => $entity) {
-                if (!array_key_exists('parent', $entity['fields'])) {
-                    continue;
-                }
-                try {
-                    $parent = $entity['fields']['parent'];
-                    $key = array_replace($entity['key'], ['code' => $parent]);
-                    $this->entities[$table][$id]['after']['parent_id'] =
-                        $parent === null ? null : (int)$this->required($table, $key)['id'];
-                } catch (AdminDenied $error) {
-                    $this->plan->error($entity['path'], $table, $entity['after']['code'], $error->getMessage());
-                    unset($this->entities[$table][$id]);
-                }
+        foreach ($this->entities['exam_domains'] ?? [] as $id => $entity) {
+            if (!array_key_exists('parent', $entity['fields'])) {
+                continue;
+            }
+            try {
+                $parent = $entity['fields']['parent'];
+                $key = array_replace($entity['key'], ['code' => $parent]);
+                $this->entities['exam_domains'][$id]['after']['parent_id'] =
+                    $parent === null ? null : (int)$this->required('exam_domains', $key)['id'];
+            } catch (AdminDenied $error) {
+                $this->plan->error($entity['path'], 'exam_domains', $entity['after']['code'], $error->getMessage());
+                unset($this->entities['exam_domains'][$id]);
             }
         }
     }
@@ -196,7 +218,7 @@ final class CatalogImportMaster
         ['after' => $after, 'before' => $before, 'path' => $path, 'fields' => $fields] = $entity;
         $id = (int)$after['id'];
         $values = array_intersect_key($after, array_flip(self::FIELDS[$table]));
-        if (in_array($table, ['categories', 'exam_domains'], true)) {
+        if ($table === 'exam_domains') {
             $this->checkParents($table, $after);
             $values['parent_id'] = $after['parent_id'];
         }
@@ -302,35 +324,6 @@ final class CatalogImportMaster
             e.code AS exam_version_code,e.name AS exam_version_name,e.status AS exam_version_status';
         $scope = ' JOIN exam_versions e ON e.id=%s JOIN certifications c ON c.id=e.certification_id';
         $order = ' ORDER BY c.code,e.code';
-        if ($table === 'categories') {
-            $rows = [];
-            $visited = [];
-            $pending = [$id];
-            while ($pending) {
-                $current = array_pop($pending);
-                if (isset($visited[$current])) {
-                    continue;
-                }
-                $visited[$current] = true;
-                foreach (
-                    $this->plan->rows(
-                        'SELECT c.code AS certification_code,c.name AS certification_name,
-                         c.status AS certification_status
-                     FROM certification_categories l JOIN certifications c ON c.id=l.certification_id
-                     WHERE l.category_id=? ORDER BY c.code',
-                        [$current],
-                    ) as $row
-                ) {
-                    $rows[$row['certification_code']] = $row;
-                }
-                $children = $this->plan->rows('SELECT id FROM categories WHERE parent_id=? ORDER BY id', [$current]);
-                foreach ($children as $child) {
-                    $pending[] = (int)$child['id'];
-                }
-            }
-
-            return array_values($rows);
-        }
         $domain = ' JOIN exam_domains d ON d.id=l.exam_domain_id' . sprintf($scope, 'd.exam_version_id');
         $inclusions = ' JOIN exam_questions q ON q.question_version_id=v.id' . sprintf($scope, 'q.exam_version_id');
 
@@ -451,7 +444,7 @@ final class CatalogImportMaster
     private function relation(string $path, string $group, int $id, array $row, array|string $item, array $owner): void
     {
         $target = match ($group) {
-            'categories' => $this->required('categories', ['code' => $item]),
+            'categories' => is_string($item) ? $this->category($item) : [],
             'knowledge' => $this->required('knowledge_items', ['code' => $item]),
             'sources' => is_array($item) ? $this->required('sources', ['code' => $item['code']]) : [],
             default => [],

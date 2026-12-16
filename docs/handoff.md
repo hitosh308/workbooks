@@ -1,5 +1,6 @@
 # Codex引継ぎ
 ## 現在の作業状況
+- IMP-ADM-003-A（`feature/imp-adm-003-a`、基準main `88d44b6`）はカテゴリ管理、アイコン設定、資格情報一括登録・S050の参照限定を実装。次回はPR最新HEADの全回帰CI・実測時間・オーナーレビューを確認する。資格情報JSON制作スキルの更新と配備は別工程。[設計・検証](imp-adm-003-a.md) · [画面キャプチャ](ui-design/imp-adm-003-a/) · [PR #134](https://github.com/hitosh308/workbooks/pull/134) · [基準CI](https://github.com/hitosh308/workbooks/actions/runs/49693158764)
 - IMP-NAV-002（`feature/imp-nav-002`、基準main `89e206f7`）は通常の管理画面でシカクモロゴと「管理コンソール」を一つの `/admin` リンクにした。隔離MySQL・ChromiumでOWNERのTab／Enter、ADMINのスマートフォン幅でのクリック、未認証401・初回パスワード変更中403とリンク非表示を確認。関連PHPUnit 97件、管理者・会員設定回帰（4分59秒）、利用者向け演習回帰（1分59秒）に成功。次回はPR最新HEADの全回帰CIの結果・実測時間とオーナーレビューを確認する。[対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-nav-002) · [PC](ui-design/imp-nav-002/admin-brand-1280.png) · [スマートフォン](ui-design/imp-nav-002/admin-brand-390.png)
 - IMP-NAV-001は [PR #132](https://github.com/hitosh308/workbooks/pull/132) でmainに統合済み。利用者向けPCヘッダー・スマートフォン下部ナビに4種の線画アイコンを追加。関連PHPUnit 25件、DEV-005・DEV-013のChromium試験、隔離MySQLで対象ナビ3状態・6幅を確認。[統合後CI #388](https://github.com/hitosh308/workbooks/actions/runs/49685531947) · [画面キャプチャ](ui-design/imp-nav-001/)
 - AUT-016-D（`feature/aut-016-d`、基準main `6794138e`）は候補Schema、マスター参照、50枠Dry Run、既存シートへの行出力と読戻し、停止・排他下でのオーナー承認反映、Queue行の確認を追加。C2の既定無効を維持。次回はPRのCI・オーナーレビュー後、Eで別承認による検証配備、現地のシート・Drive・Work・停止と暗号化復元を確認する。[Dの操作・復旧とEの受入](aut-016.md#aut-016-dの資格試験版追加) · [基準CI #384](https://github.com/hitosh308/workbooks/actions/runs/49488906388) · [C2の統合PR #130](https://github.com/hitosh308/workbooks/pull/130)
@@ -78,7 +79,6 @@
 - DEV-021-STG05は実機受入合格・完了。検証初回配備と架空データ投入は成功し、`6a225714` でゲスト14項目がPASS。初期OWNER登録の失敗はPR #68で修正し、差分配備後の `ada5193e` で登録成功と管理者15項目のPASSを確認した。29項目は各SHAでの基本動作確認で、DEV-022の総合テストと全受入条件の判定は残る。[実機配備・動作確認](deployment.md#検証環境の実機配備動作確認) · [main CI #215](https://github.com/hitosh308/workbooks/actions/runs/47799368776)
 - 2026年12月8日時点で検証環境はBasic認証下でオーナー限定稼働中（オーナー報告 `7df6f039`、47表412列、AFF01適用済み）。本番は閉鎖中（`d19d512`）。DEV-021全体は継続中。[現在の環境と次回作業](dev-021.md#現在の環境と次回作業)
 ## 次回の再開位置
-
 D21-01でさくらのレンタルサーバ スタンダードをMVPの正式な本番として承認。D21-02P（2026年12月8日）でゲスト先行・会員第2段階とする。PR #74でGUEST01の設計レビュー合格。GUEST02で公開モード・会員経路遮断と隔離入場を実装。GUEST03で本番ゲスト運用のコードと隔離試験を追加。GUEST04は二重閉鎖と初回記録の照合、専用DB・上位制御の実機受入から再開する。本番の閉鎖を維持し、公開判断はDEV-024で行う。[実機受入手順](dev-021-guest04-runbook.md) · [設計・受入・依存関係](dev-021-guest-release.md)
 
 GUEST03-REV01は専用復元DBの厳密な共有MySQL例外、復元CI、bootstrapの既存制約と再実行拒否、手動障害復旧を整備。GUEST04でGRANTの採否、FreeBSDの排出、実機mysqldump 8.0.35とサーバー8.0.46の互換性、静的込みの性能、接続権限、RPO/RTOを確認する。[レビュー対応](dev-021-guest-release.md#dev-021-guest03-rev01のレビュー対応) · [手動復旧](dev-021-guest04-runbook.md#障害時の手動復旧)

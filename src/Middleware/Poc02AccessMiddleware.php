@@ -46,7 +46,10 @@ final class Poc02AccessMiddleware implements MiddlewareInterface
                     ->withStringBody('送信サイズが上限を超えました。JSONは2 MiBまでです。');
             }
         }
-        $adminControllers = ['AdminAuth', 'AdminCatalogImport', 'AdminContent', 'AdminImports', 'AdminOperations'];
+        $adminControllers = [
+            'AdminAuth', 'AdminCatalogImport', 'AdminCategories',
+            'AdminContent', 'AdminImports', 'AdminOperations',
+        ];
         if (in_array($controller, $adminControllers, true)) {
             return (new CsrfProtectionMiddleware([
                 'cookieName' => '__Host-workbooks-admin-csrf',

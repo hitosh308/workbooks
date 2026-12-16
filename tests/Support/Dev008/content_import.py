@@ -55,6 +55,10 @@ def verify(origin, container, directory, manager, other):
         if expected == 200:
             return response.json()["data"]
 
+    missing = upload(sample)
+    assert missing["status"] == "INVALID" and "未登録のカテゴリ" in missing["issues"][0]["message"]
+    query("INSERT INTO categories (code,name,status,created,modified) "
+          "VALUES ('ai-example','AI（例）','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))")
     initial = upload(sample)
     assert initial["status"] == "VALIDATED"
     assert query("SELECT COUNT(*) FROM certifications WHERE code='genai-example'") == "0"
@@ -87,7 +91,7 @@ def verify(origin, container, directory, manager, other):
     upload(sample, {image_path: b"0" * 65536}, 413)
     info = upload(sample, files)
     assert info["status"] == "VALIDATED", info
-    assert info["counts"]["created"] == 9
+    assert info["counts"]["created"] == 8 and info["counts"]["skipped"] == 1, info
     root = directory / "media"
     target = root / "images" / ("import-" + hashlib.sha256(image).hexdigest() + ".png")
     assert not target.exists()
@@ -145,7 +149,7 @@ def verify(origin, container, directory, manager, other):
                 section: rows}
 
     # Drop the socket after sending the complete request and before reading any HTTP response.
-    disconnected = upload(single("categories", [{"code": "lost-import-result", "name": "再送確認"}]))
+    disconnected = upload(single("knowledge_items", [{"code": "lost-import-result", "name": "再送確認"}]))
     lost_operation = str(uuid4())
     endpoint = urlsplit(base + "/" + disconnected["batch_id"] + "/commit")
     connection = http.client.HTTPSConnection(endpoint.hostname, endpoint.port,
@@ -155,13 +159,13 @@ def verify(origin, container, directory, manager, other):
         headers | {"Content-Type": "application/json", "Cookie": cookie})
     connection.close()
     for _ in range(50):
-        if query("SELECT COUNT(*) FROM categories WHERE code='lost-import-result'") == "1":
+        if query("SELECT COUNT(*) FROM knowledge_items WHERE code='lost-import-result'") == "1":
             break
         time.sleep(0.1)
     else:
         raise AssertionError("Disconnected import did not commit")
     assert commit(disconnected, lost_operation)["status"] == "COMMITTED"
-    assert query("SELECT COUNT(*) FROM categories WHERE code='lost-import-result'") == "1"
+    assert query("SELECT COUNT(*) FROM knowledge_items WHERE code='lost-import-result'") == "1"
 
     # A legacy unreferenced image may lack its optional hash and storage path.
     query("INSERT INTO media_assets (code,media_type,rights_notes,status,created,modified) "
@@ -178,7 +182,7 @@ def verify(origin, container, directory, manager, other):
         anonymous.close()
 
     # Exercise both HTML form submissions, including the built-in admin CSRF token.
-    form_data = single("categories", [{"code": "dev017-form", "name": "フォーム登録"}])
+    form_data = single("knowledge_items", [{"code": "dev017-form", "name": "フォーム登録"}])
     assert manager.goto(origin + "/admin/imports").ok
     manager.locator("input[type=file]").set_input_files({"name": "form.json", "mimeType": "application/json",
                                                           "buffer": json.dumps(form_data).encode()})
@@ -186,26 +190,35 @@ def verify(origin, container, directory, manager, other):
     manager.get_by_role("button", name="再検証して全件登録").click()
     assert "COMMITTED" in manager.locator("main").inner_text()
     assert manager.request.post(base + "/validate", headers={"X-CSRF-Token": "invalid"}).status == 403
-    assert query("SELECT COUNT(*) FROM categories WHERE code='dev017-form'") == "1"
+    assert query("SELECT COUNT(*) FROM knowledge_items WHERE code='dev017-form'") == "1"
 
     category = sample["categories"][0]
     repeat = upload(single("categories", [category]))
     assert repeat["counts"]["skipped"] == 1
     commit(repeat, operation, 409)
-    update = single("categories", [category | {"update": True, "name": "新版カテゴリ"}])
-    proposed = upload(update)
+    assert upload(single("categories", [category | {"update": True}]))["counts"]["skipped"] == 1
+    for changes, diagnostic in [
+        ({"name": "新版カテゴリ", "update": True}, "name"),
+        ({"parent": "sample-it"}, "parent"),
+        ({"sort_order": 1}, "sort_order"),
+        ({"code": "missing-category"}, "未登録のカテゴリ"),
+    ]:
+        invalid = upload(single("categories", [category | changes]))
+        assert invalid["status"] == "INVALID" and diagnostic in invalid["issues"][0]["message"]
+    invalid = upload(single("certifications", [{"code": "missing-link", "name": "未登録関連",
+                                               "categories": ["missing-category"]}]))
+    assert invalid["status"] == "INVALID" and "未登録のカテゴリ" in invalid["issues"][0]["message"]
+    proposed = upload(single("categories", [category]))
     query("UPDATE categories SET name='別編集' WHERE code='ai-example'")
     commit(proposed, expected=409)
-    replacement = upload(update)
-    assert replacement["batch_id"] != proposed["batch_id"]
-    commit(proposed, expected=404)
-    assert commit(replacement)["counts"]["updated"] == 1
-    # Independent valid previews over the same existing row must not both overwrite it.
+    assert query("SELECT name FROM categories WHERE code='ai-example'") == "別編集"
+
+    # Independent valid previews over the same editable knowledge item must not both overwrite it.
     other.goto(origin + "/admin/imports")
     other_csrf = other.locator("input[name=_csrfToken]").first.input_value()
-    left = upload(single("categories", [category | {"name": "並行A", "update": True}]))
-    right = upload(single("categories", [category | {"name": "並行B", "update": True}]),
-                   page=other, token=other_csrf)
+    item = {"code": "dev017-form", "update": True}
+    left = upload(single("knowledge_items", [item | {"name": "並行A"}]))
+    right = upload(single("knowledge_items", [item | {"name": "並行B"}]), page=other, token=other_csrf)
     requests = []
     for page, token, batch in [(manager, csrf, left), (other, other_csrf, right)]:
         cookies = "; ".join(c["name"] + "=" + c["value"] for c in page.context.cookies())

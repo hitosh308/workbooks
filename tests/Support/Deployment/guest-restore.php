@@ -56,7 +56,7 @@ umask(0077);
 try {
     $version = $writer->execute('SELECT VERSION()')->fetchColumn(0);
     $mode = $argv[1];
-    $targets = [16 => 20261206000006, 17 => 20261208000001, 18 => 20261211000001, 19 => 20261213000001];
+    $targets = [16 => 20261206000006, 17 => 20261208000001, 18 => 20261211000001, 19 => 20261213000001, 20 => 20261215000001];
     if ($mode === 'migrate-source') {
         $generation = (int)($argv[2] ?? 0);
         $require(isset($targets[$generation]), 'known source generation');
@@ -225,7 +225,8 @@ try {
                 $require($restore->execute('SELECT affiliate_html FROM material_links')->fetchColumn(0)
                     === '<a href="https://example.invalid/book">fixture</a>', 'legacy official HTML preserved');
             }
-            echo "MySQL $version. Generation $generation restored exactly, then migrated to generation 20 PASS.\n";
+            echo "MySQL $version. Generation $generation restored exactly, then migrated to generation "
+                . GuestDataInventory::CATALOG_GENERATION . " PASS.\n";
 
             return;
         }

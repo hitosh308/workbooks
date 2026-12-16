@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Content;
 
 use App\Service\Admin\AdminDenied;
+use App\Service\Admin\CategoryReference;
 use App\Service\Question\Question;
 use App\Service\Question\QuestionMarkdown;
 use App\Service\Question\QuestionMedia;
@@ -238,6 +239,11 @@ final class ImportPlan
      */
     private function plan(string $table, array $in): array
     {
+        if ($table === 'categories') {
+            $this->category($in['code'], $in);
+
+            return [$in['code'], false];
+        }
         $update = $in['update'] ?? false;
         $code = $in['code'] ?? '';
         $key = ['code' => $code];
@@ -358,12 +364,12 @@ final class ImportPlan
             $update = !$linked;
         }
         $id = $this->save($table, $key, $values, $update, $draft);
-        if (in_array($table, ['categories', 'exam_domains'], true)) {
+        if ($table === 'exam_domains') {
             $this->hierarchy[$table][$id] = $values + $key + ['id' => $id] + ($old ?? []);
         }
         foreach ($in['categories'] ?? [] as $category) {
             $this->link('certification_categories', ['certification_id' => $id,
-                'category_id' => $this->id('categories', ['code' => $category])], $old, $update);
+                'category_id' => (int)$this->category($category)['id']], $old, $update);
         }
         foreach ($in['aliases'] ?? [] as $alias) {
             $keys = ['certification_id' => $id, 'normalized_alias' => SearchText::normalize($alias)];
@@ -385,6 +391,19 @@ final class ImportPlan
         $parts = [$in['certification'] ?? null, $in['exam'] ?? null, $code];
 
         return [implode('/', array_filter($parts, static fn($part) => $part !== null)), !$old];
+    }
+
+    /**
+     * @param array<string,mixed> $definition Optional input fields to verify.
+     * @return array<string,mixed>
+     */
+    private function category(string $code, array $definition = []): array
+    {
+        return CategoryReference::resolve(
+            $code,
+            fn(string $key) => $this->lookup('categories', ['code' => $key]),
+            $definition,
+        );
     }
 
     /**
