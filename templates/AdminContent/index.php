@@ -4,7 +4,7 @@ $this->assign('title', $title);
 $url = '/admin/' . $section;
 ?>
 <h1><?= h($title) ?></h1>
-<?= $this->element('admin_content_navigation', ['useFieldLabel' => true]) ?>
+<?= $this->element('admin_content_navigation') ?>
 <nav aria-label="資格管理の操作" class="d-flex flex-wrap gap-2 mb-4">
     <?php if ($owner) : ?>
         <a class="btn btn-primary" href="/admin/certifications/create">資格を登録</a>

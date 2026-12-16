@@ -2,7 +2,7 @@
 use App\Service\Admin\ContentCatalog;
 
 $links = ['' => 'ダッシュボード'] + ContentCatalog::SCREENS + [
-    'categories' => !empty($useFieldLabel) ? '分野管理' : 'カテゴリ管理',
+    'categories' => '分野管理',
     'question-reports' => '誤り報告管理',
     'members' => '会員管理', 'accounts' => '管理者アカウント管理',
 ];

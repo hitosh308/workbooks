@@ -1,5 +1,5 @@
 <?php if ($categories) : ?>
-<nav aria-label="カテゴリ" class="my-4">
+<nav aria-label="分野" class="my-4">
     <h2>分野から資格を探す</h2>
     <ul class="catalog-categories list-unstyled">
         <?php foreach ($categories as $category) : ?>

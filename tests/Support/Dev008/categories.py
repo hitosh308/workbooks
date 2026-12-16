@@ -10,7 +10,7 @@ from browser import sql
 def verify(origin, container, owner, password, admin, anonymous):
     base = origin + "/admin/categories"
     code = "category-browser-parent"
-    name = "カテゴリ管理の隔離試験"
+    name = "分野管理の隔離試験"
     child_code = "category-browser-child"
 
     def assert_no_overflow(page):
@@ -35,10 +35,10 @@ def verify(origin, container, owner, password, admin, anonymous):
 
     def create(key, title, *, parent="", icon="標準", status="DRAFT"):
         assert owner.goto(base + "/create").ok
-        owner.get_by_label("カテゴリコード").fill(key)
-        owner.get_by_label("カテゴリ名").fill(title)
+        owner.get_by_label("分野コード").fill(key)
+        owner.get_by_label("分野名").fill(title)
         owner.get_by_label("表示順").fill("8")
-        owner.get_by_label("親カテゴリ").select_option(parent)
+        owner.get_by_label("親分野").select_option(parent)
         owner.get_by_label("公開状態").select_option(status)
         owner.get_by_role("radio", name=icon, exact=True).check()
         identity(owner)
@@ -52,7 +52,7 @@ def verify(origin, container, owner, password, admin, anonymous):
     assert anonymous.goto(origin + "/admin/login").ok
     anonymous_csrf = anonymous.locator('[name="_csrfToken"]').first.input_value()
     assert admin.goto(base).ok
-    expect(admin.get_by_role("link", name="カテゴリを登録")).to_have_count(0)
+    expect(admin.get_by_role("link", name="分野を登録")).to_have_count(0)
     expect(admin.get_by_role("link", name="編集", exact=True)).to_have_count(0)
     assert admin.goto(base + "/create").status == 403
     assert admin.goto(origin + "/admin/imports").ok
@@ -67,16 +67,16 @@ def verify(origin, container, owner, password, admin, anonymous):
     assert sql(container, f"SELECT COUNT(*) FROM categories WHERE code='{code}'").strip() == "0"
 
     root = create(code, name, icon="AI", status="PUBLISHED")
-    child = create(child_code, "隔離子カテゴリ", parent=root)
+    child = create(child_code, "隔離子分野", parent=root)
     assert sql(container, f"SELECT icon_key FROM categories WHERE id={child}").strip() == "NULL"
     assert owner.goto(base + "?q=" + code.upper()).ok
     expect(owner.get_by_role("heading", name=name)).to_be_visible()
-    expect(owner.get_by_role("heading", name="隔離子カテゴリ")).to_have_count(0)
+    expect(owner.get_by_role("heading", name="隔離子分野")).to_have_count(0)
     expect(owner.locator(f'a[href="/admin/categories/delete/{root}"]')).to_have_count(0)
     card = owner.locator("main article")
     expect(card).to_contain_text("公開中")
     expect(card.locator('[data-category-icon="ai"]')).to_be_visible()
-    owner.get_by_label("カテゴリ名・コード").fill(name)
+    owner.get_by_label("分野名・コード").fill(name)
     owner.get_by_role("button", name="検索").click()
     expect(owner.get_by_role("heading", name=name, exact=True)).to_be_visible()
     assert owner.goto(base).ok
@@ -103,7 +103,7 @@ def verify(origin, container, owner, password, admin, anonymous):
     post(owner, edit, fields | {"code": "changed-category-code"}, 422)
     message = post(owner, edit, fields | {"parent_id": child}, 422)
     assert "親子関係が循環" in message
-    assert "子カテゴリ" in post(owner, base + "/delete/" + root, fields, 409)
+    assert "子分野" in post(owner, base + "/delete/" + root, fields, 409)
     post(owner, edit, fields, 303)
     post(owner, edit, fields | {"name": "別の名前"}, 409)
     assert sql(container, f"SELECT code,icon_key FROM categories WHERE id={root}").strip() == code + "\tit"

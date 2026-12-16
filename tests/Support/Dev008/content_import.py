@@ -58,7 +58,7 @@ def verify(origin, container, directory, manager, other):
             return response.json()["data"]
 
     missing = upload(sample)
-    assert missing["status"] == "INVALID" and "未登録のカテゴリ" in missing["issues"][0]["message"]
+    assert missing["status"] == "INVALID" and "未登録の分野" in missing["issues"][0]["message"]
     query("INSERT INTO categories (code,name,status,created,modified) "
           "VALUES ('ai-example','AI（例）','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))")
     initial = upload(sample)
@@ -200,16 +200,16 @@ def verify(origin, container, directory, manager, other):
     commit(repeat, operation, 409)
     assert upload(single("categories", [category | {"update": True}]))["counts"]["skipped"] == 1
     for changes, diagnostic in [
-        ({"name": "新版カテゴリ", "update": True}, "name"),
+        ({"name": "新版分野", "update": True}, "name"),
         ({"parent": "sample-it"}, "parent"),
         ({"sort_order": 1}, "sort_order"),
-        ({"code": "missing-category"}, "未登録のカテゴリ"),
+        ({"code": "missing-category"}, "未登録の分野"),
     ]:
         invalid = upload(single("categories", [category | changes]))
         assert invalid["status"] == "INVALID" and diagnostic in invalid["issues"][0]["message"]
     invalid = upload(single("certifications", [{"code": "missing-link", "name": "未登録関連",
                                                "categories": ["missing-category"]}]))
-    assert invalid["status"] == "INVALID" and "未登録のカテゴリ" in invalid["issues"][0]["message"]
+    assert invalid["status"] == "INVALID" and "未登録の分野" in invalid["issues"][0]["message"]
     proposed = upload(single("categories", [category]))
     query("UPDATE categories SET name='別編集' WHERE code='ai-example'")
     commit(proposed, expected=409)

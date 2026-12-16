@@ -4,7 +4,7 @@ $statuses = ['PUBLISHED' => '公開中', 'DRAFT' => '下書き', 'SUSPENDED' => 
 $uses = [
     'CERTIFICATION_DETAIL' => '資格・試験版の詳細',
     'CERTIFICATION_LISTING' => '公開資格一覧',
-    'CATEGORY_FILTER' => 'カテゴリでの絞り込み',
+    'CATEGORY_FILTER' => '分野での絞り込み',
     'RELATED_CERTIFICATIONS' => '関連資格の選出',
     'CERTIFICATION_SEARCH' => '別名による資格検索',
     'EXAM_REVIEW_EVIDENCE' => '試験版の管理レビュー用根拠',

@@ -9,7 +9,7 @@ $subtitle = $subtitle ?? null;
 $base = $qualification === null ? [] : ['cert' => $qualification['id'], 'id' => $qualification['id']];
 $editionQuery = $edition === null ? [] : ['exam' => $edition['id']];
 ?>
-<?= $this->element('admin_content_navigation', ['useFieldLabel' => true]) ?>
+<?= $this->element('admin_content_navigation') ?>
 <nav aria-label="パンくずリスト">
     <ol class="breadcrumb small text-break">
         <li class="breadcrumb-item"><a href="<?= h($list) ?>">資格管理</a></li>

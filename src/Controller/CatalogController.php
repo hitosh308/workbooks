@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Controller;
 
 use App\Service\Account\MemberSessions;
+use App\Service\Admin\PresentationInput;
 use App\Service\CertificationCatalog;
 use App\Service\CertificationPresentation;
 use App\Service\ExamSchedule;
@@ -23,6 +24,8 @@ use SimpleXMLElement;
 
 final class CatalogController extends AppController
 {
+    private const CATEGORY_SELECTION_LIMIT = 50;
+
     /** Advertise the sitemap, leaving private routes protected by their own authorization. */
     public function robots(): Response
     {
@@ -111,7 +114,7 @@ final class CatalogController extends AppController
      */
     public function category(string $code): Response
     {
-        return $this->listing('カテゴリ', '/categories/' . rawurlencode($code), $code);
+        return $this->listing('分野', '/categories/' . rawurlencode($code), $code);
     }
 
     /**
@@ -172,22 +175,36 @@ final class CatalogController extends AppController
             $this->set('actor', $actor->context());
         }
         $categories = $catalog->categories();
-        $categoryCode = $categoryCode ?? ($search ? $this->queryString('category', 64) : '');
-        $category = null;
-        if ($categoryCode !== '') {
-            foreach ($categories as $candidate) {
-                if ($candidate['code'] === $categoryCode) {
-                    $category = $candidate;
-                    break;
+        $categoryByCode = array_column($categories, null, 'code');
+        $category = $categoryCode === null ? null : $categoryByCode[$categoryCode] ?? throw new NotFoundException();
+        $qualificationOptions = PresentationInput::CATEGORIES + [CertificationCatalog::UNKNOWN => '未確認'];
+        $difficultyOptions = CertificationCatalog::DIFFICULTIES + [CertificationCatalog::UNKNOWN => '未確認'];
+        $categoryCodes = $categoryCode === null ? [] : [$categoryCode];
+        $qualifications = $difficulties = [];
+        $legacyCategory = '';
+        if ($search) {
+            $this->validateSearchQuery();
+            if (is_array($this->request->getQuery('category'))) {
+                $categoryCodes = $this->searchSelections('category', $categoryByCode, self::CATEGORY_SELECTION_LIMIT);
+            } else {
+                $legacyCategory = $this->queryString('category', 64);
+                if ($legacyCategory !== '') {
+                    if (!isset($categoryByCode[$legacyCategory])) {
+                        throw new NotFoundException();
+                    }
+                    $categoryCodes = [$legacyCategory];
                 }
             }
-            if ($category === null) {
-                throw new NotFoundException();
-            }
+            $qualifications = $this->searchSelections(
+                'qualification',
+                $qualificationOptions,
+                count($qualificationOptions),
+            );
+            $difficulties = $this->searchSelections('difficulty', $difficultyOptions, count($difficultyOptions));
         }
 
         $breadcrumbs = $home ? [] : [['label' => 'ホーム', 'url' => '/']];
-        if ($category && !$search) {
+        if ($category) {
             $title = $category['name'];
             $ancestor = $category['parent_id'];
             $seen = [$category['id'] => true];
@@ -205,9 +222,20 @@ final class CatalogController extends AppController
         }
 
         $keyword = $search ? SearchText::normalize($this->queryString('q', 255)) : '';
-        $categoryIds = $category ? CertificationCatalog::descendants($categories, (int)$category['id']) : [];
-        $query = $catalog->listing($keyword, $categoryIds);
-        $total = $home ? 0 : $catalog->listing($keyword, $categoryIds, rank: false)->count();
+        $categoryIds = [];
+        foreach ($categoryCodes as $code) {
+            foreach (CertificationCatalog::descendants($categories, $categoryByCode[$code]['id']) as $id) {
+                $categoryIds[$id] = true;
+            }
+        }
+        $filters = [
+            'keyword' => $keyword,
+            'categoryIds' => array_keys($categoryIds),
+            'qualifications' => $qualifications,
+            'difficulties' => $difficulties,
+        ];
+        $query = $catalog->listing(...$filters);
+        $total = $home ? 0 : $catalog->listing(...$filters, rank: false)->count();
         $pageText = $home ? '' : $this->queryString('page', 9);
         $page = $pageText === '' ? 1 : filter_var($pageText, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
         $totalPages = max(1, (int)ceil($total / 20));
@@ -225,10 +253,12 @@ final class CatalogController extends AppController
         $versionCounts = (new PublicQuestions($this->getTableLocator()))->counts(array_keys($standardVersions));
         $memberships = $catalog->memberships($ids);
         $aliases = $catalog->aliases($ids);
-        $params = array_filter(
-            ['q' => $keyword, 'category' => $search ? $categoryCode : ''],
-            static fn(string $value): bool => $value !== '',
-        );
+        $params = !$search ? [] : array_filter([
+            'q' => $keyword,
+            'category' => $legacyCategory !== '' ? $legacyCategory : $categoryCodes,
+            'qualification' => $qualifications,
+            'difficulty' => $difficulties,
+        ], static fn(string|array $value): bool => $value !== '' && $value !== []);
         $this->set(compact(
             'items',
             'categories',
@@ -238,12 +268,17 @@ final class CatalogController extends AppController
             'versionCounts',
             'keyword',
             'categoryCode',
+            'categoryCodes',
+            'qualificationOptions',
+            'difficultyOptions',
+            'qualifications',
+            'difficulties',
             'total',
             'page',
             'totalPages',
             'home',
-            'search',
         ));
+        $this->set('categorySelectionLimit', self::CATEGORY_SELECTION_LIMIT);
         $this->set('previousUrl', $path . '?' . http_build_query($params + ['page' => $page - 1]));
         $this->set('nextUrl', $path . '?' . http_build_query($params + ['page' => $page + 1]));
         $canonical = $page > 1 ? $path . '?page=' . $page : $path;
@@ -367,6 +402,58 @@ final class CatalogController extends AppController
         }
 
         return $value;
+    }
+
+    /** Reject ambiguous or truncated search input before using PHP's parsed values. */
+    private function validateSearchQuery(): void
+    {
+        $pairs = explode('&', $this->request->getUri()->getQuery(), 81);
+        if (count($pairs) > 80) {
+            throw new BadRequestException('検索条件が多すぎます。');
+        }
+        $counts = [];
+        foreach ($pairs as $pair) {
+            $name = ltrim(urldecode(explode('=', $pair, 2)[0]), ' ');
+            if (str_contains($name, "\0")) {
+                throw new BadRequestException('検索条件を確認してください。');
+            }
+            if (preg_match('/\A(q|category|qualification|difficulty|page)(?=\[|\z)/', $name, $match)) {
+                if (!preg_match('/\A\w+(?:\[(?:0|[1-9][0-9]*)?\])?\z/', $name)) {
+                    throw new BadRequestException('検索条件を確認してください。');
+                }
+                $key = $match[1];
+                $counts[$key] = ($counts[$key] ?? 0) + 1;
+            }
+        }
+        foreach ($counts as $key => $count) {
+            $value = $this->request->getQuery($key);
+            if ($value === null || $count !== (is_array($value) ? count($value) : 1)) {
+                throw new BadRequestException('検索条件を確認してください。');
+            }
+        }
+    }
+
+    /**
+     * Validate only explicit, currently available options. Invalid input must not broaden the search.
+     *
+     * @param string $key Query parameter name.
+     * @param array<int|string, mixed> $options Allowed values keyed by code.
+     * @param int $limit Maximum number of choices.
+     * @return list<string>
+     */
+    private function searchSelections(string $key, array $options, int $limit): array
+    {
+        $values = $this->request->getQuery($key, []);
+        if (!is_array($values) || !array_is_list($values) || count($values) > $limit) {
+            throw new BadRequestException('検索条件を確認してください。');
+        }
+        foreach ($values as $value) {
+            if (!is_string($value) || !array_key_exists($value, $options)) {
+                throw new BadRequestException('検索条件を確認してください。');
+            }
+        }
+
+        return array_values(array_unique($values));
     }
 
     /**

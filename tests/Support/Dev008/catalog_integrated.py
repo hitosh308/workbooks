@@ -71,10 +71,10 @@ def verify(origin, container, owner, password, admin, anonymous):
         assert response.body() == (Path("resources/catalog") / sample).read_bytes()
 
     sql(container, "INSERT INTO categories (code,name,status,created,modified) "
-        "VALUES ('integrated-browser-category','隔離カテゴリ','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))")
+        "VALUES ('integrated-browser-category','隔離分野','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))")
     raw = source(document(
         certification={"name": "隔離の統合資格", "description": injected, "official_url": long_url},
-        categories=[{"code": "integrated-browser-category", "name": "隔離カテゴリ"}],
+        categories=[{"code": "integrated-browser-category", "name": "隔離分野"}],
         exam_versions=[{"exam_version_code": "first", "name": "隔離 第1版"},
                        {"exam_version_code": "second", "name": "隔離 第2版", "test_enabled": True}],
     ))
@@ -132,7 +132,7 @@ def verify(origin, container, owner, password, admin, anonymous):
     category_group.locator(":scope > summary").click()
     category = category_group.locator('[data-path="/categories/0"]')
     expect(category.locator("summary")).to_contain_text("変更なし")
-    expect(category.locator("summary")).to_contain_text("隔離カテゴリ")
+    expect(category.locator("summary")).to_contain_text("隔離分野")
     for width in (320, 1280):
         owner.set_viewport_size({"width": width, "height": 740})
         assert owner.evaluate("document.documentElement.scrollWidth <= window.innerWidth")

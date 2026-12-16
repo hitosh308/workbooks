@@ -382,6 +382,7 @@ final class FoundationTest extends TestCase
             $this->assertResponseContains('noindex,follow');
 
             $this->verifyCatalogPagination($db);
+            $this->verifyCatalogFilters($db);
             self::assertSame(6, (int)$db->execute('SELECT COUNT(*) FROM exam_questions')->fetchColumn(0));
         } finally {
             ConnectionManager::alias('test', 'default');
@@ -399,6 +400,9 @@ final class FoundationTest extends TestCase
             $db->insert('certifications', $dates + ['code' => 'pagination-' . $index, 'name' => $name,
                 'status' => 'PUBLISHED']);
         }
+        $db->execute("INSERT INTO certification_categories (certification_id, category_id)
+            SELECT c.id, cat.id FROM certifications c CROSS JOIN categories cat
+            WHERE c.code LIKE 'pagination-%' AND cat.code = 'sample-grandchild'");
         $this->get('/');
         $this->assertResponseOk();
         self::assertSame(6, substr_count((string)$this->_response->getBody(), '<article'));
@@ -427,6 +431,110 @@ final class FoundationTest extends TestCase
         $this->assertResponseContains('2 / 2ページ');
         $this->assertResponseNotContains('/certifications/sample-ai');
         $this->assertResponseNotContains('/certifications/pagination-0');
+
+        $filters = [
+            'q' => 'aq', 'category' => ['sample-it', 'sample-ai'],
+            'qualification' => ['UNKNOWN'], 'difficulty' => ['UNKNOWN'],
+        ];
+        $next = '/certifications/search?' . http_build_query($filters + ['page' => 2]);
+        $this->get('/certifications/search?' . http_build_query($filters));
+        $this->assertResponseOk();
+        $this->assertResponseContains('検索結果 24件');
+        $this->assertResponseContains(h($next));
+        $this->get($next);
+        $this->assertResponseOk();
+        $this->assertResponseContains('検索結果 24件');
+        $this->assertResponseContains('2 / 2ページ');
+        $this->assertResponseContains('href="/certifications/search"');
+    }
+
+    private function verifyCatalogFilters(Connection $db): void
+    {
+        $db->execute("INSERT INTO certification_profiles
+            (certification_id, status, category, category_source_url, category_checked_on, created, modified)
+            SELECT id, IF(code = 'sample-empty', 'SUSPENDED', 'PUBLISHED'),
+                'NATIONAL', 'https://example.invalid', CURRENT_DATE, NOW(), NOW()
+            FROM certifications WHERE code IN ('sample-ai', 'sample-empty', 'sample-draft', 'sample-stopped')");
+        $db->execute("INSERT INTO exam_version_profiles
+            (exam_version_id, status, difficulty_level, difficulty_basis, difficulty_source_url,
+                difficulty_checked_on, created, modified)
+            SELECT e.id, IF(c.code = 'sample-empty', 'SUSPENDED', 'PUBLISHED'),
+                IF(e.code = '2026', 3, 5), 'OFFICIAL', 'https://example.invalid', CURRENT_DATE, NOW(), NOW()
+            FROM exam_versions e JOIN certifications c ON c.id = e.certification_id
+            WHERE c.code IN ('sample-ai', 'sample-empty') AND e.code IN ('2025', '2026')");
+        $db->execute("UPDATE categories SET status = 'DRAFT' WHERE code = 'sample-grandchild'");
+        $db->execute("INSERT INTO certification_profiles (certification_id, status, created, modified)
+            SELECT id, 'PUBLISHED', NOW(), NOW() FROM certifications WHERE code = 'pagination-0'");
+
+        $cases = [
+            [['q' => 'サンプル検定'], 1],
+            [['category' => ['sample-it', 'sample-ai']], 2],
+            [['qualification' => ['NATIONAL']], 1],
+            [['difficulty' => ['3']], 1],
+            [['difficulty' => ['5']], 0],
+            [['q' => 'aq', 'qualification' => ['UNKNOWN']], 23],
+            [['q' => '準備資格', 'qualification' => ['UNKNOWN'], 'difficulty' => ['UNKNOWN']], 1],
+            [['q' => 'AI', 'category' => ['sample-it', 'sample-ai'],
+                'qualification' => ['PRIVATE', 'NATIONAL'], 'difficulty' => ['5', '3']], 1],
+            [['q' => 'AI', 'category' => ['sample-it', 'sample-ai'],
+                'qualification' => ['PRIVATE', 'PUBLIC'], 'difficulty' => ['5', '3']], 0],
+            [['category' => ['sample-ai'], 'difficulty' => ['UNKNOWN', '3']], 1],
+        ];
+        foreach ($cases as [$filters, $count]) {
+            $this->get('/certifications/search?' . http_build_query($filters));
+            $this->assertResponseOk();
+            $this->assertResponseContains("検索結果 {$count}件");
+            $this->assertResponseNotContains('value="sample-grandchild"');
+        }
+
+        $db->execute("UPDATE exam_version_profiles p JOIN certifications c ON c.default_exam_version_id = p.exam_version_id
+            SET p.status = 'PUBLISHED', p.difficulty_basis = 'ESTIMATE', p.difficulty_source_url = NULL,
+                p.difficulty_conditions = '公開シラバスに基づく架空の検証条件'
+            WHERE c.code = 'sample-empty'");
+        $this->get('/certifications/search?difficulty%5B%5D=3');
+        $this->assertResponseOk();
+        $this->assertResponseContains('検索結果 2件');
+        $this->get('/certifications/sample-ai');
+        $this->assertResponseContains('公式情報');
+        $this->get('/certifications/sample-empty');
+        $this->assertResponseContains('独自推定');
+        $this->assertResponseContains('公開シラバスに基づく架空の検証条件');
+        $db->execute("UPDATE exam_version_profiles p JOIN certifications c ON c.default_exam_version_id = p.exam_version_id
+            SET p.difficulty_level = NULL, p.difficulty_basis = NULL,
+                p.difficulty_checked_on = NULL, p.difficulty_conditions = NULL
+            WHERE c.code = 'sample-empty'");
+        $this->get('/certifications/search?q=' . rawurlencode('準備資格') . '&difficulty%5B%5D=UNKNOWN');
+        $this->assertResponseOk();
+        $this->assertResponseContains('検索結果 1件');
+
+        foreach (['DRAFT', 'SUSPENDED'] as $status) {
+            $db->execute("UPDATE exam_versions e JOIN certifications c ON c.default_exam_version_id = e.id
+                SET e.status = ? WHERE c.code = 'sample-ai'", [$status]);
+            $this->get('/certifications/search?category=sample-ai&difficulty%5B%5D=UNKNOWN');
+            $this->assertResponseOk();
+            $this->assertResponseContains('検索結果 1件');
+            $this->get('/certifications/search?category=sample-ai&difficulty%5B%5D=3');
+            $this->assertResponseOk();
+            $this->assertResponseContains('検索結果 0件');
+        }
+        $db->execute("UPDATE certifications SET default_exam_version_id = NULL WHERE code = 'sample-ai'");
+        $this->get('/certifications/search?category=sample-ai&difficulty%5B%5D=UNKNOWN');
+        $this->assertResponseOk();
+        $this->assertResponseContains('検索結果 1件');
+
+        $invalid = [
+            'category%5B%5D=sample-grandchild', 'category%5B0%5D%5B%5D=sample-ai',
+            'category%5B%5D=sample-ai&category=', 'difficulty=3', 'difficulty%5B%5D=0',
+            'difficulty%5B0%5D=3&difficulty%5B0%5D=5', 'qualification%5B%5D=NATIONAL&qualification%5B%5D=bogus',
+            'page%5B%5D=2', 'q=one&q=two', 'q=' . str_repeat('q', 256),
+            http_build_query(['category' => array_fill(0, 51, 'sample-ai')]),
+        ];
+        foreach ($invalid as $query) {
+            $this->get('/certifications/search?' . $query);
+            $this->assertResponseCode(400);
+        }
+        $this->get('/certifications/search?category=sample-grandchild');
+        $this->assertResponseCode(404);
     }
 
     private function verifyMigrationLifecycle(Connection $db): void
@@ -512,7 +620,7 @@ final class FoundationTest extends TestCase
 
         $parentId = (int)$db->execute("SELECT id FROM categories WHERE code = 'dev004-example-category'")
             ->fetchColumn(0);
-        $db->execute($insert, ['DEV004-example-category', '子カテゴリ', $parentId, 'DRAFT']);
+        $db->execute($insert, ['DEV004-example-category', '子分野', $parentId, 'DRAFT']);
         $this->assertRejected($db, 'DELETE FROM categories WHERE id = ?', [$parentId], 1451);
     }
 

@@ -18,7 +18,7 @@ final class CategoryReference
     public static function resolve(string $code, Closure $lookup, array $definition = []): array
     {
         $row = $lookup($code) ?? throw new AdminDenied(
-            "未登録のカテゴリ「{$code}」です。カテゴリ管理で事前に登録してください。",
+            "未登録の分野「{$code}」です。分野管理で事前に登録してください。",
             422,
         );
         $actual = ['name' => $row['name'], 'sort_order' => (int)$row['sort_order']];
@@ -42,7 +42,7 @@ final class CategoryReference
     private static function reject(string $code, string $field): never
     {
         throw new AdminDenied(
-            "カテゴリ「{$code}」の $field が登録済みの値と一致しません。カテゴリ管理で確認してください。",
+            "分野「{$code}」の $field が登録済みの値と一致しません。分野管理で確認してください。",
             422,
         );
     }

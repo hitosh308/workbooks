@@ -1,19 +1,19 @@
 <?php
 use App\Service\Admin\CategoryManagement;
 
-$this->assign('title', 'カテゴリ管理');
+$this->assign('title', '分野管理');
 ?>
 <?= $this->element('admin_content_navigation') ?>
 <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
-    <h1 class="mb-0">カテゴリ管理</h1>
+    <h1 class="mb-0">分野管理</h1>
     <?php if ($owner) : ?>
-        <a class="btn btn-primary" href="/admin/categories/create">カテゴリを登録</a>
+        <a class="btn btn-primary" href="/admin/categories/create">分野を登録</a>
     <?php endif; ?>
 </div>
 <?= $this->Form->create(null, ['type' => 'get', 'url' => '/admin/categories', 'class' => 'mb-4']) ?>
 <div class="row g-2 align-items-end">
     <div class="col-sm-7 col-xl-5">
-        <label class="form-label" for="category-query">カテゴリ名・コード</label>
+        <label class="form-label" for="category-query">分野名・コード</label>
         <?= $this->Form->search('q', ['id' => 'category-query', 'value' => $keyword,
             'maxlength' => 255, 'class' => 'form-control']) ?>
     </div>
@@ -27,7 +27,7 @@ $this->assign('title', 'カテゴリ管理');
 <?= $this->Form->end() ?>
 <p class="text-body-secondary"><?= count($categories) ?>件</p>
 <?php if (!$categories) : ?>
-    <p>該当するカテゴリはありません。</p>
+    <p>該当する分野はありません。</p>
 <?php else : ?>
     <ul class="row row-cols-1 row-cols-md-2 row-cols-xxl-3 g-3 list-unstyled">
         <?php foreach ($categories as $category) :
@@ -49,7 +49,7 @@ $this->assign('title', 'カテゴリ管理');
                             </span>
                         </div>
                         <dl class="row mb-0 small">
-                            <dt class="col-5">親カテゴリ</dt><dd class="col-7"><?= h($category['parent_name'] ?? 'なし') ?></dd>
+                            <dt class="col-5">親分野</dt><dd class="col-7"><?= h($category['parent_name'] ?? 'なし') ?></dd>
                             <dt class="col-5">表示順</dt><dd class="col-7"><?= (int)$category['sort_order'] ?></dd>
                             <dt class="col-5">関連資格数</dt><dd class="col-7"><?= (int)$category['certification_count'] ?>件</dd>
                         </dl>

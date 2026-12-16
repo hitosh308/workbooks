@@ -23,7 +23,7 @@ $url = static function (string $path = '', array $changes = [], string $anchor =
 <section id="manual-quality" aria-labelledby="manual-upload-title">
 <h2 id="manual-upload-title"><?= $reviewMode ? '手動登録の品質レビュー' : 'コンテンツファイルの検証' ?></h2>
 <?php if (!$reviewMode) : ?>
-    <p>資格に関連付けるカテゴリは<a href="/admin/categories">カテゴリ管理</a>で事前に登録してください。</p>
+    <p>資格に関連付ける分野は<a href="/admin/categories">分野管理</a>で事前に登録してください。</p>
 <?php endif; ?>
 <?php if ($scope !== null) : ?>
     <p>検証結果の資格・試験版コードを確認してから確定してください。登録対象はファイルで指定します。</p>

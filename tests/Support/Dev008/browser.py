@@ -520,12 +520,127 @@ def check_bookmark_interruption(page, base_url):
     print("CNT-112-I03-REV01 F01 PASS: write not delivered, response lost after commit, commit after state read")
 
 
+def check_catalog_search(browser, origin):
+    url = origin + "/certifications/search?category=sample-it"
+    context = browser.new_context(viewport={"width": 390, "height": 680}, has_touch=True)
+    page = context.new_page()
+    assert page.goto(url).ok
+    trigger = page.get_by_role("button", name=re.compile("^検索条件"))
+    dialog = page.get_by_role("dialog", name="検索条件")
+    panel = page.locator("[data-search-panel]")
+    close = dialog.get_by_role("button", name="閉じる")
+    expect(trigger).to_be_visible()
+    expect(panel).to_be_hidden()
+    trigger.focus()
+    page.keyboard.press("Enter")
+    expect(close).to_be_focused()
+    assert page.locator(".catalog-search-drawer").evaluate("el => getComputedStyle(el).transitionDuration") == "0.44s"
+    page.wait_for_function("""() => {
+        const { x } = document.querySelector('dialog[open]').getBoundingClientRect();
+        return x > 100 && x < innerWidth - 10;
+    }""")
+    expect(dialog).to_have_css("transform", "matrix(1, 0, 0, 1, 0, 0)")
+    page.keyboard.press("Shift+Tab")
+    expect(dialog.get_by_role("link", name="クリア")).to_be_focused()
+    page.keyboard.press("Tab")
+    expect(close).to_be_focused()
+    assert "dialog \"検索条件\"" in dialog.aria_snapshot()
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_visible()
+    page.wait_for_function("""() => {
+        const drawer = document.querySelector('dialog[open]');
+        return drawer && drawer.getBoundingClientRect().x > 100;
+    }""")
+    expect(dialog).to_be_hidden()
+    expect(trigger).to_be_focused()
+
+    for width in (320, 390, 767, 768, 769, 1024, 1280):
+        page.set_viewport_size({"width": width, "height": 650})
+        for zoom in (100, 200):
+            page.locator("html").evaluate("(el, zoom) => { el.style.fontSize = zoom + '%' }", zoom)
+            if width < 768:
+                expect(trigger).to_be_visible()
+                trigger.tap()
+                expect(dialog).to_be_visible()
+                expect(page.locator("html")).to_have_css("overflow", "hidden")
+            else:
+                expect(trigger).to_be_hidden()
+                expect(panel).to_be_visible()
+                assert panel.bounding_box()["x"] < page.get_by_role("heading", name="該当する資格").bounding_box()["x"]
+            assert page.evaluate("document.documentElement.scrollWidth === innerWidth"), (width, zoom)
+            expect(panel.locator("summary").first).to_be_visible()
+            if width < 768:
+                expect(dialog).to_have_css("transform", "matrix(1, 0, 0, 1, 0, 0)")
+                assert dialog.evaluate("el => el.scrollWidth === el.clientWidth"), (width, zoom)
+                page.touchscreen.tap(3, 220)
+                expect(dialog).to_be_hidden()
+
+    page.set_viewport_size({"width": 390, "height": 460})
+    page.locator("html").evaluate("el => { el.style.fontSize = '' }")
+    trigger.focus()
+    for _ in range(3):
+        page.keyboard.press("Enter")
+        page.keyboard.press("Escape")
+        expect(trigger).to_be_focused()
+    trigger.tap()
+    expect(dialog).to_have_css("transform", "matrix(1, 0, 0, 1, 0, 0)")
+    for summary in panel.locator("summary").all():
+        summary.tap()
+    expect(panel.get_by_role("group", name="分野（複数選択可）")).to_be_visible()
+    category = panel.locator('input[name="category[]"][value="sample-it"]')
+    expect(category).to_be_checked()
+    assert panel.locator(".category-icon").count() >= 2
+    expect(panel.locator('input[name="qualification[]"][value="UNKNOWN"]')).not_to_be_checked()
+    panel.locator('input[name="qualification[]"][value="UNKNOWN"]').check()
+    panel.locator('input[name="difficulty[]"][value="UNKNOWN"]').check()
+    assert dialog.evaluate("el => el.scrollHeight > el.clientHeight && el.scrollTop > 0")
+    expect(panel.locator("summary").nth(2)).to_contain_text("1件選択中")
+    page.set_viewport_size({"width": 768, "height": 700})
+    expect(dialog).to_be_hidden()
+    expect(panel).to_be_visible()
+    expect(category).to_be_checked()
+    page.set_viewport_size({"width": 390, "height": 680})
+    expect(trigger).to_be_visible()
+    trigger.tap()
+    dialog.get_by_role("button", name="検索", exact=True).tap()
+    expect(dialog).to_be_hidden()
+    expect(trigger).to_contain_text("3件適用中")
+    assert "qualification%5B%5D=UNKNOWN" in page.url and "difficulty%5B%5D=UNKNOWN" in page.url
+    trigger.tap()
+    dialog.get_by_role("link", name="クリア").tap()
+    expect(trigger).to_have_text("検索条件")
+    assert page.url == origin + "/certifications/search"
+
+    page.emulate_media(reduced_motion="reduce")
+    trigger.tap()
+    expect(dialog).to_have_css("transition-duration", "0s")
+    close.tap()
+    expect(dialog).to_be_hidden()
+    context.close()
+
+    context = browser.new_context(java_script_enabled=False, viewport={"width": 390, "height": 680})
+    page = context.new_page()
+    assert page.goto(url).ok
+    panel = page.get_by_role("complementary", name="検索条件")
+    panel.locator("summary").nth(1).click()
+    panel.get_by_role("checkbox", name="未確認").check()
+    panel.get_by_role("button", name="検索", exact=True).click()
+    assert "category%5B%5D=sample-it" in page.url and "qualification%5B%5D=UNKNOWN" in page.url
+    panel.get_by_role("link", name="クリア").click()
+    assert page.url == origin + "/certifications/search"
+    context.close()
+    print("IMP-UI-002〜005 PASS: 7幅・文字拡大、モーダル、キーボード・タップ、フォーム・JS無効")
+
+
 def run(origin, screenshots, executable, container):
     screenshots.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright, tempfile.TemporaryDirectory(prefix="dev008-browser-") as profile:
         chromium = playwright.chromium
         viewport = {"width": 390, "height": 844}
         launch = {"executable_path": executable, "args": ["--no-sandbox"]}
+        search_browser = chromium.launch(**launch)
+        check_catalog_search(search_browser, origin)
+        search_browser.close()
         persistent = chromium.launch_persistent_context(profile, viewport={"width": 320, "height": 844}, **launch)
         page = persistent.pages[0]
         page.set_default_timeout(7000)

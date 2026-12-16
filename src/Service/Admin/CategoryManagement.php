@@ -11,7 +11,7 @@ final class CategoryManagement
     public const MAX_SORT_ORDER = 4294967295;
     public const STATUSES = ['DRAFT' => '下書き', 'PUBLISHED' => '公開中', 'SUSPENDED' => '公開停止'];
 
-    private const REFERENCES = '関連資格または子カテゴリがあるため削除できません。';
+    private const REFERENCES = '関連資格または子分野があるため削除できません。';
 
     /** Use the same writer connection as the authenticated operation. */
     public function __construct(private readonly Connection $db)
@@ -46,7 +46,7 @@ final class CategoryManagement
             }
         }
         if ($id && $category === null) {
-            throw new AdminDenied('カテゴリが見つかりません。', 404);
+            throw new AdminDenied('分野が見つかりません。', 404);
         }
 
         return ['category' => $category, 'parents' => $parents,
@@ -72,12 +72,12 @@ final class CategoryManagement
             $id !== 0 && ($before === null || !is_string($input['revision'] ?? null)
                 || !hash_equals(self::revision($before), $input['revision']))
         ) {
-            throw new AdminDenied('カテゴリが変更されました。一覧から開き直してください。', 409);
+            throw new AdminDenied('分野が変更されました。一覧から開き直してください。', 409);
         }
 
         if ($operation === 'delete') {
             if ($before === null) {
-                throw new AdminDenied('カテゴリが見つかりません。', 404);
+                throw new AdminDenied('分野が見つかりません。', 404);
             }
             if (
                 $this->db->execute('SELECT id FROM categories WHERE parent_id=? LIMIT 1 FOR UPDATE', [$id])->fetch()
@@ -95,10 +95,10 @@ final class CategoryManagement
 
         $code = $before['code'] ?? ($input['code'] ?? null);
         if (!is_string($code) || ($before === null && !preg_match('/\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z/', $code))) {
-            throw new AdminDenied('カテゴリコードには英数字と「-」「_」を最大64文字で入力してください。', 422);
+            throw new AdminDenied('分野コードには英数字と「-」「_」を最大64文字で入力してください。', 422);
         }
         if ($before !== null && array_key_exists('code', $input) && $input['code'] !== $code) {
-            throw new AdminDenied('登録済みのカテゴリコードは変更できません。', 422);
+            throw new AdminDenied('登録済みの分野コードは変更できません。', 422);
         }
         $values = $this->fields($input);
         $this->validateParents($id, $values['parent_id'], $values['status'] === 'PUBLISHED');
@@ -109,13 +109,13 @@ final class CategoryManagement
                 [$id],
             )->fetch()
         ) {
-            throw new AdminDenied('公開中の子カテゴリを先に公開停止してください。', 422);
+            throw new AdminDenied('公開中の子分野を先に公開停止してください。', 422);
         }
 
         $values['modified'] = $this->db->execute('SELECT UTC_TIMESTAMP(6)')->fetchColumn(0);
         if ($before === null) {
             if ($this->db->execute('SELECT id FROM categories WHERE code=? FOR UPDATE', [$code])->fetch()) {
-                throw new AdminDenied('このカテゴリコードは登録済みです。', 409);
+                throw new AdminDenied('この分野コードは登録済みです。', 409);
             }
             $this->db->insert('categories', $values + ['code' => $code, 'created' => $values['modified']]);
             $id = (int)$this->db->execute('SELECT LAST_INSERT_ID()')->fetchColumn(0);
@@ -143,10 +143,10 @@ final class CategoryManagement
         $parent = $input['parent_id'] ?? '';
         $parentId = $parent === '' ? null : filter_var($parent, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
         if (!is_string($name) || !preg_match('/\S/u', $name) || mb_strlen($name) > 255) {
-            throw new AdminDenied('カテゴリ名を255文字以内で入力してください。', 422);
+            throw new AdminDenied('分野名を255文字以内で入力してください。', 422);
         }
         if (!is_string($status) || !isset(self::STATUSES[$status]) || $order === false || $parentId === false) {
-            throw new AdminDenied('公開状態、表示順、親カテゴリを確認してください。', 422);
+            throw new AdminDenied('公開状態、表示順、親分野を確認してください。', 422);
         }
         if (!is_string($icon) || ($icon !== '' && !isset(CategoryIcons::OPTIONS[$icon]))) {
             throw new AdminDenied('一覧からアイコンを選択してください。', 422);
@@ -170,13 +170,13 @@ final class CategoryManagement
             $seen[$parentId] = true;
             $parent = $this->locked($parentId);
             if ($parent === null) {
-                throw new AdminDenied('親カテゴリが見つかりません。', 422);
+                throw new AdminDenied('親分野が見つかりません。', 422);
             }
             $unpublished = $unpublished || $parent['status'] !== 'PUBLISHED';
             $parentId = $parent['parent_id'] === null ? null : (int)$parent['parent_id'];
         }
         if ($published && $unpublished) {
-            throw new AdminDenied('公開するカテゴリの親は公開中である必要があります。', 422);
+            throw new AdminDenied('公開する分野の親は公開中である必要があります。', 422);
         }
     }
 
