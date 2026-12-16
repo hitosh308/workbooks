@@ -1,5 +1,6 @@
 # Codex引継ぎ
 ## 現在の作業状況
+- IMP-NAV-001（`feature/imp-nav-001`、基準main `6108f808`）は利用者向けPCヘッダー・スマートフォン下部ナビに4種の線画アイコンを追加。既存のリンク、選択状態、表示条件を維持。関連PHPUnit 25件、DEV-005・DEV-013のChromium試験、隔離MySQLでの対象ナビ3状態・6幅を確認。次回はPR最新HEADの全回帰CIの結果・実測時間とオーナーレビューを確認する。[PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-nav-001) · [画面キャプチャ](ui-design/imp-nav-001/) · [基準CI #385](https://github.com/hitosh308/workbooks/actions/runs/49506839976)
 - AUT-016-D（`feature/aut-016-d`、基準main `6794138e`）は候補Schema、マスター参照、50枠Dry Run、既存シートへの行出力と読戻し、停止・排他下でのオーナー承認反映、Queue行の確認を追加。C2の既定無効を維持。次回はPRのCI・オーナーレビュー後、Eで別承認による検証配備、現地のシート・Drive・Work・停止と暗号化復元を確認する。[Dの操作・復旧とEの受入](aut-016.md#aut-016-dの資格試験版追加) · [基準CI #384](https://github.com/hitosh308/workbooks/actions/runs/49488906388) · [C2の統合PR #130](https://github.com/hitosh308/workbooks/pull/130)
 - IMP-ADM-002-C（`feature/imp-adm-002-c`、基準main `3ee10ef0`）はA・B統合後の管理画面を実装。2 MiBのファイル／貼り付け、分類別Dry Run、OWNERの再認証付き確定、競合後の再Dry Run、既存の下書き・個別承認へ対応。基準mainの全回帰は17ジョブ成功（4分40秒）。関連PHPUnit 85件、Bの隔離MySQL 8件、S050・既存の表示情報一括登録を含む隔離MySQL・Chromium管理回帰（6分08秒）に成功。次回はPRの最新HEADの全回帰結果・実測時間とレビューを確認する。配備・実データ登録は別工程。[操作手順](imp-adm-002.md#cの管理画面での操作) · [基準CI #373](https://github.com/hitosh308/workbooks/actions/runs/49459827612)
 - IMP-ADM-001-FIX01（`feature/imp-adm-001-fix01`、基準main `d7ce6b09`）：[IMP-ADM-001の統合PR #121](https://github.com/hitosh308/workbooks/pull/121) の試験版管理4タブから、既存の `panel=scope` を別タブで参照する。参照先では管理用4タブと編集操作を表示しない。隔離MySQL・Chromiumの管理回帰（PC幅・スマートフォン幅、6分42秒）と管理PHPUnit 24件に成功。次回は対象PRの最新HEADの全回帰結果・実測時間とレビューを確認する。配備は別承認。基準mainの [CI](https://github.com/hitosh308/workbooks/actions/runs/49436388594) は4分04秒で成功。
@@ -44,7 +45,6 @@
 - GAP-009・015・019（PR #46）はmain統合済み。GAP-009はChromiumで主要操作を確認し、対象実機と公開動画の字幕確認をDEV-022へ引継ぎ。GAP-015は現行REV-04で充足、GAP-019は現行実測で証跡を補完。[条件別判定](gap-009-015-019.md)
 - DEV-015（PR #47）はmain統合済み。管理者独立認証・監査と旧Session失効の[検証記録](dev-015.md)。[統合後の全回帰](https://github.com/hitosh308/workbooks/actions/runs/47614546815)は4分1秒で成功。
 - DEV-016（PR #48）はmain統合済み。[統合後の全回帰](https://github.com/hitosh308/workbooks/actions/runs/47627419660)は3分52秒で成功。S046/S047/S049、TB08/TB16、管理者の再認証付き下書き編集・停止を実装。DEV-016適用時は38表327列。[受入条件別の結果](dev-016.md)
-
 - DEV-017（PR #49）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47632538001)は3分34秒で成功。S050、ADM01〜03、TB43、登録Schema・生成AIパスポート例を実装。現行39表338列。PR #49の[初回CI](https://github.com/hitosh308/workbooks/actions/runs/47630852758)は3分58秒で成功。別IDの完全重複拒否と本文一致警告を追加し、本文が異なる問題の類似条件・閾値は判断待ち。制作向けエクスポート、取消・再送・異常終了、旧媒体を含む[試験と判断事項](dev-017.md)を参照。
 
 - DEV-018（PR #50）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47637336865)は4分22秒で成功。S051、ADM04〜06、TB21、セット承認・公開と収録切替を実装。DEV-018適用時は40表349列。 [受入条件・検証記録](dev-018.md)

@@ -87,6 +87,14 @@ select:focus-visible, textarea:focus-visible, summary:focus-visible, .form-contr
 .ui-nav .nav-link[aria-current="page"] { background: color-mix(in srgb, var(--ui-secondary) 10%, white); color: var(--ui-primary-hover); font-weight: 700; text-decoration: underline; text-underline-offset: .2em; }
 .ui-nav .ui-unavailable { color: var(--bs-secondary-color); }
 .ui-nav-note { font-size: .75rem; margin-inline-start: .25rem; }
+.ui-main-nav .nav-link {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: .125rem;
+}
+.ui-nav-icon { flex: none; }
 .ui-bottom-nav {
     position: sticky;
     bottom: 0;
