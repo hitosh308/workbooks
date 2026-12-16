@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Content;
 
 use App\Service\Admin\AdminDenied;
+use App\Service\Admin\QuestionScope;
 use App\Service\Question\ExplanationService;
 use Cake\Database\Connection;
 use Cake\Utility\Text;
@@ -18,10 +19,19 @@ final class Publication
     }
 
     /** @return array<string,mixed> Version history and fixed approval groups. */
-    public function dashboard(int $beforeReview, int $beforeEvent, mixed $group): array
+    public function dashboard(int $beforeReview, int $beforeEvent, mixed $group, ?QuestionScope $scope = null): array
     {
+        $matches = '';
+        $params = [$beforeReview];
+        if ($scope !== null) {
+            $matches = "AND EXISTS (SELECT 1 FROM exam_questions i JOIN exam_versions e ON e.id=i.exam_version_id
+                WHERE i.id=CAST(JSON_UNQUOTE(JSON_EXTRACT(b.validation_result,
+                    CONCAT('$.reviews.\"',r.id,'\".inclusion_id'))) AS UNSIGNED)
+                AND e.certification_id=? AND (? IS NULL OR e.id=?))";
+            array_push($params, $scope->certification, $scope->exam, $scope->exam);
+        }
         $ids = $this->db->execute("SELECT r.id FROM quality_reviews r JOIN import_batches b ON b.id=r.import_batch_id
-            WHERE b.schema_version='review-1.0' AND r.id<? ORDER BY r.id DESC LIMIT 100", [$beforeReview])
+            WHERE b.schema_version='review-1.0' AND r.id<? $matches ORDER BY r.id DESC LIMIT 100", $params)
             ->fetchAll('num');
         $reviews = [];
         foreach ($ids as [$id]) {
@@ -35,7 +45,7 @@ final class Publication
 
         $group = is_string($group) && preg_match('/^[a-f0-9-]{36}$/D', $group) ? $group : null;
         $members = $group === null ? [] : $this->db->execute("SELECT q.code,v.version_no,r.id AS review_id,
-            v.id AS version_id,v.status AS version_status,
+            v.id AS version_id,v.status AS version_status,e.id AS exam_id,e.certification_id,
             r.reviewed_at,c.code AS certification,e.code AS exam,LOWER(HEX(a.content_hash)) AS digest,a.reason
             FROM publication_events a JOIN quality_reviews r
             ON r.id=JSON_EXTRACT(IF(JSON_VALID(a.reason),a.reason,NULL),'$.review')
@@ -45,6 +55,17 @@ final class Publication
             WHERE a.approval_group_uuid=? AND a.action IN ('approve','approve-scope')
             AND r.import_batch_id IS NOT NULL ORDER BY a.id", [$group])
             ->fetchAll('assoc');
+
+        // A matching set is displayed and published as a whole, including members outside this context.
+        if (
+            $scope !== null && !array_filter(
+                $members,
+                static fn(array $member): bool => (int)$member['certification_id'] === $scope->certification
+                    && ($scope->exam === null || (int)$member['exam_id'] === $scope->exam),
+            )
+        ) {
+            $members = [];
+        }
 
         $events = $this->db->execute(
             "SELECT e.*, EXISTS (SELECT 1 FROM publication_events a
@@ -165,7 +186,7 @@ final class Publication
 
     /**
      * @param array<string,mixed> $input Confirmed selections and human decisions.
-     * @return array{id:int} Final publication event for the management audit.
+     * @return array{id:int,group?:string} Final publication event for the audit and the new approval set, if any.
      */
     public function change(string $action, array $input, int $admin, bool $aut = false): array
     {
@@ -269,7 +290,8 @@ final class Publication
             }
         }
 
-        return ['id' => (int)$this->db->execute('SELECT LAST_INSERT_ID()')->fetchColumn(0)];
+        return ['id' => (int)$this->db->execute('SELECT LAST_INSERT_ID()')->fetchColumn(0)]
+            + ($action === 'approve' ? ['group' => $group] : []);
     }
 
     /**

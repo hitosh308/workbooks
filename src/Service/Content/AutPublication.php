@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Content;
 
 use App\Service\Admin\AdminDenied;
+use App\Service\Admin\QuestionScope;
 use App\Service\Content\Queue\ApprovedRegistration;
 use App\Service\Deletion\MemberAdmission;
 use Cake\Database\Connection;
@@ -41,16 +42,38 @@ final class AutPublication
      *
      * @return array<string,mixed>
      */
-    public function dashboard(int $resultId, int $before, int $page, bool $owner): array
-    {
+    public function dashboard(
+        int $resultId,
+        int $before,
+        int $page,
+        bool $owner,
+        ?QuestionScope $scope = null,
+    ): array {
+        $scopeSql = '';
+        $scopeParams = [];
+        if ($scope !== null) {
+            $scopeSql = 'AND EXISTS (SELECT 1 FROM aut_preregistration_reviews m
+                JOIN exam_questions i ON i.id=m.exam_question_id JOIN exam_versions e ON e.id=i.exam_version_id
+                WHERE m.result_id=r.id AND e.certification_id=? AND (? IS NULL OR e.id=?))';
+            $scopeParams = [$scope->certification, $scope->exam, $scope->exam];
+        }
         $receipts = $this->db->execute(
-            'SELECT id,package_id,request_id,status,processed_at FROM aut_registration_results
-             WHERE id<? ORDER BY id DESC LIMIT 21',
-            [$before],
+            "SELECT id,package_id,request_id,status,processed_at FROM aut_registration_results r
+             WHERE id<? $scopeSql ORDER BY id DESC LIMIT 21",
+            [$before, ...$scopeParams],
         )->fetchAll('assoc');
         $older = count($receipts) > 20 ? (int)$receipts[19]['id'] : null;
         $receipts = array_slice($receipts, 0, 20);
-        $resultId = $resultId ?: (int)($receipts[0]['id'] ?? 0);
+        if ($resultId === 0) {
+            $resultId = (int)($receipts[0]['id'] ?? 0);
+        } elseif (
+            $scope !== null && !$this->db->execute(
+                "SELECT 1 FROM aut_registration_results r WHERE id=? $scopeSql",
+                [$resultId, ...$scopeParams],
+            )->fetchColumn(0)
+        ) {
+            $resultId = 0;
+        }
         $package = $resultId ? $this->receiptRow($resultId, false) : null;
         $receipt = null;
         $issue = null;

@@ -1,6 +1,7 @@
 # Codex引継ぎ
 ## 現在の作業状況
-- IMP-ADM-003-D（`feature/imp-adm-003-d`、基準main `8afc641`）は試験版管理を基本情報・出題範囲・演習設定・公開管理の4タブに再編。試験指標・試験日程・教材は対象版を引き継いで資格管理を開く。次回は当PRの全回帰CIの結果と実測時間、オーナーレビューを確認する。[操作・検証](imp-adm-003-d.md) · [画面キャプチャ](ui-design/imp-adm-003-d/) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-adm-003-d)
+- IMP-ADM-003-E（`feature/imp-adm-003-e`、基準main `1077ffee`）は問題管理を問題一覧・一括登録・品質・公開管理の3タブに再編。資格・試験版から対象を引き継ぎ、既存S050・S051・AUTの操作、承認セットと公開トランザクションを維持。次回はPRの全回帰CIの結果・実測とオーナーレビューを確認する。[操作・検証](imp-adm-003-e.md) · [画面キャプチャ](ui-design/imp-adm-003-e/) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-adm-003-e)
+- IMP-ADM-003-Dは [PR #137](https://github.com/hitosh308/workbooks/pull/137) でmainに統合済み（`1077ffee`）。試験版管理の4タブと、試験指標・試験日程・教材への引継ぎを実装。[操作・検証](imp-adm-003-d.md) · [統合後CI #399](https://github.com/hitosh308/workbooks/actions/runs/49721704752)
 - IMP-ADM-003-Cは [PR #136](https://github.com/hitosh308/workbooks/pull/136) でmainに統合済み（`8afc641`）。資格管理の4タブ、2つの一括登録の導線、対象資格別の下書き・承認・登録受付履歴を実装。[操作・検証](imp-adm-003-c.md) · [統合後CI #397](https://github.com/hitosh308/workbooks/actions/runs/49713096410)
 - IMP-ADM-003-Aは [PR #134](https://github.com/hitosh308/workbooks/pull/134) でmainに統合済み（`5a92e0a`）。カテゴリ管理、アイコン設定、資格情報一括登録・S050の参照限定を実装。資格情報JSON制作スキルの更新と配備は別工程。[設計・検証](imp-adm-003-a.md) · [画面キャプチャ](ui-design/imp-adm-003-a/) · [統合後CI #393](https://github.com/hitosh308/workbooks/actions/runs/49699549025)
 - IMP-NAV-002（`feature/imp-nav-002`、基準main `89e206f7`）は通常の管理画面でシカクモロゴと「管理コンソール」を一つの `/admin` リンクにした。隔離MySQL・ChromiumでOWNERのTab／Enter、ADMINのスマートフォン幅でのクリック、未認証401・初回パスワード変更中403とリンク非表示を確認。関連PHPUnit 97件、管理者・会員設定回帰（4分59秒）、利用者向け演習回帰（1分59秒）に成功。次回はPR最新HEADの全回帰CIの結果・実測時間とオーナーレビューを確認する。[対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-nav-002) · [PC](ui-design/imp-nav-002/admin-brand-1280.png) · [スマートフォン](ui-design/imp-nav-002/admin-brand-390.png)
@@ -51,7 +52,6 @@
 - DEV-016（PR #48）はmain統合済み。[統合後の全回帰](https://github.com/hitosh308/workbooks/actions/runs/47627419660)は3分52秒で成功。S046/S047/S049、TB08/TB16、管理者の再認証付き下書き編集・停止を実装。DEV-016適用時は38表327列。[受入条件別の結果](dev-016.md)
 - DEV-017（PR #49）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47632538001)は3分34秒で成功。S050、ADM01〜03、TB43、登録Schema・生成AIパスポート例を実装。現行39表338列。PR #49の[初回CI](https://github.com/hitosh308/workbooks/actions/runs/47630852758)は3分58秒で成功。別IDの完全重複拒否と本文一致警告を追加し、本文が異なる問題の類似条件・閾値は判断待ち。制作向けエクスポート、取消・再送・異常終了、旧媒体を含む[試験と判断事項](dev-017.md)を参照。
 - DEV-018（PR #50）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47637336865)は4分22秒で成功。S051、ADM04〜06、TB21、セット承認・公開と収録切替を実装。DEV-018適用時は40表349列。 [受入条件・検証記録](dev-018.md)
-
 - DEV-019（PR #51）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47640532747)は3分47秒で成功。S007/S018/S045/S053/S055、API18/19、TB38/39/45/46を追加し、44表386列。[受入条件・通知・退会と判断事項](dev-019.md)
 - DEV-020はS047教材・販売先、掲載4画面、公開SEO、API20解析同意、S038〜044を統合。TB40〜42追加後は47表411列。承認済みASP・実GA4と問い合わせ実受付は初期状態で閉鎖。[受入条件・公開前の判断事項](dev-020.md)
 - DEV-021-AFF01はAFF-J01（2026年12月8日）に基づきS047の教材・販売先管理へ楽天公式テキストリンクを追加。DBは47表412列。楽天の一般公開S005・S006への限定と実機CSPをオーナーレビューに引き継ぐ。[登録・案件承認と実機受入](dev-020.md#dev-021-aff01-楽天公式テキストリンク)

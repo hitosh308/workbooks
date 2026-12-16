@@ -398,7 +398,9 @@ def verify_workspace(origin, container, owner, admin, anonymous):
         show(f"/admin/certifications?cert={empty}&id={empty}&tab={tab}", admin)
         expect(admin.get_by_text("試験版が登録されていません。")).to_be_visible()
     show(f"{base}&tab=publication", admin)
-    expect(admin.get_by_role("link", name="品質・公開管理（S051）", exact=True)).to_have_attribute("href", "/admin/quality")
+    expect(admin.get_by_role("link", name="問題管理の品質・公開管理へ", exact=True)).to_have_attribute(
+        "href", f"/admin/quality?cert={cert}&exam={exam}"
+    )
     expect(admin.get_by_role("link", name="この資格の下書きをすべて表示")).to_have_attribute("href", history + "&status=DRAFT")
 
     show(catalog + "/metrics")

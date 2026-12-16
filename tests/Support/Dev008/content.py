@@ -77,6 +77,7 @@ def verify(origin, container, directory, manager, password, learner, second, sec
         assert learner.request.get(origin + "/admin/" + section).status == 401
 
     show(question_url)
+    expect(manager.get_by_role("navigation", name="問題の管理項目").locator("[aria-current=page]")).to_have_text("問題一覧")
     assert manager.request.get(origin + f"/admin/questions?cert={empty_cert}&id={question}").status == 404
     assert manager.request.post(origin + "/admin/questions/actions/publish").status in (403, 404)
     detail_url = f"/admin/exam-versions?cert={cert}&id={old_exam}"
@@ -161,15 +162,15 @@ def verify(origin, container, directory, manager, password, learner, second, sec
             assert forms.evaluate_all('forms => forms.map(form => form.action.split("/").at(-1))') == actions
             if key == "scope":
                 scope(manager)
-                expect(manager.get_by_role("link", name="コンテンツ一括登録（S050）へ")).to_have_attribute(
-                    "href", "/admin/imports"
+                expect(manager.get_by_role("link", name="問題管理の一括登録へ")).to_have_attribute(
+                    "href", f"/admin/imports?cert={cert}&exam={old_exam}"
                 )
             elif key == "practice":
                 expect(manager.locator('dt:text-is("有効収録問題数") + dd')).to_have_text(f"{included}問")
                 expect(manager.locator('dt:text-is("演習可能問題数") + dd')).to_have_text(f"{available}問")
             elif key == "publication":
-                expect(manager.get_by_role("link", name="品質・公開管理（S051）")).to_have_attribute(
-                    "href", "/admin/quality"
+                expect(manager.get_by_role("link", name="問題管理の品質・公開管理へ")).to_have_attribute(
+                    "href", f"/admin/quality?cert={cert}&exam={old_exam}"
                 )
             capture(key, width)
 
@@ -189,6 +190,44 @@ def verify(origin, container, directory, manager, password, learner, second, sec
     expect(reference).to_have_url(original_url)
     reference.close()
     expect(manager).to_have_url(original_url)
+
+    question_screens = os.environ.get("IMP_ADM_003_E_SCREENSHOTS")
+    if question_screens:
+        Path(question_screens).mkdir(parents=True, exist_ok=True)
+    question_tabs = manager.get_by_role("navigation", name="問題の管理項目")
+    for width in (320, 390, 1280):
+        manager.set_viewport_size({"width": width, "height": 800})
+        show(detail_url + "&tab=scope")
+        manager.get_by_role("link", name="問題管理の一括登録へ").click()
+        for panel, label in (("imports", "一括登録"), ("quality", "品質・公開管理"), ("questions", "問題一覧")):
+            tab = question_tabs.get_by_role("link", name=label, exact=True)
+            if panel != "imports":
+                tab.click()
+            expect(tab).to_have_attribute("aria-current", "page")
+            expect(question_tabs.get_by_role("link")).to_have_count(3)
+            sidebar = manager.locator('aside nav [aria-current="page"]')
+            assert sidebar.evaluate_all("links => links.map(a => a.pathname)") == ["/admin/questions"] * 2
+            if panel == "questions":
+                expect(manager.locator(f"#exam-{old_exam}")).to_have_attribute("aria-expanded", "true")
+            else:
+                expect(manager.get_by_text("対象試験版", exact=True)).to_be_visible()
+                assert urllib.parse.parse_qs(urllib.parse.urlsplit(manager.url).query) == {
+                    "cert": [cert], "exam": [old_exam],
+                }
+            assert manager.evaluate("document.documentElement.scrollWidth <= innerWidth"), (panel, width)
+            if question_screens:
+                manager.screenshot(path=Path(question_screens) / f"{panel}-{width}.png", animations="disabled")
+
+    for panel in ("imports", "quality"):
+        scope_params = f"cert={cert}&exam={old_exam}"
+        assert learner.request.get(origin + f"/admin/{panel}?{scope_params}").status == 401
+        assert manager.request.get(origin + f"/admin/{panel}?cert={empty_cert}&exam={old_exam}").status == 404
+        assert manager.request.get(origin + f"/admin/{panel}?exam={old_exam}").status == 422
+    show(detail_url + "&tab=publication")
+    manager.get_by_role("link", name="問題管理の品質・公開管理へ").click()
+    expect(question_tabs.get_by_role("link", name="品質・公開管理")).to_have_attribute("aria-current", "page")
+    manager.get_by_role("link", name="対象指定を解除").click()
+    expect(manager).to_have_url(origin + "/admin/quality")
 
     show(detail_url)
     manager.get_by_role("link", name="資格管理の試験指標・日程へ").click()

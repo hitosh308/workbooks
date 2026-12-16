@@ -1,16 +1,12 @@
 <?php
-use App\Service\Admin\ContentCatalog;
 use App\Service\Question\QuestionMarkdown;
 
-$title = ContentCatalog::SCREENS[$section];
-$this->assign('title', $title);
 $c = $detail['certification'];
 $form = fn($action, $target, $label, $exam = 0) => $this->element('admin_content_action', compact('action', 'target', 'label', 'exam') + [
     'cert' => $cert, 'id' => $id, 'detail' => $detail, 'section' => $section,
 ]);
 ?>
-<?= $this->element('admin_content_navigation') ?>
-<h1><?= h($title) ?></h1>
+<?= $this->element('admin_question_tabs', ['tab' => 'questions'] + compact('scope', 'listState')) ?>
 <p><?= h($c['name']) ?> · <?= h($c['code']) ?> · <?= $this->element('admin_status', ['status' => $c['status']]) ?></p>
 <?php if (isset($detail['question'])) : ?>
     <?php $question = $detail['question']; ?>

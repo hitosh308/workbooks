@@ -9,12 +9,15 @@ use App\Service\Admin\ContentCatalog;
 use App\Service\Admin\ContentChanges;
 use App\Service\Admin\PresentationCatalog;
 use App\Service\Admin\PresentationDecisions;
+use App\Service\Admin\QuestionScope;
 use App\Service\Admin\QuestionTree;
+use Cake\Database\Connection;
 use Cake\Datasource\ConnectionManager;
 use Cake\Http\Response;
 
 final class AdminContentController extends AdminController
 {
+    private Connection $db;
     private ContentCatalog $catalog;
     private CertificationManagement $certifications;
     private ContentChanges $changes;
@@ -28,6 +31,7 @@ final class AdminContentController extends AdminController
         parent::initialize();
         /** @var \Cake\Database\Connection $db */
         $db = ConnectionManager::get('default');
+        $this->db = $db;
         $this->catalog = new ContentCatalog($db, $this->getTableLocator());
         $this->certifications = new CertificationManagement($db);
         $this->changes = new ContentChanges($db, $this->catalog);
@@ -74,7 +78,11 @@ final class AdminContentController extends AdminController
                         );
                     }
 
-                    return compact('id', 'cert', 'detail', 'previews', 'owner');
+                    $scope = QuestionScope::read($this->db, (string)$cert, null);
+
+                    $listState = $scope === null ? [] : $this->questionTree->folderLocation($scope);
+
+                    return compact('id', 'cert', 'detail', 'previews', 'owner', 'scope', 'listState');
                 }
                 $q = $this->request->getQuery('q', '');
                 $page = ContentChanges::id($this->request->getQuery('page', '1'));
@@ -225,11 +233,14 @@ final class AdminContentController extends AdminController
             throw new AdminDenied('検索条件を確認してください。', 422);
         }
 
-        return [
-            'q' => $q,
-            'statuses' => $statuses,
-            'tree' => $this->questionTree->browse($q, $statuses, $page, $expanded, $examPage, $exam, $questionPage),
-        ];
+        $tree = $this->questionTree->browse($q, $statuses, $page, $expanded, $examPage, $exam, $questionPage);
+        $scope = $tree['expanded'] === null ? null : QuestionScope::read(
+            $this->db,
+            (string)$tree['expanded'],
+            is_int($tree['expandedExam']) ? (string)$tree['expandedExam'] : null,
+        );
+
+        return compact('q', 'statuses', 'tree', 'scope');
     }
 
     /**

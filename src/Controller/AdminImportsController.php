@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace App\Controller;
 
 use App\Service\Admin\AdminDenied;
+use App\Service\Admin\QuestionScope;
+use App\Service\Admin\QuestionTree;
 use App\Service\Content\AutPublication;
 use App\Service\Content\ContentExport;
 use App\Service\Content\ImportBatches;
@@ -33,7 +35,12 @@ final class AdminImportsController extends AdminController
     /** Display the upload form and scoped history. */
     public function index(?AutPublication $autService = null): Response
     {
-        return $this->handle('import-history', function (ImportBatches $batches, int $admin) use ($autService): array {
+        $index = function (
+            ImportBatches $batches,
+            int $admin,
+            ImportFiles $files,
+            ?QuestionScope $scope,
+        ) use ($autService): array {
             $history = ['history' => $batches->history($admin)];
             if (!$this->request->getParam('reviews')) {
                 return $history;
@@ -49,14 +56,21 @@ final class AdminImportsController extends AdminController
                 AutPublication::id($this->request->getQuery('aut_before')) ?? PHP_INT_MAX,
                 AutPublication::id($this->request->getQuery('aut_page')) ?? 1,
                 $role === 'OWNER',
+                $scope,
             );
+            if ($scope !== null && (int)($aut['package']['id'] ?? 0) !== ($approval['result'] ?? 0)) {
+                $approval = null;
+            }
 
             return $history + ['aut' => $aut, 'autApproval' => $approval] + $publication->dashboard(
                 $beforeReview ?: PHP_INT_MAX,
                 $beforeEvent ?: PHP_INT_MAX,
                 $this->request->getQuery('group'),
+                $scope,
             );
-        });
+        };
+
+        return $this->handle('import-history', $index);
     }
 
     /** Submit a human quality decision through the same authenticated admission gate. */
@@ -64,15 +78,28 @@ final class AdminImportsController extends AdminController
     {
         try {
             $input = (array)$this->request->getData();
-            $this->auth->importOperation(
+            $result = $this->auth->importOperation(
                 $this->token,
                 'quality-' . $operation,
-                fn($admin) => (new Publication($this->db))->change($operation, $input, $admin),
+                function (int $admin) use ($operation, $input): array {
+                    $this->questionScope();
+
+                    return (new Publication($this->db))->change($operation, $input, $admin);
+                },
                 password: is_string($input['current'] ?? null) ? $input['current'] : '',
                 targetType: 'publication_event',
             );
 
-            return $this->response->withStatus(303)->withLocation('/admin/quality');
+            $query = $this->qualityQuery();
+            if ($operation === 'approve') {
+                $query['group'] = $result['group'];
+            } elseif ($operation === 'publish' && is_string($input['group'] ?? null)) {
+                $query['group'] = $input['group'];
+            }
+
+            return $this->qualityRedirect($query, in_array($operation, ['approve', 'publish'], true)
+                ? '#approval-sets'
+                : '#manual-reviews');
         } catch (AdminDenied $error) {
             return $this->rejected($error);
         }
@@ -87,6 +114,7 @@ final class AdminImportsController extends AdminController
                 $this->token,
                 'quality-aut-' . $operation,
                 function (int $admin) use ($operation, $input, $autService): array {
+                    $this->questionScope();
                     $publication = new Publication($this->db, $autService);
 
                     return $operation === 'publish'
@@ -100,14 +128,49 @@ final class AdminImportsController extends AdminController
                 )->closeCursor(),
                 ownerOnly: true,
             );
-            $query = ['aut_result' => AutPublication::id($input['result'] ?? null),
-                'aut_group' => $result['group'] ?? null];
+            $query = array_filter([
+                'aut_result' => AutPublication::id($input['result'] ?? null),
+                'aut_group' => $result['group'] ?? null,
+            ]) + $this->qualityQuery();
 
-            return $this->response->withStatus(303)
-                ->withLocation('/admin/quality?' . http_build_query($query) . '#aut-publication');
+            return $this->qualityRedirect($query, '#aut-publication');
         } catch (AdminDenied $error) {
             return $this->rejected($error);
         }
+    }
+
+    /** @return array<string,string> Navigation only. Operation targets still come from the existing forms. */
+    private function qualityQuery(): array
+    {
+        $query = [];
+        foreach (['cert', 'exam', 'before_review', 'before_event', 'aut_result', 'aut_before', 'aut_page'] as $key) {
+            $value = $this->request->getQuery($key);
+            if (AutPublication::id($value) !== null) {
+                $query[$key] = (string)$value;
+            }
+        }
+        foreach (['group', 'aut_group'] as $key) {
+            $value = $this->request->getQuery($key);
+            if (is_string($value) && preg_match('/\A[a-f0-9-]{36}\z/', $value)) {
+                $query[$key] = $value;
+            }
+        }
+
+        return $query;
+    }
+
+    /** Resolve the optional target in the authorized request. */
+    private function questionScope(): ?QuestionScope
+    {
+        return QuestionScope::read($this->db, $this->request->getQuery('cert'), $this->request->getQuery('exam'));
+    }
+
+    /** @param array<string,string> $query Display state from the previous screen. */
+    private function qualityRedirect(array $query, string $anchor): Response
+    {
+        $url = '/admin/quality' . ($query === [] ? '' : '?' . http_build_query($query));
+
+        return $this->response->withStatus(303)->withLocation($url . $anchor);
     }
 
     /** Read one validation or commit result. */
@@ -170,12 +233,18 @@ final class AdminImportsController extends AdminController
         $api = str_starts_with($this->request->getUri()->getPath(), '/admin/api/');
         try {
             $files = null;
+            $scope = null;
+            $listState = [];
             $review = (bool)$this->request->getParam('reviews');
-            $run = function (int $admin) use ($work, $review, &$files) {
+            $run = function (int $admin) use ($work, $review, $api, &$files, &$scope, &$listState) {
+                $scope = $api ? null : $this->questionScope();
+                if ($scope !== null) {
+                    $listState = (new QuestionTree($this->db))->folderLocation($scope);
+                }
                 $files = new ImportFiles($this->db);
                 $files->acquire();
 
-                return $work(new ImportBatches($this->db, $files, $review), $admin, $files);
+                return $work(new ImportBatches($this->db, $files, $review), $admin, $files, $scope);
             };
             $this->set('reviewMode', $review);
             $action = $review ? str_replace('import-', 'review-', $action) : $action;
@@ -190,7 +259,9 @@ final class AdminImportsController extends AdminController
 
                 return $this->response->withType('json')->withStringBody($json);
             }
-            $this->set($result + ['operation' => Text::uuid()]);
+            $this->set($result + compact('scope', 'listState') + [
+                'operation' => Text::uuid(), 'qualityQuery' => $this->qualityQuery(),
+            ]);
 
             return $this->render('index');
         } catch (AdminDenied $error) {

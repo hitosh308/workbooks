@@ -1,18 +1,34 @@
 <?php
-$title = $reviewMode ? '品質・公開管理' : 'コンテンツ一括登録';
-$base = $reviewMode ? '/admin/quality' : '/admin/imports';
-$this->assign('title', $title);
+$tab = $reviewMode ? 'quality' : 'imports';
+$base = '/admin/' . $tab;
+$context = $reviewMode ? $qualityQuery : ($scope?->query() ?? []);
+$url = static function (string $path = '', array $changes = [], string $anchor = '') use ($base, $context): string {
+    $query = http_build_query($changes + $context);
+
+    return $base . $path . ($query === '' ? '' : '?' . $query) . $anchor;
+};
 ?>
-<h1><?= h($title) ?></h1>
-<?= $this->element('admin_content_navigation') ?>
-<?php if (isset($aut)) : ?>
-    <?= $this->element('aut_publication') ?>
+<?= $this->element('admin_question_tabs', compact('tab', 'scope', 'listState', 'qualityQuery')) ?>
+<?php if (isset($reviews)) : ?>
+    <ul class="list-inline mb-3">
+        <li class="list-inline-item"><a href="#aut-publication">自動作問</a></li>
+        <li class="list-inline-item"><a href="#manual-quality">手動登録</a></li>
+        <li class="list-inline-item"><a href="#approval-sets">承認セット</a></li>
+        <li class="list-inline-item"><a href="#publication-history">公開履歴</a></li>
+    </ul>
+    <?php if (isset($aut)) : ?>
+        <?= $this->element('aut_publication', compact('context', 'url')) ?>
+    <?php endif; ?>
 <?php endif; ?>
-<h2>ファイルの検証</h2>
+<section id="manual-quality" aria-labelledby="manual-upload-title">
+<h2 id="manual-upload-title"><?= $reviewMode ? '手動登録の品質レビュー' : 'コンテンツファイルの検証' ?></h2>
 <?php if (!$reviewMode) : ?>
     <p>資格に関連付けるカテゴリは<a href="/admin/categories">カテゴリ管理</a>で事前に登録してください。</p>
 <?php endif; ?>
-<?= $this->Form->create(null, ['type' => 'file', 'url' => $base . '/validate']) ?>
+<?php if ($scope !== null) : ?>
+    <p>検証結果の資格・試験版コードを確認してから確定してください。登録対象はファイルで指定します。</p>
+<?php endif; ?>
+<?= $this->Form->create(null, ['type' => 'file', 'url' => $url('/validate')]) ?>
 <?= $this->Form->control('file', ['type' => 'file', 'label' => $reviewMode ? '独立AIレビューJSON（2 MiBまで）' : '登録用JSONまたはZIP（8 MiBまで）', 'accept' => $reviewMode ? '.json' : '.json,.zip', 'required' => true]) ?>
 <button class="btn btn-primary my-2">Dry Run</button>
 <?= $this->Form->end() ?>
@@ -45,19 +61,22 @@ $this->assign('title', $title);
     <?php endforeach; ?></ul>
     <?php endif; ?>
     <?php if ($status === 'VALIDATED') : ?>
-        <?= $this->Form->create(null, ['url' => $base . '/' . $batch_id . '/commit']) ?>
+        <?= $this->Form->create(null, ['url' => $url('/' . $batch_id . '/commit')]) ?>
         <?= $this->Form->hidden('operation_id', ['value' => $operation]) ?>
         <?= $this->Form->hidden('package_hash', ['value' => $package_hash]) ?>
 <button class="btn btn-primary">再検証して全件登録</button>
         <?= $this->Form->end() ?>
     <?php endif; ?>
-    <?= $this->Html->link('登録履歴へ', $base) ?>
+    <?= $this->Html->link('登録履歴へ', $url(anchor: '#manual-quality')) ?>
 <?php else : ?>
 <h2 class="mt-4">自分の登録履歴（最新100件）</h2>
 <ul><?php foreach ($history as $row) : ?>
-<li><?= $this->Html->link($row['package_uuid'], $base . '/' . $row['batch_id']) ?> · <?= $this->element('admin_status', ['status' => $row['status']]) ?> · <?= h(gmdate('Y-m-d H:i', strtotime($row['modified'] . ' UTC') + 32400)) ?> JST</li>
+<li><?= $this->Html->link($row['package_uuid'], $url('/' . $row['batch_id'])) ?> · <?= $this->element('admin_status', ['status' => $row['status']]) ?> · <?= h(gmdate('Y-m-d H:i', strtotime($row['modified'] . ' UTC') + 32400)) ?> JST</li>
     <?php endforeach; ?></ul>
 <?php endif; ?>
+</section>
 <?php if (isset($reviews)) : ?>
-    <?= $this->element('publication') ?>
+    <?= $this->element('publication', compact('context', 'url')) ?>
+<?php elseif ($reviewMode && isset($batch_id)) : ?>
+    <p class="mt-3"><?= $this->Html->link('問題版別レビューへ', $url(anchor: '#manual-reviews')) ?></p>
 <?php endif; ?>

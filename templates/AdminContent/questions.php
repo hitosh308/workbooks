@@ -1,9 +1,6 @@
 <?php
-use App\Service\Admin\ContentCatalog;
 use App\Service\Admin\QuestionTree;
 
-$title = ContentCatalog::SCREENS[$section];
-$this->assign('title', $title);
 $url = '/admin/questions';
 $filters = ['q' => $q];
 if ($statuses !== []) {
@@ -29,8 +26,7 @@ $pagination = fn(string $label, string $pageKey, array $state, string $anchor = 
         'nextUrl' => $link([$pageKey => $tree[$pageKey] + 1] + $state, $anchor),
     ]);
 ?>
-<h1><?= h($title) ?></h1>
-<?= $this->element('admin_content_navigation') ?>
+<?= $this->element('admin_question_tabs', ['tab' => 'questions', 'listState' => $filters + $examState + ['questionPage' => $tree['questionPage']]] + compact('scope')) ?>
 <form method="get" action="<?= h($url) ?>" class="admin-filter admin-status-filter-form">
     <div>
         <label for="q">キーワード</label>
