@@ -51,7 +51,7 @@ $history = '/admin/catalog/drafts?cert=' . $cert;
     </dl>
     <ul class="list-inline">
         <li class="list-inline-item"><a href="<?= h($examUrl) ?>">試験版管理へ</a></li>
-        <li class="list-inline-item"><a href="<?= h($examUrl . '&panel=scope') ?>">出題分野・知識項目を参照</a></li>
+        <li class="list-inline-item"><a href="<?= h($examUrl . '&tab=scope') ?>">出題分野・知識項目を参照</a></li>
     </ul>
     <h2 class="h4">試験版別の指標</h2>
     <?php if ($metrics !== null) : ?>

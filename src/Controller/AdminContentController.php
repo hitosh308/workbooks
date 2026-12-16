@@ -50,6 +50,21 @@ final class AdminContentController extends AdminController
                     if ($section === 'certifications') {
                         return compact('id', 'detail', 'owner') + $this->certificationDetail($detail['certification']);
                     }
+                    if ($section === 'exam-versions') {
+                        $panel = $this->request->getQuery('panel');
+                        $examTab = match ($panel) {
+                            'scope' => 'scope',
+                            'materials' => 'basic',
+                            default => $this->request->getQuery('tab', 'basic'),
+                        };
+                        if (!is_string($examTab) || !isset(ContentCatalog::EXAM_VERSION_TABS[$examTab])) {
+                            throw new AdminDenied('試験版の管理項目を確認してください。', 422);
+                        }
+                        $questionCounts = $examTab === 'practice'
+                            ? $this->catalog->examQuestionCounts($cert, [$id])[$id] : null;
+
+                        return compact('id', 'cert', 'detail', 'panel', 'examTab', 'questionCounts');
+                    }
                     $previews = [];
                     foreach ($detail['versions'] ?? [] as $v) {
                         $previews[$v['id']] = $this->catalog->preview(
@@ -96,6 +111,7 @@ final class AdminContentController extends AdminController
 
             return $this->render(match (true) {
                 isset($data['tab']) => 'certification',
+                isset($data['examTab']) => $data['panel'] === 'materials' ? 'exam_materials' : 'exam_detail',
                 isset($data['detail']) => 'detail',
                 isset($data['tree']) => $section === 'questions' ? 'questions' : 'exam_versions',
                 default => 'index',
@@ -260,7 +276,9 @@ final class AdminContentController extends AdminController
                 http_build_query(['id' => $input['id'], 'cert' => $input['cert']]
                     + match ($operation) {
                         'detach-material' => ['panel' => 'materials'],
-                        'stop-certification' => ['tab' => 'publication'],
+                        'edit-exam' => ['tab' => 'basic'],
+                        'test-settings' => ['tab' => 'practice'],
+                        'default-exam', 'stop-exam', 'stop-certification' => ['tab' => 'publication'],
                         default => [],
                     }));
         } catch (AdminDenied $error) {

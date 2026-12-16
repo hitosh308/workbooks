@@ -18,6 +18,9 @@ final class ContentCatalog
     public const CERTIFICATION_TABS = [
         'basic' => '基本情報', 'exam' => '試験情報', 'materials' => '教材', 'publication' => '公開・承認',
     ];
+    public const EXAM_VERSION_TABS = [
+        'basic' => '基本情報', 'scope' => '出題範囲', 'practice' => '演習設定', 'publication' => '公開管理',
+    ];
     public const EXAM_VERSION_STATUSES = ['DRAFT', 'PUBLISHED', 'SUSPENDED'];
     private const TREE_PAGE_SIZE = 50;
 
@@ -155,7 +158,24 @@ final class ContentCatalog
             $params,
         )->fetchAll('assoc');
         $ids = array_map('intval', array_column($rows, 'id'));
-        if (!$ids) {
+        $counts = $this->examQuestionCounts((int)$params[0], $ids);
+        foreach ($rows as &$row) {
+            $row += $counts[$row['id']];
+        }
+
+        return array_values($rows);
+    }
+
+    /**
+     * Count active inclusions and questions that pass the existing public practice checks.
+     *
+     * @param int $cert Certification ID.
+     * @param list<int> $ids Exam version IDs belonging to the certification.
+     * @return array<int,array{included:int,available:int}>
+     */
+    public function examQuestionCounts(int $cert, array $ids): array
+    {
+        if ($ids === []) {
             return [];
         }
         $placeholders = implode(',', array_fill(0, count($ids), '?'));
@@ -164,16 +184,16 @@ final class ContentCatalog
             FROM exam_questions i JOIN questions q ON q.id=i.question_id
             WHERE q.certification_id=? AND i.status='ACTIVE' AND i.exam_version_id IN ($placeholders)
             GROUP BY i.exam_version_id",
-            [$params[0], ...$ids],
+            [$cert, ...$ids],
         )->fetchAll('assoc');
         $included = array_column($included, 'total', 'exam_version_id');
         $available = (new PublicQuestions($this->tables))->counts($ids);
-        foreach ($rows as &$row) {
-            $row['included'] = $included[$row['id']] ?? 0;
-            $row['available'] = $available[$row['id']] ?? 0;
+        $counts = [];
+        foreach ($ids as $id) {
+            $counts[$id] = ['included' => (int)($included[$id] ?? 0), 'available' => $available[$id] ?? 0];
         }
 
-        return array_values($rows);
+        return $counts;
     }
 
     /**
@@ -199,13 +219,13 @@ final class ContentCatalog
             $data['links'] = array_column($read('SELECT l.* FROM material_links l JOIN material_exam_versions a
                 ON a.material_id=l.material_id WHERE a.exam_version_id=?
                 ORDER BY l.sort_order,l.id', [$id]), null, 'id');
-            $data['domains'] = $read('SELECT d.name,d.code,d.status,k.name AS knowledge FROM exam_domains d
+            $data['domains'] = $read('SELECT d.id,d.parent_id,d.name,d.code,d.status,k.name AS knowledge
+                FROM exam_domains d
                 LEFT JOIN exam_domain_knowledge_items map ON map.exam_domain_id=d.id
                 LEFT JOIN knowledge_items k ON k.id=map.knowledge_item_id
                 WHERE d.exam_version_id=? ORDER BY d.sort_order,d.id,k.id', [$id]);
-            $data['sources'] = $read('SELECT s.title,s.url,r.reference_location,r.purpose,d.name AS domain
-                FROM exam_version_sources r JOIN sources s ON s.id=r.source_id LEFT JOIN exam_domains d
-                ON d.exam_version_id=r.exam_version_id AND d.id=r.exam_domain_id
+            $data['sources'] = $read('SELECT s.title,s.url,r.reference_location,r.purpose,r.exam_domain_id
+                FROM exam_version_sources r JOIN sources s ON s.id=r.source_id
                 WHERE r.exam_version_id=? ORDER BY r.id', [$id]);
         }
         if ($screen === 'questions') {
