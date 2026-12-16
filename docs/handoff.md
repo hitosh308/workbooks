@@ -1,6 +1,7 @@
 # Codex引継ぎ
 ## 現在の作業状況
-- IMP-ADM-003-C（`feature/imp-adm-003-c`、基準main `f9afd5f`）は資格管理の4タブ、2つの一括登録の導線、対象資格別の下書き・承認・登録受付履歴を実装。基準mainはIMP-ADM-003-Bの [PR #135](https://github.com/hitosh308/workbooks/pull/135) 統合後で [CI #395](https://github.com/hitosh308/workbooks/actions/runs/49707564100) 成功。次回は対象PRの全回帰CI結果・実測時間とオーナーレビューを確認する。[操作・検証](imp-adm-003-c.md) · [画面キャプチャ](ui-design/imp-adm-003-c/) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-adm-003-c)
+- IMP-ADM-003-D（`feature/imp-adm-003-d`、基準main `8afc641`）は試験版管理を基本情報・出題範囲・演習設定・公開管理の4タブに再編。試験指標・試験日程・教材は対象版を引き継いで資格管理を開く。次回は当PRの全回帰CIの結果と実測時間、オーナーレビューを確認する。[操作・検証](imp-adm-003-d.md) · [画面キャプチャ](ui-design/imp-adm-003-d/) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-adm-003-d)
+- IMP-ADM-003-Cは [PR #136](https://github.com/hitosh308/workbooks/pull/136) でmainに統合済み（`8afc641`）。資格管理の4タブ、2つの一括登録の導線、対象資格別の下書き・承認・登録受付履歴を実装。[操作・検証](imp-adm-003-c.md) · [統合後CI #397](https://github.com/hitosh308/workbooks/actions/runs/49713096410)
 - IMP-ADM-003-Aは [PR #134](https://github.com/hitosh308/workbooks/pull/134) でmainに統合済み（`5a92e0a`）。カテゴリ管理、アイコン設定、資格情報一括登録・S050の参照限定を実装。資格情報JSON制作スキルの更新と配備は別工程。[設計・検証](imp-adm-003-a.md) · [画面キャプチャ](ui-design/imp-adm-003-a/) · [統合後CI #393](https://github.com/hitosh308/workbooks/actions/runs/49699549025)
 - IMP-NAV-002（`feature/imp-nav-002`、基準main `89e206f7`）は通常の管理画面でシカクモロゴと「管理コンソール」を一つの `/admin` リンクにした。隔離MySQL・ChromiumでOWNERのTab／Enter、ADMINのスマートフォン幅でのクリック、未認証401・初回パスワード変更中403とリンク非表示を確認。関連PHPUnit 97件、管理者・会員設定回帰（4分59秒）、利用者向け演習回帰（1分59秒）に成功。次回はPR最新HEADの全回帰CIの結果・実測時間とオーナーレビューを確認する。[対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-nav-002) · [PC](ui-design/imp-nav-002/admin-brand-1280.png) · [スマートフォン](ui-design/imp-nav-002/admin-brand-390.png)
 - IMP-NAV-001は [PR #132](https://github.com/hitosh308/workbooks/pull/132) でmainに統合済み。利用者向けPCヘッダー・スマートフォン下部ナビに4種の線画アイコンを追加。関連PHPUnit 25件、DEV-005・DEV-013のChromium試験、隔離MySQLで対象ナビ3状態・6幅を確認。[統合後CI #388](https://github.com/hitosh308/workbooks/actions/runs/49685531947) · [画面キャプチャ](ui-design/imp-nav-001/)
@@ -52,7 +53,6 @@
 - DEV-018（PR #50）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47637336865)は4分22秒で成功。S051、ADM04〜06、TB21、セット承認・公開と収録切替を実装。DEV-018適用時は40表349列。 [受入条件・検証記録](dev-018.md)
 
 - DEV-019（PR #51）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47640532747)は3分47秒で成功。S007/S018/S045/S053/S055、API18/19、TB38/39/45/46を追加し、44表386列。[受入条件・通知・退会と判断事項](dev-019.md)
-
 - DEV-020はS047教材・販売先、掲載4画面、公開SEO、API20解析同意、S038〜044を統合。TB40〜42追加後は47表411列。承認済みASP・実GA4と問い合わせ実受付は初期状態で閉鎖。[受入条件・公開前の判断事項](dev-020.md)
 - DEV-021-AFF01はAFF-J01（2026年12月8日）に基づきS047の教材・販売先管理へ楽天公式テキストリンクを追加。DBは47表412列。楽天の一般公開S005・S006への限定と実機CSPをオーナーレビューに引き継ぐ。[登録・案件承認と実機受入](dev-020.md#dev-021-aff01-楽天公式テキストリンク)
 

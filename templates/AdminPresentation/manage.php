@@ -38,10 +38,6 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
 ]) ?>
 <?php if ($exam !== null) : ?>
     <?= $this->element('admin_certification_edition', ['edition' => $exam]) ?>
-    <p><?= $this->element('admin_exam_scope_link', ['certification' => $cert, 'examVersion' => $exam, 'reference' => false]) ?></p>
-    <?= $this->element('admin_exam_tabs', [
-        'certification' => $cert, 'examVersion' => $exam, 'activeTab' => $kind === 'images' ? 'materials' : $kind,
-    ]) ?>
     <?php if ($kind === 'materials' || $kind === 'images') : ?>
         <div class="d-flex flex-wrap gap-2 mb-3">
             <?php if ($kind === 'images') : ?>

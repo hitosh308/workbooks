@@ -50,6 +50,14 @@ def verify(origin, container, directory, manager, password, learner, second, sec
         response = page.request.post(origin + url, form=data | {"reason": "correction", "current": password} | override,
                                      max_redirects=0)
         assert response.status == status, (action, response.status, status)
+        exam_tabs = {"edit-exam": "basic", "test-settings": "practice",
+                     "default-exam": "publication", "stop-exam": "publication"}
+        if status == 303 and action in exam_tabs:
+            location = urllib.parse.urlsplit(response.headers["location"])
+            assert location.path == "/admin/exam-versions"
+            assert urllib.parse.parse_qs(location.query) == {
+                "cert": [data["cert"]], "id": [data["id"]], "tab": [exam_tabs[action]],
+            }
 
     def apply(action, **params):
         send(action, fields(form(action)), 303, **params)
@@ -83,58 +91,137 @@ def verify(origin, container, directory, manager, password, learner, second, sec
         INSERT INTO exam_domains (exam_version_id,code,name,status,created,modified)
         VALUES ({old_exam},'scope-fixture','検証専用の架空分野','PUBLISHED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
         SET @scope_domain = LAST_INSERT_ID();
+        INSERT INTO exam_domains (exam_version_id,parent_id,code,name,status,created,modified)
+        VALUES ({old_exam},@scope_domain,'scope-child','検証専用の下位分野','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+        SET @scope_child = LAST_INSERT_ID();
         INSERT INTO exam_domain_knowledge_items (exam_domain_id,knowledge_item_id)
-        SELECT @scope_domain,id FROM knowledge_items WHERE code='dev004-example-knowledge';
+        SELECT @scope_child,id FROM knowledge_items WHERE code='dev004-example-knowledge';
         INSERT INTO exam_version_sources
             (exam_version_id,exam_domain_id,source_id,reference_location,purpose,created,modified)
-        SELECT {old_exam},@scope_domain,id,'第1節','SCOPE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)
+        SELECT {old_exam},@scope_child,id,'第1節','SCOPE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)
+        FROM sources WHERE code='dev004-example-source';
+        INSERT INTO exam_version_sources
+            (exam_version_id,source_id,reference_location,purpose,created,modified)
+        SELECT {old_exam},id,'全体の参照箇所','SCOPE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)
         FROM sources WHERE code='dev004-example-source';
     """)
+    qualification_url = f"/admin/certifications?cert={cert}&id={cert}&exam={old_exam}"
     scope_url = origin + detail_url + "&panel=scope"
-    assert learner.request.get(scope_url).status == 401
-    assert manager.request.get(origin + f"/admin/exam-versions?cert={empty_cert}&id={old_exam}&panel=scope").status == 404
-    original_viewport = manager.viewport_size
-    for width in (1280, 320):
-        manager.set_viewport_size({"width": width, "height": 740})
-        for label in ("基本情報", "指標", "試験日程", "教材"):
-            tab = tabs.get_by_role("link", name=label, exact=True)
-            if label != "基本情報":
-                tab.click()
-                editor = manager.locator("#catalog-editor")
-                expect(editor).to_be_hidden()
-                manager.locator("details:has(#catalog-editor) > summary").click()
-                expect(editor).to_be_visible()
-            expect(tab).to_have_attribute("aria-current", "page")
-            original_url = manager.url
-            original_document = manager.evaluate("performance.timeOrigin")
-            link = manager.get_by_role("link", name="出題範囲を参照")
-            expect(link).to_have_attribute("target", "_blank")
-            expect(link).to_have_attribute("rel", "noopener noreferrer")
-            with manager.expect_popup() as popup:
-                link.click()
-            reference = popup.value
-            expect(reference).to_have_url(scope_url)
-            assert reference.evaluate("window.opener === null")
-            expect(reference.get_by_role("heading", name="2025年度版", exact=True)).to_be_visible()
-            expect(reference.get_by_text("sample-ai", exact=False)).to_be_visible()
-            expect(reference.get_by_role("heading", name="出題範囲・知識項目")).to_be_visible()
-            expect(reference.get_by_role("heading", name="検証専用の架空分野")).to_be_visible()
-            expect(reference.get_by_text("検証専用の架空知識項目", exact=True)).to_be_visible()
-            expect(reference.get_by_role("heading", name="出題範囲の根拠資料")).to_be_visible()
-            expect(reference.get_by_role("navigation", name="試験版の管理項目")).to_have_count(0)
-            expect(reference.locator("main form")).to_have_count(0)
-            source = reference.get_by_role("link", name="検証専用の架空根拠資料")
-            check_external_popup(reference, source, "https://example.invalid/dev004", rel="noopener noreferrer")
-            reference.close()
-            expect(manager).to_have_url(original_url)
-            assert manager.evaluate("performance.timeOrigin") == original_document
-            expect(tab).to_have_attribute("aria-current", "page")
-            if label != "基本情報":
-                expect(editor).to_be_visible()
-        tabs.get_by_role("link", name="基本情報", exact=True).click()
-    manager.set_viewport_size(original_viewport)
+    for suffix in ("", "&tab=scope", "&tab=practice", "&tab=publication", "&panel=scope", "&panel=materials"):
+        assert learner.request.get(origin + detail_url + suffix).status == 401
+        wrong = f"/admin/exam-versions?cert={empty_cert}&id={old_exam}"
+        assert manager.request.get(origin + wrong + suffix).status == 404
 
+    def scope(page):
+        expect(page.get_by_role("heading", name="出題範囲・知識項目")).to_be_visible()
+        expect(page.get_by_role("heading", name="検証専用の架空分野")).to_be_visible()
+        child = page.locator("section").filter(
+            has=page.get_by_role("heading", name="検証専用の下位分野", exact=True)
+        )
+        expect(child.get_by_text("上位分野 検証専用の架空分野")).to_be_visible()
+        expect(child.get_by_text("検証専用の架空知識項目", exact=True)).to_be_visible()
+        expect(child.get_by_text("第1節 · SCOPE")).to_be_visible()
+        overall = page.locator("section").filter(has=page.get_by_role("heading", name="試験版全体の根拠資料"))
+        expect(overall.get_by_text("全体の参照箇所 · SCOPE")).to_be_visible()
+        return child.get_by_role("link", name="検証専用の架空根拠資料")
+
+    screens = os.environ.get("IMP_ADM_003_D_SCREENSHOTS")
+    if screens:
+        Path(screens).mkdir(parents=True, exist_ok=True)
+
+    def capture(screen, width):
+        assert manager.evaluate("document.documentElement.scrollWidth <= innerWidth"), (screen, width)
+        if screens:
+            manager.mouse.move(0, 0)
+            manager.screenshot(path=Path(screens) / f"{screen}-{width}.png", full_page=True, animations="disabled")
+
+    original_viewport = manager.viewport_size
+    for width in (320, 390, 1280):
+        manager.set_viewport_size({"width": width, "height": 800})
+        show(f"/admin/exam-versions?q=sample-ai&expanded={cert}")
+        edition = manager.get_by_role("link", name="2025年度版の詳細を見る")
+        counts = edition.locator("xpath=../..").inner_text()
+        included = re.search(r"有効収録 (\d+)問", counts)[1]
+        available = re.search(r"演習可能 (\d+)問", counts)[1]
+        capture("list", width)
+        edition.click()
+        expect(tabs.get_by_role("link")).to_have_count(4)
+        for key, label, actions in (
+            ("basic", "基本情報", ["edit-exam"]),
+            ("scope", "出題範囲", []),
+            ("practice", "演習設定", ["test-settings"]),
+            ("publication", "公開管理", ["default-exam", "stop-exam"]),
+        ):
+            tab = tabs.get_by_role("link", name=label, exact=True)
+            tab.click()
+            expect(tab).to_have_attribute("aria-current", "page")
+            expect(manager.locator("main h2").first).to_have_text("2025年度版")
+            expect(manager.locator("main code").first).to_have_text("sample-ai")
+            forms = manager.locator('main form[action*="/actions/"]')
+            assert forms.evaluate_all('forms => forms.map(form => form.action.split("/").at(-1))') == actions
+            if key == "scope":
+                scope(manager)
+                expect(manager.get_by_role("link", name="コンテンツ一括登録（S050）へ")).to_have_attribute(
+                    "href", "/admin/imports"
+                )
+            elif key == "practice":
+                expect(manager.locator('dt:text-is("有効収録問題数") + dd')).to_have_text(f"{included}問")
+                expect(manager.locator('dt:text-is("演習可能問題数") + dd')).to_have_text(f"{available}問")
+            elif key == "publication":
+                expect(manager.get_by_role("link", name="品質・公開管理（S051）")).to_have_attribute(
+                    "href", "/admin/quality"
+                )
+            capture(key, width)
+
+    tabs.get_by_role("link", name="出題範囲", exact=True).click()
+    link = manager.get_by_role("link", name="出題範囲を別タブで参照")
+    expect(link).to_have_attribute("rel", "noopener noreferrer")
+    original_url = manager.url
+    with manager.expect_popup() as popup:
+        link.click()
+    reference = popup.value
+    expect(reference).to_have_url(scope_url)
+    assert reference.evaluate("window.opener === null")
+    expect(reference.get_by_role("navigation", name="試験版の管理項目")).to_have_count(0)
+    expect(reference.locator("main form")).to_have_count(0)
+    check_external_popup(reference, scope(reference), "https://example.invalid/dev004", rel="noopener noreferrer")
+    reference.get_by_role("link", name="出題範囲の管理タブへ戻る").click()
+    expect(reference).to_have_url(original_url)
+    reference.close()
+    expect(manager).to_have_url(original_url)
+
+    show(detail_url)
+    manager.get_by_role("link", name="資格管理の試験指標・日程へ").click()
+    expect(manager).to_have_url(origin + qualification_url + "&tab=exam")
+    for label, kind in (("試験指標を管理", "metrics"), ("試験日程を管理", "schedule")):
+        manager.get_by_role("link", name=label).click()
+        expect(manager).to_have_url(origin + f"/admin/catalog/{cert}/{old_exam}/{kind}")
+        expect(manager.get_by_role("navigation", name="資格の管理項目")).to_have_count(1)
+        expect(tabs).to_have_count(0)
+        manager.go_back()
+    show(detail_url)
+    manager.get_by_role("link", name="資格管理の教材へ").click()
+    expect(manager).to_have_url(origin + qualification_url + "&tab=materials")
+    manager.get_by_role("link", name="対応教材の関連付け・解除").click()
+    expect(manager).to_have_url(origin + detail_url + "&panel=materials")
+    expect(manager.get_by_role("navigation", name="資格の管理項目").get_by_role("link", name="教材")).to_have_attribute(
+        "aria-current", "page"
+    )
+    expect(tabs).to_have_count(0)
+    manager.get_by_role("link", name="教材・販売先を管理").click()
+    expect(manager).to_have_url(origin + f"/admin/catalog/{cert}/{old_exam}/materials")
+    expect(tabs).to_have_count(0)
+
+    show(detail_url + "&tab=publication", second)
+    expect(form("stop-exam", second)).to_be_hidden()
+    manager.set_viewport_size(original_viewport)
+    show(detail_url)
     basics = fields(form("edit-exam"))
+    send("edit-exam", basics, 404, cert=empty_cert)
+    send("edit-exam", basics, 409, id=exam)
+    send("edit-exam", basics, 409, target=exam)
+    send("edit-exam", basics, 403, _csrfToken="invalid")
+    send("edit-exam", basics, 401, current="invalid")
     send("edit-exam", basics, 422, name="")
     send("edit-exam", basics, 422, valid_from="2025-02-29")
     send("edit-exam", basics, 422, valid_from="2025-12-31", valid_to="2025-01-01")
@@ -148,17 +235,23 @@ def verify(origin, container, directory, manager, password, learner, second, sec
     show(detail_url)
     assert query(f"SELECT COUNT(*) FROM admin_audit_logs WHERE action='edit-exam' AND result='OK' "
                  f"AND target_type='exam_versions' AND target_id={old_exam}") == "2"
+    show(detail_url + "&tab=publication")
     apply("default-exam")
-    show(f"/admin/exam-versions?cert={cert}&id={old_exam}")
+    show(detail_url + "&tab=publication")
+    expect(manager.locator('dt:text-is("標準試験版") + dd')).to_have_text("指定あり")
+    show(detail_url + "&tab=practice")
     settings = fields(form("test-settings"))
     send("test-settings", settings, 422, enabled="1", count="7")
     send("test-settings", settings, 303, enabled="1", count="10")
     send("test-settings", settings, 409, enabled="0", count="20")
     assert query(f"SELECT test_enabled,default_test_count FROM exam_versions WHERE id={old_exam}") == "1\t10"
-    show(f"/admin/exam-versions?cert={cert}&id={old_exam}")
+    show(detail_url + "&tab=publication")
     apply("stop-exam")
+    show(detail_url + "&tab=publication")
+    expect(manager.locator('dt:text-is("試験版の公開状態") + dd')).to_contain_text("停止中")
+    expect(manager.locator('form[action$="/actions/stop-exam"]')).to_have_count(0)
     assert query(f"SELECT default_exam_version_id IS NULL FROM certifications WHERE id={cert}") == "1"
-    show(f"/admin/exam-versions?cert={cert}&id={exam}")
+    show(f"/admin/exam-versions?cert={cert}&id={exam}&tab=publication")
     apply("default-exam")
     show(f"/admin/certifications?cert={empty_cert}&id={empty_cert}&tab=publication")
     apply("stop-certification")
@@ -188,11 +281,11 @@ def verify(origin, container, directory, manager, password, learner, second, sec
         count = learner.locator("dt:text-is('累計回答数') + dd").first.inner_text().splitlines()[0]
         assert count == f"{answers} 件", count
 
-    show(f"/admin/exam-versions?cert={cert}&id={exam}")
+    show(f"/admin/exam-versions?cert={cert}&id={exam}&tab=practice")
     apply("test-settings", enabled="0", count="10")
     mock_input = codes | {"mode": "MOCK_TEST", "question_count": 10, "accept_adjusted_count": True}
     api("/learning-sessions", "POST", mock_input | {"operation_id": uuid4()}, 409)
-    show(f"/admin/exam-versions?cert={cert}&id={exam}")
+    show(f"/admin/exam-versions?cert={cert}&id={exam}&tab=practice")
     apply("test-settings", enabled="1", count="10")
     assert learner.goto(learning_origin + "/mock-test/setup" + scope).ok
     expect(learner.locator('[name="question_count"]')).to_have_value("10")
