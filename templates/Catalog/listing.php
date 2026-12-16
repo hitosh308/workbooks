@@ -7,7 +7,7 @@ require __DIR__ . '/seo.php';
     <header class="catalog-hero mb-4">
         <div class="catalog-intro">
             <h1><span class="d-block">無料で学べる</span>資格問題集『シカクモ』</h1>
-            <p>問題演習・実力テスト・復習で、資格合格に向けて学べます。</p>
+            <p>スキマ時間を、合格への一歩に。</p>
             <?= $this->element('catalog/search') ?>
         </div>
         <?= $this->Html->image('brand/shikakumo-character.webp', [
