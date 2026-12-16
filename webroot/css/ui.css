@@ -928,6 +928,19 @@ html:has(.catalog-search-drawer[open]) { overflow: hidden; }
 .admin-sheet textarea { min-height: 6rem; }
 .admin-sheet fieldset, .admin-filter > * { min-width: 0; }
 .admin-sheet fieldset { margin-block: .75rem; }
+.ui-admin .admin-required-badge:not([hidden]) {
+  display: inline-block;
+  margin-inline-start: .4em;
+  padding: .08em .4em;
+  border-radius: .25em;
+  background-color: #FDE8E9;
+  color: #B42334;
+  font-size: .75em;
+  font-weight: 650;
+  line-height: 1.4;
+  vertical-align: .1em;
+  white-space: nowrap;
+}
 .admin-sheet summary { padding: .65rem .85rem; font-weight: 650; color: var(--ui-navy); }
 .admin-action { border: 1px solid var(--ui-border); border-radius: var(--ui-control-radius); margin-block: .55rem; }
 .admin-action[open] > summary { background: var(--ui-surface); }

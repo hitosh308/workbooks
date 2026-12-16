@@ -2,6 +2,7 @@
 import subprocess
 
 from browser import sql
+from required_badges import check as check_badge
 
 
 def verify(origin, container, member, admin, guest, password):
@@ -69,6 +70,8 @@ def verify(origin, container, member, admin, guest, password):
     assert 'dev 01' in admin.locator('main').inner_text()
     admin.get_by_role('link', name='誤り報告管理').click()
     admin.get_by_role('link', name='詳細', exact=False).first.click()
+    for name in ('priority', 'status', 'reason', 'current'):
+        check_badge(admin.locator(f'main [name="{name}"]'))
     admin.get_by_label('対応状態').select_option('CHECKING')
     admin.get_by_label('優先度').select_option('HIGH')
     admin.get_by_label('理由', exact=True).fill('verification')
@@ -89,6 +92,7 @@ def verify(origin, container, member, admin, guest, password):
     admin.get_by_label('会員ID・メール検索').fill('operations@example.invalid')
     admin.get_by_role('button', name='検索').click()
     admin.get_by_role('link', name='詳細', exact=False).click()
+    check_badge(admin.get_by_label('操作', exact=True))
     for action, state in [('suspend', 'SUSPENDED'), ('resume', 'ACTIVE'), ('revoke', 'ACTIVE')]:
         admin.get_by_label('操作', exact=True).select_option(action)
         admin.get_by_label('理由', exact=True).fill('verification')

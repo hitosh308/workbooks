@@ -29,11 +29,14 @@ $reviewed = isset($preview['confirmation']);
             <li class="list-inline-item"><a href="<?= h($path) ?>/examples/patch">差分更新のサンプル（JSON）</a></li>
         </ul>
         <?= $this->Form->create(null, ['url' => $path, 'type' => 'file', 'id' => 'integrated-import-input']) ?>
-        <label class="form-label" for="integrated-file">JSONファイルを選択</label>
-        <input class="form-control" type="file" id="integrated-file" name="catalog_file" accept=".json,application/json">
-        <label class="form-label mt-3" for="integrated-json">または、JSONテキストを貼り付け</label>
-        <textarea class="form-control font-monospace" id="integrated-json" name="catalog_json" rows="12"
-            spellcheck="false"><?= "\n" . h($json) ?></textarea>
+        <fieldset>
+            <legend class="h6">入力方法（いずれか一方）<?= $this->Ui->requiredBadge(group: true) ?></legend>
+            <label class="form-label" for="integrated-file">JSONファイルを選択</label>
+            <input class="form-control" type="file" id="integrated-file" name="catalog_file" accept=".json,application/json">
+            <label class="form-label mt-3" for="integrated-json">または、JSONテキストを貼り付け</label>
+            <textarea class="form-control font-monospace" id="integrated-json" name="catalog_json" rows="12"
+                spellcheck="false"><?= "\n" . h($json) ?></textarea>
+        </fieldset>
         <button class="btn btn-primary mt-3" name="operation" value="dry-run">Dry Runで確認</button>
         <?= $this->Form->end() ?>
     </section>

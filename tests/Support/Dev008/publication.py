@@ -11,6 +11,7 @@ from uuid import uuid4
 from zipfile import ZipFile
 
 from browser import api_request, sql
+from required_badges import check as check_badge
 
 
 def verify(origin, container, manager, password, learner, directory, guest_release=False):
@@ -135,6 +136,13 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
     other["reviews"][0]["checks"][1]["result"] = "WARN"
     other_review = ingest(other)
     other_selection = selection(other_review)
+    review_checkbox = manager.locator(f'input[name="selected[]"][value="{other_review}"]')
+    warning_badge = review_checkbox.locator("..").locator("..").locator("legend .admin-required-badge")
+    assert not warning_badge.is_visible()
+    review_checkbox.check()
+    assert warning_badge.is_visible()
+    review_checkbox.uncheck()
+    assert not warning_badge.is_visible()
     other_warn = query(f"SELECT id FROM quality_review_items WHERE quality_review_id={other_review} AND result='WARN'")
     acceptance = other_selection | {"item": {other_review: other_warn}}
     action("verify", other_selection, 409)
@@ -181,6 +189,11 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
     form.get_by_role("button", name="品質を検証").click()
     assert query(f"SELECT status FROM question_versions WHERE id={version}") == "VERIFIED"
     selected = selection(good)
+    parent = manager.locator(f'input[name="parents[{good}]"]')
+    check_badge(parent, visible=False)
+    manager.locator(f'input[name="selected[]"][value="{good}"]').check()
+    check_badge(parent)
+    check_badge(manager.locator(f'input[name="change[{good}]"]'))
     action("approve", selected | {"prior": {good: "1"}, "change": {good: "INITIAL"}, "inherit": {good: "0"}}, 409)
     both = selection(other_review)
     both = {"selected": [good, other_review], "revision": both["revision"] | selected["revision"],
@@ -726,14 +739,18 @@ def verify_aut(origin, container, executable, directory, pin):
         assert blocked.locator("#aut-approve-form").count() == 0
         blocked.locator("#aut-publication").screenshot(path=shot_dir / "candidate-mobile.png")
 
+        candidates = form.locator('input[name="selected[]"]')
+        first = candidates.first.locator("xpath=ancestor::fieldset[1]")
+        draft_parent = first.get_by_role("checkbox", name="表示の下書き資格・試験版も初公開する")
+        check_badge(draft_parent, visible=False)
         form.locator('[data-aut-select-all] input').check()
+        check_badge(draft_parent)
         assert form.locator('input[name="selected[]"]:checked').count() == 2
-        form.locator('input[name="selected[]"]').nth(1).uncheck()
+        candidates.nth(1).uncheck()
         assert form.locator('input[name="selected[]"]:checked').count() == 1
-        first = form.locator("fieldset").first
         first.locator("summary").first.click()
         expect(first.get_by_text("独立解答", exact=False)).to_be_visible()
-        first.get_by_role("checkbox", name="表示の下書き資格・試験版も初公開する").check()
+        draft_parent.check()
         form.screenshot(path=shot_dir / "selection-desktop.png")
 
         # An audit failure occurs after all updates. The business transaction must still roll back.
@@ -943,8 +960,11 @@ def verify_aut(origin, container, executable, directory, pin):
         assert post(owner, endpoint, revised).status == 409
         revised["replace"] = {version: "1"}
         assert post(owner, endpoint, revised | {"inherit": {version: "1"}}).status == 409
+        replacement = form.get_by_role("checkbox", name="表示の有効収録を置換する", exact=True)
+        check_badge(replacement, visible=False)
         form.locator('input[name="selected[]"]').check()
-        form.get_by_role("checkbox", name="表示の有効収録を置換する").check()
+        check_badge(replacement)
+        replacement.check()
         form.screenshot(path=shot_dir / "replacement-desktop.png")
         form.get_by_label("本人のパスワード").fill(password)
         form.get_by_role("button", name="承認・公開").click()

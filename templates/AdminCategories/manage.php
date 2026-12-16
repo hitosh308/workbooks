@@ -28,7 +28,7 @@ $this->assign('title', $title);
         <div class="row g-3">
             <div class="col-md-6">
                 <?php if ($creating) : ?>
-                    <?= $this->Form->control('code', ['label' => '分野コード', 'maxlength' => 64,
+                    <?= $this->Ui->adminControl('code', ['label' => '分野コード', 'maxlength' => 64,
                         'pattern' => '[A-Za-z0-9][A-Za-z0-9_\-]{0,63}', 'required' => true, 'class' => 'form-control',
                         'aria-describedby' => 'category-code-help']) ?>
                     <div class="form-text" id="category-code-help">英数字・ハイフン・アンダースコア。登録後は変更できません。</div>
@@ -38,20 +38,20 @@ $this->assign('title', $title);
                 <?php endif; ?>
             </div>
             <div class="col-md-6">
-                <?= $this->Form->control('name', ['label' => '分野名', 'maxlength' => 255, 'required' => true,
+                <?= $this->Ui->adminControl('name', ['label' => '分野名', 'maxlength' => 255, 'required' => true,
                     'value' => $category['name'] ?? '', 'class' => 'form-control']) ?>
             </div>
             <div class="col-md-6">
-                <?= $this->Form->control('parent_id', ['label' => '親分野', 'options' => $parents,
+                <?= $this->Ui->adminControl('parent_id', ['label' => '親分野', 'options' => $parents,
                     'empty' => 'なし', 'value' => $category['parent_id'] ?? '', 'class' => 'form-select']) ?>
             </div>
             <div class="col-6 col-md-3">
-                <?= $this->Form->control('sort_order', ['label' => '表示順', 'type' => 'number', 'min' => 0,
+                <?= $this->Ui->adminControl('sort_order', ['label' => '表示順', 'type' => 'number', 'min' => 0,
                     'max' => CategoryManagement::MAX_SORT_ORDER, 'required' => true, 'value' => $category['sort_order'] ?? 0,
                     'class' => 'form-control']) ?>
             </div>
             <div class="col-6 col-md-3">
-                <?= $this->Form->control('status', ['label' => '公開状態', 'options' => CategoryManagement::STATUSES,
+                <?= $this->Ui->adminControl('status', ['label' => '公開状態', 'options' => CategoryManagement::STATUSES,
                     'value' => $category['status'] ?? 'DRAFT', 'required' => true, 'class' => 'form-select']) ?>
             </div>
         </div>

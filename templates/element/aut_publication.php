@@ -36,7 +36,7 @@ $jst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTi
     <?php foreach (array_diff_key($context, ['aut_result' => true, 'aut_page' => true, 'aut_group' => true]) as $name => $value) : ?>
         <?= $this->Form->hidden($name, ['value' => $value]) ?>
     <?php endforeach; ?>
-    <?= $this->Form->control('aut_result', [
+    <?= $this->Ui->adminControl('aut_result', [
         'type' => 'select', 'label' => '制作依頼・登録パッケージ', 'value' => $package['id'] ?? null,
         'options' => array_column(array_map(static fn($r) => $r + ['label' =>
             ($r['request_id'] ?? '制作依頼ID不明') . ' · ' . ($r['package_id'] ?? 'パッケージID不明')
@@ -85,6 +85,8 @@ $jst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTi
         echo $this->Form->create(null, ['url' => $url('/aut/publish'), 'id' => 'aut-approve-form']);
         echo $this->Form->hidden('result', ['value' => $package['id']]);
         ?>
+        <fieldset>
+        <legend class="h6">公開対象の問題版（1件以上）<?= $this->Ui->requiredBadge(group: true) ?></legend>
         <label data-aut-select-all hidden><input type="checkbox"> このページの公開承認待ちをすべて選択</label>
     <?php endif; ?>
     <?php foreach ($rows as $row) :
@@ -93,12 +95,14 @@ $jst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTi
         $item = $row['item'];
         $content = $row['content'];
         $selectable = $canSelect && $row['state'] === 'pending';
+        $selection = $id . ':' . ($row['basis']['revision'] ?? '');
+        $selected = [['selected[]' => $selection]];
         ?>
         <fieldset class="border rounded p-3 mb-3">
             <legend class="float-none w-auto fs-5"><?= h($row['question_code']) ?> 第<?= (int)$row['version_no'] ?>版</legend>
             <?php if ($selectable) : ?>
                 <label>
-                    <input type="checkbox" name="selected[]" value="<?= $id ?>:<?= h($row['basis']['revision']) ?>">
+                    <input type="checkbox" name="selected[]" value="<?= h($selection) ?>">
                     公開対象に選択
                 </label>
             <?php endif; ?>
@@ -122,9 +126,9 @@ $jst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTi
                     · <?= h($row['change_reason']) ?></p>
             <?php endif; ?>
             <?php if ($selectable && $row['prior_id']) : ?>
-                <label><input type="checkbox" name="replace[<?= $id ?>]" value="1"> 表示の有効収録を置換する</label>
+                <label><input type="checkbox" name="replace[<?= $id ?>]" value="1"> 表示の有効収録を置換する<?= $this->Ui->requiredBadge($selected) ?></label>
                 <?php if ($row['change_type'] === 'MINOR') : ?>
-                    <label>学習履歴の継承 <select name="inherit[<?= $id ?>]">
+                    <label>学習履歴の継承<?= $this->Ui->requiredBadge($selected) ?> <select name="inherit[<?= $id ?>]">
                         <option value="">選択</option><option value="0">継承しない</option><option value="1">継承する</option>
                     </select></label>
                 <?php else : ?>
@@ -133,7 +137,7 @@ $jst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTi
                 <?php endif; ?>
             <?php endif; ?>
             <?php if ($selectable && in_array('DRAFT', [$row['cert_status'], $row['exam_status']], true)) : ?>
-                <p><label><input type="checkbox" name="parents[<?= $id ?>]" value="1"> 表示の下書き資格・試験版も初公開する</label></p>
+                <p><label><input type="checkbox" name="parents[<?= $id ?>]" value="1"> 表示の下書き資格・試験版も初公開する<?= $this->Ui->requiredBadge($selected) ?></label></p>
             <?php endif; ?>
             <details>
                 <summary>問題・解説・根拠資料・登録前レビューを確認</summary>
@@ -187,7 +191,8 @@ $jst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTi
         </fieldset>
     <?php endforeach; ?>
     <?php if ($canSelect) : ?>
-        <?= $this->Form->control('current', ['label' => '本人のパスワード', 'type' => 'password',
+        </fieldset>
+        <?= $this->Ui->adminControl('current', ['label' => '本人のパスワード', 'type' => 'password',
             'required' => true, 'autocomplete' => 'current-password', 'id' => 'aut-current']) ?>
         <button class="btn btn-primary my-2">承認・公開</button>
         <?= $this->Form->end() ?>
@@ -204,9 +209,9 @@ $jst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTi
             <?= $this->Form->hidden('result', ['value' => $package['id']]) ?>
             <input type="hidden" name="selected[]" value="<?= $maintenance['id'] ?>">
             <input type="hidden" name="revision[<?= $maintenance['id'] ?>]" value="<?= h($maintenance['revision']) ?>">
-            <?= $this->Form->control('reason', ['label' => '停止後の操作理由', 'required' => true, 'maxlength' => 500,
+            <?= $this->Ui->adminControl('reason', ['label' => '停止後の操作理由', 'required' => true, 'maxlength' => 500,
                 'id' => 'aut-reason-' . $maintenance['id']]) ?>
-            <?= $this->Form->control('current', ['label' => '本人のパスワード', 'type' => 'password', 'required' => true,
+            <?= $this->Ui->adminControl('current', ['label' => '本人のパスワード', 'type' => 'password', 'required' => true,
                 'id' => 'aut-current-' . $maintenance['id']]) ?>
             <button class="btn btn-outline-primary my-2">再公開</button>
             <?php if ($row['status'] === 'SUSPENDED') : ?>

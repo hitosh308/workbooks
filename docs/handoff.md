@@ -1,5 +1,7 @@
 # Codex引継ぎ
 ## 現在の作業状況
+
+- IMP-ADM-004（`feature/imp-adm-004`、基準main `944cdb32`）は管理画面の「必須」バッジを統一し、既存の必須・任意条件や複数入力方法の条件を表示に反映。次回はPR最新HEADの全回帰CI結果・実測時間とオーナーレビューを確認する。[画面別の照合・検証・キャプチャ](imp-adm-004.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-adm-004)
 - IMP-UI-007（`feature/imp-ui-007`、基準main `10010d26`）はトップページのキャッチコピーを更新し、検索をキーワード入力と検索ボタンに整理。320〜1280pxの指定5幅、文字サイズ200%、ゲストと会員の検索経路を隔離環境で確認。次回はPR最新HEADの全回帰CI結果・実測時間とオーナーレビューを確認する。[実装・検証・画面キャプチャ](imp-ui-007.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ui-007)
 - IMP-UI-006は [PR #141](https://github.com/hitosh308/workbooks/pull/141) でmainに統合済み（`10010d26`）。資格詳細の無料問題演習を全幅のクイック演習と均等列の通常演習・実力テスト・復習に再編。[実装・検証・画面キャプチャ](imp-ui-006.md) · [統合後の全回帰CI](https://github.com/hitosh308/workbooks/actions/runs/49741859073)
 - IMP-UI-002〜005は [PR #140](https://github.com/hitosh308/workbooks/pull/140) でmainに統合済み（`3f461a7`）。分野への表記統一、資格検索の4条件、角丸の選択欄、スマートフォンの検索ドロワーを実装。[実装・受入・画面キャプチャ](imp-ui-002-005.md) · [統合後CI #405](https://github.com/hitosh308/workbooks/actions/runs/49733114524)
@@ -63,7 +65,6 @@
 - UI-004（PR #56）はmain統合済み。[統合後の全回帰](https://github.com/hitosh308/workbooks/actions/runs/47656553927)はマージコミット `cc33c5d` で4分27秒、成功。
 - UI-005（PR #57）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47659476257)は4分18秒で成功。
 - UI-006（PR #58）はmain統合済み。[統合後CI #192](https://github.com/hitosh308/workbooks/actions/runs/47663286284)成功。管理ナビと長い分野名の折返しを修正。隔離環境の画面・状態別結果、受入判定、画像、配備前の残件は[最終レビュー](ui-design/final-review.md)を参照。
-
 - DEV-021 STEP1（PR #59）のマージコミット `cb2fbbd` と [main CI #194](https://github.com/hitosh308/workbooks/actions/runs/47705554059) の全13ジョブ成功を照合。
 - DEV-021-2AB（PR #60）は `a55a897` でmain統合済み。分離配置、共通設定、公開設定の差分承認、`bin/deploy`、キャッシュバスティング、CSP対応を実装。[初回・通常更新・障害時の操作](deployment.md)
 - DEV-021-2AB-REV01（PR #61）は `b14bb5a` で統合済み。[main CI #198](https://github.com/hitosh308/workbooks/actions/runs/47721781935) 成功。Web・CLIのPHP 8.3.37、モジュールモード、固定IPでのTLS検査とCakeのDB接続単位UTCに対応した。
@@ -74,7 +75,6 @@
 - DEV-021-STG02（PR #65）は `091f10c` でmain統合済み。全回帰CI #208の13ジョブ成功。検証専用DB・アカウント・固定UUID・承認済み接続先、厳密なGRANTと可視スキーマの照合を、既存の個別承認で運用する。[個別承認](deployment.md#さくら共有mysqlの個別承認) · [全回帰CI #208](https://github.com/hitosh308/workbooks/actions/runs/47772596182)
 - DEV-021-STG03（PR #66）は `14c6978` でmain統合済み。2026年12月7日のオーナー報告で実機PASSとなったのは、Basic認証、HTTPの書込み停止と閉鎖復元、検証DBユーザーの当日観測範囲。当時は認証ログ、cron・ワーカーの停止と排出、配備後のアプリ動作が未確認。[実機証跡と判定](deployment.md#dev-021-stg03の実機証跡と判定)
 - DEV-021-STG04は、2026年12月7日に事業オーナーが正式承認したSTG-J04を反映。既存のさくら環境・DB構成を継続し、事業者内部の権限境界が未確認であること単独での配備停止を解消した。DB名衝突は残存リスクとして管理し、他契約者のDBへのアクセス権限を含む想定外の権限を検知した場合は停止する。[STG-J04の設計判断](dev-021.md#dev-021-stg04の設計判断)
-
 - オーナーが2026年12月7日にSTG-J05〜J07を正式承認。検証初回配備ではBasic認証・書込み停止を維持。架空データ投入後、Basic認証を維持した検証環境でオーナーに限り書込みを解禁した。Argon2id非対応時はbcrypt（cost 12）を使用し、管理者パスワードは15〜128文字かつUTF-8で72バイト以内。Argon2id対応時は従来方式を維持する。[正式承認](dev-021.md#stg-j05j07の正式承認)
 - DEV-021-STG05は実機受入合格・完了。検証初回配備と架空データ投入は成功し、`6a225714` でゲスト14項目がPASS。初期OWNER登録の失敗はPR #68で修正し、差分配備後の `ada5193e` で登録成功と管理者15項目のPASSを確認した。29項目は各SHAでの基本動作確認で、DEV-022の総合テストと全受入条件の判定は残る。[実機配備・動作確認](deployment.md#検証環境の実機配備動作確認) · [main CI #215](https://github.com/hitosh308/workbooks/actions/runs/47799368776)
 - 2026年12月8日時点で検証環境はBasic認証下でオーナー限定稼働中（オーナー報告 `7df6f039`、47表412列、AFF01適用済み）。本番は閉鎖中（`d19d512`）。DEV-021全体は継続中。[現在の環境と次回作業](dev-021.md#現在の環境と次回作業)

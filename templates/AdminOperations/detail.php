@@ -22,12 +22,14 @@ $path = '/admin/' . $section;
 <?= $this->Form->create(null, ['url' => "$path/" . $row['id']]) ?>
 <?= $this->element('ui/practice_fields', ['fields' => ['operation_id' => $uuid, 'revision' => $row['revision'], 'context' => $context]]) ?>
 <?php if ($members) : ?>
-<?= $this->Form->control('action', ['label' => '操作', 'options' => AdminOperations::ACTIONS]) ?>
+<?= $this->Ui->adminControl('action', ['label' => '操作', 'options' => AdminOperations::ACTIONS, 'requiredBadge' => true]) ?>
 <?php else : ?>
-<?= $this->Form->control('priority', ['label' => '優先度', 'options' => AdminOperations::PRIORITIES, 'value' => $row['priority']]) ?>
-<?= $this->Form->control('status', ['label' => '対応状態', 'options' => AdminOperations::STATES, 'value' => $row['status']]) ?>
+<?= $this->Ui->adminControl('priority', ['label' => '優先度', 'options' => AdminOperations::PRIORITIES,
+    'value' => $row['priority'], 'requiredBadge' => true]) ?>
+<?= $this->Ui->adminControl('status', ['label' => '対応状態', 'options' => AdminOperations::STATES,
+    'value' => $row['status'], 'requiredBadge' => true]) ?>
 <?php endif; ?>
-<?= $this->Form->control('reason', ['label' => '理由', 'type' => 'textarea', 'maxlength' => 1000, 'required' => true]) ?>
-<?= $this->Form->control('current', ['label' => '管理者パスワード', 'type' => 'password', 'autocomplete' => 'current-password', 'required' => true]) ?>
+<?= $this->Ui->adminControl('reason', ['label' => '理由', 'type' => 'textarea', 'maxlength' => 1000, 'required' => true]) ?>
+<?= $this->Ui->adminControl('current', ['label' => '管理者パスワード', 'type' => 'password', 'autocomplete' => 'current-password', 'required' => true]) ?>
 <?= $this->Form->button('確定する', ['class' => $members ? 'btn btn-outline-danger' : 'btn btn-primary']) ?><?= $this->Form->end() ?>
 <?= $this->Html->link('一覧に戻る', $path) ?>

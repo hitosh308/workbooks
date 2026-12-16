@@ -29,7 +29,7 @@ $url = static function (string $path = '', array $changes = [], string $anchor =
     <p>検証結果の資格・試験版コードを確認してから確定してください。登録対象はファイルで指定します。</p>
 <?php endif; ?>
 <?= $this->Form->create(null, ['type' => 'file', 'url' => $url('/validate')]) ?>
-<?= $this->Form->control('file', ['type' => 'file', 'label' => $reviewMode ? '独立AIレビューJSON（2 MiBまで）' : '登録用JSONまたはZIP（8 MiBまで）', 'accept' => $reviewMode ? '.json' : '.json,.zip', 'required' => true]) ?>
+<?= $this->Ui->adminControl('file', ['type' => 'file', 'label' => $reviewMode ? '独立AIレビューJSON（2 MiBまで）' : '登録用JSONまたはZIP（8 MiBまで）', 'accept' => $reviewMode ? '.json' : '.json,.zip', 'required' => true]) ?>
 <button class="btn btn-primary my-2">Dry Run</button>
 <?= $this->Form->end() ?>
 <?php if (!$reviewMode) : ?>

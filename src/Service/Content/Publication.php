@@ -24,18 +24,21 @@ final class Publication
         $matches = '';
         $params = [$beforeReview];
         if ($scope !== null) {
-            $matches = "AND EXISTS (SELECT 1 FROM exam_questions i JOIN exam_versions e ON e.id=i.exam_version_id
-                WHERE i.id=CAST(JSON_UNQUOTE(JSON_EXTRACT(b.validation_result,
-                    CONCAT('$.reviews.\"',r.id,'\".inclusion_id'))) AS UNSIGNED)
-                AND e.certification_id=? AND (? IS NULL OR e.id=?))";
+            $matches = 'AND e.certification_id=? AND (? IS NULL OR e.id=?)';
             array_push($params, $scope->certification, $scope->exam, $scope->exam);
         }
-        $ids = $this->db->execute("SELECT r.id FROM quality_reviews r JOIN import_batches b ON b.id=r.import_batch_id
+        $ids = $this->db->execute("SELECT r.id, (e.status='DRAFT' OR c.status='DRAFT') AS draft_parent
+            FROM quality_reviews r JOIN import_batches b ON b.id=r.import_batch_id
+            LEFT JOIN exam_questions i ON i.id=CAST(JSON_UNQUOTE(JSON_EXTRACT(b.validation_result,
+                CONCAT('$.reviews.\"',r.id,'\".inclusion_id'))) AS UNSIGNED)
+            LEFT JOIN exam_versions e ON e.id=i.exam_version_id
+            LEFT JOIN certifications c ON c.id=e.certification_id
             WHERE b.schema_version='review-1.0' AND r.id<? $matches ORDER BY r.id DESC LIMIT 100", $params)
             ->fetchAll('num');
         $reviews = [];
-        foreach ($ids as [$id]) {
+        foreach ($ids as [$id, $draftParent]) {
             $row = $this->record((int)$id, false);
+            $row['approval_requires_parent'] = (bool)$draftParent;
             $row['configured'] = self::requiredChecks($row) !== [];
             $row['can_publish_initially'] = $row['status'] === 'VERIFIED' && !$row['record']['scope_only']
                 && $row['inclusion_state']['current_version'] === null

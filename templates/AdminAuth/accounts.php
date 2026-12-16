@@ -24,13 +24,14 @@
 <section class="admin-account-action" aria-labelledby="title-<?= $action ?>">
 <h2 id="title-<?= $action ?>" class="mt-4"><?= h($label) ?></h2>
 <?= $this->Form->create(null, ['url' => '/admin/accounts/actions/' . $action, 'autocomplete' => 'off']) ?>
-<?= $this->Form->control('login_id', ['class' => 'form-control mb-2', 'type' => 'text', 'id' => $action . '-login', 'label' => '対象の管理者ID', 'required' => true, 'maxlength' => 64]) ?>
+<?= $this->Ui->adminControl('login_id', ['class' => 'form-control mb-2', 'type' => 'text', 'id' => $action . '-login', 'label' => '対象の管理者ID', 'required' => true, 'maxlength' => 64]) ?>
 <?php if ($action === 'add') : ?>
-<?= $this->Form->control('role', ['class' => 'form-select mb-2', 'label' => '権限', 'options' => ['ADMIN' => 'ADMIN', 'OWNER' => 'OWNER']]) ?>
+<?= $this->Ui->adminControl('role', ['class' => 'form-select mb-2', 'label' => '権限',
+    'options' => ['ADMIN' => 'ADMIN', 'OWNER' => 'OWNER'], 'requiredBadge' => true]) ?>
 <?php endif; ?>
-<?= $this->Form->control('reason', ['id' => $action . '-reason', 'label' => '操作理由', 'class' => 'form-select mb-2',
+<?= $this->Ui->adminControl('reason', ['id' => $action . '-reason', 'label' => '操作理由', 'class' => 'form-select mb-2',
     'options' => \App\Service\Admin\AdminAuth::REASONS, 'empty' => '選択してください', 'required' => true]) ?>
-<?= $this->Form->control('current', ['id' => $action . '-current', 'label' => '本人のパスワード（再認証）', 'type' => 'password', 'class' => 'form-control mb-2', 'autocomplete' => 'current-password', 'required' => true]) ?>
+<?= $this->Ui->adminControl('current', ['id' => $action . '-current', 'label' => '本人のパスワード（再認証）', 'type' => 'password', 'class' => 'form-control mb-2', 'autocomplete' => 'current-password', 'required' => true]) ?>
 <button class="btn <?= $action === 'disable' ? 'btn-outline-danger' : 'btn-outline-primary' ?> mt-2"><?= h($label) ?></button>
 <?= $this->Form->end() ?>
 </section>

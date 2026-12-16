@@ -9,6 +9,7 @@ from uuid import uuid4
 from playwright.sync_api import expect
 
 from browser import api_request, mysql, sql
+from required_badges import check as check_badge
 
 CATEGORY_IDS = "category_ids[]"
 
@@ -190,6 +191,15 @@ def verify(origin, container, owner, password, admin, anonymous, member):
     expect(owner.locator("main script")).to_have_count(0)
 
     assert owner.goto(edit).ok
+    clear_checkbox = owner.locator("#confirm-clear")
+    check_badge(clear_checkbox, visible=False)
+    for category in owner.locator('input[type="checkbox"][name="category_ids[]"]').all():
+        if category.is_checked():
+            category.uncheck()
+    check_badge(clear_checkbox)
+    owner.locator('input[type="checkbox"][name="category_ids[]"]').first.check()
+    check_badge(clear_checkbox, visible=False)
+    owner.reload()
     clear = fields(owner, password) | {"confirm_clear": "1", CATEGORY_IDS: ["complete"]}
     post(owner, edit, clear, 303)
     assert memberships() == []

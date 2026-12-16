@@ -28,6 +28,7 @@ from content import verify as verify_content
 from content_import import verify as verify_import
 from publication import verify as verify_publication, verify_aut
 from operations import verify as verify_operations
+from required_badges import verify as verify_required_badges
 
 proxy_spec = importlib.util.spec_from_file_location("poc02", Path(__file__).parents[1] / "Poc02/browser.py")
 proxy = importlib.util.module_from_spec(proxy_spec)
@@ -222,6 +223,7 @@ def verify(origin, container, executable, directory, pin):
         check_dashboard_link(worker, 390, 844)
         check_menu(owner)
         check_menu(worker)
+        verify_required_badges(origin, container, owner, root_pw, page())
         verify_categories(origin, container, owner, root_pw, worker, page())
         assert show(owner, "/admin/accounts") == 200
         catalog_manager, catalog_pw = page(), token_hex(24)
