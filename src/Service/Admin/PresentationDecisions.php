@@ -22,16 +22,19 @@ final class PresentationDecisions
      *
      * @return list<array<string,mixed>>
      */
-    public function history(int $batch, int $before, ?string $status): array
+    public function history(int $batch, int $before, ?string $status, int $cert = 0): array
     {
         $sql = 'SELECT i.id,i.kind,i.status,i.revision,i.item_key,i.decided_at,b.id AS batch_id,b.request_uuid,
-                b.created,b.format,c.name,c.code, a.login_id AS created_by, d.login_id AS decided_by,
-                JSON_VALUE(i.draft_payload,\'$.fields.title\') AS title
+                b.created,b.format,c.name,c.code,a.login_id AS created_by,d.login_id AS decided_by,
+                JSON_VALUE(i.draft_payload,\'$.fields.title\') AS title, e.name AS exam_name, e.code AS exam_code
             FROM catalog_import_items i JOIN catalog_import_batches b ON b.id=i.batch_id
             JOIN certifications c ON c.id=b.certification_id JOIN admins a ON a.id=b.created_by
+            LEFT JOIN exam_versions e ON e.certification_id=c.id
+                AND e.id=JSON_VALUE(i.draft_payload,\'$.exam_version_id\' RETURNING UNSIGNED)
             LEFT JOIN admins d ON d.id=i.decided_by WHERE 1=1';
         $params = [];
-        foreach (['b.id=?' => $batch, 'i.id<?' => $before, 'i.status=?' => $status] as $condition => $value) {
+        $filters = ['b.id=?' => $batch, 'i.id<?' => $before, 'i.status=?' => $status, 'c.id=?' => $cert];
+        foreach ($filters as $condition => $value) {
             if ($value !== null && $value !== 0) {
                 $sql .= ' AND ' . $condition;
                 $params[] = $value;
@@ -39,6 +42,36 @@ final class PresentationDecisions
         }
 
         return array_values($this->db->execute($sql . ' ORDER BY i.id DESC LIMIT 51', $params)->fetchAll('assoc'));
+    }
+
+    /** @return list<array<string,mixed>> Registration receipts, including batches without display drafts. */
+    public function receipts(int $cert, int $before): array
+    {
+        return array_values($this->db->execute(
+            'SELECT b.id,b.request_uuid,b.created,b.format,c.id AS cert_id,c.name,c.code,a.login_id AS created_by,
+                (SELECT COUNT(*) FROM catalog_import_items i WHERE i.batch_id=b.id) AS item_count
+             FROM catalog_import_batches b JOIN certifications c ON c.id=b.certification_id
+             JOIN admins a ON a.id=b.created_by
+             WHERE (?=0 OR c.id=?) AND (?=0 OR b.id<?) ORDER BY b.id DESC LIMIT 51',
+            [$cert, $cert, $before, $before],
+        )->fetchAll('assoc'));
+    }
+
+    /** @return list<array<string,mixed>> Certification choices for the history filter. */
+    public function historyCertifications(): array
+    {
+        return array_values($this->db->execute(
+            'SELECT id,code,name FROM certifications ORDER BY name,id',
+        )->fetchAll('assoc'));
+    }
+
+    /** Resolve the qualification for existing batch bookmarks and post-save redirects. */
+    public function receiptCertification(int $batch): int
+    {
+        return (int)$this->db->execute(
+            'SELECT certification_id FROM catalog_import_batches WHERE id=?',
+            [$batch],
+        )->fetchColumn(0);
     }
 
     /** @return array<string,mixed> Review a saved draft and current publication conditions. */
@@ -53,8 +86,16 @@ final class PresentationDecisions
                 $conflict = $error->getMessage();
             }
         }
+        $certId = (int)$item['certification_id'];
+        $examId = (int)$item['payload']['exam_version_id'];
+        try {
+            $scope = $plan['scope'] ?? $this->catalog->scope($item['kind'], $certId, $examId);
+        } catch (AdminDenied) {
+            // Preserve the record when its historical edition is missing.
+            $scope = $this->catalog->scope('profile', $certId, 0);
+        }
 
-        return compact('item', 'plan', 'conflict') + ['cancelHash' => self::cancelHash($item)];
+        return compact('item', 'plan', 'conflict') + $scope + ['cancelHash' => self::cancelHash($item)];
     }
 
     /**

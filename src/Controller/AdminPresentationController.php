@@ -37,11 +37,16 @@ final class AdminPresentationController extends AdminController
     /** Dispatch management reads, dry runs, authorized draft saves and reasoned stops. */
     public function manage(string $cert, string $exam, string $kind): Response
     {
+        $path = '/admin/catalog/' . $cert . '/' . $exam . '/' . $kind;
+        $tab = match ($kind) {
+            'profile' => 'basic',
+            'metrics', 'schedule' => 'exam',
+            default => 'materials',
+        };
         try {
             $certId = ContentChanges::id($cert);
             $examId = ContentChanges::id($exam);
-            $path = '/admin/catalog/' . $cert . '/' . $exam . '/' . $kind;
-            $this->set(compact('certId', 'examId', 'path', 'kind'));
+            $this->set(compact('certId', 'examId', 'path', 'kind', 'tab'));
             if ($this->request->is('post')) {
                 return $this->submit($kind, $certId, $examId, $path);
             }
@@ -60,6 +65,16 @@ final class AdminPresentationController extends AdminController
 
             return $this->render('manage');
         } catch (AdminDenied $error) {
+            if (isset($certId, $examId)) {
+                return $this->certificationError(
+                    $error,
+                    $path,
+                    PresentationCatalog::KINDS[$kind][1],
+                    $tab,
+                    fn(): array => $this->catalog->scope($kind, $certId, $examId),
+                );
+            }
+
             return $this->rejected($error);
         }
     }
@@ -124,7 +139,7 @@ final class AdminPresentationController extends AdminController
 
             return $this->redirectTo('/admin/catalog/drafts', ['batch' => $saved['id'], 'saved' => 1]);
         } catch (AdminDenied $error) {
-            return $this->rejected($error);
+            return $this->certificationError($error, $path, '表示情報の一括登録', 'basic', static fn(): array => []);
         }
     }
 
@@ -134,17 +149,37 @@ final class AdminPresentationController extends AdminController
         try {
             $batch = ContentChanges::id($this->request->getQuery('batch', '0'));
             $before = ContentChanges::id($this->request->getQuery('before', '0'));
+            $certFilter = $this->request->getQuery('cert');
+            $certId = $certFilter === null ? null : ContentChanges::id($certFilter);
+            $view = $this->request->getQuery('view', 'items');
             $status = $this->request->getQuery('status', '');
-            if ($status !== '' && (!is_string($status) || !isset(PresentationDecisions::STATES[$status]))) {
+            if (
+                !in_array($view, ['items', 'receipts'], true)
+                || ($status !== '' && (!is_string($status) || !isset(PresentationDecisions::STATES[$status])))
+            ) {
                 throw new AdminDenied('明細の状態を確認してください。', 422);
             }
             $decisions = new PresentationDecisions($this->db, $this->catalog);
-            $items = $this->auth->contentScreen(
-                $this->token,
-                fn() => $decisions->history($batch, $before, $status === '' ? null : $status),
-            );
+            $data = $this->auth->contentScreen($this->token, function () use (
+                $decisions,
+                $view,
+                $certId,
+                $batch,
+                $before,
+                $status,
+            ): array {
+                $certId ??= $batch === 0 ? 0 : $decisions->receiptCertification($batch);
+                $cert = $certId === 0 ? null : $this->catalog->scope('profile', $certId, 0)['cert'];
+                $choices = $decisions->historyCertifications();
+                $items = $view === 'receipts' ? $decisions->receipts($certId, $before)
+                    : $decisions->history($batch, $before, $status === '' ? null : $status, $certId);
+
+                return compact('cert', 'choices', 'items', 'certId');
+            });
+            $items = $data['items'];
             $next = count($items) > 50 ? (int)$items[49]['id'] : null;
-            $this->set(['items' => array_slice($items, 0, 50)] + compact('batch', 'status', 'next'));
+            $this->set(['items' => array_slice($items, 0, 50)] + $data
+                + compact('batch', 'status', 'next', 'before', 'view'));
 
             return $this->render('drafts');
         } catch (AdminDenied $error) {
@@ -219,6 +254,16 @@ final class AdminPresentationController extends AdminController
 
             return $this->redirectTo($path, ['decided' => 1]);
         } catch (AdminDenied $error) {
+            if (isset($id) && $this->request->is('post')) {
+                return $this->certificationError(
+                    $error,
+                    $path,
+                    '下書きの個別確認・承認',
+                    'publication',
+                    fn(): array => array_intersect_key($decisions->review($id), ['cert' => true, 'exam' => true]),
+                );
+            }
+
             return $this->rejected($error);
         }
     }

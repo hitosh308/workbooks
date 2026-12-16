@@ -23,7 +23,7 @@ from materials import RAKUTEN_HTML, verify as verify_materials
 from catalog_presentation import edit as edit_catalog, verify as verify_catalog, verify_bulk, verify_guest_bulk
 from catalog_integrated import verify as verify_integrated
 from categories import verify as verify_categories
-from certifications import verify as verify_certifications, verify_guest as verify_guest_certifications
+from certifications import verify as verify_certifications, verify_guest as verify_guest_certifications, verify_workspace
 from content import verify as verify_content
 from content_import import verify as verify_import
 from publication import verify as verify_publication, verify_aut
@@ -111,15 +111,16 @@ def verify(origin, container, executable, directory, pin):
 
         def check_menu(p):
             paths = ["/admin" + suffix for suffix in ("", "/certifications", "/exam-versions", "/questions",
-                     "/categories", "/imports", "/catalog/integrated-imports", "/catalog/imports", "/quality",
-                     "/question-reports", "/members", "/accounts")]
-            for path in paths:
+                     "/categories", "/imports", "/quality", "/question-reports", "/members", "/accounts")]
+            catalog = ["/admin/catalog/" + suffix for suffix in ("integrated-imports", "imports", "drafts")]
+            for path in paths + catalog:
                 assert show(p, path) == 200
                 menus = p.locator('aside nav[aria-label="管理メニュー"]')
                 assert menus.count() == 2
                 for menu in menus.all():
                     assert menu.locator("a").evaluate_all("links => links.map(a => a.pathname)") == paths
-                    assert menu.locator('[aria-current="page"]').get_attribute("href") == path
+                    expected = "/admin/certifications" if path in catalog else path
+                    assert menu.locator('[aria-current="page"]').get_attribute("href") == expected
 
         def activate(p, name, temporary, new):
             assert login(p, name, temporary) == 303
@@ -316,6 +317,7 @@ def verify(origin, container, executable, directory, pin):
         assert "DENIED" in audit and all(value not in audit for value in (recovery, root_pw, root_temp, reset, new_pw))
         verify_bulk(origin, container, catalog_manager, catalog_pw, old, recovered_pw, page())
         verify_integrated(origin, container, old, recovered_pw, catalog_manager, page())
+        verify_workspace(origin, container, old, catalog_manager, page())
         secrets = [recovery, root_pw, root_temp, reset, new_pw, temp, superseded,
                    next(c["value"] for c in cookies if c["name"] == "__Host-workbooks-admin")]
         for log in [directory / "server.log", *Path("logs").glob("*.log")]:
@@ -338,7 +340,8 @@ def verify_guest(origin, container, executable, directory, pin):
             response = owner.request.post(origin + path, form=fields | {"_csrfToken": csrf}, max_redirects=0)
             assert response.status == expected_status, (path, response.status, response.text()[:300])
 
-        assert owner.goto(origin + "/admin/login").ok
+        response = owner.goto(origin + "/admin/login")
+        assert response.ok, (response.status, response.text()[:400])
         submit("/admin/login", 303, login_id="release-owner", password=temporary)
         assert owner.goto(origin + "/admin/login").ok
         submit("/admin/password/change", 303, password=password)

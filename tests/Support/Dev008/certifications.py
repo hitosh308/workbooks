@@ -344,3 +344,122 @@ def verify_guest(origin, container, owner, password):
                           "AND result='OK' AND target_type='certifications'").strip() == "2"
     assert owner.goto(origin + "/certifications/guest-editor-fixture").status == 404
     print("PASS IMP-ADM-003-B editor in guest release mode")
+
+
+def verify_workspace(origin, container, owner, admin, anonymous):
+    cert, exam = sql(container, "SELECT c.id,e.id FROM certifications c JOIN exam_versions e ON e.certification_id=c.id "
+                               "WHERE c.code='sample-ai' AND e.code='2026'").split()
+    old = sql(container, f"SELECT id FROM exam_versions WHERE certification_id={cert} AND code='2025'").strip()
+    foreign, other_exam = sql(container, "SELECT c.id,e.id FROM certifications c JOIN exam_versions e ON e.certification_id=c.id "
+                                         "WHERE c.code='integrated-browser-fixture' AND e.code='first'").split()
+    empty = sql(container, "SELECT id FROM certifications WHERE code='certification-editor-test'").strip()
+    base = f"/admin/certifications?cert={cert}&id={cert}"
+    catalog = f"/admin/catalog/{cert}/{exam}"
+    history = f"/admin/catalog/drafts?cert={cert}"
+    tabs = owner.get_by_role("navigation", name="資格の管理項目", exact=True)
+
+    def show(path, page=owner, status=200):
+        response = page.goto(origin + path)
+        assert response.status == status, (path, response.status)
+        assert "no-store" in response.headers["cache-control"]
+
+    show("/admin/certifications")
+    shortcuts = owner.get_by_role("navigation", name="資格管理の操作")
+    for label, path in [
+        ("資格を登録", "/admin/certifications/create"),
+        ("資格情報の一括登録", "/admin/catalog/integrated-imports"),
+        ("表示情報の一括登録", "/admin/catalog/imports"),
+        ("下書き・登録履歴", "/admin/catalog/drafts"),
+    ]:
+        shortcuts.get_by_role("link", name=label, exact=True).click()
+        expect(owner).to_have_url(origin + path)
+        owner.get_by_role("navigation", name="パンくずリスト").get_by_role("link", name="資格管理", exact=True).click()
+    owner.locator(f'a[href="{base}"]').click()
+    expect(tabs.get_by_role("link", name="基本情報", exact=True)).to_have_attribute("aria-current", "page")
+    tabs.get_by_role("link", name="試験情報", exact=True).click()
+    expect(owner.get_by_label("管理対象の試験版", exact=True)).to_have_value(exam)
+    expect(owner.get_by_text("0円", exact=True)).to_be_visible()
+    expect(owner.locator(f'a[href="{catalog}/schedule?code=bulk-first"]')).to_be_visible()
+    owner.get_by_label("管理対象の試験版", exact=True).select_option(old)
+    owner.get_by_role("button", name="表示する").click()
+    expect(owner.get_by_text("300円", exact=True)).to_be_visible()
+    expect(owner.get_by_text("0円", exact=True)).to_have_count(0)
+    expect(owner.locator(f'a[href="{catalog}/schedule?code=bulk-first"]')).to_have_count(0)
+    tabs.get_by_role("link", name="教材", exact=True).click()
+    expect(owner.get_by_label("管理対象の試験版", exact=True)).to_have_value(old)
+    owner.get_by_role("link", name="対応教材の関連付け・解除", exact=True).click()
+    expect(tabs.get_by_role("link", name="教材", exact=True)).to_have_attribute("aria-current", "page")
+    assert f"cert={cert}&id={old}&panel=materials" in owner.url
+    show(f"{base}&tab=exam&exam={other_exam}", admin, 404)
+    show(f"/admin/certifications?cert={cert}&id={foreign}", admin, 404)
+    show(f"{base}&tab=publication", anonymous, 401)
+    show(history, anonymous, 401)
+    for tab in ("exam", "materials"):
+        show(f"/admin/certifications?cert={empty}&id={empty}&tab={tab}", admin)
+        expect(admin.get_by_text("試験版が登録されていません。")).to_be_visible()
+    show(f"{base}&tab=publication", admin)
+    expect(admin.get_by_role("link", name="品質・公開管理（S051）", exact=True)).to_have_attribute("href", "/admin/quality")
+    expect(admin.get_by_role("link", name="この資格の下書きをすべて表示")).to_have_attribute("href", history + "&status=DRAFT")
+
+    show(catalog + "/metrics")
+    expect(tabs.get_by_role("link", name="試験情報", exact=True)).to_have_attribute("aria-current", "page")
+    owner.get_by_role("navigation", name="パンくずリスト").locator('a[href*="tab=exam"]').click()
+    expect(owner.get_by_label("管理対象の試験版", exact=True)).to_have_value(exam)
+    response = owner.request.get(origin + f"/admin/catalog/{cert}/{other_exam}/metrics")
+    assert response.status == 404
+    item = sql(container, f"SELECT i.id FROM catalog_import_items i JOIN catalog_import_batches b ON b.id=i.batch_id "
+                          f"WHERE b.certification_id={cert} AND i.kind='EXAM_PROFILE' AND i.status='DRAFT' LIMIT 1").strip()
+    show(f"/admin/catalog/{foreign}/{other_exam}/metrics?draft={item}", admin, 404)
+    show(f"/admin/catalog/{cert}/{old}/metrics?draft={item}", admin, 404)
+    show(f"/admin/catalog/drafts/{item}", admin)
+    expect(admin.locator("#catalog-approve")).to_have_count(0)
+    expect(admin.get_by_role("link", name="この資格の下書き・登録履歴")).to_have_attribute("href", history)
+
+    targets = {
+        "list": "/admin/certifications", "basic": base,
+        "exam": f"{base}&tab=exam&exam={exam}", "materials": f"{base}&tab=materials&exam={exam}",
+        "publication": f"{base}&tab=publication", "history": history,
+    }
+    for width in (320, 390, 1280):
+        owner.set_viewport_size({"width": width, "height": 900})
+        for label, path in targets.items():
+            show(path)
+            assert owner.evaluate("document.documentElement.scrollWidth <= window.innerWidth"), (label, width)
+            if folder := os.environ.get("DEV008_SCREENSHOTS"):
+                owner.screenshot(path=Path(folder) / f"imp-adm-003-c-{label}-{width}.png",
+                                 full_page=label not in ("list", "history"))
+        owner.get_by_label("状態", exact=True).select_option("APPLIED")
+        owner.get_by_role("button", name="絞り込む").click()
+        expect(owner.get_by_label("資格", exact=True)).to_have_value(cert)
+        expect(owner.get_by_role("article").first).to_contain_text("承認・反映済み")
+
+    # Build enough isolated records to exercise both keyset cursors and their filter parameters.
+    numbers = ",".join(str(n) for n in range(51))
+    sql(container, f"""INSERT INTO catalog_import_items (batch_id,item_key,kind,draft_payload,base_hash,status,modified)
+        SELECT i.batch_id,CONCAT('pagination-',n.ordinal),i.kind,i.draft_payload,i.base_hash,'DRAFT',UTC_TIMESTAMP(6)
+        FROM catalog_import_items i JOIN JSON_TABLE('[{numbers}]', '$[*]' COLUMNS (ordinal FOR ORDINALITY)) n
+        WHERE i.id={item}""")
+    batch = sql(container, f"SELECT batch_id FROM catalog_import_items WHERE id={item}").strip()
+    show(history + f"&batch={batch}&status=DRAFT")
+    expect(owner.get_by_role("article")).to_have_count(50)
+    owner.get_by_role("link", name="次の明細").click()
+    expect(owner.get_by_label("資格", exact=True)).to_have_value(cert)
+    expect(owner.get_by_label("状態", exact=True)).to_have_value("DRAFT")
+    assert f"batch={batch}" in owner.url
+    expect(owner.get_by_role("article").first).to_be_visible()
+    expect(owner.get_by_role("link", name="次の明細")).to_have_count(0)
+    show(f"/admin/catalog/drafts?cert={foreign}&batch={batch}")
+    expect(owner.get_by_role("article")).to_have_count(0)
+    show(f"/admin/catalog/drafts?cert={foreign}&view=receipts")
+    expect(owner.get_by_text("表示情報の明細なし", exact=False).first).to_be_visible()
+    sql(container, f"""INSERT INTO catalog_import_batches (request_uuid,certification_id,format,payload_hash,plan_hash,created_by,created)
+        SELECT UUID(),b.certification_id,b.format,b.payload_hash,b.plan_hash,b.created_by,UTC_TIMESTAMP(6)
+        FROM catalog_import_batches b JOIN JSON_TABLE('[{numbers}]', '$[*]' COLUMNS (ordinal FOR ORDINALITY)) n
+        WHERE b.id={batch}""")
+    show(history + "&view=receipts")
+    expect(owner.get_by_role("article")).to_have_count(50)
+    owner.get_by_role("link", name="次の受付").click()
+    expect(owner.get_by_label("資格", exact=True)).to_have_value(cert)
+    expect(owner.get_by_role("article").first).to_contain_text("sample-ai")
+    expect(owner.get_by_role("link", name="次の受付")).to_have_count(0)
+    print("PASS IMP-ADM-003-C qualification tabs, exact editions, navigation, scoped history and viewport checks")

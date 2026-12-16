@@ -160,7 +160,7 @@ def verify(origin, container, directory, manager, password, learner, second, sec
     assert query(f"SELECT default_exam_version_id IS NULL FROM certifications WHERE id={cert}") == "1"
     show(f"/admin/exam-versions?cert={cert}&id={exam}")
     apply("default-exam")
-    show(f"/admin/certifications?cert={empty_cert}&id={empty_cert}")
+    show(f"/admin/certifications?cert={empty_cert}&id={empty_cert}&tab=publication")
     apply("stop-certification")
 
     # Use a separate member and the normal signed practice entry point.

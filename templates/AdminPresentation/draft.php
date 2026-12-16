@@ -5,23 +5,29 @@ use App\Service\Admin\PresentationDecisions;
 $this->assign('title', '下書きの個別確認・承認');
 $kind = $item['kind'];
 $payload = $item['payload'];
-$editor = '/admin/catalog/' . (int)$item['certification_id'] . '/' . (int)$payload['exam_version_id']
-    . '/' . $kind . '?draft=' . (int)$item['id'];
+$manage = '/admin/catalog/' . (int)$item['certification_id'] . '/' . (int)$payload['exam_version_id'] . '/' . $kind;
+$editor = $manage . '?draft=' . (int)$item['id'];
+$registered = $manage . ($payload['code'] === null ? '' : '?' . http_build_query(['code' => $payload['code']]));
 $pending = $item['status'] === 'DRAFT';
 [, $label] = PresentationCatalog::KINDS[$kind];
 ?>
-<h1>下書きの個別確認・承認</h1>
-<?= $this->element('admin_content_navigation') ?>
-<p><a href="/admin/catalog/drafts?batch=<?= (int)$item['batch_id'] ?>">このバッチの明細へ</a>
-    · <a href="/admin/catalog/drafts">下書き・登録履歴</a></p>
+<?= $this->element('admin_certification_header', [
+    'qualification' => $cert, 'edition' => $exam, 'subtitle' => '下書きの個別確認・承認', 'tab' => 'publication',
+]) ?>
+<h2 class="h4">下書きの個別確認・承認</h2>
+<?php if ($exam !== null) : ?>
+    <?= $this->element('admin_certification_edition', ['edition' => $exam]) ?>
+<?php elseif ((int)$payload['exam_version_id'] > 0) : ?>
+    <p>対象試験版 ID <?= (int)$payload['exam_version_id'] ?></p>
+<?php endif; ?>
+<?php if ($this->getRequest()->getQuery('decided') === '1') : ?>
+    <p class="alert alert-success" role="status">明細の決定結果を表示しています。</p>
+<?php endif; ?>
+<p><a href="/admin/catalog/drafts?batch=<?= (int)$item['batch_id'] ?>&amp;cert=<?= (int)$cert['id'] ?>">このバッチの明細へ</a>
+    · <a href="/admin/catalog/drafts?cert=<?= (int)$cert['id'] ?>">この資格の下書き・登録履歴</a></p>
 <section class="card p-3 p-md-4 mb-4" aria-labelledby="catalog-item">
     <h2 class="h5" id="catalog-item"><?= h($label) ?> #<?= (int)$item['id'] ?>
         <?= h($payload['fields']['title'] ?? $payload['code']) ?></h2>
-    <p class="mb-1"><?= h($item['certification_name']) ?>（<?= h($item['certification_code']) ?>）
-        <?php if ($plan !== null && $plan['scope']['exam'] !== null) : ?>
-            · <?= h($plan['scope']['exam']['name']) ?>（<?= h($plan['scope']['exam']['code']) ?>）
-        <?php endif; ?>
-    </p>
     <p class="mb-1"><?= h(PresentationDecisions::STATES[$item['status']]) ?> · 改訂 <?= (int)$item['revision'] ?></p>
     <p class="mb-1">登録者 <?= h($item['submitter']) ?>
         · <?= h($this->Time->format($item['created'], 'yyyy-MM-dd HH:mm', false, 'Asia/Tokyo')) ?> JST</p>
@@ -33,6 +39,9 @@ $pending = $item['status'] === 'DRAFT';
         <p class="mb-0 text-break">決定ID <?= h($item['decision_uuid']) ?></p>
     <?php endif; ?>
 </section>
+<?php if (!$pending && ($exam !== null || $kind === 'profile')) : ?>
+    <p><a class="btn btn-outline-primary" href="<?= h($registered) ?>">登録済み情報を管理</a></p>
+<?php endif; ?>
 <?php if ($pending) : ?>
     <p><a class="btn btn-outline-primary" href="<?= h($editor) ?>">個別編集画面で補完</a></p>
     <?php if ($conflict !== null) : ?>
