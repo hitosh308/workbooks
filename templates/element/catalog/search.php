@@ -22,8 +22,6 @@
         ]) ?>
     </div>
 <?php else : ?>
-    <?= $this->Ui->field('category', '分野', 'select', ['empty' => 'すべて',
-        'value' => $categoryCode, 'options' => array_column($categories, 'name', 'code')]) ?>
     <?= $this->element('ui/button', ['label' => '検索', 'submit' => true]) ?>
 <?php endif; ?>
 <?= $this->Form->end() ?>

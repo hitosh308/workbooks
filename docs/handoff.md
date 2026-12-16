@@ -1,6 +1,7 @@
 # Codex引継ぎ
 ## 現在の作業状況
-- IMP-UI-006（`feature/imp-ui-006`、基準main `3f461a7`）は資格詳細の無料問題演習を全幅のクイック演習と均等列の通常演習・実力テスト・復習に再編。次回は対象PRの全回帰CI結果・実測時間とオーナーレビューを確認する。[実装・検証・画面キャプチャ](imp-ui-006.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ui-006)
+- IMP-UI-007（`feature/imp-ui-007`、基準main `10010d26`）はトップページのキャッチコピーを更新し、検索をキーワード入力と検索ボタンに整理。320〜1280pxの指定5幅、文字サイズ200%、ゲストと会員の検索経路を隔離環境で確認。次回はPR最新HEADの全回帰CI結果・実測時間とオーナーレビューを確認する。[実装・検証・画面キャプチャ](imp-ui-007.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ui-007)
+- IMP-UI-006は [PR #141](https://github.com/hitosh308/workbooks/pull/141) でmainに統合済み（`10010d26`）。資格詳細の無料問題演習を全幅のクイック演習と均等列の通常演習・実力テスト・復習に再編。[実装・検証・画面キャプチャ](imp-ui-006.md) · [統合後の全回帰CI](https://github.com/hitosh308/workbooks/actions/runs/49741859073)
 - IMP-UI-002〜005は [PR #140](https://github.com/hitosh308/workbooks/pull/140) でmainに統合済み（`3f461a7`）。分野への表記統一、資格検索の4条件、角丸の選択欄、スマートフォンの検索ドロワーを実装。[実装・受入・画面キャプチャ](imp-ui-002-005.md) · [統合後CI #405](https://github.com/hitosh308/workbooks/actions/runs/49733114524)
 - IMP-ADM-003-Dは [PR #137](https://github.com/hitosh308/workbooks/pull/137) でmainに統合済み（`1077ffee`）。試験版管理の4タブと、試験指標・試験日程・教材への引継ぎを実装。[操作・検証](imp-adm-003-d.md) · [統合後CI #399](https://github.com/hitosh308/workbooks/actions/runs/49721704752)
 - IMP-ADM-003-Cは [PR #136](https://github.com/hitosh308/workbooks/pull/136) でmainに統合済み（`8afc641`）。資格管理の4タブ、2つの一括登録の導線、対象資格別の下書き・承認・登録受付履歴を実装。[操作・検証](imp-adm-003-c.md) · [統合後CI #397](https://github.com/hitosh308/workbooks/actions/runs/49713096410)
@@ -56,7 +57,6 @@
 - DEV-019（PR #51）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47640532747)は3分47秒で成功。S007/S018/S045/S053/S055、API18/19、TB38/39/45/46を追加し、44表386列。[受入条件・通知・退会と判断事項](dev-019.md)
 - DEV-020はS047教材・販売先、掲載4画面、公開SEO、API20解析同意、S038〜044を統合。TB40〜42追加後は47表411列。承認済みASP・実GA4と問い合わせ実受付は初期状態で閉鎖。[受入条件・公開前の判断事項](dev-020.md)
 - DEV-021-AFF01はAFF-J01（2026年12月8日）に基づきS047の教材・販売先管理へ楽天公式テキストリンクを追加。DBは47表412列。楽天の一般公開S005・S006への限定と実機CSPをオーナーレビューに引き継ぐ。[登録・案件承認と実機受入](dev-020.md#dev-021-aff01-楽天公式テキストリンク)
-
 - UI-001（PR #53）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47647726325)は4分41秒で成功。通常・演習・管理の共通レイアウトとブランド素材を更新。[デザイン仕様](ui-design/design-system.md)をUI-002以降で再利用する。
 - UI-002（PR #54）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47651839014)は4分1秒で成功。
 - UI-003（PR #55）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47654107976)は4分24秒で成功。
