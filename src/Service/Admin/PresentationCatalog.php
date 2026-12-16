@@ -50,6 +50,30 @@ final class PresentationCatalog
         return ['cert' => $c, 'exam' => $e];
     }
 
+    /** @return array<string,mixed>|null Registered values for a qualification or one exact edition. */
+    public function registeredProfile(string $kind, int $cert, int $exam): ?array
+    {
+        return $this->snapshot($kind, $this->scope($kind, $cert, $exam), null)['row'];
+    }
+
+    /** @return list<array<string,mixed>> Registered entries for an already verified scope. */
+    public function records(string $kind, int $exam): array
+    {
+        return array_values(match ($kind) {
+            'schedule' => $this->db->execute('SELECT code,title,status,kind,rolling,
+                    exam_starts_at,exam_starts_precision,exam_ends_exclusive_at,exam_ends_precision,
+                    apply_starts_at,apply_starts_precision,apply_deadline_exclusive_at,apply_deadline_precision
+                FROM exam_occurrences WHERE exam_version_id=?
+                ORDER BY exam_starts_at,code', [$exam])->fetchAll('assoc'),
+            'materials' => $this->db->execute('SELECT m.code,m.title,m.status,m.material_type FROM materials m
+                JOIN material_exam_versions a ON a.material_id=m.id WHERE a.exam_version_id=?
+                ORDER BY a.sort_order,m.code', [$exam])->fetchAll('assoc'),
+            'images' => $this->db->execute('SELECT code,alt_text AS title,status FROM material_images
+                ORDER BY id DESC LIMIT 100')->fetchAll('assoc'),
+            default => [],
+        });
+    }
+
     /**
      * Read the current records and drafts within the selected screen.
      *
@@ -82,19 +106,7 @@ final class PresentationCatalog
             $source = $this->copySource($cert, $copy);
             $fields = $source['fields'];
         }
-        $records = match ($kind) {
-            'schedule' => $this->db->execute('SELECT code,title,status,kind,rolling,
-                    exam_starts_at,exam_starts_precision,exam_ends_exclusive_at,exam_ends_precision,
-                    apply_starts_at,apply_starts_precision,apply_deadline_exclusive_at,apply_deadline_precision
-                FROM exam_occurrences WHERE exam_version_id=?
-                ORDER BY exam_starts_at,code', [$exam])->fetchAll('assoc'),
-            'materials' => $this->db->execute('SELECT m.code,m.title,m.status,m.material_type FROM materials m
-                JOIN material_exam_versions a ON a.material_id=m.id WHERE a.exam_version_id=?
-                ORDER BY a.sort_order,m.code', [$exam])->fetchAll('assoc'),
-            'images' => $this->db->execute('SELECT code,alt_text AS title,status FROM material_images
-                ORDER BY id DESC LIMIT 100')->fetchAll('assoc'),
-            default => [],
-        };
+        $records = $this->records($kind, $exam);
         $drafts = $kind === 'images' ? [] : $this->db->execute(
             "SELECT i.id,i.revision,i.item_key,JSON_UNQUOTE(JSON_EXTRACT(i.draft_payload,'$.code')) AS code,
                     JSON_VALUE(i.draft_payload,'$.exam_version_id' RETURNING UNSIGNED) AS editor_exam

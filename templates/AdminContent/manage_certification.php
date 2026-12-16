@@ -3,14 +3,10 @@ use App\Service\Admin\CertificationManagement;
 
 $creating = $certification === null;
 $title = $creating ? '資格を登録' : '資格を編集';
-$back = $creating ? '/admin/certifications' : '/admin/certifications?' . http_build_query([
-    'cert' => $certification['id'], 'id' => $certification['id'],
-]);
 $this->assign('title', $title);
 ?>
-<?= $this->element('admin_content_navigation', ['useFieldLabel' => true]) ?>
-<p><?= $this->Html->link($creating ? '資格一覧に戻る' : '資格詳細に戻る', $back) ?></p>
-<h1><?= h($title) ?></h1>
+<?= $this->element('admin_certification_header', ['qualification' => $certification, 'subtitle' => $title]) ?>
+<?php if ($creating) : ?><h1><?= h($title) ?></h1><?php else : ?><h2 class="h4"><?= h($title) ?></h2><?php endif; ?>
 <?php if ($creating) : ?>
     <p>新しい資格は下書きとして登録されます。</p>
 <?php elseif ($certification['status'] === 'PUBLISHED') : ?>

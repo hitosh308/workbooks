@@ -6,8 +6,8 @@ $json ??= '';
 $preview ??= null;
 $inputError ??= null;
 ?>
+<?= $this->element('admin_certification_header', ['subtitle' => '表示情報の一括登録']) ?>
 <h1>表示情報の一括登録</h1>
-<?= $this->element('admin_content_navigation') ?>
 <p><a href="/admin/catalog/drafts">下書き・登録履歴</a></p>
 <p>資格紹介・試験日程は <code>certification-presentation-1</code>、教材・販売先は <code>certification-materials-1</code> を使用します。</p>
 <?php if ($inputError !== null || !empty($preview['errors'])) : ?>

@@ -15,6 +15,9 @@ final class ContentCatalog
     public const SCREENS = [
         'certifications' => '資格管理', 'exam-versions' => '試験版管理', 'questions' => '問題管理',
     ];
+    public const CERTIFICATION_TABS = [
+        'basic' => '基本情報', 'exam' => '試験情報', 'materials' => '教材', 'publication' => '公開・承認',
+    ];
     public const EXAM_VERSION_STATUSES = ['DRAFT', 'PUBLISHED', 'SUSPENDED'];
     private const TREE_PAGE_SIZE = 50;
 
@@ -42,6 +45,16 @@ final class ContentCatalog
         )->fetchAll('assoc');
 
         return array_values($rows);
+    }
+
+    /** @return array<int, array<string,mixed>> Editions for the certification detail selector. */
+    public function certificationExams(int $cert): array
+    {
+        return array_column($this->db->execute(
+            'SELECT id,code,name,status,valid_from,valid_to,test_enabled,default_test_count
+             FROM exam_versions WHERE certification_id=? ORDER BY valid_from DESC,id DESC',
+            [$cert],
+        )->fetchAll('assoc'), null, 'id');
     }
 
     /**

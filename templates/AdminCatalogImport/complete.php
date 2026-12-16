@@ -1,8 +1,9 @@
 <?php
 $this->assign('title', '資格情報の一括登録完了');
+$cert = (int)$receipt['certification_id'];
 ?>
+<?= $this->element('admin_certification_header', ['subtitle' => '資格情報の一括登録完了']) ?>
 <h1>資格情報の一括登録が完了しました</h1>
-<?= $this->element('admin_content_navigation') ?>
 <?php if ($receipt['replayed']) : ?>
     <p class="alert alert-info" role="status">同じ入力の再送を受け付けました。登録済みの受付結果を表示しています。</p>
 <?php endif; ?>
@@ -10,13 +11,13 @@ $this->assign('title', '資格情報の一括登録完了');
     <dt class="col-sm-4">受付ID</dt>
     <dd class="col-sm-8"><code><?= h($receipt['request_id']) ?></code></dd>
     <dt class="col-sm-4">対象資格</dt>
-    <dd class="col-sm-8"><?= h($code) ?>（管理ID <?= h($receipt['certification_id']) ?>）</dd>
+    <dd class="col-sm-8"><a href="/admin/certifications?cert=<?= $cert ?>&amp;id=<?= $cert ?>"><?= h($code) ?></a>（管理ID <?= $cert ?>）</dd>
     <dt class="col-sm-4">表示情報の下書き</dt>
     <dd class="col-sm-8"><?= count($receipt['draft_ids']) ?>件</dd>
 </dl>
 <?php if ($receipt['draft_ids']) : ?>
     <p>表示情報を公開するには、明細ごとに差分を確認して個別承認します。</p>
-    <p><a href="/admin/catalog/drafts?batch=<?= h($receipt['id']) ?>">この受付の下書き一覧</a></p>
+    <p><a href="/admin/catalog/drafts?batch=<?= h($receipt['id']) ?>&amp;cert=<?= $cert ?>">この受付の下書き一覧</a></p>
     <ul>
         <?php foreach ($receipt['draft_ids'] as $id) : ?>
             <li><a href="/admin/catalog/drafts/<?= h($id) ?>">下書き #<?= h($id) ?> の個別承認</a></li>
@@ -25,4 +26,5 @@ $this->assign('title', '資格情報の一括登録完了');
 <?php else : ?>
     <p>この受付の処理は完了しました。表示情報の下書きはありません。</p>
 <?php endif; ?>
+<p><a href="/admin/catalog/drafts?cert=<?= $cert ?>&amp;view=receipts">この資格の登録受付の履歴</a></p>
 <p><a href="<?= h($path) ?>">資格情報の一括登録へ</a></p>

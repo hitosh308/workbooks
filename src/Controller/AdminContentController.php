@@ -7,6 +7,8 @@ use App\Service\Admin\AdminDenied;
 use App\Service\Admin\CertificationManagement;
 use App\Service\Admin\ContentCatalog;
 use App\Service\Admin\ContentChanges;
+use App\Service\Admin\PresentationCatalog;
+use App\Service\Admin\PresentationDecisions;
 use App\Service\Admin\QuestionTree;
 use Cake\Datasource\ConnectionManager;
 use Cake\Http\Response;
@@ -17,6 +19,8 @@ final class AdminContentController extends AdminController
     private CertificationManagement $certifications;
     private ContentChanges $changes;
     private QuestionTree $questionTree;
+    private PresentationCatalog $presentation;
+    private PresentationDecisions $decisions;
 
     /** @inheritDoc */
     public function initialize(): void
@@ -28,6 +32,8 @@ final class AdminContentController extends AdminController
         $this->certifications = new CertificationManagement($db);
         $this->changes = new ContentChanges($db, $this->catalog);
         $this->questionTree = new QuestionTree($db);
+        $this->presentation = new PresentationCatalog($db);
+        $this->decisions = new PresentationDecisions($db, $this->presentation);
     }
 
     /** Search the selected collection or preview one scoped record. */
@@ -42,7 +48,7 @@ final class AdminContentController extends AdminController
 
                     $detail = $this->catalog->detail($section, $cert, $id);
                     if ($section === 'certifications') {
-                        $detail['categories'] = $this->certifications->categories($cert);
+                        return compact('id', 'detail', 'owner') + $this->certificationDetail($detail['certification']);
                     }
                     $previews = [];
                     foreach ($detail['versions'] ?? [] as $v) {
@@ -89,6 +95,7 @@ final class AdminContentController extends AdminController
             $this->set($data + ['section' => $section]);
 
             return $this->render(match (true) {
+                isset($data['tab']) => 'certification',
                 isset($data['detail']) => 'detail',
                 isset($data['tree']) => $section === 'questions' ? 'questions' : 'exam_versions',
                 default => 'index',
@@ -96,6 +103,41 @@ final class AdminContentController extends AdminController
         } catch (AdminDenied $error) {
             return $this->rejected($error);
         }
+    }
+
+    /**
+     * @param array<string,mixed> $certification Verified qualification.
+     * @return array<string,mixed>
+     */
+    private function certificationDetail(array $certification): array
+    {
+        $tab = $this->request->getQuery('tab', 'basic');
+        if (!is_string($tab) || !isset(ContentCatalog::CERTIFICATION_TABS[$tab])) {
+            throw new AdminDenied('資格の管理項目を確認してください。', 422);
+        }
+        $cert = (int)$certification['id'];
+        $editions = $this->catalog->certificationExams($cert);
+        $requested = $this->request->getQuery('exam');
+        if ($requested === null) {
+            $edition = $editions[$certification['default_exam_version_id']] ?? (reset($editions) ?: null);
+        } else {
+            $edition = $editions[ContentChanges::id($requested)]
+                ?? throw new AdminDenied('対象資格と試験版の所属を確認してください。', 404);
+        }
+        $exam = (int)($edition['id'] ?? 0);
+
+        return compact('tab', 'certification', 'editions', 'edition') + match ($tab) {
+            'basic' => [
+                'categories' => $this->certifications->categories($cert),
+                'profile' => $this->presentation->registeredProfile('profile', $cert, 0),
+            ],
+            'exam' => $edition === null ? [] : [
+                'metrics' => $this->presentation->registeredProfile('metrics', $cert, $exam),
+                'schedule' => $this->presentation->records('schedule', $exam),
+            ],
+            'materials' => ['materials' => $edition === null ? [] : $this->presentation->records('materials', $exam)],
+            'publication' => ['pending' => array_slice($this->decisions->history(0, 0, 'DRAFT', $cert), 0, 5)],
+        };
     }
 
     /** Display the OWNER form or commit a reauthenticated certification change. */
@@ -132,11 +174,18 @@ final class AdminContentController extends AdminController
 
             return $this->render('manage_certification');
         } catch (AdminDenied $error) {
-            if (in_array($error->getCode(), [404, 409, 422], true)) {
-                $this->set(['message' => $error->getMessage(), 'path' => $path]);
-                $this->setResponse($this->response->withStatus($error->getCode()));
-
-                return $this->render('certification_error');
+            if ($this->request->is('post')) {
+                return $this->certificationError(
+                    $error,
+                    $path,
+                    $target === null ? '資格を登録' : '資格を編集',
+                    'basic',
+                    fn(): array => $target === null ? [] : $this->presentation->scope(
+                        'profile',
+                        ContentChanges::id($target),
+                        0,
+                    ),
+                );
             }
 
             return $this->rejected($error);
@@ -209,8 +258,36 @@ final class AdminContentController extends AdminController
 
             return $this->response->withStatus(303)->withLocation('/admin/' . $section . '?' .
                 http_build_query(['id' => $input['id'], 'cert' => $input['cert']]
-                    + ($operation === 'detach-material' ? ['panel' => 'materials'] : [])));
+                    + match ($operation) {
+                        'detach-material' => ['panel' => 'materials'],
+                        'stop-certification' => ['tab' => 'publication'],
+                        default => [],
+                    }));
         } catch (AdminDenied $error) {
+            if (in_array($operation, ['stop-certification', 'detach-material'], true)) {
+                $detach = $operation === 'detach-material';
+                try {
+                    $cert = ContentChanges::id($input['cert'] ?? null);
+                    $id = ContentChanges::id($input['id'] ?? null);
+                } catch (AdminDenied) {
+                    return $this->rejected($error);
+                }
+                $tab = $detach ? 'materials' : 'publication';
+                $retry = '/admin/' . $section . '?' . http_build_query([
+                    'cert' => $cert, 'id' => $id,
+                ] + ($detach ? ['panel' => $tab] : ['tab' => $tab]));
+
+                return $this->certificationError(
+                    $error,
+                    $retry,
+                    $detach ? '対応教材の関連付け' : '資格の公開状態',
+                    $tab,
+                    fn(): array => $detach
+                        ? $this->presentation->scope('materials', $cert, $id)
+                        : ['cert' => $this->catalog->detail('certifications', $cert, $id)['certification']],
+                );
+            }
+
             return $this->rejected($error);
         }
     }
