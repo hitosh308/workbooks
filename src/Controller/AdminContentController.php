@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Controller;
 
 use App\Service\Admin\AdminDenied;
+use App\Service\Admin\CertificationManagement;
 use App\Service\Admin\ContentCatalog;
 use App\Service\Admin\ContentChanges;
 use App\Service\Admin\QuestionTree;
@@ -13,6 +14,7 @@ use Cake\Http\Response;
 final class AdminContentController extends AdminController
 {
     private ContentCatalog $catalog;
+    private CertificationManagement $certifications;
     private ContentChanges $changes;
     private QuestionTree $questionTree;
 
@@ -23,6 +25,7 @@ final class AdminContentController extends AdminController
         /** @var \Cake\Database\Connection $db */
         $db = ConnectionManager::get('default');
         $this->catalog = new ContentCatalog($db, $this->getTableLocator());
+        $this->certifications = new CertificationManagement($db);
         $this->changes = new ContentChanges($db, $this->catalog);
         $this->questionTree = new QuestionTree($db);
     }
@@ -31,12 +34,16 @@ final class AdminContentController extends AdminController
     public function index(string $section): Response
     {
         try {
-            $data = $this->auth->contentScreen($this->token, function () use ($section): array {
+            $data = $this->auth->contentScreen($this->token, function (string $role) use ($section): array {
+                $owner = $role === 'OWNER';
                 if ($this->request->getQuery('id') !== null) {
                     $cert = ContentChanges::id($this->request->getQuery('cert'));
                     $id = ContentChanges::id($this->request->getQuery('id'));
 
                     $detail = $this->catalog->detail($section, $cert, $id);
+                    if ($section === 'certifications') {
+                        $detail['categories'] = $this->certifications->categories($cert);
+                    }
                     $previews = [];
                     foreach ($detail['versions'] ?? [] as $v) {
                         $previews[$v['id']] = $this->catalog->preview(
@@ -46,7 +53,7 @@ final class AdminContentController extends AdminController
                         );
                     }
 
-                    return compact('id', 'cert', 'detail', 'previews');
+                    return compact('id', 'cert', 'detail', 'previews', 'owner');
                 }
                 $q = $this->request->getQuery('q', '');
                 $page = ContentChanges::id($this->request->getQuery('page', '1'));
@@ -77,7 +84,7 @@ final class AdminContentController extends AdminController
                 $rows = $this->catalog->searchCertifications($q, ($page - 1) * 50);
                 $more = count($rows) > 50;
 
-                return compact('page', 'q', 'more') + ['rows' => array_slice($rows, 0, 50)];
+                return compact('page', 'q', 'more', 'owner') + ['rows' => array_slice($rows, 0, 50)];
             });
             $this->set($data + ['section' => $section]);
 
@@ -87,6 +94,51 @@ final class AdminContentController extends AdminController
                 default => 'index',
             });
         } catch (AdminDenied $error) {
+            return $this->rejected($error);
+        }
+    }
+
+    /** Display the OWNER form or commit a reauthenticated certification change. */
+    public function manageCertification(?string $target = null): Response
+    {
+        $path = $this->request->getPath();
+        try {
+            if ($this->request->is('post')) {
+                $input = $this->request->getData();
+                $result = $this->auth->importOperation(
+                    $this->token,
+                    $target === null ? 'catalog-certification-create' : 'catalog-certification-edit',
+                    fn(): array => $this->certifications->save(
+                        $target === null ? null : ContentChanges::id($target),
+                        $input,
+                    ),
+                    password: is_string($input['current'] ?? null) ? $input['current'] : '',
+                    targetType: 'certifications',
+                    ownerOnly: true,
+                );
+                $id = $result['id'];
+
+                return $this->response->withStatus(303)
+                    ->withLocation('/admin/certifications?' . http_build_query(['cert' => $id, 'id' => $id]));
+            }
+            $form = $this->auth->contentScreen($this->token, function (string $role) use ($target): array {
+                if ($role !== 'OWNER') {
+                    throw new AdminDenied('資格の登録・編集はOWNERのみ操作できます。', 403);
+                }
+
+                return $this->certifications->form($target === null ? null : ContentChanges::id($target));
+            });
+            $this->set($form + ['path' => $path]);
+
+            return $this->render('manage_certification');
+        } catch (AdminDenied $error) {
+            if (in_array($error->getCode(), [404, 409, 422], true)) {
+                $this->set(['message' => $error->getMessage(), 'path' => $path]);
+                $this->setResponse($this->response->withStatus($error->getCode()));
+
+                return $this->render('certification_error');
+            }
+
             return $this->rejected($error);
         }
     }

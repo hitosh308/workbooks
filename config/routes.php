@@ -172,6 +172,10 @@ return function (RouteBuilder $routes): void {
         $builder->connect('/admin/categories/{operation}/{id}', 'AdminCategories::manage')
             ->setMethods(['GET', 'HEAD', 'POST'])
             ->setPatterns(['operation' => 'edit|delete', 'id' => '[1-9][0-9]{0,17}'])->setPass(['operation', 'id']);
+        $builder->connect('/admin/certifications/create', 'AdminContent::manageCertification')
+            ->setMethods(['GET', 'HEAD', 'POST']);
+        $builder->connect('/admin/certifications/edit/{id}', 'AdminContent::manageCertification')
+            ->setMethods(['GET', 'HEAD', 'POST'])->setPatterns(['id' => '[1-9][0-9]*'])->setPass(['id']);
         $sections = 'certifications|exam-versions|questions';
         $builder->get('/admin/{section}', 'AdminContent::index')
             ->setPatterns(['section' => $sections])->setPass(['section']);

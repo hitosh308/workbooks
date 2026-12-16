@@ -9,13 +9,39 @@ $form = fn($action, $target, $label, $exam = 0) => $this->element('admin_content
     'cert' => $cert, 'id' => $id, 'detail' => $detail, 'section' => $section,
 ]);
 ?>
-<?= $this->element('admin_content_navigation') ?>
+<?= $this->element('admin_content_navigation', ['useFieldLabel' => $section === 'certifications']) ?>
 <?php if (!isset($detail['exam'])) : ?>
     <h1><?= h($title) ?></h1>
     <p><?= h($c['name']) ?> · <?= h($c['code']) ?> · <?= $this->element('admin_status', ['status' => $c['status']]) ?></p>
 <?php endif; ?>
 <?php if ($section === 'certifications') : ?>
-    <p><a class="btn btn-outline-primary" href="/admin/catalog/<?= (int)$cert ?>/0/profile">資格紹介情報を管理</a></p>
+    <p class="d-flex flex-wrap gap-2">
+        <?php if ($owner) : ?>
+            <a class="btn btn-primary" href="/admin/certifications/edit/<?= (int)$id ?>">基本情報・関連分野を編集</a>
+        <?php endif; ?>
+        <a class="btn btn-outline-primary" href="/admin/catalog/<?= (int)$cert ?>/0/profile">資格紹介情報を管理</a>
+    </p>
+    <h2 class="h4">基本情報</h2>
+    <dl class="row text-break">
+        <dt class="col-sm-4">資格コード</dt><dd class="col-sm-8"><code><?= h($c['code']) ?></code></dd>
+        <dt class="col-sm-4">資格名</dt><dd class="col-sm-8"><?= h($c['name']) ?></dd>
+        <dt class="col-sm-4">概要</dt><dd class="col-sm-8"><?= nl2br(h($c['description'] ?? '未設定')) ?></dd>
+        <dt class="col-sm-4">主催団体</dt><dd class="col-sm-8"><?= h($c['organization'] ?? '未設定') ?></dd>
+        <dt class="col-sm-4">公式サイトURL</dt>
+        <dd class="col-sm-8"><?= is_string($c['official_url']) && QuestionMarkdown::isAllowedLink($c['official_url'])
+            ? $this->Ui->externalLink($c['official_url'], $c['official_url'], 'noopener noreferrer')
+            : h($c['official_url'] ?? '未設定') ?></dd>
+    </dl>
+    <h2 class="h4">関連分野</h2>
+    <?php if ($detail['categories']) : ?>
+        <ul class="list-group mb-4">
+            <?php foreach ($detail['categories'] as $category) : ?>
+                <li class="list-group-item"><?= $this->element('admin_certification_category', compact('category')) ?></li>
+            <?php endforeach; ?>
+        </ul>
+    <?php else : ?>
+        <p>関連分野は未設定です。</p>
+    <?php endif; ?>
     <?php if ($c['status'] === 'PUBLISHED') : ?>
         <?= $form('stop-certification', $id, '資格を停止') ?>
     <?php endif; ?>

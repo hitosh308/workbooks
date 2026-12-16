@@ -332,13 +332,14 @@ final class AdminAuth
     }
 
     /** @return array<string,mixed>|false */
-    private function account(string $login): array|false
+    private function account(string|int $identity): array|false
     {
-        if (!preg_match('/\A[A-Za-z0-9._-]{1,64}\z/', $login)) {
+        if (is_string($identity) && !preg_match('/\A[A-Za-z0-9._-]{1,64}\z/', $identity)) {
             return false;
         }
-        $actor = $this->db->execute('SELECT *,temporary_password_expires_at > UTC_TIMESTAMP(6) AS temporary_valid,
-            locked_until <= UTC_TIMESTAMP(6) AS unlocked FROM admins WHERE login_id=? FOR UPDATE', [$login])
+        $column = is_int($identity) ? 'id' : 'login_id';
+        $actor = $this->db->execute("SELECT *,temporary_password_expires_at > UTC_TIMESTAMP(6) AS temporary_valid,
+            locked_until <= UTC_TIMESTAMP(6) AS unlocked FROM admins WHERE $column=? FOR UPDATE", [$identity])
             ->fetch('assoc');
         if ($actor && $actor['status'] === 'LOCKED' && (int)$actor['unlocked']) {
             $actor['status'] = $actor['password_changed_at'] === null ? 'PENDING' : 'ACTIVE';
@@ -360,14 +361,15 @@ final class AdminAuth
         bool $auditDenial = true,
     ): array {
         $hash = $this->digest($token);
-        $login = $this->db->execute('SELECT a.login_id FROM admins a JOIN admin_sessions s ON a.id=s.admin_id
-            WHERE s.token_hash=UNHEX(?)', [$hash])->fetchColumn(0);
+        $adminId = (int)$this->db->execute('SELECT admin_id FROM admin_sessions WHERE token_hash=UNHEX(?)', [$hash])
+            ->fetchColumn(0);
         $actor = false;
-        if (is_string($login)) {
-            $actor = $touch ? $this->account($login)
+        if ($adminId > 0) {
+            // Match the directory lock's primary index before taking the session lock.
+            $actor = $touch ? $this->account($adminId)
                 : $this->db->execute(
-                    'SELECT id,role,status FROM admins WHERE login_id=? FOR UPDATE',
-                    [$login],
+                    'SELECT id,role,status FROM admins WHERE id=? FOR UPDATE',
+                    [$adminId],
                 )->fetch('assoc');
         }
         $session = $this->db->execute(
