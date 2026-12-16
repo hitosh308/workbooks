@@ -7,6 +7,12 @@ $items = $navigation ?? [
     ['label' => 'マイページ', 'url' => '/mypage',
         'active' => $this->getRequest()->getPath() === '/mypage'],
 ];
+$mainNavigationIcons = [
+    '/' => 'm3 10 9-7 9 7v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1z M9 21v-7h6v7',
+    '/certifications' => 'M18 11a7 7 0 1 1-14 0 7 7 0 0 1 14 0z m-2 5 4 4',
+    '/review' => 'M12 7v14 M12 7C9 4 5 3 2 4v14c4-1 7 0 10 3 3-3 6-4 10-3V4c-3-1-7 0-10 3z',
+    '/mypage' => 'M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0z M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2',
+];
 $guestRelease = \App\Service\Release\ReleaseMode::guest();
 if (!$guestRelease) {
     $memberLogoutContext ??= $this->getRequest()->getAttribute('memberLogoutContext');
@@ -20,7 +26,8 @@ if (!$guestRelease) {
     <div class="container ui-header-row">
         <?= $this->Html->link($this->element('ui/brand'), '/', ['class' => 'ui-brand', 'escapeTitle' => false]) ?>
         <?= $this->element('ui/navigation', [
-            'label' => 'メインナビゲーション', 'class' => 'd-none d-md-block', 'items' => $items,
+            'label' => 'メインナビゲーション', 'class' => 'ui-main-nav d-none d-md-block',
+            'items' => $items, 'icons' => $mainNavigationIcons,
         ]) ?>
         <?php if (!$guestRelease && is_string($memberLogoutContext)) : ?>
             <nav aria-label="アカウント" class="d-flex align-items-center flex-wrap">
@@ -50,6 +57,7 @@ if (!$guestRelease) {
     </div>
 </footer>
 <?= $this->element('ui/navigation', [
-    'label' => 'メインナビゲーション', 'class' => 'ui-bottom-nav d-md-none', 'items' => $items,
+    'label' => 'メインナビゲーション', 'class' => 'ui-main-nav ui-bottom-nav d-md-none',
+    'items' => $items, 'icons' => $mainNavigationIcons,
 ]) ?>
 <?= $this->element('ui/document_end') ?>

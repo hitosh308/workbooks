@@ -7,6 +7,8 @@ use App\Controller\Dev\UiPreviewController;
 use Cake\Core\Configure;
 use Cake\TestSuite\IntegrationTestTrait;
 use Cake\TestSuite\TestCase;
+use DOMDocument;
+use DOMXPath;
 
 final class UiPreviewControllerTest extends TestCase
 {
@@ -41,8 +43,30 @@ final class UiPreviewControllerTest extends TestCase
         $this->assertHeader('Cache-Control', 'no-store');
         $this->assertResponseContains('パンくずリスト');
         $this->assertResponseContains('ui-bottom-nav');
-        // The header and mobile navigation both provide the catalog link.
-        $this->assertSame(2, substr_count((string)$this->_response->getBody(), 'href="/certifications"'));
+        $document = new DOMDocument();
+        $document->loadHTML((string)$this->_response->getBody(), LIBXML_NOERROR);
+        $xpath = new DOMXPath($document);
+        $menus = $xpath->query('//nav[@aria-label="メインナビゲーション"]');
+        $this->assertCount(2, $menus);
+        $items = ['/' => 'ホーム', '/certifications' => '資格検索', '/review' => '復習', '/mypage' => 'マイページ'];
+        foreach ($menus as $menu) {
+            $links = $xpath->query('./ul/li/a', $menu);
+            $this->assertCount(4, $links);
+            $paths = [];
+            foreach ($items as $url => $label) {
+                $link = $xpath->query('./ul/li/a[@href="' . $url . '"]', $menu);
+                $this->assertCount(1, $link);
+                $this->assertSame($label, trim($link->item(0)->textContent));
+                $path = $xpath->evaluate(
+                    'string(./svg[@aria-hidden="true" and @focusable="false" and @stroke="currentColor"]/path/@d)',
+                    $link->item(0),
+                );
+                $this->assertNotEmpty($path);
+                $paths[] = $path;
+            }
+            $this->assertCount(4, array_unique($paths));
+        }
+        $this->assertCount(8, $xpath->query('//svg[@class="ui-nav-icon"]'));
         $this->assertResponseNotContains('管理コンソール');
     }
 
@@ -54,6 +78,7 @@ final class UiPreviewControllerTest extends TestCase
         $this->assertResponseContains('自信度（任意）');
         $this->assertResponseContains('data-dialog="finish"');
         $this->assertResponseNotContains('ui-bottom-nav');
+        $this->assertResponseNotContains('ui-nav-icon');
         $this->assertResponseNotContains('購入は任意');
         $this->assertResponseNotContains('正解');
         $this->assertResponseNotContains('根拠資料');
@@ -66,6 +91,7 @@ final class UiPreviewControllerTest extends TestCase
         $this->assertResponseContains('管理コンソール');
         $this->assertResponseContains('管理者アカウント管理');
         $this->assertResponseNotContains('ui-bottom-nav');
+        $this->assertResponseNotContains('ui-nav-icon');
         $this->get('/admin');
         $this->assertResponseCode(403);
         $this->assertHeader('Cache-Control', 'private, no-store');
