@@ -632,6 +632,113 @@ def check_catalog_search(browser, origin):
     print("IMP-UI-002〜005 PASS: 7幅・文字拡大、モーダル、キーボード・タップ、フォーム・JS無効")
 
 
+def check_catalog_exercise(browser, origin, screenshots, container):
+    context = browser.new_context(viewport={"width": 390, "height": 844}, has_touch=True)
+    page = context.new_page()
+    path = origin + "/certifications/sample-ai"
+    assert page.goto(path).ok
+    section = page.get_by_role("region", name="無料問題演習")
+    quick = section.get_by_role("button", name="クイック演習（全分野から5問）")
+    actions = section.locator(".catalog-exercise-actions > a")
+    expect(actions).to_have_text(["通常演習", "実力テスト", "復習"])
+    expect(section.get_by_text("ログインなしでも利用できます。", exact=True)).to_have_count(0)
+    expect(section.locator('a[href="#catalog-learning"]')).to_have_count(0)
+    for title in ("学習状況", "出題分野"):
+        expect(page.get_by_role("heading", name=title, exact=True)).to_be_visible()
+
+    for width in (320, 390, 768, 1280):
+        page.set_viewport_size({"width": width, "height": 900 if width == 1280 else 844})
+        for scale in (100, 200):
+            page.locator("html").evaluate("(el, size) => el.style.fontSize = size", f"{scale}%")
+            assert page.evaluate("document.documentElement.scrollWidth === innerWidth"), (width, scale)
+            buttons = [quick, *actions.all()]
+            top, *lower = section.locator(".catalog-exercise-button").evaluate_all(
+                "buttons => buttons.map(button => button.getBoundingClientRect().toJSON())"
+            )
+            assert top["bottom"] < lower[0]["top"], (width, scale, top, lower)
+            assert abs(top["x"] - lower[0]["x"]) < 1
+            assert abs(top["x"] + top["width"] - lower[-1]["x"] - lower[-1]["width"]) < 1
+            assert all(abs(box["height"] - top["height"]) < 1 for box in lower)
+            assert all(box["y"] == lower[0]["y"] and abs(box["width"] - lower[0]["width"]) < 1 for box in lower)
+            assert all(left["x"] + left["width"] < right["x"] for left, right in zip(lower, lower[1:]))
+            assert top["height"] >= 52 * scale / 100
+            if scale == 100:
+                assert top["height"] == 52
+            for button in buttons:
+                expect(button.locator("svg[aria-hidden=true] path")).to_have_count(1)
+                assert button.evaluate("""el => {
+                    const bounds = el.getBoundingClientRect();
+                    const range = document.createRange();
+                    range.selectNodeContents(el.querySelector('span'));
+                    const icon = el.querySelector('svg').getBoundingClientRect();
+                    return [...range.getClientRects()].every(rect =>
+                        rect.left >= bounds.left && rect.right <= bounds.right &&
+                        rect.top >= bounds.top - 1 && rect.bottom <= bounds.bottom + 1 &&
+                        (icon.right <= rect.left || icon.bottom <= rect.top + 1));
+                }"""), (width, scale, button.inner_text())
+            expect(quick).to_have_css("background-color", "rgb(0, 104, 188)")
+            for button in buttons[1:]:
+                expect(button).to_have_css("background-color", "rgb(255, 255, 255)")
+                expect(button).to_have_css("border-top-color", "rgb(115, 129, 154)")
+                expect(button).to_have_css("border-top-width", "1px")
+            if scale == 100 and width in (390, 1280):
+                section.scroll_into_view_if_needed()
+                section.evaluate("el => el.scrollIntoView({block: 'center', behavior: 'instant'})")
+                page.screenshot(path=screenshots / f"catalog-exercise-{width}.png")
+
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.locator("html").evaluate("el => el.style.removeProperty('font-size')")
+    quick.focus()
+    for action in actions.all():
+        page.keyboard.press("Tab")
+        expect(action).to_be_focused()
+        expect(action).to_have_css("outline-style", "solid")
+    page.keyboard.press("Shift+Tab")
+    page.keyboard.press("Enter")
+    expect(page).to_have_url(origin + "/mock-test/setup?certification_code=sample-ai&exam_version_code=2026")
+    expect(page.get_by_role("heading", name="実力テスト設定")).to_be_visible()
+    assert page.goto(path).ok
+    section.get_by_role("link", name="復習", exact=True).tap(position={"x": 5, "y": 5})
+    expect(page).to_have_url(origin + "/review?certification_code=sample-ai")
+    expect(page.get_by_role("heading", name="復習メニュー")).to_be_visible()
+
+    assert page.goto(path + "/2025").ok
+    expect(quick).to_have_count(0)
+    expect(actions).to_have_text(["復習"])
+    expect(actions.first).to_have_attribute("href", "/review?certification_code=sample-ai&exam_version_code=2025")
+    expect(section.get_by_role("link", name="資格詳細へ")).to_have_attribute("href", "/certifications/sample-ai")
+
+    def set_test_enabled(value):
+        sql(container, f"""UPDATE exam_versions e JOIN certifications c ON c.default_exam_version_id=e.id
+            SET e.test_enabled={value} WHERE c.code='sample-ai'""")
+
+    set_test_enabled(0)
+    try:
+        assert page.goto(path).ok
+        expect(quick).to_be_visible()
+        expect(actions).to_have_text(["通常演習", "復習"])
+        assert abs(actions.first.bounding_box()["width"] - actions.last.bounding_box()["width"]) < 1
+        expect(section.get_by_text("この試験版では実力テストを提供していません。", exact=True)).to_be_visible()
+    finally:
+        set_test_enabled(1)
+
+    assert page.goto(origin + "/certifications/sample-empty").ok
+    expect(quick).to_have_count(0)
+    expect(actions).to_have_text(["復習"])
+    expect(section.get_by_text("収録問題は準備中です。演習は開始できません。", exact=True)).to_be_visible()
+    sql(container, "UPDATE certifications SET default_exam_version_id=NULL WHERE code='sample-empty'")
+    try:
+        assert page.reload().ok
+        expect(section.get_by_text("演習は準備中です。", exact=True)).to_be_visible()
+        expect(section.get_by_role("button")).to_have_count(0)
+        expect(section.get_by_role("link")).to_have_count(0)
+    finally:
+        sql(container, """UPDATE certifications c JOIN exam_versions e ON e.certification_id=c.id AND e.code='2026'
+            SET c.default_exam_version_id=e.id WHERE c.code='sample-empty'""")
+    context.close()
+    print("IMP-UI-006 PASS: 4 widths × 2 text sizes, keyboard/focus/touch, alternate catalog actions")
+
+
 def run(origin, screenshots, executable, container):
     screenshots.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright, tempfile.TemporaryDirectory(prefix="dev008-browser-") as profile:
@@ -640,6 +747,7 @@ def run(origin, screenshots, executable, container):
         launch = {"executable_path": executable, "args": ["--no-sandbox"]}
         search_browser = chromium.launch(**launch)
         check_catalog_search(search_browser, origin)
+        check_catalog_exercise(search_browser, origin, screenshots, container)
         search_browser.close()
         persistent = chromium.launch_persistent_context(profile, viewport={"width": 320, "height": 844}, **launch)
         page = persistent.pages[0]
@@ -658,14 +766,13 @@ def run(origin, screenshots, executable, container):
         official = page.get_by_role("link", name="公式サイト", exact=True)
         check_external_popup(page, official, "https://example.invalid/")
         check_external_popup(page, official, "https://example.invalid/", keyboard=True)
-        # The guest-only header logo already overflows at 320px with doubled text on main.
-        zoom_width = 390 if os.environ.get("DEV021_GUEST_RELEASE") == "1" else 320
-        capture_external_links(page, screenshots, "certification", zoom_width)
-        internal = page.get_by_role("link", name="演習設定")
+        capture_external_links(page, screenshots, "certification")
+        internal = page.get_by_role("link", name="通常演習", exact=True)
         assert internal.get_attribute("target") is None
         assert internal.evaluate("el => getComputedStyle(el, '::after').maskImage") == "none"
         internal.click()
         assert len(persistent.pages) == 1
+        expect(page.get_by_role("heading", name="演習設定", exact=True)).to_be_visible()
         expect(page.locator('select[name="question_count"]')).to_have_value("10")
         page.locator('select[name="question_count"]').select_option("5")
         page.locator('select[name="order"]').select_option("REGISTERED")

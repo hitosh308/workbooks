@@ -5,5 +5,8 @@ if (isset($operationKind)) {
 ?>
 <?= $this->Form->create(null, ['url' => $url, 'class' => 'd-inline-block']) ?>
 <?= $this->element('ui/practice_fields', ['fields' => $fields]) ?>
-<?= $this->element('ui/button', ['label' => $label, 'submit' => true, 'variant' => $variant ?? 'primary']) ?>
+<?= $this->element('ui/button', [
+    'label' => $label, 'submit' => true, 'variant' => $variant ?? 'primary',
+    'iconPath' => $iconPath ?? null, 'buttonClass' => $buttonClass ?? '',
+]) ?>
 <?= $this->Form->end() ?>

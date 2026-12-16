@@ -1,6 +1,7 @@
 # Codex引継ぎ
 ## 現在の作業状況
-- IMP-UI-002〜005（`feature/imp-ui-002-005`、基準main `4eef2801`）は、分野への表記統一、資格検索の4条件、角丸の選択欄、スマートフォンの検索ドロワーを実装。IMP-UI-001の [PR #139](https://github.com/hitosh308/workbooks/pull/139) 統合と [基準CI #403](https://github.com/hitosh308/workbooks/actions/runs/49729016612) の全17ジョブ成功を着手前に確認。次回はPR最新HEADのCI結果・実測時間とオーナーレビューを確認する。[実装・受入・画面キャプチャ](imp-ui-002-005.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ui-002-005)
+- IMP-UI-006（`feature/imp-ui-006`、基準main `3f461a7`）は資格詳細の無料問題演習を全幅のクイック演習と均等列の通常演習・実力テスト・復習に再編。次回は対象PRの全回帰CI結果・実測時間とオーナーレビューを確認する。[実装・検証・画面キャプチャ](imp-ui-006.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ui-006)
+- IMP-UI-002〜005は [PR #140](https://github.com/hitosh308/workbooks/pull/140) でmainに統合済み（`3f461a7`）。分野への表記統一、資格検索の4条件、角丸の選択欄、スマートフォンの検索ドロワーを実装。[実装・受入・画面キャプチャ](imp-ui-002-005.md) · [統合後CI #405](https://github.com/hitosh308/workbooks/actions/runs/49733114524)
 - IMP-ADM-003-Dは [PR #137](https://github.com/hitosh308/workbooks/pull/137) でmainに統合済み（`1077ffee`）。試験版管理の4タブと、試験指標・試験日程・教材への引継ぎを実装。[操作・検証](imp-adm-003-d.md) · [統合後CI #399](https://github.com/hitosh308/workbooks/actions/runs/49721704752)
 - IMP-ADM-003-Cは [PR #136](https://github.com/hitosh308/workbooks/pull/136) でmainに統合済み（`8afc641`）。資格管理の4タブ、2つの一括登録の導線、対象資格別の下書き・承認・登録受付履歴を実装。[操作・検証](imp-adm-003-c.md) · [統合後CI #397](https://github.com/hitosh308/workbooks/actions/runs/49713096410)
 - IMP-ADM-003-Aは [PR #134](https://github.com/hitosh308/workbooks/pull/134) でmainに統合済み（`5a92e0a`）。カテゴリ管理、アイコン設定、資格情報一括登録・S050の参照限定を実装。資格情報JSON制作スキルの更新と配備は別工程。[設計・検証](imp-adm-003-a.md) · [画面キャプチャ](ui-design/imp-adm-003-a/) · [統合後CI #393](https://github.com/hitosh308/workbooks/actions/runs/49699549025)
@@ -58,7 +59,6 @@
 
 - UI-001（PR #53）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47647726325)は4分41秒で成功。通常・演習・管理の共通レイアウトとブランド素材を更新。[デザイン仕様](ui-design/design-system.md)をUI-002以降で再利用する。
 - UI-002（PR #54）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47651839014)は4分1秒で成功。
-
 - UI-003（PR #55）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47654107976)は4分24秒で成功。
 - UI-004（PR #56）はmain統合済み。[統合後の全回帰](https://github.com/hitosh308/workbooks/actions/runs/47656553927)はマージコミット `cc33c5d` で4分27秒、成功。
 - UI-005（PR #57）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47659476257)は4分18秒で成功。
