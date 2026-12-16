@@ -79,19 +79,20 @@ require __DIR__ . '/seo.php';
                 'url' => '/certifications', 'actionLabel' => '資格一覧へ',
             ]) ?>
         <?php endif; ?>
-        <div class="row row-cols-1 <?= $home ? 'row-cols-md-2 row-cols-lg-3' : '' ?> g-3 mb-4">
+        <div class="row row-cols-1 <?= $home ? 'catalog-home-cards row-cols-md-2 row-cols-lg-3 g-lg-4' : '' ?> g-3 mb-4">
         <?php foreach ($items as $item) :
             $standardId = $item['default_exam_version_id'];
             $standard = $versions[$standardId] ?? null;
             $count = $versionCounts[$standardId] ?? 0;
-            $labels = array_column(array_intersect_key($categories, array_flip($memberships[$item['id']] ?? [])), 'name');
+            $itemCategories = array_intersect_key($categories, array_flip($memberships[$item['id']] ?? []));
             ?>
             <div class="col">
                 <?= $this->element('ui/certification', [
                     'name' => $item['name'],
                     'version' => $standard ? $standard['name'] : '標準公開版は未設定',
                     'questionCount' => $count,
-                    'categories' => $labels,
+                    'categories' => array_column($itemCategories, 'name', 'id'),
+                    'categoryIcons' => $home ? array_column($itemCategories, 'icon_key', 'id') : [],
                     'aliases' => $aliases[$item['id']] ?? [],
                     'url' => '/certifications/' . rawurlencode($item['code']),
                 ]) ?>

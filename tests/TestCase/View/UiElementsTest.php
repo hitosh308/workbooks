@@ -8,6 +8,34 @@ use Cake\TestSuite\TestCase;
 
 final class UiElementsTest extends TestCase
 {
+    public function testCertificationUsesConfiguredAndDefaultCategoryIconsWhenProvided(): void
+    {
+        $view = new AppView();
+        $data = [
+            'name' => '架空資格',
+            'version' => '2026年度版',
+            'questionCount' => 0,
+            'categories' => [3 => 'IT', 8 => '基礎'],
+            'url' => '/certifications/sample-ai',
+        ];
+
+        $card = $view->element('ui/certification', $data + ['categoryIcons' => [3 => 'it', 8 => null]]);
+        self::assertMatchesRegularExpression(
+            '~data-category-icon="it"[^>]*>\s*<path[^>]*/>\s*</svg>\s*<span>IT</span>~',
+            $card,
+        );
+        self::assertMatchesRegularExpression(
+            '~data-category-icon="default"[^>]*>\s*<path[^>]*/>\s*</svg>\s*<span>基礎</span>~',
+            $card,
+        );
+        self::assertStringContainsString('収録 0問（準備中）', $card);
+        self::assertStringContainsString('href="/certifications/sample-ai"', $card);
+
+        $plainCard = $view->element('ui/certification', $data);
+        self::assertStringNotContainsString('data-category-icon', $plainCard);
+        self::assertMatchesRegularExpression('/<li class="catalog-tag">\s*基礎\s*<\/li>/', $plainCard);
+    }
+
     public function testMaterialRequiresEligibleScreenAndStandardLayout(): void
     {
         $view = new AppView();

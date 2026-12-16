@@ -2,8 +2,15 @@
     <div class="card-body d-flex flex-column gap-2 p-3 p-md-4">
         <?php if (!empty($categories)) : ?>
             <ul class="list-unstyled d-flex flex-wrap gap-1 mb-0">
-                <?php foreach ($categories as $category) : ?>
-                    <li class="catalog-tag"><?= h($category) ?></li>
+                <?php foreach ($categories as $id => $category) : ?>
+                    <li class="catalog-tag">
+                        <?php if (array_key_exists($id, $categoryIcons ?? [])) : ?>
+                            <?= $this->element('category_icon', ['iconKey' => $categoryIcons[$id]]) ?>
+                            <span><?= h($category) ?></span>
+                        <?php else : ?>
+                            <?= h($category) ?>
+                        <?php endif; ?>
+                    </li>
                 <?php endforeach; ?>
             </ul>
         <?php endif; ?>
