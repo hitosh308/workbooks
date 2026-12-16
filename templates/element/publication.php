@@ -3,9 +3,13 @@
     <p>表示できるレビューはありません。</p>
 <?php else : ?>
 <?= $this->Form->create(null, ['url' => $url('/actions/approve')]) ?>
+<fieldset>
+<legend class="h6">操作対象のレビュー（1件以上）<?= $this->Ui->requiredBadge(group: true) ?></legend>
 <?php foreach ($reviews as $r) :
     $id = (int)$r['id'];
     $record = $r['record'];
+    $selected = [['selected[]' => (string)$id]];
+    $warnItems = array_filter($r['items'], static fn(array $item): bool => $item['result'] === 'WARN' && !$item['resolved_at']);
     ?>
 <fieldset class="border rounded p-3 mb-3">
 <legend class="float-none w-auto"><?= h($record['question_code'] . ' 第' . $record['version_no'] . '版') ?></legend>
@@ -17,6 +21,10 @@
 <p>モデル <?= h($r['model_name'] ?? '記録なし') ?> · 独立解答 <?= h(implode('、', $record['blind_answer_ids'])) ?></p>
 <p>収録適合性 <?= h($record['suitability_evidence'] ?? '未検証') ?></p>
 <p>重大不備 <?= h(implode('、', $record['major_defects']) ?: '記録なし') ?></p>
+<?php if ($warnItems && $r['status'] === 'REVIEWING') : ?>
+<fieldset>
+<legend class="h6">警告の処理時に対象の警告を1件選択<?= $this->Ui->requiredBadge($selected, group: true) ?></legend>
+<?php endif; ?>
 <dl><?php foreach ($r['items'] as $item) : ?>
 <dt><?= h($item['check_code']) ?> · <?= $this->element('admin_status', ['status' => $item['result']]) ?></dt>
 <dd><?= h($item['findings']) ?> <?= h(implode('、', json_decode($item['evidence'], true) ?? [])) ?> <?= h($item['resolution']) ?>
@@ -27,22 +35,24 @@
 <label><input type="radio" name="item[<?= $id ?>]" value="<?= (int)$item['id'] ?>"> この警告を処理</label>
 <?php endif; ?></dd>
 <?php endforeach; ?></dl>
+<?php if ($warnItems && $r['status'] === 'REVIEWING') : ?></fieldset><?php endif; ?>
 <input type="hidden" name="revision[<?= $id ?>]" value="<?= h($r['revision']) ?>">
 <?php if ($r['status'] === 'VERIFIED') : ?>
-<label><input type="checkbox" name="parents[<?= $id ?>]" value="1"> 記載の資格・試験版が下書きなら、このセットと一緒に初公開する</label><br>
+<p class="mb-1">選択セットを承認する場合</p>
+<label><input type="checkbox" name="parents[<?= $id ?>]" value="1"> 記載の資格・試験版が下書きなら、このセットと一緒に初公開する<?= $r['approval_requires_parent'] ? $this->Ui->requiredBadge($selected) : '' ?></label><br>
 <?php if ($record['scope_only']) : ?>
-<label><input type="checkbox" name="change[<?= $id ?>]" value="ADD"> 同じ公開版をこの試験版に追加する。別の試験版の学習履歴は継承しない</label>
+<label><input type="checkbox" name="change[<?= $id ?>]" value="ADD"> 同じ公開版をこの試験版に追加する。別の試験版の学習履歴は継承しない<?= $this->Ui->requiredBadge($selected) ?></label>
 <input type="hidden" name="prior[<?= $id ?>]" value="0"><input type="hidden" name="inherit[<?= $id ?>]" value="0">
 <?php elseif ($r['inclusion_state']['current_version']) : ?>
 <p>現在の有効収録は第<?= (int)$r['inclusion_state']['current_no'] ?>版（問題版ID <?= (int)$r['inclusion_state']['current_version'] ?>）です。<br><code class="text-break"><?= h($r['inclusion_state']['current_hash']) ?></code></p>
-<label>確認した置換前の問題版ID <input type="number" min="1" name="prior[<?= $id ?>]"></label>
-<label>修正区分 <select name="change[<?= $id ?>]"><option value="">選択</option><option value="MINOR">軽微</option><option value="SCORING">採点影響</option></select></label>
-<label>過去の学習履歴 <select name="inherit[<?= $id ?>]"><option value="">選択</option><option value="0">継承しない</option><option value="1">継承する</option></select></label>
+<label>確認した置換前の問題版ID<?= $this->Ui->requiredBadge($selected) ?> <input type="number" min="1" name="prior[<?= $id ?>]"></label>
+<label>修正区分<?= $this->Ui->requiredBadge($selected) ?> <select name="change[<?= $id ?>]"><option value="">選択</option><option value="MINOR">軽微</option><option value="SCORING">採点影響</option></select></label>
+<label>過去の学習履歴<?= $this->Ui->requiredBadge($selected) ?> <select name="inherit[<?= $id ?>]"><option value="">選択</option><option value="0">継承しない</option><option value="1">継承する</option></select></label>
 <?php elseif ($r['can_publish_initially']) : ?>
 <?php if ($r['predecessor_version_id'] !== null) : ?>
 <p>制作時の改訂 <?= h($r['change_type']) ?> · 前版ID <?= (int)$r['predecessor_version_id'] ?> · <?= h($r['change_reason']) ?></p>
 <?php endif; ?>
-<label><input type="checkbox" name="change[<?= $id ?>]" value="INITIAL"> この版を初公開する（履歴継承なし）</label>
+<label><input type="checkbox" name="change[<?= $id ?>]" value="INITIAL"> この版を初公開する（履歴継承なし）<?= $this->Ui->requiredBadge($selected) ?></label>
 <input type="hidden" name="prior[<?= $id ?>]" value="0"><input type="hidden" name="inherit[<?= $id ?>]" value="0">
 <?php else : ?>
 <p class="alert alert-warning">初公開には、公開履歴のない問題の最新版を選択してください。</p>
@@ -50,8 +60,9 @@
 <?php endif; ?>
 </fieldset>
 <?php endforeach; ?>
-<?= $this->Form->control('reason', ['label' => '確認内容・操作理由', 'required' => true, 'maxlength' => 500]) ?>
-<?= $this->Form->control('current', ['label' => '本人のパスワード', 'type' => 'password', 'required' => true]) ?>
+</fieldset>
+<?= $this->Ui->adminControl('reason', ['label' => '確認内容・操作理由', 'required' => true, 'maxlength' => 500]) ?>
+<?= $this->Ui->adminControl('current', ['label' => '本人のパスワード', 'type' => 'password', 'required' => true]) ?>
 <?php foreach ([
     '警告の処理' => ['resolve' => '解消済みの警告を記録', 'accept-warn' => '理由を記録して警告を承認'],
     '検証と承認' => ['verify' => '品質を検証', 'approve' => '選択セットを承認'],
@@ -75,7 +86,7 @@
 <?php foreach (array_diff_key($context, ['group' => true]) as $name => $value) : ?>
     <?= $this->Form->hidden($name, ['value' => $value]) ?>
 <?php endforeach; ?>
-<?= $this->Form->control('group', ['label' => '承認セットID', 'value' => $group, 'required' => true]) ?>
+<?= $this->Ui->adminControl('group', ['label' => '承認セットID', 'value' => $group, 'required' => true]) ?>
 <button class="btn btn-outline-primary">承認した内訳を表示</button>
 <?= $this->Form->end() ?>
 <?php if ($group && !$members) : ?><p>表示対象にこの承認セットはありません。</p><?php endif; ?>
@@ -97,8 +108,8 @@
 <?php else : ?>
 <?= $this->Form->create(null, ['url' => $url('/actions/publish')]) ?>
 <?= $this->Form->hidden('group', ['value' => $group]) ?>
-<?= $this->Form->control('reason', ['label' => '公開理由', 'required' => true, 'maxlength' => 500]) ?>
-<?= $this->Form->control('current', ['label' => '本人のパスワード', 'type' => 'password', 'required' => true]) ?>
+<?= $this->Ui->adminControl('reason', ['label' => '公開理由', 'required' => true, 'maxlength' => 500]) ?>
+<?= $this->Ui->adminControl('current', ['label' => '本人のパスワード', 'type' => 'password', 'required' => true]) ?>
 <button class="btn btn-primary my-2">承認セットを公開</button>
 <?= $this->Form->end() ?>
 <?php endif; ?>

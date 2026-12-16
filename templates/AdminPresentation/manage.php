@@ -16,9 +16,9 @@ $authIndex = 0;
 $authFields = function () use ($reasons, &$authIndex): string {
     $authIndex++;
 
-    return $this->Form->control('reason', ['label' => '操作理由', 'options' => $reasons, 'empty' => '選択してください',
+    return $this->Ui->adminControl('reason', ['label' => '操作理由', 'options' => $reasons, 'empty' => '選択してください',
         'required' => true, 'class' => 'form-select', 'id' => 'catalog-reason-' . $authIndex])
-        . $this->Form->control('current', ['label' => '本人のパスワード（再認証）', 'type' => 'password',
+        . $this->Ui->adminControl('current', ['label' => '本人のパスワード（再認証）', 'type' => 'password',
             'required' => true, 'autocomplete' => 'current-password', 'class' => 'form-control', 'id' => 'catalog-password-' . $authIndex]);
 };
 $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $revision, $authFields): string {
@@ -69,7 +69,7 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
     <details class="admin-action">
         <summary><?= $kind === 'materials' ? '既存教材をコードで開く' : '既存画像をコードで開く' ?></summary>
         <form method="get" action="<?= h($path) ?>" class="d-flex flex-wrap gap-2 align-items-end">
-            <label><?= $kind === 'materials' ? '既存教材コード' : '既存画像コード' ?>
+            <label><?= $kind === 'materials' ? '既存教材コード' : '既存画像コード' ?><?= $this->Ui->requiredBadge() ?>
                 <input class="form-control" name="code" required maxlength="64" pattern="[A-Za-z0-9_\-]+">
             </label>
             <button class="btn btn-outline-secondary">開く</button>
@@ -153,14 +153,14 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
     <p>差し替える画像は新しいコードで登録し、教材の編集画面でそのコードを指定してください。</p>
     <?= $this->Form->create(null, ['url' => $path, 'type' => 'file', 'autocomplete' => 'off']) ?>
     <div class="row g-3">
-        <label class="col-md-6">画像コード<input class="form-control" name="code" required maxlength="64"></label>
-        <label class="col-md-6">画像（PNG・JPEG・WebP、8 MiBまで）
+        <label class="col-md-6">画像コード<?= $this->Ui->requiredBadge() ?><input class="form-control" name="code" required maxlength="64"></label>
+        <label class="col-md-6">画像（PNG・JPEG・WebP、8 MiBまで）<?= $this->Ui->requiredBadge() ?>
             <input class="form-control" type="file" name="image" accept="image/png,image/jpeg,image/webp" required>
         </label>
-        <label class="col-12">代替テキスト<input class="form-control" name="alt_text" required maxlength="255"></label>
-        <label class="col-12">許諾根拠<textarea class="form-control" name="rights_notes" required maxlength="4000"></textarea></label>
+        <label class="col-12">代替テキスト<?= $this->Ui->requiredBadge() ?><input class="form-control" name="alt_text" required maxlength="255"></label>
+        <label class="col-12">許諾根拠<?= $this->Ui->requiredBadge() ?><textarea class="form-control" name="rights_notes" required maxlength="4000"></textarea></label>
         <label class="col-12"><input class="form-check-input" type="checkbox" name="rights_confirmed" value="1" required>
-            画像を掲載する許諾を確認した</label>
+            画像を掲載する許諾を確認した<?= $this->Ui->requiredBadge() ?></label>
     </div>
     <?= $authFields() ?>
     <button class="btn btn-primary mt-3" name="operation" value="upload">画像を下書き登録</button>
@@ -172,7 +172,7 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
         <details class="admin-action mb-3">
             <summary>別の試験版から指標を複製</summary>
         <form method="get" action="<?= h($path) ?>" class="d-flex flex-wrap align-items-end gap-2 mb-4">
-            <label>複製元の試験版
+            <label>複製元の試験版<?= $this->Ui->requiredBadge() ?>
                 <select class="form-select" name="copy" required>
                     <option value="">選択してください</option>
                 <?php foreach ($copyOptions as $option) : ?>
@@ -225,7 +225,7 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
         <?= $this->Form->hidden('draft', ['value' => $draft['id'] ?? 0]) ?>
         <?= $this->Form->hidden('copy', ['value' => $source['id'] ?? 0]) ?>
         <?php if ($codeKind) : ?>
-            <label class="d-block mb-3"><?= $kind === 'schedule' ? '開催回コード' : '教材コード' ?>
+            <label class="d-block mb-3"><?= $kind === 'schedule' ? '開催回コード' : '教材コード' ?><?= $code === null ? $this->Ui->requiredBadge() : '' ?>
                 <input class="form-control" name="code" value="<?= h($code) ?>"
                     <?= $code !== null ? 'readonly' : '' ?> required maxlength="64">
             </label>
@@ -234,7 +234,7 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
         <?= $this->Form->hidden('source_hash', ['value' => $source['hash']]) ?>
         <p>複製元 · <?= h($source['name']) ?>（<?= h($source['code']) ?>）</p>
         <label class="d-block mb-3"><input class="form-check-input" type="checkbox" name="copy_confirmed"
-            value="1" <?= $confirmed ? 'checked' : '' ?> required> 適用先でも各項目の値・出典・条件が妥当であることを確認した</label>
+            value="1" <?= $confirmed ? 'checked' : '' ?> required> 適用先でも各項目の値・出典・条件が妥当であることを確認した<?= $this->Ui->requiredBadge() ?></label>
         <?php endif; ?>
         <?= $this->element('catalog_presentation_fields', compact('kind', 'fields', 'offer', 'state')) ?>
         <?php if ($groupEditions) : ?>
@@ -244,11 +244,11 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
                 <div class="row g-3 mb-3">
                     <p class="col-12 mb-0"><?= h($edition['name']) ?>（<?= h($edition['code']) ?>）</p>
                     <div class="col-md-4">
-                        <?= $this->Form->control("material_group.editions.$id.sort_order", ['type' => 'number', 'min' => 0,
+                        <?= $this->Ui->adminControl("material_group.editions.$id.sort_order", ['type' => 'number', 'min' => 0,
                             'max' => 4294967295, 'label' => '表示順', 'class' => 'form-control', 'value' => $edition['sort_order']]) ?>
                     </div>
                     <div class="col-md-8">
-                        <?= $this->Form->control("material_group.editions.$id.learning_purpose", ['label' => '学習目的',
+                        <?= $this->Ui->adminControl("material_group.editions.$id.learning_purpose", ['label' => '学習目的',
                             'maxlength' => 255, 'class' => 'form-control', 'value' => $edition['learning_purpose'] ?? '']) ?>
                     </div>
                 </div>
@@ -258,7 +258,10 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
         <?php foreach ($groupOffers as $index => $groupOffer) : ?>
             <details class="admin-action mt-2">
                 <summary class="text-break">同じ明細の販売先 <?= h($groupOffer['provider']) ?> · <?= (int)$index + 1 ?></summary>
-                <?= $this->element('catalog_offer_fields', ['prefix' => "material_group.offers.$index", 'offer' => $groupOffer]) ?>
+                <?= $this->element('catalog_offer_fields', [
+                    'prefix' => "material_group.offers.$index", 'offer' => $groupOffer,
+                    'offerWhen' => ["material_group[offers][$index][remove]" => false],
+                ]) ?>
                 <label class="d-block mt-2">
                     <input class="form-check-input" type="checkbox" name="material_group[offers][<?= (int)$index ?>][remove]"
                         value="1" <?= ($groupOffer['remove'] ?? null) === '1' ? 'checked' : '' ?>>

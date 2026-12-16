@@ -8,8 +8,8 @@
 <?= $this->Form->end() ?>
 <?php else : ?>
 <?= $this->Form->create(null, ['url' => '/admin/login']) ?>
-<?= $this->Form->control('login_id', ['class' => 'form-control mb-2', 'type' => 'text', 'label' => '管理者ID', 'autocomplete' => 'username', 'required' => true]) ?>
-<?= $this->Form->control('password', ['label' => 'パスワード', 'type' => 'password', 'class' => 'form-control mb-2', 'autocomplete' => 'current-password', 'required' => true]) ?>
+<?= $this->Ui->adminControl('login_id', ['class' => 'form-control mb-2', 'type' => 'text', 'label' => '管理者ID', 'autocomplete' => 'username', 'required' => true]) ?>
+<?= $this->Ui->adminControl('password', ['label' => 'パスワード', 'type' => 'password', 'class' => 'form-control mb-2', 'autocomplete' => 'current-password', 'required' => true]) ?>
 <button class="btn btn-primary mt-2">ログイン</button>
 <?= $this->Form->end() ?>
 <?php endif; ?>

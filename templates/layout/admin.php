@@ -4,6 +4,7 @@ $items = $adminNavigation ?? array_map(static fn ($label) => ['label' => $label]
     '誤り報告管理', '会員管理', '管理者アカウント管理',
 ]);
 $showSidebar = empty($adminAuthentication) || !empty($adminNavigation);
+$this->Html->script('admin-required-badges', ['block' => true, 'defer' => true]);
 ?>
 <?= $this->element('ui/document_start', ['bodyClass' => isset($adminAuthentication) ? 'ui-admin admin-workspace' : 'ui-admin']) ?>
 <header class="ui-admin-header">

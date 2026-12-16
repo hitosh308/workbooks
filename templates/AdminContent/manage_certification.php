@@ -19,7 +19,7 @@ $this->assign('title', $title);
 <div class="row g-3">
     <div class="col-md-6">
         <?php if ($creating) : ?>
-            <?= $this->Form->control('code', ['label' => '資格コード', 'maxlength' => 64,
+            <?= $this->Ui->adminControl('code', ['label' => '資格コード', 'maxlength' => 64,
                 'pattern' => '[A-Za-z0-9][A-Za-z0-9_\-]{0,63}', 'required' => true,
                 'aria-describedby' => 'certification-code-help', 'class' => 'form-control']) ?>
             <div class="form-text" id="certification-code-help">半角英数字で開始。「-」「_」も使用可。登録後は変更できません。</div>
@@ -29,19 +29,19 @@ $this->assign('title', $title);
         <?php endif; ?>
     </div>
     <div class="col-md-6">
-        <?= $this->Form->control('name', ['label' => '資格名', 'maxlength' => 255, 'required' => true,
+        <?= $this->Ui->adminControl('name', ['label' => '資格名', 'maxlength' => 255, 'required' => true,
             'value' => $certification['name'] ?? '', 'class' => 'form-control']) ?>
     </div>
     <div class="col-12">
-        <?= $this->Form->control('description', ['label' => '概要', 'type' => 'textarea', 'rows' => 4,
+        <?= $this->Ui->adminControl('description', ['label' => '概要', 'type' => 'textarea', 'rows' => 4,
             'maxlength' => 12000, 'value' => $certification['description'] ?? '', 'class' => 'form-control']) ?>
     </div>
     <div class="col-md-6">
-        <?= $this->Form->control('organization', ['label' => '主催団体', 'maxlength' => 255,
+        <?= $this->Ui->adminControl('organization', ['label' => '主催団体', 'maxlength' => 255,
             'value' => $certification['organization'] ?? '', 'class' => 'form-control']) ?>
     </div>
     <div class="col-md-6">
-        <?= $this->Form->control('official_url', ['label' => '公式サイトURL', 'type' => 'url', 'maxlength' => 2048,
+        <?= $this->Ui->adminControl('official_url', ['label' => '公式サイトURL', 'type' => 'url', 'maxlength' => 2048,
             'placeholder' => 'https://', 'value' => $certification['official_url'] ?? '', 'class' => 'form-control']) ?>
     </div>
 </div>
@@ -64,7 +64,7 @@ $this->assign('title', $title);
     <?php if ($selected) : ?>
         <div class="form-check mt-3">
             <input class="form-check-input" type="checkbox" name="confirm_clear" value="1" id="confirm-clear">
-            <label class="form-check-label" for="confirm-clear">すべての選択を外し、この資格との関連を全解除する</label>
+            <label class="form-check-label" for="confirm-clear">すべての選択を外し、この資格との関連を全解除する<?= $this->Ui->requiredBadge([['category_ids[]' => false]]) ?></label>
         </div>
     <?php endif; ?>
 </fieldset>

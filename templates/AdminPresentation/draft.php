@@ -67,14 +67,14 @@ $pending = $item['status'] === 'DRAFT';
                 <?= $this->Form->hidden('draft_revision', ['value' => $item['revision']]) ?>
                 <?= $this->Form->hidden('plan_hash', ['value' => $plan['planHash']]) ?>
                 <label class="d-block mb-2"><input class="form-check-input" type="checkbox" name="impact_confirmed"
-                    value="1" required> この明細の差分と影響範囲を確認した</label>
+                    value="1" required> この明細の差分と影響範囲を確認した<?= $this->Ui->requiredBadge() ?></label>
                 <?php if ($plan['requiresRepublish']) : ?>
                     <label class="d-block mb-2"><input class="form-check-input" type="checkbox" name="republish"
-                        value="1" required> 停止済み情報を再公開する</label>
+                        value="1" required> 停止済み情報を再公開する<?= $this->Ui->requiredBadge() ?></label>
                 <?php endif; ?>
                 <?php if (($plan['data']['material_type'] ?? null) === 'YOUTUBE') : ?>
                     <label class="d-block mb-2"><input class="form-check-input" type="checkbox" name="video_confirmed"
-                        value="1" required> YouTube動画が現在公開されていることを確認した</label>
+                        value="1" required> YouTube動画が現在公開されていることを確認した<?= $this->Ui->requiredBadge() ?></label>
                 <?php endif; ?>
                 <?= $this->element('catalog_authorize', ['prefix' => 'approve']) ?>
                 <button class="btn btn-primary mt-3" name="operation" value="approve">この明細を承認して公開</button>

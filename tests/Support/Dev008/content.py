@@ -14,6 +14,7 @@ import urllib.request
 from playwright.sync_api import expect
 
 from browser import api_request, check_external_popup, fictional_metadata, sql, uuid4
+from required_badges import check as check_badge
 from rev02 import setup_media
 
 
@@ -256,6 +257,9 @@ def verify(origin, container, directory, manager, password, learner, second, sec
     manager.set_viewport_size(original_viewport)
     show(detail_url)
     basics = fields(form("edit-exam"))
+    check_badge(form("edit-exam").locator('[name="name"]'))
+    check_badge(form("edit-exam").locator('[name="valid_from"]'), visible=False)
+    check_badge(form("edit-exam").locator('[name="valid_to"]'), visible=False)
     send("edit-exam", basics, 404, cert=empty_cert)
     send("edit-exam", basics, 409, id=exam)
     send("edit-exam", basics, 409, target=exam)
@@ -280,6 +284,8 @@ def verify(origin, container, directory, manager, password, learner, second, sec
     expect(manager.locator('dt:text-is("標準試験版") + dd')).to_have_text("指定あり")
     show(detail_url + "&tab=practice")
     settings = fields(form("test-settings"))
+    check_badge(form("test-settings").locator('[name="enabled"]'))
+    check_badge(form("test-settings").locator('[name="count"]'))
     send("test-settings", settings, 422, enabled="1", count="7")
     send("test-settings", settings, 303, enabled="1", count="10")
     send("test-settings", settings, 409, enabled="0", count="20")
@@ -395,6 +401,9 @@ def verify(origin, container, directory, manager, password, learner, second, sec
     send("edit-draft", draft, 422, **{ref: ""})
     edit = form("edit-draft")
     edit.locator("..").locator("summary").click()
+    for name in ("body", "explanation", ref):
+        check_badge(edit.locator(f'[name="{name}"]'))
+    check_badge(edit.locator('textarea[name^="choices"][name$="[explanation]"]').first, visible=False)
     edit.get_by_label("問題文", exact=True).fill(edited)
     edit.locator(f'input[name="{ref}"]').fill("修正版 第2節")
     edit.get_by_label("操作理由").select_option("correction")

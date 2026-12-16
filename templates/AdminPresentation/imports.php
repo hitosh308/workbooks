@@ -23,12 +23,15 @@ $inputError ??= null;
 <?php if ($preview === null || $preview['errors']) : ?>
 <section class="card p-3 p-md-4">
     <?= $this->Form->create(null, ['url' => $path, 'type' => 'file', 'id' => 'catalog-import']) ?>
-    <label class="form-label d-block">JSONファイル（UTF-8、1 MiBまで）
-        <input class="form-control" type="file" name="catalog_file" accept=".json,application/json">
-    </label>
-    <label class="form-label d-block mt-3">JSONを貼り付け
-        <textarea class="form-control font-monospace" name="catalog_json" rows="10" spellcheck="false"><?= "\n" . h($json) ?></textarea>
-    </label>
+    <fieldset>
+        <legend class="h6">入力方法（いずれか一方）<?= $this->Ui->requiredBadge(group: true) ?></legend>
+        <label class="form-label d-block">JSONファイル（UTF-8、1 MiBまで）
+            <input class="form-control" type="file" name="catalog_file" accept=".json,application/json">
+        </label>
+        <label class="form-label d-block mt-3">JSONを貼り付け
+            <textarea class="form-control font-monospace" name="catalog_json" rows="10" spellcheck="false"><?= "\n" . h($json) ?></textarea>
+        </label>
+    </fieldset>
     <button class="btn btn-primary mt-2" name="operation" value="dry-run">Dry Runで確認</button>
     <?= $this->Form->end() ?>
 </section>
