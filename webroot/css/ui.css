@@ -875,3 +875,24 @@ dialog::backdrop { background: rgb(14 27 49 / 58%); }
 .admin-quality-actions legend { float: none; margin-bottom: .25rem; }
 .admin-quality-actions .btn { margin-block: .25rem; }
 .admin-account-action { padding-block: .5rem; border-top: 1px solid var(--ui-border); }
+
+.category-icon-options {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));
+    gap: .5rem;
+}
+.category-icon-option {
+    display: flex;
+    align-items: center;
+    gap: .45rem;
+    padding: .55rem .65rem;
+    border: 1px solid var(--bs-border-color);
+    border-radius: .5rem;
+    cursor: pointer;
+}
+.category-icon-option .form-check-input { flex: 0 0 auto; margin: 0; }
+.category-icon-option:has(:checked) {
+    background: var(--bs-primary-bg-subtle);
+    border-color: var(--bs-primary);
+    color: var(--bs-primary-text-emphasis);
+}

@@ -23,6 +23,7 @@ $reviewed = isset($preview['confirmation']);
     <section class="card p-3 p-md-4 mt-3" aria-labelledby="catalog-input-heading">
         <h2 class="h5" id="catalog-input-heading">JSON入力</h2>
         <p><code><?= h(CatalogImportInput::FORMAT) ?></code> 形式のUTF-8 JSONを、1資格分ずつ登録できます（2 MiBまで）。</p>
+        <p>資格に関連付けるカテゴリは<a href="/admin/categories">カテゴリ管理</a>で事前に登録してください。</p>
         <ul class="list-inline">
             <li class="list-inline-item"><a href="<?= h($path) ?>/examples/create">新規登録のサンプル（JSON）</a></li>
             <li class="list-inline-item"><a href="<?= h($path) ?>/examples/patch">差分更新のサンプル（JSON）</a></li>

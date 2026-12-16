@@ -9,6 +9,9 @@ $this->assign('title', $title);
     <?= $this->element('aut_publication') ?>
 <?php endif; ?>
 <h2>ファイルの検証</h2>
+<?php if (!$reviewMode) : ?>
+    <p>資格に関連付けるカテゴリは<a href="/admin/categories">カテゴリ管理</a>で事前に登録してください。</p>
+<?php endif; ?>
 <?= $this->Form->create(null, ['type' => 'file', 'url' => $base . '/validate']) ?>
 <?= $this->Form->control('file', ['type' => 'file', 'label' => $reviewMode ? '独立AIレビューJSON（2 MiBまで）' : '登録用JSONまたはZIP（8 MiBまで）', 'accept' => $reviewMode ? '.json' : '.json,.zip', 'required' => true]) ?>
 <button class="btn btn-primary my-2">Dry Run</button>

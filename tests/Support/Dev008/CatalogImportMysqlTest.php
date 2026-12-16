@@ -35,6 +35,14 @@ final class CatalogImportMysqlTest extends TestCase
         $this->prefix = 'ci-' . bin2hex(random_bytes(5)) . '-';
         [$this->token] = $this->admin('OWNER');
         $this->service = new CatalogImport($this->db);
+        $root = $this->prefix . 'natural-sciences';
+        $this->db->execute("INSERT INTO categories (code,name,status,created,modified)
+             VALUES (?,'自然観測','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))", [$root]);
+        $this->db->execute(
+            "INSERT INTO categories (code,name,sort_order,parent_id,status,created,modified)
+             SELECT ?,'気象観測',10,id,'DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6) FROM categories WHERE code=?",
+            [$this->prefix . 'weather', $root],
+        );
     }
 
     public function testCreationAndRelatedDraftsUseTheSameBatch(): void
@@ -50,7 +58,7 @@ final class CatalogImportMysqlTest extends TestCase
         $preview = $this->service->dryRun($admin, $this->json($document));
         self::assertSame($before, $this->snapshot());
         self::assertSame(200, $preview['status'], json_encode($preview, JSON_UNESCAPED_UNICODE));
-        self::assertSame(['new' => 27, 'update' => 0, 'unchanged' => 0, 'errors' => 0, 'warnings' => 0], $preview['counts']);
+        self::assertSame(['new' => 25, 'update' => 0, 'unchanged' => 2, 'errors' => 0, 'warnings' => 0], $preview['counts']);
         $rows = array_column($preview['details'], null, 'path');
         self::assertSame(['before' => null, 'after' => 20], $rows['/exam_versions/1']['changes']['default_test_count']);
         self::assertSame(false, $rows['/exam_versions/0']['changes']['test_enabled']['after']);
@@ -320,6 +328,9 @@ final class CatalogImportMysqlTest extends TestCase
     {
         $document = $this->example();
         $document['categories'][0]['parent'] = $this->prefix . 'weather';
+        $document['categories'][1]['sort_order'] = 20;
+        $document['categories'][] = ['code' => 'missing-category', 'name' => '未登録'];
+        $document['certification']['categories'][] = 'missing-category';
         $document['exam_domains'][0]['parent'] = 'missing';
         $document['exam_profiles'][0]['exam_version_code'] = 'other-exam';
         $document['default_exam_version_code'] = $this->prefix . '2026';
@@ -329,7 +340,8 @@ final class CatalogImportMysqlTest extends TestCase
         self::assertSame($before, $this->snapshot());
         $errors = array_filter($preview['details'], static fn(array $row): bool => $row['operation'] === 'ERROR');
         self::assertSame([
-            '/exam_domains/0', '/categories/0', '/categories/1', '/default_exam_version_code', '/exam_profiles/0',
+            '/categories/0', '/categories/1', '/categories/2', '/exam_domains/0', '/certification/categories/2',
+            '/default_exam_version_code', '/exam_profiles/0',
         ], array_column($errors, 'path'));
         self::assertNull($preview['confirmation']);
         $this->denied(409, fn() => $this->confirm($document, 'untrusted'));
@@ -346,11 +358,11 @@ final class CatalogImportMysqlTest extends TestCase
         $preview = $this->service->dryRun($this->token, $this->json($patch));
         self::assertSame(3, $preview['counts']['errors'], json_encode($preview, JSON_UNESCAPED_UNICODE));
         $patch = $this->patch(['certification' => ['name' => 'Patched'], 'categories' => [
-            ['code' => $this->prefix . 'weather', 'parent' => null],
+            ['code' => $this->prefix . 'weather', 'parent' => $this->prefix . 'natural-sciences'],
         ]]);
         $preview = $this->service->dryRun($this->token, $this->json($patch));
         self::assertSame(200, $preview['status']);
-        $this->db->execute('UPDATE certifications SET status=? WHERE id=?', ['PUBLISHED', $receipt['certification_id']]);
+        $this->db->execute('UPDATE categories SET parent_id=NULL WHERE code=?', [$this->prefix . 'weather']);
         $this->denied(409, fn() => $this->confirm($patch, $preview['confirmation']));
         self::assertNotSame('Patched', $this->scalar('SELECT name FROM certifications WHERE id=?', [
             $receipt['certification_id'],

@@ -21,18 +21,18 @@ final class CertificationCatalog
     /**
      * Return published categories indexed by ID.
      *
-     * @return array<int, array{id: int, parent_id: int|null, code: string, name: string}>
+     * @return array<int, array{id: int, parent_id: int|null, code: string, name: string, icon_key: string|null}>
      */
     public function categories(): array
     {
         $rows = $this->table('Categories')->find()
-            ->select(['id', 'parent_id', 'code', 'name'])
+            ->select(['id', 'parent_id', 'code', 'name', 'icon_key'])
             ->where(['status' => 'PUBLISHED'])
             ->orderBy(['sort_order' => 'ASC', 'id' => 'ASC'])
             ->disableHydration()
             ->all();
 
-        /** @var array<int, array{id: int, parent_id: int|null, code: string, name: string}> $indexed */
+        /** @var array<int, array{id: int, parent_id: int|null, code: string, name: string, icon_key: string|null}> $indexed */
         $indexed = array_column(iterator_to_array($rows), null, 'id');
 
         return $indexed;

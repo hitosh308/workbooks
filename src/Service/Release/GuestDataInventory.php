@@ -8,10 +8,11 @@ use RuntimeException;
 
 final class GuestDataInventory
 {
-    private const SCHEMA = '3429fa7db2bd2d45abb798828473ad6b4643f60a15dee7f7a606c77f71dabced';
+    private const SCHEMA = 'c2f90331ec4174cfe32f1934deb5f6bdd8edc0c4e8321c4cc0590d1069f4f705';
     public const CATALOG_MIGRATION = '20261213000001';
     public const CATALOG_RECEIPT_MIGRATION = '20261215000001';
-    public const CATALOG_GENERATION = 20;
+    public const CATEGORY_ICON_MIGRATION = '20261216000001';
+    public const CATALOG_GENERATION = 21;
     public const CATALOG_COLUMNS = [
         'catalog_import_batches' => 8, 'catalog_import_items' => 13, 'certification_profiles' => 8,
         'exam_occurrences' => 19, 'exam_version_profiles' => 25, 'material_images' => 11,
@@ -56,6 +57,7 @@ final class GuestDataInventory
         '20261211000001' => 'CreateAutRegistration',
         self::CATALOG_MIGRATION => 'ExtendPresentationCatalog',
         self::CATALOG_RECEIPT_MIGRATION => 'EnableCatalogImportReceipts',
+        self::CATEGORY_ICON_MIGRATION => 'AddCategoryIcon',
     ];
 
     /** Hash schema metadata only. View replacement, unknown tables and column drift fail closed. */
@@ -77,7 +79,7 @@ final class GuestDataInventory
             IS_NULLABLE, COLUMN_KEY, EXTRA, COLLATION_NAME FROM information_schema.COLUMNS
             WHERE TABLE_SCHEMA=DATABASE() ORDER BY BINARY TABLE_NAME, ORDINAL_POSITION')->fetchAll('num');
         $digest = hash('sha256', serialize($columns));
-        if (count($columns) !== 523 + 7 || $digest !== self::SCHEMA) {
+        if (count($columns) !== 524 + 7 || $digest !== self::SCHEMA) {
             throw new RuntimeException('Guest database column inventory mismatch.');
         }
 
@@ -92,10 +94,10 @@ final class GuestDataInventory
     public static function history(Mysql $writer, bool $baseline = false, ?int $expectedGeneration = null): array
     {
         $rows = $writer->execute('SELECT /*+ MAX_EXECUTION_TIME(2000) */ version,migration_name,plugin,breakpoint
-            FROM cake_migrations ORDER BY version LIMIT 21')->fetchAll('num');
+            FROM cake_migrations ORDER BY version LIMIT 22')->fetchAll('num');
         $count = count($rows);
         $generation = $expectedGeneration ?? ($baseline ? $count : self::CATALOG_GENERATION);
-        $expected = in_array($generation, [16, 17, 18, 19, self::CATALOG_GENERATION], true)
+        $expected = in_array($generation, [16, 17, 18, 19, 20, self::CATALOG_GENERATION], true)
             ? array_slice(self::MIGRATIONS, 0, $generation, true) : [];
         if (
             $count !== $generation || array_column($rows, 1, 0) !== $expected || count($rows) !== count($expected)
@@ -128,7 +130,7 @@ final class GuestDataInventory
         return match ($generation) {
             16, 17 => $base,
             18 => [...$base, ...self::REGISTRATION_TABLES],
-            19, self::CATALOG_GENERATION => [
+            19, 20, self::CATALOG_GENERATION => [
                 ...$base, ...self::REGISTRATION_TABLES, ...array_keys(self::CATALOG_COLUMNS),
             ],
             default => throw new RuntimeException('Guest migration generation is unapproved.'),
@@ -186,10 +188,13 @@ final class GuestDataInventory
                 OR (target_type IS NULL AND target_id IS NULL AND BINARY result='DENIED'
                     AND BINARY action IN ('catalog-draft-save','catalog-image-store',
                         'catalog-stop','catalog-stop-offer','catalog-batch-save',
-                        'catalog-draft-approve','catalog-draft-cancel'))
+                        'catalog-draft-approve','catalog-draft-cancel',
+                        'catalog-category-create','catalog-category-edit','catalog-category-delete'))
                 OR (target_id IS NOT NULL AND BINARY result='OK' AND (
                     BINARY action IN ('catalog-draft-save','catalog-draft-approve','catalog-draft-cancel')
                         AND BINARY target_type='catalog_import_items'
+                    OR BINARY action IN ('catalog-category-create','catalog-category-edit','catalog-category-delete')
+                        AND BINARY target_type='categories'
                     OR BINARY action='catalog-batch-save' AND BINARY target_type='catalog_import_batches'
                     OR BINARY action='catalog-image-store' AND BINARY target_type='material_images'
                     OR BINARY action='catalog-stop-offer' AND BINARY target_type='material_links'

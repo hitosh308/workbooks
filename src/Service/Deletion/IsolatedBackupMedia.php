@@ -141,7 +141,11 @@ final class IsolatedBackupMedia
             if ($expected !== [49, 432]) {
                 throw self::unavailable();
             }
-            $expected = [55, 523];
+            $iconMigrated = $db->execute(
+                'SELECT 1 FROM cake_migrations WHERE version=?',
+                [GuestDataInventory::CATEGORY_ICON_MIGRATION],
+            )->fetchColumn(0) !== false;
+            $expected = [55, $iconMigrated ? 524 : 523];
         }
         $oldGeneration = match ($expected) {
             [47, 411] => 16,

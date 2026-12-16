@@ -70,6 +70,8 @@ def verify(origin, container, owner, password, admin, anonymous):
         assert response.ok and sample in response.headers["content-disposition"]
         assert response.body() == (Path("resources/catalog") / sample).read_bytes()
 
+    sql(container, "INSERT INTO categories (code,name,status,created,modified) "
+        "VALUES ('integrated-browser-category','隔離カテゴリ','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))")
     raw = source(document(
         certification={"name": "隔離の統合資格", "description": injected, "official_url": long_url},
         categories=[{"code": "integrated-browser-category", "name": "隔離カテゴリ"}],
@@ -81,7 +83,7 @@ def verify(origin, container, owner, password, admin, anonymous):
     owner_csrf = form(owner, input_selector)["_csrfToken"]
     before = snapshot()
     paste(admin, raw, reload=False)
-    counts(admin, new=4)
+    counts(admin, new=3, unchanged=1)
     expect(admin.locator(confirm_selector)).to_have_count(0)
     expect(admin.get_by_text("確定登録はOWNERが行います。")).to_be_visible()
     assert snapshot() == before
@@ -116,7 +118,7 @@ def verify(origin, container, owner, password, admin, anonymous):
         "name": "integrated.json", "mimeType": "application/json", "buffer": upload,
     })
     submit(owner, "Dry Runで確認", 200)
-    counts(owner, new=4)
+    counts(owner, new=3, unchanged=1)
     assert base64.b64decode(confirmation(owner)["catalog_payload"]) == upload
     row = detail(owner, "/certification")
     expect(row).to_contain_text(source(injected))
@@ -126,7 +128,11 @@ def verify(origin, container, owner, password, admin, anonymous):
     edition = detail(owner, "/exam_versions/0")
     for field, value in (("test_enabled", "false"), ("default_test_count", "20"), ("valid_from", "null")):
         expect(edition.locator(f'section:has(h4 > code:text-is("{field}")) pre')).to_have_text(value)
-    expect(detail(owner, "/categories/0").locator('section:has(h4 > code:text-is("sort_order")) pre')).to_have_text("0")
+    category_group = owner.locator('section:has(> h3:text-is("変更なしの明細")) > details')
+    category_group.locator(":scope > summary").click()
+    category = category_group.locator('[data-path="/categories/0"]')
+    expect(category.locator("summary")).to_contain_text("変更なし")
+    expect(category.locator("summary")).to_contain_text("隔離カテゴリ")
     for width in (320, 1280):
         owner.set_viewport_size({"width": width, "height": 740})
         assert owner.evaluate("document.documentElement.scrollWidth <= window.innerWidth")

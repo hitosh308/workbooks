@@ -11,6 +11,7 @@ use Cake\ORM\Entity;
  * @property string $name
  * @property int|null $parent_id
  * @property int $sort_order
+ * @property string|null $icon_key
  * @property string $status
  * @property \Cake\I18n\DateTime $created
  * @property \Cake\I18n\DateTime $modified

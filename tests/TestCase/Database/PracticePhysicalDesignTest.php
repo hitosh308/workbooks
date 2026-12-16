@@ -810,10 +810,10 @@ final class PracticePhysicalDesignTest extends TestCase
         $db->execute('DELETE FROM cake_migrations WHERE version=20261212000000');
 
         self::assertTrue($migrations->migrate($connection));
-        $this->assertTotals($db, [55, 523]);
+        $this->assertTotals($db, [55, 524]);
         $driver = $db->getWriteDriver();
         self::assertInstanceOf(Mysql::class, $driver);
-        self::assertCount(20, GuestSchema::verify($driver, GuestSchema::mysqlVersion($driver), allowSeedLedger: true));
+        self::assertCount(21, GuestSchema::verify($driver, GuestSchema::mysqlVersion($driver), allowSeedLedger: true));
         foreach ($old as $table => $rows) {
             $actual = $db->execute("SELECT * FROM $table")->fetchAll('assoc');
             if ($table === 'materials') {
