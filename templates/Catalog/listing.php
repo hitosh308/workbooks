@@ -1,5 +1,5 @@
 <?php
-$description = $home ? '資格試験の問題集で無料で学習できます。資格名やカテゴリから探しましょう。'
+$description = $home ? '資格試験の問題集で無料で学習できます。資格名や分野から探しましょう。'
     : $title . 'から、収録資格と公開問題数を確認できます。';
 require __DIR__ . '/seo.php';
 ?>
@@ -57,11 +57,16 @@ require __DIR__ . '/seo.php';
 <?php endif; ?>
 <div class="<?= $home ? 'd-block' : 'catalog-layout' ?>">
     <?php if (!$home) : ?>
-        <aside class="card p-3 p-md-4">
-            <h2 class="h5 mb-3">検索条件</h2>
-            <?= $this->element('catalog/search') ?>
-            <?php if ($categoryCode !== '') : ?><?= $this->element('catalog/categories') ?><?php endif; ?>
+        <?php $this->Html->script('catalog-search', ['block' => true, 'defer' => true]); ?>
+        <aside class="card catalog-search-panel p-3 p-md-4" aria-labelledby="catalog-search-title" data-search-panel>
+            <div class="catalog-search-header">
+                <h2 id="catalog-search-title" class="h5 mb-0">検索条件</h2>
+                <button type="button" class="btn btn-outline-secondary" data-search-close hidden>閉じる</button>
+            </div>
+            <?= $this->element('catalog/search', ['advanced' => true]) ?>
+            <?php if ($categoryCode !== null) : ?><?= $this->element('catalog/categories') ?><?php endif; ?>
         </aside>
+        <dialog class="catalog-search-drawer" id="catalog-search-drawer" aria-labelledby="catalog-search-title"></dialog>
     <?php endif; ?>
     <section>
         <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
@@ -70,12 +75,18 @@ require __DIR__ . '/seo.php';
                 <?= $this->Html->link('資格一覧へ', '/certifications') ?>
             <?php else : ?>
                 <strong>検索結果 <?= h($total) ?>件</strong>
+                <?php $activeFilters = count($categoryCodes) + count($qualifications) + count($difficulties)
+                    + (int)($keyword !== ''); ?>
+                <button type="button" class="btn btn-outline-primary catalog-search-open" aria-haspopup="dialog"
+                    aria-controls="catalog-search-drawer" data-search-open hidden>
+                    検索条件<?php if ($activeFilters > 0) : ?>（<?= $activeFilters ?>件適用中）<?php endif; ?>
+                </button>
             <?php endif; ?>
         </div>
         <?php if (!$items) : ?>
             <?= $this->element('ui/empty', [
                 'title' => $home ? '収録資格は準備中です' : '該当する資格がありません',
-                'description' => $home ? '公開された資格がここに表示されます。' : '検索キーワードやカテゴリを変更してください。',
+                'description' => $home ? '公開された資格がここに表示されます。' : 'キーワードや絞り込み条件を変更してください。',
                 'url' => '/certifications', 'actionLabel' => '資格一覧へ',
             ]) ?>
         <?php endif; ?>

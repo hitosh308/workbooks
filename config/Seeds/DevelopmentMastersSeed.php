@@ -34,7 +34,7 @@ final class DevelopmentMastersSeed extends BaseSeed
             ];
             $connection->insert('categories', $common + [
                 'code' => 'dev004-example-category',
-                'name' => '検証専用の架空カテゴリ',
+                'name' => '検証専用の架空分野',
             ]);
             $connection->insert('knowledge_items', $common + [
                 'code' => 'dev004-example-knowledge',

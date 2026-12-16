@@ -53,7 +53,7 @@ final class AdminCategoriesController extends AdminController
                 $this->token,
                 static function (string $role) use ($service, $id): array {
                     if ($role !== 'OWNER') {
-                        throw new AdminDenied('カテゴリの変更はOWNERのみ操作できます。', 403);
+                        throw new AdminDenied('分野の変更はOWNERのみ操作できます。', 403);
                     }
 
                     return $service->form($id);

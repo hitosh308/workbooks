@@ -9,6 +9,9 @@ use Cake\ORM\Table;
 
 final class CertificationCatalog
 {
+    public const UNKNOWN = 'UNKNOWN';
+    public const DIFFICULTIES = [1 => '1：入門', 2 => '2：初級', 3 => '3：中級', 4 => '4：上級', 5 => '5：最上級'];
+
     /**
      * Use the application table locator.
      *
@@ -84,15 +87,40 @@ final class CertificationCatalog
      * @param string $keyword Normalized search text.
      * @param list<int> $categoryIds Allowed category IDs.
      * @param bool $rank Whether to calculate relevance order.
+     * @param list<string> $qualifications Selected certification types.
+     * @param list<string> $difficulties Selected difficulty levels.
      * @return \Cake\ORM\Query\SelectQuery<array<string, mixed>>
      */
-    public function listing(string $keyword, array $categoryIds, bool $rank = true): SelectQuery
-    {
+    public function listing(
+        string $keyword,
+        array $categoryIds,
+        bool $rank = true,
+        array $qualifications = [],
+        array $difficulties = [],
+    ): SelectQuery {
         $query = $this->certifications()->where(['Certifications.status' => 'PUBLISHED']);
         if ($categoryIds) {
             $members = $this->table('CertificationCategories')->find()
                 ->select(['certification_id'])->where(['category_id IN' => $categoryIds]);
             $query->where(['Certifications.id IN' => $members]);
+        }
+        if ($qualifications) {
+            $query->leftJoin(
+                ['cp' => 'certification_profiles'],
+                "cp.certification_id = Certifications.id AND cp.status = 'PUBLISHED'",
+            );
+            $this->filterProfile($query, 'cp.category', $qualifications, 'string');
+        }
+        if ($difficulties) {
+            $query->leftJoin(
+                ['standard' => 'exam_versions'],
+                'standard.id = Certifications.default_exam_version_id'
+                . " AND standard.certification_id = Certifications.id AND standard.status = 'PUBLISHED'",
+            )->leftJoin(
+                ['evp' => 'exam_version_profiles'],
+                "evp.exam_version_id = standard.id AND evp.status = 'PUBLISHED'",
+            );
+            $this->filterProfile($query, 'evp.difficulty_level', $difficulties, 'integer');
         }
 
         if ($keyword !== '') {
@@ -120,6 +148,25 @@ final class CertificationCatalog
         }
 
         return $query->orderBy(['Certifications.name' => 'ASC', 'Certifications.code' => 'ASC']);
+    }
+
+    /**
+     * Include missing or unpublished values only when 未確認 is selected.
+     * The profile joins are one-to-one, so the count and page keep one row per certification.
+     *
+     * @param \Cake\ORM\Query\SelectQuery<array<string, mixed>> $query Listing query.
+     * @param string $column Qualified profile column.
+     * @param list<string> $values Selected values.
+     * @param string $type Database type.
+     */
+    private function filterProfile(SelectQuery $query, string $column, array $values, string $type): void
+    {
+        $known = array_values(array_diff($values, [self::UNKNOWN]));
+        $conditions = $known ? [$column . ' IN' => $known] : [];
+        if (in_array(self::UNKNOWN, $values, true)) {
+            $conditions[$column . ' IS'] = null;
+        }
+        $query->where(['OR' => $conditions], [$column => $type]);
     }
 
     /**

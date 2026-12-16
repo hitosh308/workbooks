@@ -16,7 +16,7 @@ $route = ['_name' => 'ui-preview', 'screen' => 'components'];
                 <?= $this->Form->create($formContext ?? null, ['url' => $route]) ?>
                 <?= $this->Ui->field('name', '資格名', 'text', ['required' => true, 'maxlength' => 80]) ?>
                 <?= $this->Ui->field('keyword', '検索語', 'search') ?>
-                <?= $this->Ui->field('category', 'カテゴリ', 'select', ['options' => ['it' => 'IT・AI', 'law' => '法律']]) ?>
+                <?= $this->Ui->field('category', '分野', 'select', ['options' => ['it' => 'IT・AI', 'law' => '法律']]) ?>
                 <?= $this->Ui->field('note', '備考', 'textarea', ['rows' => 2]) ?>
                 <?= $this->Ui->field('include', '旧版も含める', 'checkbox') ?>
                 <?= $this->element('ui/choices', [

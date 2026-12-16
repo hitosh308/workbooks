@@ -251,6 +251,7 @@ dialog::backdrop { background: rgb(14 27 49 / 58%); }
 }
 
 /* Public catalog */
+.ui-standard:has(.catalog-layout) .ui-header-row > .ui-brand { min-width: 0; max-width: 100%; }
 .catalog-hero {
     display: grid;
     align-items: center;
@@ -270,6 +271,119 @@ dialog::backdrop { background: rgb(14 27 49 / 58%); }
 .catalog-search { grid-template-columns: minmax(0, 1fr); display: grid; gap: .75rem; align-items: end; }
 .catalog-search .ui-field { margin: 0 !important; min-width: 0; }
 .catalog-search label { font-size: .875rem; margin-bottom: .25rem; }
+.catalog-search .form-select, .catalog-search-summary {
+    min-height: var(--ui-touch);
+    padding: .55rem .85rem;
+    border: 1px solid var(--ui-input-border);
+    border-radius: var(--ui-radius);
+    background-color: var(--ui-surface);
+    color: var(--ui-text);
+}
+.catalog-search .form-select { padding-inline-end: 2.5rem; }
+.catalog-search .form-select:focus-visible, .catalog-search-summary:focus-visible {
+    outline: 2px solid var(--ui-focus);
+    outline-offset: 2px;
+}
+.catalog-search-summary {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .25rem .5rem;
+    cursor: pointer;
+    list-style: none;
+}
+.catalog-search-summary::-webkit-details-marker { display: none; }
+.catalog-search-summary::after {
+    content: '';
+    width: .5rem;
+    height: .5rem;
+    margin-inline: auto .12rem;
+    border: solid currentColor;
+    border-width: 0 2px 2px 0;
+    transform: translateY(-.12rem) rotate(45deg);
+}
+.catalog-search-choices[open] > .catalog-search-summary {
+    border-color: var(--ui-action);
+    background-color: #ebf5ff;
+}
+.catalog-search-choices[open] > .catalog-search-summary::after { transform: translateY(.12rem) rotate(225deg); }
+.catalog-search-selection { font-size: .875rem; color: var(--bs-secondary-color); }
+.catalog-search-options {
+    min-width: 0;
+    margin-top: .35rem;
+    padding: .4rem;
+    border: 1px solid var(--ui-border);
+    border-radius: var(--ui-radius);
+    background: #fff;
+}
+.catalog-search label.catalog-search-option {
+    display: flex;
+    align-items: center;
+    gap: .5rem;
+    min-height: var(--ui-touch);
+    margin: 0;
+    padding: .35rem .5rem;
+    border-radius: var(--ui-control-radius);
+    cursor: pointer;
+}
+.catalog-search-option:has(:checked) { background: #ebf5ff; }
+.catalog-search-option .form-check-input { flex: none; margin: 0; border-color: var(--ui-input-border); }
+.catalog-search-option .catalog-icon { flex: none; width: 1.75rem; height: 1.75rem; }
+.catalog-search-option .category-icon { width: 1.15rem; height: 1.15rem; }
+.catalog-search-header, .catalog-search-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .5rem;
+}
+.catalog-search-header { justify-content: space-between; margin-bottom: 1rem; }
+.catalog-search-actions > * { flex: 1 1 auto; }
+.catalog-search-open { max-width: 100%; }
+.catalog-search-drawer {
+    --drawer-duration: 440ms;
+    position: fixed;
+    inset: 0 0 0 auto;
+    width: min(calc(100% - clamp(1.5rem, 8vw, 3rem)), 26rem);
+    height: 100vh;
+    height: 100dvh;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: var(--ui-radius) 0 0 var(--ui-radius);
+    background: #fff;
+    color: var(--ui-text);
+    overflow: auto;
+    overscroll-behavior: contain;
+    scroll-padding-block-start: 7rem;
+    transform: translateX(100%);
+    transition: transform var(--drawer-duration) cubic-bezier(.55, 0, .85, .45);
+}
+.catalog-search-drawer[data-open] {
+    transform: translateX(0);
+    transition-timing-function: cubic-bezier(.2, .7, .3, 1);
+}
+.catalog-search-drawer::backdrop {
+    background: rgb(20 40 74 / 45%);
+    opacity: 0;
+    transition: opacity var(--drawer-duration) ease;
+}
+.catalog-search-drawer[data-open]::backdrop { opacity: 1; }
+.catalog-search-drawer .catalog-search-panel { border: 0; }
+.catalog-search-drawer .catalog-search-header {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    margin: -1rem -1rem .5rem;
+    padding: 1rem;
+    background: #fff;
+    border-bottom: 1px solid var(--ui-border);
+}
+html:has(.catalog-search-drawer[open]) { overflow: hidden; }
+@media (prefers-reduced-motion: reduce) {
+    .catalog-search-drawer { --drawer-duration: 0ms; }
+}
 .catalog-categories {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));

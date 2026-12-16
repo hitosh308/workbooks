@@ -80,7 +80,7 @@ final class CategoriesTable extends Table
             static fn(EntityInterface $entity): bool => $entity->get('parent_id') === null
                 || (string)$entity->get('parent_id') !== (string)$entity->get('id'),
             'notOwnParent',
-            ['errorField' => 'parent_id', 'message' => '自分自身を親カテゴリには設定できません。'],
+            ['errorField' => 'parent_id', 'message' => '自分自身を親分野には設定できません。'],
         );
 
         return $rules;
