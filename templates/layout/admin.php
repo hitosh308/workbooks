@@ -8,10 +8,18 @@ $showSidebar = empty($adminAuthentication) || !empty($adminNavigation);
 <?= $this->element('ui/document_start', ['bodyClass' => isset($adminAuthentication) ? 'ui-admin admin-workspace' : 'ui-admin']) ?>
 <header class="ui-admin-header">
     <div class="container-fluid px-3 px-lg-4 ui-header-row">
+        <?php if (!empty($adminNavigation)) : ?>
+        <a href="<?= h($this->Url->build('/admin')) ?>"
+           class="d-flex flex-wrap align-items-center gap-2 text-reset text-decoration-none">
+            <?= $this->element('ui/brand') ?>
+            <strong>管理コンソール</strong>
+        </a>
+        <?php else : ?>
         <div class="d-flex flex-wrap align-items-center gap-2">
             <?= $this->element('ui/brand') ?>
             <strong>管理コンソール</strong>
         </div>
+        <?php endif; ?>
         <?php if (!empty($administratorLabel)) : ?>
             <span class="small"><?= h($administratorLabel) ?></span>
         <?php endif; ?>

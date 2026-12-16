@@ -81,6 +81,32 @@ def verify(origin, container, executable, directory, pin):
             assert match and "no-store" in response.headers["cache-control"]
             return match[1]
 
+        def dashboard_brand(p):
+            return p.locator(".ui-admin-header").get_by_role("link", name="シカクモ 管理コンソール")
+
+        def check_dashboard_link(p, width, height, keyboard=False):
+            p.set_viewport_size({"width": width, "height": height})
+            assert show(p, "/admin/accounts") == 200
+            brand = dashboard_brand(p)
+            expect(brand).to_have_attribute("href", "/admin")
+            expect(brand.get_by_role("img", name="シカクモ")).to_be_visible()
+            assert p.locator("html").evaluate("el => el.scrollWidth <= innerWidth")
+            if keyboard:
+                p.keyboard.press("Tab")
+                expect(p.get_by_role("link", name="本文へ移動")).to_be_focused()
+                p.keyboard.press("Tab")
+                expect(brand).to_be_focused()
+                assert brand.evaluate("el => getComputedStyle(el).outlineStyle") == "solid"
+            if screenshots := os.environ.get("DEV008_SCREENSHOTS"):
+                p.screenshot(path=Path(screenshots) / f"admin-brand-{width}.png")
+            if keyboard:
+                p.keyboard.press("Enter")
+            else:
+                brand.get_by_role("img", name="シカクモ").click()
+            expect(p).to_have_url(origin + "/admin")
+            expect(p.get_by_role("heading", name="管理者ダッシュボード")).to_be_visible()
+            p.set_viewport_size({"width": 320, "height": 740})
+
         def check_menu(p):
             paths = ["/admin" + suffix for suffix in ("", "/certifications", "/exam-versions", "/questions",
                      "/imports", "/catalog/integrated-imports", "/catalog/imports", "/quality",
@@ -98,6 +124,8 @@ def verify(origin, container, executable, directory, pin):
             assert show(p, "/admin/login") == 200
             expect(p.get_by_role("heading", name="初回パスワード変更")).to_be_visible()
             assert p.locator("aside").count() == 0
+            expect(dashboard_brand(p)).to_have_count(0)
+            assert p.request.get(origin + "/admin").status == 403
             assert p.request.get(origin + "/admin/accounts").status == 403
             assert login(page(), name, temporary) == 401
             assert post(p, "/admin/password/change", csrf(p), password=new).status == 303
@@ -110,6 +138,8 @@ def verify(origin, container, executable, directory, pin):
         assert owner.locator("aside").count() == 0
         assert show(owner, "/admin/login") == 200
         assert owner.locator("aside").count() == 0
+        expect(dashboard_brand(owner)).to_have_count(0)
+        assert owner.request.get(origin + "/admin").status == 401
         assert owner.request.post(origin + "/admin/login", form={"login_id": "root"}).status == 403
         owner.keyboard.press("Tab")
         expect(owner.get_by_role("link", name="本文へ移動")).to_be_focused()
@@ -121,6 +151,8 @@ def verify(origin, container, executable, directory, pin):
         owner.keyboard.type(root_temp)
         owner.keyboard.press("Enter")
         expect(owner.get_by_role("heading", name="初回パスワード変更")).to_be_visible()
+        expect(dashboard_brand(owner)).to_have_count(0)
+        assert owner.request.get(origin + "/admin").status == 403
         owner.get_by_label("新しいパスワード", exact=False).fill("short")
         owner.get_by_role("button", name="変更して再ログイン").click()
         expect(owner.get_by_role("alert")).to_be_focused()
@@ -178,6 +210,8 @@ def verify(origin, container, executable, directory, pin):
                    "WHERE login_id='worker'").strip() == "1"
         worker, worker_pw = page(), token_hex(24)
         activate(worker, "worker", temp, worker_pw)
+        check_dashboard_link(owner, 1280, 800, keyboard=True)
+        check_dashboard_link(worker, 390, 844)
         check_menu(owner)
         check_menu(worker)
         catalog_manager, catalog_pw = page(), token_hex(24)
