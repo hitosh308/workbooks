@@ -331,10 +331,10 @@ def verify_guest(origin, container, executable, directory, pin):
             args=["--no-sandbox", "--ignore-certificate-errors-spki-list=" + pin])
         owner = browser.new_context(ignore_https_errors=True).new_page()
 
-        def submit(path, status, **fields):
+        def submit(path, expected_status, **fields):
             csrf = owner.locator("input[name=_csrfToken]").first.input_value()
             response = owner.request.post(origin + path, form=fields | {"_csrfToken": csrf}, max_redirects=0)
-            assert response.status == status, (path, response.status, response.text()[:300])
+            assert response.status == expected_status, (path, response.status, response.text()[:300])
 
         assert owner.goto(origin + "/admin/login").ok
         submit("/admin/login", 303, login_id="release-owner", password=temporary)
