@@ -4,7 +4,10 @@ $this->assign('title', $title);
 $url = '/admin/' . $section;
 ?>
 <h1><?= h($title) ?></h1>
-<?= $this->element('admin_content_navigation') ?>
+<?= $this->element('admin_content_navigation', ['useFieldLabel' => true]) ?>
+<?php if ($owner) : ?>
+    <p><a class="btn btn-primary" href="/admin/certifications/create">資格を登録</a></p>
+<?php endif; ?>
 <form method="get" action="<?= h($url) ?>" class="admin-filter">
     <div><label for="q">キーワード</label>
     <input id="q" name="q" value="<?= h($q) ?>" maxlength="200"></div>

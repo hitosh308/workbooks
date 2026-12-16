@@ -189,12 +189,15 @@ final class GuestDataInventory
                     AND BINARY action IN ('catalog-draft-save','catalog-image-store',
                         'catalog-stop','catalog-stop-offer','catalog-batch-save',
                         'catalog-draft-approve','catalog-draft-cancel',
+                        'catalog-certification-create','catalog-certification-edit',
                         'catalog-category-create','catalog-category-edit','catalog-category-delete'))
                 OR (target_id IS NOT NULL AND BINARY result='OK' AND (
                     BINARY action IN ('catalog-draft-save','catalog-draft-approve','catalog-draft-cancel')
                         AND BINARY target_type='catalog_import_items'
                     OR BINARY action IN ('catalog-category-create','catalog-category-edit','catalog-category-delete')
                         AND BINARY target_type='categories'
+                    OR BINARY action IN ('catalog-certification-create','catalog-certification-edit')
+                        AND BINARY target_type='certifications'
                     OR BINARY action='catalog-batch-save' AND BINARY target_type='catalog_import_batches'
                     OR BINARY action='catalog-image-store' AND BINARY target_type='material_images'
                     OR BINARY action='catalog-stop-offer' AND BINARY target_type='material_links'

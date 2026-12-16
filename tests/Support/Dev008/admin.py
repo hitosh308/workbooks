@@ -23,6 +23,7 @@ from materials import RAKUTEN_HTML, verify as verify_materials
 from catalog_presentation import edit as edit_catalog, verify as verify_catalog, verify_bulk, verify_guest_bulk
 from catalog_integrated import verify as verify_integrated
 from categories import verify as verify_categories
+from certifications import verify as verify_certifications, verify_guest as verify_guest_certifications
 from content import verify as verify_content
 from content_import import verify as verify_import
 from publication import verify as verify_publication, verify_aut
@@ -222,6 +223,7 @@ def verify(origin, container, executable, directory, pin):
         verify_catalog(origin, container, catalog_manager, catalog_pw, page())
         verify_materials(origin, container, worker, worker_pw, page())
         verify_operations(origin, container, member, worker, page(), worker_pw)
+        verify_certifications(origin, container, owner, root_pw, worker, page(), member)
         verify_import(origin, container, directory, worker, owner)
         verify_publication(origin, container, worker, worker_pw, page(), directory)
         verify_content(origin, container, directory, worker, worker_pw, page(), owner, root_pw)
@@ -365,6 +367,7 @@ def verify_guest(origin, container, executable, directory, pin):
         assert owner.goto(origin + "/admin/categories/create").ok
         submit("/admin/categories/create", 303, code="ai-example", name="AI（例）", status="DRAFT",
                sort_order="0", icon_key="ai", reason="correction", current=password)
+        verify_guest_certifications(origin, container, owner, password)
         assert owner.goto(origin + "/admin/imports").ok
         csrf = owner.locator("input[name=_csrfToken]").first.input_value()
         headers = {"X-CSRF-Token": csrf}

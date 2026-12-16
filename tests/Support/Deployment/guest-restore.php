@@ -2,6 +2,8 @@
 declare(strict_types=1);
 
 use App\Service\Admin\AdminAuth;
+use App\Service\Admin\AdminDenied;
+use App\Service\Admin\CertificationManagement;
 use App\Service\Deletion\MemberAdmission;
 use App\Service\MaterialImages;
 use App\Service\Practice\GuestStore;
@@ -196,6 +198,40 @@ try {
             (batch_id,item_key,kind,draft_payload,base_hash,status,modified,decision_uuid,decided_by,decided_at,result)
             VALUES (1,'applied','PROFILE',JSON_OBJECT(),UNHEX(REPEAT('a1',32)),'APPLIED',UTC_TIMESTAMP(6),
                 'c33586d1-ae91-4f9b-84c5-4482ac0669bb',1,UTC_TIMESTAMP(6),JSON_OBJECT('applied',TRUE))");
+        $writer->execute("INSERT INTO categories (code,name,status,icon_key,created,modified)
+            VALUES ('backup-field','Fixture field','DRAFT','it',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
+        $fieldId = (string)$writer->execute('SELECT LAST_INSERT_ID()')->fetchColumn(0);
+        $editor = new CertificationManagement($source);
+        $admin = new AdminAuth($source);
+        $password = 'Local fixture password only!';
+        $token = $admin->login('fixture_owner', $password);
+        $input = ['code' => 'backup-cert-editor', 'name' => 'Before edit', 'description' => '',
+            'official_url' => '', 'organization' => '', 'reason' => 'correction',
+            'category_ids' => [$fieldId, CertificationManagement::CATEGORY_LIST_END]];
+        $id = $admin->importOperation(
+            $token,
+            'catalog-certification-create',
+            static fn() => $editor->save(null, $input),
+            password: $password,
+            targetType: 'certifications',
+            ownerOnly: true,
+        )['id'];
+        $edit = static fn(array $fields) => $admin->importOperation(
+            $token,
+            'catalog-certification-edit',
+            static fn() => $editor->save($id, $fields),
+            password: $password,
+            targetType: 'certifications',
+            ownerOnly: true,
+        );
+        try {
+            $edit($input);
+            throw new RuntimeException('missing revision accepted');
+        } catch (AdminDenied $error) {
+            $require($error->getCode() === 409, 'missing revision rejected and audited');
+        }
+        $edit(['name' => 'After edit', 'revision' => $editor->form($id)['revision']] + $input);
+        GuestDataInventory::check($writer);
         file_put_contents("$work/media.json", json_encode(GuestBackupRecord::media(
             "$work/public",
             "$work/media",
@@ -240,7 +276,18 @@ try {
         GuestRestoreSql::import($restore, $dump, GuestDataInventory::CATALOG_GENERATION);
         $require(count(GuestSchema::verify($restore, $version)) === GuestDataInventory::CATALOG_GENERATION, 'restore schema');
         $require((int)$restore->execute('SELECT COUNT(*) FROM admins')->fetchColumn(0) === 1, 'restore owners');
-        $require((int)$restore->execute('SELECT COUNT(*) FROM admin_audit_logs')->fetchColumn(0) === 1, 'restore audit');
+        $require((int)$restore->execute('SELECT COUNT(*) FROM admin_audit_logs')->fetchColumn(0) === 5, 'restore audit');
+        $require($restore->execute("SELECT c.name,c.status,k.code,k.icon_key
+            FROM certifications c JOIN certification_categories cc ON cc.certification_id=c.id
+            JOIN categories k ON k.id=cc.category_id WHERE c.code='backup-cert-editor'")->fetch('num')
+            === ['After edit', 'DRAFT', 'backup-field', 'it'], 'restore certification values and related field');
+        $require($restore->execute("SELECT action,result,target_type,details->>'$.reason'
+            FROM admin_audit_logs WHERE action LIKE 'catalog-certification-%' ORDER BY id")->fetchAll('num')
+            === [
+                ['catalog-certification-create', 'OK', 'certifications', 'correction'],
+                ['catalog-certification-edit', 'DENIED', null, null],
+                ['catalog-certification-edit', 'OK', 'certifications', 'correction'],
+            ], 'restore certification success and denial audits');
         $require((int)$restore->execute('SELECT COUNT(*) FROM admin_sessions')->fetchColumn(0) === 0, 'restore sessions');
         $require($restore->execute('SELECT evidence FROM aut_registration_results')->fetchColumn(0)
             === '{"format":"aut-evidence-1"}', 'restore original preregistration evidence');

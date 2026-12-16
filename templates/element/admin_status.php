@@ -19,4 +19,5 @@
     default => [$status, 'secondary'],
 };
 ?>
-<span class="ui-status text-<?= $tone ?>-emphasis bg-<?= $tone ?>-subtle"><?= h($label === $status ? $status : $label . '（' . $status . '）') ?></span>
+<span class="ui-status text-<?= $tone ?>-emphasis bg-<?= $tone ?>-subtle"><?= h($displayLabel
+    ?? ($label === $status ? $status : $label . '（' . $status . '）')) ?></span>
