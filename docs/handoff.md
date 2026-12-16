@@ -1,6 +1,6 @@
 # Codex引継ぎ
 ## 現在の作業状況
-- IMP-ADM-003-E（`feature/imp-adm-003-e`、基準main `1077ffee`）は問題管理を問題一覧・一括登録・品質・公開管理の3タブに再編。資格・試験版から対象を引き継ぎ、既存S050・S051・AUTの操作、承認セットと公開トランザクションを維持。次回はPRの全回帰CIの結果・実測とオーナーレビューを確認する。[操作・検証](imp-adm-003-e.md) · [画面キャプチャ](ui-design/imp-adm-003-e/) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-adm-003-e)
+- IMP-UI-001（`feature/imp-ui-001`、基準main `e03e947`）はトップの収録資格を分野アイコン付きのカードに変更。320〜1280pxの5幅、文字拡大、詳細遷移と公開条件、ゲスト・会員の再開導線を隔離環境で確認。次回はPR最新HEADの全回帰CIの結果・実測時間とオーナーレビューを確認する。基準mainはIMP-ADM-003-EのPR #138を統合済み。[実装・検証](imp-ui-001.md) · [画面キャプチャ](ui-design/imp-ui-001/) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ui-001) · [基準CI #401](https://github.com/hitosh308/workbooks/actions/runs/49726330229)
 - IMP-ADM-003-Dは [PR #137](https://github.com/hitosh308/workbooks/pull/137) でmainに統合済み（`1077ffee`）。試験版管理の4タブと、試験指標・試験日程・教材への引継ぎを実装。[操作・検証](imp-adm-003-d.md) · [統合後CI #399](https://github.com/hitosh308/workbooks/actions/runs/49721704752)
 - IMP-ADM-003-Cは [PR #136](https://github.com/hitosh308/workbooks/pull/136) でmainに統合済み（`8afc641`）。資格管理の4タブ、2つの一括登録の導線、対象資格別の下書き・承認・登録受付履歴を実装。[操作・検証](imp-adm-003-c.md) · [統合後CI #397](https://github.com/hitosh308/workbooks/actions/runs/49713096410)
 - IMP-ADM-003-Aは [PR #134](https://github.com/hitosh308/workbooks/pull/134) でmainに統合済み（`5a92e0a`）。カテゴリ管理、アイコン設定、資格情報一括登録・S050の参照限定を実装。資格情報JSON制作スキルの更新と配備は別工程。[設計・検証](imp-adm-003-a.md) · [画面キャプチャ](ui-design/imp-adm-003-a/) · [統合後CI #393](https://github.com/hitosh308/workbooks/actions/runs/49699549025)
