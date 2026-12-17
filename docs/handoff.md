@@ -1,6 +1,7 @@
 # Codex引継ぎ
 ## 現在の作業状況
 
+- IMP-UI-010（`feature/imp-ui-010`、基準main `ef3936b5`）はトップのH1・説明文・SEO情報を更新。隔離ChromiumでPC 1280・1407pxの1行表示、390pxと320px・文字サイズ200%の折り返し、資格検索と演習再開を確認。次回はPR最新HEADの全回帰CI・実測時間とオーナーレビューを確認する。[実装・検証・画面キャプチャ](imp-ui-010.md) · [レビュー用PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ui-010)
 - DEV-021-STG-OPEN01（`feature/dev-021-stg-open01`、基準main `b18a5399`）は検証専用の一般閲覧・動的サイトマップ・Basicへの切戻しを実装。次回はPR最新HEADの全回帰・実測時間、PMレビューとオーナー承認を確認する。実機での認証解除と再開はそれぞれ個別承認後の工程。[切替・切戻し手順](deployment.md#dev-021-stg-open01-検証環境の一般閲覧切替) · [設計と残存リスク](dev-021.md#dev-021-stg-open01-一般閲覧の設計)
 - IMP-UI-009は [PR #146](https://github.com/hitosh308/workbooks/pull/146) でmainに統合済み（`b18a5399`）。復習を本人の資格ごとのダッシュボードに変更。[実装・検証・画面キャプチャ](imp-ui-009.md)
 - IMP-ADM-004（`feature/imp-adm-004`、基準main `944cdb32`）は管理画面の「必須」バッジを統一し、既存の必須・任意条件や複数入力方法の条件を表示に反映。次回はPR最新HEADの全回帰CI結果・実測時間とオーナーレビューを確認する。[画面別の照合・検証・キャプチャ](imp-adm-004.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-adm-004)
@@ -62,8 +63,7 @@
 - DEV-020はS047教材・販売先、掲載4画面、公開SEO、API20解析同意、S038〜044を統合。TB40〜42追加後は47表411列。承認済みASP・実GA4と問い合わせ実受付は初期状態で閉鎖。[受入条件・公開前の判断事項](dev-020.md)
 - DEV-021-AFF01はAFF-J01（2026年12月8日）に基づきS047の教材・販売先管理へ楽天公式テキストリンクを追加。DBは47表412列。楽天の一般公開S005・S006への限定と実機CSPをオーナーレビューに引き継ぐ。[登録・案件承認と実機受入](dev-020.md#dev-021-aff01-楽天公式テキストリンク)
 - UI-001（PR #53）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47647726325)は4分41秒で成功。通常・演習・管理の共通レイアウトとブランド素材を更新。[デザイン仕様](ui-design/design-system.md)をUI-002以降で再利用する。
-- UI-002（PR #54）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47651839014)は4分1秒で成功。
-- UI-003（PR #55）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47654107976)は4分24秒で成功。
+- UI-002（PR #54）とUI-003（PR #55）はmain統合済み。統合後CIはそれぞれ4分1秒と4分24秒で成功。[UI-002のCI](https://github.com/hitosh308/workbooks/actions/runs/47651839014) · [UI-003のCI](https://github.com/hitosh308/workbooks/actions/runs/47654107976)
 - UI-004（PR #56）はmain統合済み。[統合後の全回帰](https://github.com/hitosh308/workbooks/actions/runs/47656553927)はマージコミット `cc33c5d` で4分27秒、成功。
 - UI-005（PR #57）はmain統合済み。[統合後CI](https://github.com/hitosh308/workbooks/actions/runs/47659476257)は4分18秒で成功。
 - UI-006（PR #58）はmain統合済み。[統合後CI #192](https://github.com/hitosh308/workbooks/actions/runs/47663286284)成功。管理ナビと長い分野名の折返しを修正。隔離環境の画面・状態別結果、受入判定、画像、配備前の残件は[最終レビュー](ui-design/final-review.md)を参照。

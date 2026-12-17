@@ -519,6 +519,59 @@ def check_bookmark_interruption(page, base_url):
     print("CNT-112-I03-REV01 F01 PASS: write not delivered, response lost after commit, commit after state read")
 
 
+def check_catalog_home(browser, origin, screenshots):
+    context = browser.new_context(java_script_enabled=False, has_touch=True)
+    page = context.new_page()
+    assert page.goto(origin + "/?ignored=fixture").ok
+    expect(page.locator('link[rel="canonical"]')).to_have_attribute("href", origin + "/")
+    expect(page.locator('meta[property="og:url"]')).to_have_attribute("content", origin + "/")
+
+    intro = page.locator(".catalog-intro")
+    heading = intro.get_by_role("heading", level=1, name="資格試験の無料問題集で、合格を目指そう。", exact=True)
+    character = page.locator(".catalog-character")
+    expect(intro.locator("p")).to_have_text([
+        "スキマ時間を、合格への一歩に。",
+        "問題演習・解説・復習・実力テスト。会員登録なしでも無料で学習できます。",
+    ])
+    assert intro.locator(":scope > *").evaluate_all("els => els.map(el => el.tagName)") == ["H1", "P", "P", "FORM"]
+    for width, scale, single_line in ((1280, 100, True), (1407, 100, True), (390, 100, False), (320, 200, False)):
+        page.set_viewport_size({"width": width, "height": 900 if width >= 768 else 844})
+        page.locator("html").evaluate("(el, scale) => el.style.fontSize = `${scale}%`", scale)
+        page.evaluate("() => document.fonts.ready")
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth"), (width, scale)
+        assert heading.evaluate("el => getComputedStyle(el).whiteSpace") == "normal"
+        text_rects = heading.evaluate("""el => {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            return Array.from(range.getClientRects(), rect => rect.toJSON());
+        }""")
+        assert (len({rect["top"] for rect in text_rects}) == 1) == single_line, (width, scale, text_rects)
+        image = character.bounding_box()
+        assert image and image["width"] > 0 and image["height"] > 0
+        for rect in text_rects + intro.locator("p, form").evaluate_all(
+            "els => els.map(el => el.getBoundingClientRect().toJSON())"
+        ):
+            assert (rect["right"] <= image["x"] or rect["bottom"] <= image["y"]
+                    or rect["top"] >= image["y"] + image["height"]), (width, scale, rect, image)
+        if width in (1280, 390) and not os.environ.get("DEV021_GUEST_RELEASE"):
+            assert character.evaluate("el => el.complete && el.naturalWidth > 0")
+            page.screenshot(path=screenshots / f"catalog-home-{width}.png", animations="disabled")
+        search = intro.get_by_role("search")
+        search.get_by_role("searchbox").fill("サンプル検定")
+        submit = search.get_by_role("button", name="検索")
+        if scale == 200:
+            submit.press("Enter")
+        else:
+            submit.click()
+        expect(page.get_by_role("heading", level=1, name="資格検索結果")).to_be_visible()
+        expect(page.locator('meta[name="robots"]')).to_have_attribute("content", "noindex,follow")
+        expect(page.locator('link[rel="canonical"]')).to_have_attribute("href", origin + "/certifications/search")
+        expect(page.locator('a[href="/certifications/sample-ai"]').first).to_be_visible()
+        assert page.goto(origin + "/").ok
+    context.close()
+    print("IMP-UI-010 PASS: home hero at 1280/1407/390px and 320px at 200%, character, search and canonical URLs")
+
+
 def check_catalog_search(browser, origin):
     url = origin + "/certifications/search?category=sample-it"
     context = browser.new_context(viewport={"width": 390, "height": 680}, has_touch=True)
@@ -745,6 +798,7 @@ def run(origin, screenshots, executable, container):
         viewport = {"width": 390, "height": 844}
         launch = {"executable_path": executable, "args": ["--no-sandbox"]}
         search_browser = chromium.launch(**launch)
+        check_catalog_home(search_browser, origin, screenshots)
         check_catalog_search(search_browser, origin)
         check_catalog_exercise(search_browser, origin, screenshots, container)
         search_browser.close()

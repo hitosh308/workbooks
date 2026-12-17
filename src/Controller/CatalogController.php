@@ -80,7 +80,7 @@ final class CatalogController extends AppController
      */
     public function home(): Response
     {
-        return $this->listing('資格を探す', '/', home: true);
+        return $this->listing('資格試験の無料問題集・問題演習サイト', '/', home: true);
     }
 
     /**
