@@ -382,16 +382,18 @@ final class Practice
      * Read My Page's full learning scope in the actor's read-only snapshot.
      *
      * @param bool $byProgress Sort qualifications by the displayed exam's progress.
-     * @param int $bookmarkPage Requested bookmark page.
+     * @param int|null $bookmarkPage Requested bookmark page, or null for the learning tab.
      * @return array<string,mixed>
      */
-    public function dashboard(bool $byProgress, int $bookmarkPage = 1): array
+    public function dashboard(bool $byProgress, ?int $bookmarkPage = null): array
     {
         $data = $this->store->open(expire: false, scope: ['snapshot' => true, 'clearExpiredCookie' => false]);
         try {
-            return $this->withReadSnapshot(fn(): array => $this->dashboardData($data ?? [], $byProgress) + [
+            return $this->withReadSnapshot(fn(): array => $bookmarkPage === null
+                ? $this->dashboardData($data ?? [], $byProgress) : [
+                'bookmarked' => count($data['bookmarks'] ?? []),
                 'bookmarks' => $this->dashboardBookmarks($data ?? [], $bookmarkPage),
-            ]);
+            ] + $this->guestRetention($data ?? []));
         } finally {
             $this->store->abort();
         }

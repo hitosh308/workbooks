@@ -39,18 +39,40 @@ def add_qualifications(container, session, first, last):
     """)
 
 
-def check_bookmarks(owner, other, origin, container, screenshots, stored):
-    mypage = origin + "/mypage?sort=progress&all=1"
+def confirm_removal(page, row):
+    row.locator("summary[aria-label=ブックマーク解除]").click()
+    page.get_by_role("dialog", name="ブックマークを解除しますか？").get_by_role("button", name="解除する").click()
+
+
+def check_bookmarks(owner, other, no_script, origin, container, screenshots, stored):
+    learning = origin + "/mypage?sort=progress&all=1"
+    mypage = learning + "&tab=bookmarks"
     bookmarks = owner.get_by_role("region", name="ブックマーク一覧")
     rows = bookmarks.locator("tbody tr")
-    links = rows.get_by_role("link")
+    links = rows.locator('a[href^="/questions/"]')
+    dialog = owner.get_by_role("dialog", name="ブックマークを解除しますか？")
     primary = "/questions/sample-1"
     cross = "/questions/dev008-bulk-020"
     assert owner.goto(origin + primary).ok
     owner.get_by_role("button", name="ブックマーク登録").click()
-    assert owner.goto(mypage).ok
+    assert owner.goto(learning).ok
+    expect(owner.get_by_role("link", name="学習記録", exact=True)).to_have_attribute("aria-current", "page")
+    expect(bookmarks).to_have_count(0)
+    owner.get_by_role("link", name="ブックマーク一覧", exact=True).click()
+    expect(owner).to_have_url(mypage)
+    expect(owner.get_by_role("link", name="ブックマーク一覧", exact=True)).to_have_attribute("aria-current", "page")
+    expect(owner.locator(".my-learning-card")).to_have_count(0)
     expect(rows).to_have_count(1)
     expect(links).to_have_attribute("href", primary)
+
+    # A newer change on another device invalidates the list's earlier removal proof.
+    assert no_script.goto(origin + primary).ok
+    no_script.get_by_role("button", name="ブックマーク解除", exact=True).click()
+    no_script.get_by_role("button", name="ブックマーク登録", exact=True).click()
+    confirm_removal(owner, rows.first)
+    expect(bookmarks.get_by_text("別の操作でブックマークが更新されました。", exact=False)).to_be_visible()
+    expect(rows).to_have_count(1)
+    expect(bookmarks.get_by_text("登録総数 1件")).to_be_visible()
 
     bulk_catalog(container, count=20)
     sql(container, f"""
@@ -106,6 +128,15 @@ def check_bookmarks(owner, other, origin, container, screenshots, stored):
     assert owner.request.post(origin + "/learning-bookmarks/sample-1", form={"return_to": "mypage"}).status == 403
     assert other.goto(mypage).ok
     expect(other.get_by_text("ブックマークした問題はありません。")).to_be_visible()
+    trigger = rows.first.locator("summary[aria-label=ブックマーク解除]")
+    for cancel in (lambda: dialog.get_by_role("link", name="キャンセル").click(),
+                   lambda: owner.keyboard.press("Escape"),
+                   lambda: owner.get_by_role("heading", name="ブックマーク一覧").click()):
+        trigger.click()
+        expect(dialog).to_be_visible()
+        expect(dialog.get_by_role("link", name="キャンセル")).to_be_focused()
+        cancel()
+        expect(dialog).to_have_count(0)
     assert stored() == saved
 
     # The standard version wins even if the old exam contains a newer question version.
@@ -130,8 +161,26 @@ def check_bookmarks(owner, other, origin, container, screenshots, stored):
     for secret in ("過去の試験版の架空問題文", "長い架空問題文", "ブックマークに表示しない架空"):
         expect(bookmarks).not_to_contain_text(secret)
     assert stored() == saved
-    rows.first.get_by_role("button", name="ブックマーク解除").click()
-    expect(owner).to_have_url(mypage + "#learning-bookmarks")
+    # Drop the first response after the write commits. The retry must use the same signed operation.
+    delete_requests = []
+    primary_api = origin + "/api/v1/bookmarks/sample-1"
+
+    def lose_committed_response(route):
+        delete_requests.append((route.request.post_data_json, route.request.headers["x-operation-context"]))
+        if len(delete_requests) == 1:
+            assert route.fetch().ok
+            route.abort()
+        else:
+            route.continue_()
+
+    owner.route(primary_api, lose_committed_response)
+    owner.evaluate("window.inPlaceBookmarkUpdate = true")
+    confirm_removal(owner, rows.first)
+    expect(bookmarks.get_by_text("登録総数 20件")).to_be_visible()
+    expect(owner).to_have_url(mypage)
+    assert owner.evaluate("window.inPlaceBookmarkUpdate") is True
+    assert len(delete_requests) == 2 and delete_requests[0] == delete_requests[1]
+    owner.unroute(primary_api, lose_committed_response)
     expect(rows).to_have_count(20)
     expect(rows.locator("p", has_text="公開停止・利用不可")).to_have_count(1)
     sql(container, """UPDATE certifications SET status='PUBLISHED' WHERE code='sample-empty';
@@ -144,12 +193,36 @@ def check_bookmarks(owner, other, origin, container, screenshots, stored):
     assert owner.goto(mypage).ok
     bookmarks.get_by_role("link", name="次へ").click()
     expect(owner).to_have_url(mypage + "&bookmark_page=2#learning-bookmarks")
+    owner.get_by_role("link", name="学習記録", exact=True).click()
     expect(owner.locator(".my-learning-card")).to_have_count(22)
     expect(owner.get_by_role("combobox", name="並び替え")).to_have_value("progress")
+    owner.get_by_role("link", name="ブックマーク一覧", exact=True).click()
+    expect(owner).to_have_url(mypage + "&bookmark_page=2")
     expect(rows).to_have_count(1)
     expect(links).to_have_attribute("href", "/questions/dev008-bulk-001")
-    rows.get_by_role("button", name="ブックマーク解除").click()
-    expect(owner).to_have_url(mypage + "&bookmark_page=2#learning-bookmarks")
+
+    # Fail both initial sends, including the automatic retry. Resume with the original proof.
+    delete_requests.clear()
+    last_api = origin + "/api/v1/bookmarks/dev008-bulk-001"
+
+    def interrupted_send(route):
+        delete_requests.append((route.request.post_data_json, route.request.headers["x-operation-context"]))
+        if len(delete_requests) <= 2:
+            route.abort()
+        else:
+            route.continue_()
+
+    owner.route(last_api, interrupted_send)
+    owner.evaluate("window.inPlaceBookmarkUpdate = true")
+    confirm_removal(owner, rows)
+    expect(bookmarks.get_by_text("解除の結果を確認できませんでした。", exact=False)).to_be_visible()
+    expect(rows).to_have_count(1)
+    expect(bookmarks.get_by_text("登録総数 21件")).to_be_visible()
+    bookmarks.get_by_role("button", name="再試行").click()
+    expect(owner).to_have_url(mypage)
+    assert owner.evaluate("window.inPlaceBookmarkUpdate") is True
+    assert len(delete_requests) == 3 and all(entry == delete_requests[0] for entry in delete_requests)
+    owner.unroute(last_api, interrupted_send)
     expect(rows).to_have_count(20)
     expect(bookmarks.get_by_role("link", name="次へ")).to_have_count(0)
 
@@ -161,7 +234,7 @@ def check_bookmarks(owner, other, origin, container, screenshots, stored):
     """)
     for width in (1280, 390, 320):
         owner.set_viewport_size({"width": width, "height": 900})
-        assert owner.goto(origin + "/mypage?sort=progress").ok
+        assert owner.goto(origin + "/mypage?sort=progress&tab=bookmarks").ok
         expect(rows).to_have_count(3)
         assert owner.locator("html").evaluate("node => node.scrollWidth <= window.innerWidth"), width
         owner.screenshot(path=screenshots / f"s021-bookmarks-{width}.png", full_page=True)
@@ -169,6 +242,22 @@ def check_bookmarks(owner, other, origin, container, screenshots, stored):
         assert owner.locator("html").evaluate("node => node.scrollWidth <= window.innerWidth"), (width, "200% text")
         if width == 320:
             owner.screenshot(path=screenshots / "s021-bookmarks-320-text-200.png", full_page=True)
+        else:
+            owner.locator("html").evaluate("node => node.style.fontSize = ''")
+        rows.first.locator("summary[aria-label=ブックマーク解除]").click()
+        expect(dialog).to_be_visible()
+        bounds = dialog.bounding_box()
+        assert bounds["x"] >= 0 and bounds["x"] + bounds["width"] <= width, (width, bounds)
+        assert bounds["y"] >= 0 and bounds["y"] + bounds["height"] <= 900, (width, bounds)
+        owner.screenshot(path=screenshots / f"s021-confirm-{width}.png", full_page=True)
+        owner.keyboard.press("Escape")
+        expect(dialog).to_have_count(0)
+
+    assert no_script.goto(mypage).ok
+    no_script_bookmarks = no_script.get_by_role("region", name="ブックマーク一覧")
+    confirm_removal(no_script, no_script_bookmarks.locator("tbody tr").first)
+    expect(no_script).to_have_url(mypage + "#learning-bookmarks")
+    expect(no_script_bookmarks.get_by_text("登録総数 2件")).to_be_visible()
 
 
 def run(origin, container, executable, fixtures, screenshots):
@@ -217,7 +306,10 @@ def run(origin, container, executable, fixtures, screenshots):
         expect(guest.get_by_role("link", name="資格を探す", exact=True)).to_be_visible()
         expect(guest.get_by_role("heading", name="演習を続ける")).to_have_count(0)
         expect(guest.locator(".my-learning-totals, .my-learning-card, .my-learning-history")).to_have_count(0)
+        expect(guest.get_by_role("link", name="学習記録", exact=True)).to_have_attribute("aria-current", "page")
+        guest.get_by_role("link", name="ブックマーク一覧", exact=True).click()
         expect(guest.get_by_text("ブックマークした問題はありません。")).to_be_visible()
+        expect(guest.get_by_text("保存上限は回答500件", exact=False)).to_be_visible()
         guest.screenshot(path=screenshots / "s021-empty-390.png", full_page=True)
         guest.set_viewport_size({"width": 1280, "height": 900})
         guest.screenshot(path=screenshots / "s021-empty-1280.png", full_page=True)
@@ -246,8 +338,6 @@ def run(origin, container, executable, fixtures, screenshots):
         expect(guest.locator(".my-learning-resume-row")).to_have_count(1)
         expect(guest.get_by_role("link", name="詳細学習状況")).to_have_count(0)
         expect(guest.get_by_role("link", name="ログイン", exact=True)).to_be_visible()
-        expect(guest.get_by_role("region", name="ブックマーク一覧").get_by_role("link")).to_have_attribute(
-            "href", f"/questions/{question}")
         expect(guest.get_by_text("ゲスト履歴の保存期限", exact=False)).to_be_visible()
         expect(guest.locator("dt:text-is('出題可能なブックマーク') + dd")).to_have_text("1 問")
         guest.screenshot(path=screenshots / "s021-guest.png", full_page=True)
@@ -260,9 +350,36 @@ def run(origin, container, executable, fixtures, screenshots):
         expect(guest.locator('a[href*="mode=REVIEW_UNANSWERED"]')).to_have_attribute(
             "href", re.compile("exam_version_code=2026&standard_review=1"))
         show(guest)
-        guest.get_by_role("button", name="ブックマーク解除", exact=True).click()
-        expect(guest).to_have_url(mypage_url + "#learning-bookmarks")
+        guest.get_by_role("link", name="ブックマーク一覧", exact=True).click()
+        guest_bookmarks = guest.get_by_role("region", name="ブックマーク一覧")
+        expect(guest_bookmarks.locator('a[href^="/questions/"]')).to_have_attribute("href", f"/questions/{question}")
+        expect(guest.get_by_text("ゲスト履歴の保存期限", exact=False)).to_be_visible()
+        assert guest_file.read_bytes() == saved_guest
+        guest.evaluate("window.inPlaceBookmarkUpdate = true")
+        reads = []
+        writes = []
+        guest_bookmarks_url = mypage_url + "?tab=bookmarks"
+
+        def lose_list_response(route):
+            reads.append(route.request.url)
+            if len(reads) == 1:
+                route.abort()
+            else:
+                route.continue_()
+
+        guest.on("request", lambda request: writes.append(request.url) if request.method == "DELETE" else None)
+        guest.route(guest_bookmarks_url, lose_list_response)
+        guest_bookmarks.locator("summary[aria-label=ブックマーク解除]").click()
+        guest_bookmarks.get_by_role("button", name="解除する").evaluate("(button) => { button.click(); button.click(); }")
+        expect(guest_bookmarks.get_by_text("ブックマーク一覧を更新できませんでした。", exact=False)).to_be_visible()
+        expect(guest_bookmarks.get_by_text("登録総数 1件")).to_be_visible()
+        guest_bookmarks.get_by_role("button", name="再試行").click()
+        expect(guest).to_have_url(mypage_url + "?tab=bookmarks")
         expect(guest.get_by_text("ブックマークした問題はありません。")).to_be_visible()
+        expect(guest_bookmarks.get_by_text("登録総数 0件")).to_be_visible()
+        assert len(writes) == 1 and len(reads) == 2
+        guest.unroute(guest_bookmarks_url, lose_list_response)
+        assert guest.evaluate("window.inPlaceBookmarkUpdate") is True
         assert guest.goto(question_url).ok
         guest.get_by_role("button", name="ブックマーク登録").click()
         show(guest)
@@ -287,6 +404,8 @@ def run(origin, container, executable, fixtures, screenshots):
         show(guest)
         expect(guest.get_by_text("ゲスト学習データの期限が切れたか", exact=False)).to_be_visible()
         expect(guest.get_by_role("link", name=result_link)).to_have_count(0)
+        guest.get_by_role("link", name="ブックマーク一覧", exact=True).click()
+        expect(guest.get_by_text("ゲスト学習データの期限が切れたか", exact=False)).to_be_visible()
         expect(guest.get_by_text("ブックマークした問題はありません。")).to_be_visible()
         assert guest_file.read_bytes() == expired, "GET /mypage must leave expired guest state untouched"
         guest.screenshot(path=screenshots / "s021-expired-390.png", full_page=True)
@@ -546,7 +665,7 @@ def run(origin, container, executable, fixtures, screenshots):
         expect(no_script.get_by_role("combobox", name="並び替え")).to_have_value("progress")
         expect(no_script.locator(".my-learning-card")).to_have_count(22)
         expect(no_script.locator(".my-learning-card").first.locator("summary")).to_contain_text("架空 ＡＩ　 資格")
-        check_bookmarks(owner, other, origin, container, screenshots, stored)
+        check_bookmarks(owner, other, no_script, origin, container, screenshots, stored)
 
         owner.get_by_role("button", name="ログアウト").click()
         show(owner)

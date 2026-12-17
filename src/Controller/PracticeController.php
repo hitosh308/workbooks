@@ -59,9 +59,14 @@ final class PracticeController extends AppController
         $selection = $this->dashboardSelection($this->request->getQueryParams());
         $byProgress = isset($selection['sort']);
         $showAll = isset($selection['all']);
-        $this->set(compact('byProgress', 'showAll'));
+        $showBookmarks = $this->request->getQuery('tab') === 'bookmarks';
+        $requestedBookmarkPage = $selection['bookmark_page'] ?? 1;
+        $this->set(compact('byProgress', 'showAll', 'showBookmarks', 'requestedBookmarkPage'));
         try {
-            $this->set('learning', $this->practice->dashboard($byProgress, $selection['bookmark_page'] ?? 1));
+            $this->set('learning', $this->practice->dashboard(
+                $byProgress,
+                $showBookmarks ? $requestedBookmarkPage : null,
+            ));
         } catch (GoneException $exception) {
             $this->set('learningNotice', $exception->getMessage());
         }
@@ -595,11 +600,12 @@ final class PracticeController extends AppController
         );
         $return = $input['return_to'] ?? null;
         if ($return === 'mypage' && !$enabled) {
-            $selection = $this->dashboardSelection($input);
+            $selection = $this->dashboardSelection($input) + ['tab' => 'bookmarks'];
             $this->practice->bookmark($code, false, $input, $base);
-            $query = $selection ? '?' . http_build_query($selection) : '';
 
-            return $this->response->withStatus(303)->withLocation('/mypage' . $query . '#learning-bookmarks');
+            return $this->response->withStatus(303)->withLocation(
+                '/mypage?' . http_build_query($selection) . '#learning-bookmarks',
+            );
         }
         if ($return === 'bookmarks' && !$enabled) {
             $selection = $this->reviewSelection($input);
