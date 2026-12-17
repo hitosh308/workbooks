@@ -11,7 +11,6 @@ import subprocess
 import tempfile
 import uuid
 from urllib.parse import unquote
-from zoneinfo import ZoneInfo
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -1034,12 +1033,13 @@ def run(origin, screenshots, executable, container):
         answers = saved["sessions"][practice_url.rsplit("/", 1)[-1]]["answers"]
         assert [answers[str(i)]["guest_order"] for i in range(1, 6)] == list(range(1, 6))
         assert all(datetime.fromisoformat(row["answered_at"]).utcoffset() == timedelta(0) for row in answers.values())
-        [marked] = saved["bookmarks"].values()
-        mark_time = datetime.fromtimestamp(marked, ZoneInfo("Asia/Tokyo")).strftime("%Y/%m/%d %H:%M:%S")
+        before_bookmark_redirect = guest_file.read_bytes()
         page.goto(origin + "/review/bookmarks?certification_code=sample-ai&exam_version_code=2026")
         check_reflow(page)
-        expect(page.get_by_text(f"登録日時 {mark_time} JST", exact=True)).to_be_visible()
-        page.get_by_role("link", name="ブックマーク復習の設定へ").click()
+        expect(page.locator("[data-mypage-bookmarks]")).to_contain_text("登録総数 1件")
+        assert guest_file.read_bytes() == before_bookmark_redirect
+        page.goto(origin + "/review?certification_code=sample-ai&exam_version_code=2026")
+        page.get_by_role("link", name="復習する（ブックマーク）").click()
         page.get_by_role("button", name="演習を開始").click()
         page.get_by_role("button", name="1問で開始").click()
         review_id = page.url.rsplit("/", 1)[-1]
@@ -1580,16 +1580,18 @@ def run(origin, screenshots, executable, container):
             bookmark_button(no_js, False).click()
             bookmark_button(no_js, True)
         review_url = origin + "/review/bookmarks?certification_code=sample-ai&exam_version_code=bulk"
+        page.goto(origin + "/review?certification_code=sample-ai&exam_version_code=bulk")
+        expect(page.locator('[data-review-mode="REVIEW_BOOKMARK"] .review-count')).to_have_text("100 問")
         page.goto(review_url)
-        expect(page.locator("main")).to_contain_text("登録総数 100件")
-        expect(page.locator("main")).to_contain_text("出題可能 100問")
-        first_page = page.locator(".list-group-item p:first-child").all_text_contents()
+        expect(page.locator("[data-mypage-bookmarks]")).to_contain_text("登録総数 100件")
+        bookmark_links = page.locator("[data-mypage-bookmarks] tbody a[href^='/questions/']")
+        first_page = [link.get_attribute("href") for link in bookmark_links.all()]
         assert len(first_page) == 20
         page.get_by_role("link", name="次へ").click()
-        second_page = page.locator(".list-group-item p:first-child").all_text_contents()
+        second_page = [link.get_attribute("href") for link in bookmark_links.all()]
         assert len(second_page) == 20 and not set(first_page) & set(second_page)
         page.get_by_role("link", name="前へ").click()
-        assert first_page == page.locator(".list-group-item p:first-child").all_text_contents()
+        assert first_page == [link.get_attribute("href") for link in bookmark_links.all()]
         for count in (5, 10, 20, 50):
             review = first | {"operation_id": uuid4(), "mode": "REVIEW_BOOKMARK",
                               "order": "RANDOM", "question_count": count}

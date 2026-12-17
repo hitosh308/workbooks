@@ -271,9 +271,10 @@ final class PracticeCatalog
 
     /**
      * @param list<int> $ids Exam versions represented in the guest snapshot.
+     * @param bool $includeStoppedVersions Return activity for still-public qualifications.
      * @return list<array<string,mixed>>
      */
-    public function learningExams(array $ids): array
+    public function learningExams(array $ids, bool $includeStoppedVersions = false): array
     {
         if (!$ids) {
             return [];
@@ -284,7 +285,8 @@ final class PracticeCatalog
             ->select(['exam_id' => 'ExamVersions.id', 'exam_code' => 'ExamVersions.code',
                 'exam' => 'ExamVersions.name', 'certification_id' => 'c.id',
                 'certification_code' => 'c.code', 'certification' => 'c.name'])
-            ->where(['ExamVersions.id IN' => $ids, 'ExamVersions.status' => 'PUBLISHED', 'c.status' => 'PUBLISHED'])
+            ->where(['ExamVersions.id IN' => $ids, 'c.status' => 'PUBLISHED']
+                + ($includeStoppedVersions ? [] : ['ExamVersions.status' => 'PUBLISHED']))
             ->orderBy(['c.name' => 'ASC', 'ExamVersions.name' => 'ASC', 'ExamVersions.id' => 'ASC'])
             ->disableHydration()->all()->toList();
 
@@ -292,71 +294,24 @@ final class PracticeCatalog
     }
 
     /**
-     * Count bookable questions using the public exercise and explanation eligibility gates.
-     *
-     * @param list<int> $exams Exam versions displayed to the learner.
-     * @param list<int> $questions Owned bookmarked question IDs.
-     * @return array<int,int>
-     */
-    public function availableBookmarkCounts(array $exams, array $questions): array
-    {
-        if (!$exams || !$questions) {
-            return [];
-        }
-
-        $rows = $this->public->forVersions($exams)
-            ->select([
-                'exam' => 'ExamQuestions.exam_version_id',
-                'question' => 'ExamQuestions.question_id',
-                'version' => 'ExamQuestions.question_version_id',
-            ])->where(['ExamQuestions.question_id IN' => $questions]);
-        $eligible = [];
-        foreach ($this->public->readyRows($rows) as $row) {
-            $eligible[(int)$row['exam']][(int)$row['question']] = true;
-        }
-
-        return array_map('count', $eligible);
-    }
-
-    /**
-     * Published qualification choices for the general review entry point.
-     *
-     * @return list<array<string,mixed>>
-     */
-    public function reviewCertifications(): array
-    {
-        $rows = (new CertificationCatalog($this->tables))->certifications()
-            ->where(['status' => 'PUBLISHED'])->orderBy(['name' => 'ASC', 'id' => 'ASC'])->all();
-
-        return array_values($rows->toList());
-    }
-
-    /**
      * Read identity metadata for a page of bookmarks without selecting question content.
      *
      * @param list<int> $ids Bookmarked question IDs.
-     * @param int|null $exam Selected exam version.
      * @return array<int,array<string,mixed>>
      */
-    public function bookmarkIdentities(array $ids, ?int $exam): array
+    public function bookmarkIdentities(array $ids): array
     {
         if (!$ids) {
             return [];
         }
         $rows = $this->tables->get('Questions', ['allowFallbackClass' => true])->find()
             ->innerJoin(['c' => 'certifications'], 'c.id = Questions.certification_id')
-            ->select(['id', 'code', 'status', 'certification' => 'c.name', 'certification_status' => 'c.status'])
+            ->select(['id', 'code', 'status', 'certification' => 'c.name', 'certification_status' => 'c.status',
+                'certification_id' => 'c.id', 'certification_code' => 'c.code'])
             ->where(['Questions.id IN' => $ids]);
-        $memberships = [];
-        if ($exam !== null) {
-            $query = $this->tables->get('ExamQuestions', ['allowFallbackClass' => true])->find()
-                ->select(['question_id'])->where(['exam_version_id' => $exam, 'question_id IN' => $ids]);
-            $memberships = array_fill_keys($query->disableHydration()->all()->extract('question_id')->toList(), true);
-        }
         $identities = [];
         foreach ($rows->disableHydration()->all() as $row) {
-            $id = (int)$row['id'];
-            $identities[$id] = $row + ['included' => isset($memberships[$id])];
+            $identities[(int)$row['id']] = $row;
         }
 
         return $identities;
@@ -373,32 +328,6 @@ final class PracticeCatalog
             ->select(['id'])->where(['code' => $code])->disableHydration()->first();
 
         return $row === null ? null : (int)$row['id'];
-    }
-
-    /**
-     * Read plain prompt excerpts only for currently eligible bookmark rows.
-     *
-     * @param int $exam Selected exam version.
-     * @param array<int,int> $versions Eligible version IDs keyed by question ID.
-     * @return array<int,string>
-     */
-    public function bookmarkPrompts(int $exam, array $versions): array
-    {
-        if (!$versions) {
-            return [];
-        }
-        $query = $this->public->forVersions([$exam])->select([
-            'question' => 'q.id', 'version' => 'qv.id', 'body' => 'qv.body',
-        ])->where(['qv.id IN' => array_values($versions)]);
-        $prompts = [];
-        foreach ($this->public->readyRows($query) as $row) {
-            $id = (int)$row['question'];
-            if (($versions[$id] ?? null) === (int)$row['version']) {
-                $prompts[$id] = mb_strimwidth((string)$row['body'], 0, 160, '…');
-            }
-        }
-
-        return $prompts;
     }
 
     /**

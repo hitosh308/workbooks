@@ -130,8 +130,8 @@ def run(origin, container, executable, fixture):
 
         page = guest[0]
         assert page.goto(origin + "/review" + PARAMETERS).ok
-        expect(page.get_by_role("link", name="不正解問題の復習の設定へ")).to_have_count(0)
-        link = page.get_by_role("link", name="未回答問題の演習の設定へ")
+        expect(page.get_by_role("link", name="復習する（不正解問題）")).to_have_count(0)
+        link = page.get_by_role("link", name="演習する（未回答問題）")
         link.focus()
         page.keyboard.press("Enter")
         expect(page.locator('select[name="question_count"]')).to_have_value("10")

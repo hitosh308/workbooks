@@ -169,10 +169,9 @@ def run(origin, container, executable, fixture, screenshots):
                 "incorrect": incorrect, "unanswered": unanswered, "bookmarked": bookmarked,
             }
             page.get_by_role("link", name="復習メニュー", exact=True).click()
-            for label, count in (("不正解問題の復習", incorrect), ("未回答問題の演習", unanswered),
-                                 ("ブックマーク復習", bookmarked)):
-                count_line = page.get_by_role("heading", name=label).locator("xpath=following-sibling::p[2]")
-                expect(count_line).to_have_text(f"出題可能 {count}問")
+            for mode, count in (("REVIEW_INCORRECT", incorrect), ("REVIEW_UNANSWERED", unanswered),
+                                ("REVIEW_BOOKMARK", bookmarked)):
+                expect(page.locator(f'[data-review-mode="{mode}"] .review-count')).to_have_text(f"{count} 問")
 
         def saved():
             return query("""
@@ -279,8 +278,8 @@ def run(origin, container, executable, fixture, screenshots):
             expect(card.get_by_text("出題対象なし", exact=True)).to_have_count(2)
             expect(card.get_by_role("button", name="実力テスト")).to_be_disabled()
             card.get_by_role("link", name="この資格の復習メニュー").click()
-            expect(page.get_by_text("対象資格・試験版", exact=False)).to_contain_text("2025年度版")
-            expect(page.get_by_role("link", name="ブックマーク復習の設定へ")).to_have_attribute(
+            expect(page.locator(".dashboard-context")).to_contain_text("2025年度版")
+            expect(page.get_by_role("link", name="復習する（ブックマーク）")).to_have_attribute(
                 "href", "/practice/setup?certification_code=sample-ai&exam_version_code=2025"
                         "&standard_review=1&mode=REVIEW_BOOKMARK")
             assert page.goto(origin + "/mypage").ok

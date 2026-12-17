@@ -391,7 +391,7 @@ def run(origin, container, executable, fixtures, screenshots):
         show(guest)
         guest.get_by_role("link", name="この資格の復習メニュー", exact=True).click()
         expect(guest).to_have_url(origin + "/review?certification_code=sample-ai")
-        expect(guest.get_by_text("出題可能 1問", exact=False)).to_be_visible()
+        expect(guest.locator('[data-review-mode="REVIEW_BOOKMARK"] .review-count')).to_have_text("1 問")
         expect(guest.locator('a[href*="mode=REVIEW_UNANSWERED"]')).to_have_attribute(
             "href", re.compile("exam_version_code=2026&standard_review=1"))
         show(guest)
@@ -454,6 +454,12 @@ def run(origin, container, executable, fixtures, screenshots):
         expect(guest.get_by_text("ブックマークした問題はありません。")).to_be_visible()
         assert guest_file.read_bytes() == expired, "GET /mypage must leave expired guest state untouched"
         guest.screenshot(path=screenshots / "s021-expired-390.png", full_page=True)
+
+        assert guest.goto(origin + "/review").ok
+        expect(guest.get_by_text("ゲスト学習データの期限が切れたか", exact=False)).to_be_visible()
+        expect(guest.locator("[data-review-certification]")).to_have_count(0)
+        expect(guest.get_by_role("link", name="資格を探す", exact=True)).to_be_visible()
+        assert guest_file.read_bytes() == expired, "GET /review must leave expired guest state untouched"
 
         owner = learner(tokens["owner"])
         owner_session = start(owner)

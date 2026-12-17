@@ -197,9 +197,9 @@ def run(origin, container, executable, fixtures):
                 added.append(cases.pop())
                 return result
 
-            def visit(route):
+            def visit(route, status=200):
                 response = owner.request.get(origin + route, max_redirects=0)
-                assert response.status == 200, (route, response.status)
+                assert response.status == status, (route, response.status)
                 added.append(("GET", route, None, {}))
                 return response
 
@@ -211,7 +211,7 @@ def run(origin, container, executable, fixtures):
             visit("/account/withdrawal")
             visit("/mypage/statistics/sample-ai/2026")
             visit("/review")
-            visit("/review/bookmarks")
+            visit("/review/bookmarks", status=302)
             visit("/mock-test/setup?certification_code=sample-ai&exam_version_code=2026")
             visit(f"/practice/{sid}/explanation/1")
             media = visit(f"/practice/{sid}/media/1/explanation-diagram")
@@ -1289,6 +1289,8 @@ def run(origin, container, executable, fixtures):
                     status, body = reader.result(timeout=8)
                     if case == "B2-15":
                         assert status == 503 and body, (case, status)
+                    elif case == "B2-23":
+                        assert status == 302, (case, status)
                     else:
                         assert status == 303 or (200 <= status < 300 and body), (case, status)
                     assert json.loads(held.communicate(timeout=8)[0]) is True, case
