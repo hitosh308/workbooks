@@ -1,7 +1,7 @@
 # Codex引継ぎ
 ## 現在の作業状況
 
-- IMP-UI-008（`feature/imp-ui-008`、基準main `759d020a`）はマイページを全資格の集計、再開、資格別進捗、直近履歴のダッシュボードに更新し、詳細学習状況に分野別最新正答率の横棒を追加。次回はPR最新HEADの全回帰CIの結果・実測時間と、PMレビュー・オーナー承認を確認する。[実装・検証・画面キャプチャ](imp-ui-008.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ui-008)
+- IMP-UI-008-FIX01（`fix/imp-ui-008-fix01`、基準main `51427818`）はマイページの資格カードと並び替えを更新し、本人の資格横断ブックマーク一覧と解除を追加。次回は最新PR HEADの全回帰CIの結果・実測時間、PMレビュー、オーナー承認を確認する。[実装・隔離検証・画面キャプチャ](imp-ui-008.md#imp-ui-008-fix01-実機確認後の改善) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afix%2Fimp-ui-008-fix01) · [先行PR #144](https://github.com/hitosh308/workbooks/pull/144)
 - IMP-ADM-004（`feature/imp-adm-004`、基準main `944cdb32`）は管理画面の「必須」バッジを統一し、既存の必須・任意条件や複数入力方法の条件を表示に反映。次回はPR最新HEADの全回帰CI結果・実測時間とオーナーレビューを確認する。[画面別の照合・検証・キャプチャ](imp-adm-004.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-adm-004)
 - IMP-UI-007（`feature/imp-ui-007`、基準main `10010d26`）はトップページのキャッチコピーを更新し、検索をキーワード入力と検索ボタンに整理。320〜1280pxの指定5幅、文字サイズ200%、ゲストと会員の検索経路を隔離環境で確認。次回はPR最新HEADの全回帰CI結果・実測時間とオーナーレビューを確認する。[実装・検証・画面キャプチャ](imp-ui-007.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ui-007)
 - IMP-UI-006は [PR #141](https://github.com/hitosh308/workbooks/pull/141) でmainに統合済み（`10010d26`）。資格詳細の無料問題演習を全幅のクイック演習と均等列の通常演習・実力テスト・復習に再編。[実装・検証・画面キャプチャ](imp-ui-006.md) · [統合後の全回帰CI](https://github.com/hitosh308/workbooks/actions/runs/49741859073)

@@ -26,13 +26,19 @@ final class QuestionReader
     /**
      * @param int $examId Requested exam version.
      * @param string $code Public question code.
+     * @param int|null $versionId Selected eligible question version, if already resolved.
      * @return \App\Service\Question\Question|null
      */
-    public function forNewExercise(int $examId, string $code): ?Question
+    public function forNewExercise(int $examId, string $code, ?int $versionId = null): ?Question
     {
-        return $this->read($this->publicQuestions->forVersions([$examId])->where(['q.code' => $code], [
-            'q.code' => 'string',
-        ]));
+        $query = $this->publicQuestions->forVersions([$examId])->where(['q.code' => $code], ['q.code' => 'string']);
+        if ($versionId !== null) {
+            $query->where([
+                'ExamQuestions.question_version_id' => $versionId, 'qv.score_invalidated_at IS' => null,
+            ]);
+        }
+
+        return $this->read($query);
     }
 
     /**

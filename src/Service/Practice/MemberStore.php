@@ -50,6 +50,29 @@ final class MemberStore implements PracticeStore
     }
 
     /**
+     * Read current bookmark receipts in ascending acceptance order inside the open snapshot.
+     *
+     * @param non-empty-list<string> $hashes Page's bookmark operation fingerprints.
+     * @return array<string,string> Fingerprints keyed by operation UUID.
+     */
+    public function bookmarkOperations(array $hashes): array
+    {
+        $marks = implode(', ', array_fill(0, count($hashes), 'UNHEX(?)'));
+        $rows = $this->db->execute(
+            "SELECT operation_uuid, LOWER(HEX(request_hash)) AS fingerprint FROM operation_receipts
+             WHERE id IN (
+                 SELECT MAX(id) FROM operation_receipts
+                 WHERE member_id = ? AND operation_type = 'PREFERENCE' AND request_hash IN ($marks)
+                   AND expires_at > UTC_TIMESTAMP(6)
+                 GROUP BY request_hash
+             ) ORDER BY id",
+            [$this->member, ...$hashes],
+        )->fetchAll('assoc');
+
+        return array_column($rows, 'fingerprint', 'operation_uuid');
+    }
+
+    /**
      * @param bool $create Allow new state.
      * @param bool $expire Guest expiration.
      * @param Scope $scope Member data and lock scope.

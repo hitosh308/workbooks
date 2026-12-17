@@ -1,6 +1,5 @@
 <?php
 use App\Service\Practice\Practice;
-use App\Service\Release\ReleaseMode;
 
 $this->assign('title', 'マイページ');
 $guest = $memberLogoutContext === null;
@@ -9,21 +8,24 @@ $resumable = $learning['resumable'] ?? [];
 $latest = array_shift($resumable);
 $recent = $learning['recent'] ?? [];
 $hasLearning = $cards || $latest || $recent;
-$bookmarked = $learning['bookmarked'] ?? 0;
+$bookmarks = $learning['bookmarks'] ?? ['page' => 1, 'pages' => 1, 'items' => []];
+$bookmarkPage = $bookmarks['page'];
+$sort = $byProgress ? 'progress' : '';
+$selection = array_filter(['sort' => $sort, 'all' => $showAll ? '1' : null]);
 $totals = [
     ['学習中の資格', count($cards), '資格'],
     ['回答済み問題', $learning['answered'] ?? 0, '問'],
-    ['ブックマーク', $bookmarked, '件'],
+    ['ブックマーク', $learning['bookmarked'] ?? 0, '件'],
 ];
 $timezone = new DateTimeZone('Asia/Tokyo');
 $localDate = static fn(int $timestamp): DateTimeImmutable =>
     (new DateTimeImmutable('@' . $timestamp))->setTimezone($timezone);
 $exerciseUrl = static fn(array $row): string =>
     ($row['mode'] === Practice::MOCK_TEST ? '/mock-test/' : '/practice/') . rawurlencode($row['session_id']);
-$cardsUrl = static function (bool $progress, bool $all): string {
-    $query = http_build_query(array_filter(['sort' => $progress ? 'progress' : null, 'all' => $all ? '1' : null]));
+$dashboardUrl = static function (array $state, int $page, string $section): string {
+    $query = http_build_query($state + ($page > 1 ? ['bookmark_page' => $page] : []));
 
-    return '/mypage' . ($query ? '?' . $query : '') . '#learning-qualifications';
+    return '/mypage' . ($query ? '?' . $query : '') . '#' . $section;
 };
 ?>
 <div class="learning-dashboard my-learning">
@@ -104,14 +106,21 @@ $cardsUrl = static function (bool $progress, bool $all): string {
         <section class="my-learning-section" aria-labelledby="learning-qualifications">
             <div class="my-learning-heading">
                 <h2 class="h4 mb-0" id="learning-qualifications" tabindex="-1">学習中の資格</h2>
-                <nav class="my-learning-sort" aria-label="学習中の資格の並べ替え">
-                    <?php foreach ([0 => '最近の学習順', 1 => '学習進捗率順'] as $order => $label) : ?>
-                        <?= $this->Html->link($label, $cardsUrl((bool)$order, $showAll), [
-                            'class' => 'btn btn-sm btn-outline-primary',
-                            'aria-current' => (bool)$order === $byProgress ? 'true' : null,
-                        ]) ?>
-                    <?php endforeach; ?>
-                </nav>
+                <?= $this->Form->create(null, [
+                    'type' => 'get', 'url' => '/mypage#learning-qualifications', 'class' => 'my-learning-sort',
+                ]) ?>
+                <?php if ($showAll) : ?>
+                    <?= $this->Form->hidden('all', ['value' => '1']) ?>
+                <?php endif; ?>
+                <?php if ($bookmarkPage > 1) : ?>
+                    <?= $this->Form->hidden('bookmark_page', ['value' => $bookmarkPage]) ?>
+                <?php endif; ?>
+                <?= $this->Ui->field('sort', '並び替え', 'select', [
+                    'value' => $sort, 'data-submit-on-change' => true,
+                    'options' => ['' => '最近の学習順', 'progress' => '学習進捗率順'],
+                ]) ?>
+                <?= $this->Form->button('並び替えを適用', ['class' => 'btn btn-outline-primary']) ?>
+                <?= $this->Form->end() ?>
             </div>
             <div class="my-learning-cards<?= $showAll ? ' my-learning-cards-all' : '' ?>">
                 <?php foreach ($showAll ? $cards : array_slice($cards, 0, 3) as $index => $card) : ?>
@@ -123,7 +132,11 @@ $cardsUrl = static function (bool $progress, bool $all): string {
             <?php if (count($cards) > 3) : ?>
                 <p class="mt-3 mb-0"><?= $this->Html->link(
                     $showAll ? '上位3資格を表示' : '全件表示（' . count($cards) . '資格）',
-                    $cardsUrl($byProgress, !$showAll),
+                    $dashboardUrl(
+                        array_filter(['sort' => $sort, 'all' => $showAll ? null : '1']),
+                        $bookmarkPage,
+                        'learning-qualifications',
+                    ),
                     ['class' => 'btn btn-outline-primary'],
                 ) ?></p>
             <?php endif; ?>
@@ -167,15 +180,56 @@ $cardsUrl = static function (bool $progress, bool $all): string {
         </section>
     <?php endif; ?>
 
-    <section class="my-learning-section dashboard-panel" aria-labelledby="learning-account">
-        <h2 class="h5" id="learning-account">ブックマークとアカウント</h2>
-        <div class="my-learning-links">
-            <?= $this->Html->link(
-                'ブックマーク一覧' . (!$hasLearning && $bookmarked ? '（' . $bookmarked . '件）' : ''),
-                '/review/bookmarks',
-            ) ?>
-            <?= $this->Html->link('復習メニュー', '/review') ?>
-            <?php if (!$guest) : ?>
+    <section class="my-learning-section dashboard-panel" aria-labelledby="learning-bookmarks">
+        <h2 class="h4" id="learning-bookmarks" tabindex="-1">ブックマーク一覧</h2>
+        <?php if (!$bookmarks['items']) : ?>
+            <p class="mb-0">ブックマークした問題はありません。</p>
+        <?php else : ?>
+            <table class="table my-learning-bookmarks align-top">
+                <thead>
+                    <tr><th scope="col">資格名</th><th scope="col">問題</th></tr>
+                </thead>
+                <tbody>
+                    <?php foreach ($bookmarks['items'] as $item) : ?>
+                        <tr>
+                            <td><?= h($item['certification']) ?></td>
+                            <td>
+                                <?php if ($item['prompt'] === null) : ?>
+                                    <p class="mb-2 text-body-secondary">公開停止・利用不可</p>
+                                <?php else : ?>
+                                    <p class="mb-2"><?= $this->Html->link(
+                                        $item['prompt'],
+                                        '/questions/' . rawurlencode($item['code']),
+                                    ) ?></p>
+                                <?php endif; ?>
+                                <?= $this->element('ui/practice_post', [
+                                    'url' => '/learning-bookmarks/' . rawurlencode($item['code']),
+                                    'operationKind' => 'remove', 'operationTarget' => $item['code'],
+                                    'bookmarkBase' => $item['bookmark_base'],
+                                    'label' => 'ブックマーク解除', 'variant' => 'secondary', 'buttonClass' => 'btn-sm',
+                                    'fields' => $selection + [
+                                        'actor' => $actor, 'return_to' => 'mypage', 'enabled' => 0,
+                                        'bookmark_page' => $bookmarkPage,
+                                    ],
+                                ]) ?>
+                            </td>
+                        </tr>
+                    <?php endforeach; ?>
+                </tbody>
+            </table>
+            <?= $this->element('ui/pagination', [
+                'page' => $bookmarkPage, 'totalPages' => $bookmarks['pages'],
+                'label' => 'ブックマーク一覧のページ',
+                'previousUrl' => $dashboardUrl($selection, $bookmarkPage - 1, 'learning-bookmarks'),
+                'nextUrl' => $dashboardUrl($selection, $bookmarkPage + 1, 'learning-bookmarks'),
+            ]) ?>
+        <?php endif; ?>
+    </section>
+
+    <?php if (!$guest) : ?>
+        <section class="my-learning-section dashboard-panel" aria-labelledby="learning-account">
+            <h2 class="h5" id="learning-account">アカウント</h2>
+            <div class="my-learning-links">
                 <?php if (!$hasLearning) : ?>
                     <?= $this->Html->link('すべての学習履歴', '/mypage/history') ?>
                 <?php endif; ?>
@@ -183,25 +237,22 @@ $cardsUrl = static function (bool $progress, bool $all): string {
                 <?php if (!empty($hasGuestHistory)) : ?>
                     <?= $this->Html->link('ゲストの学習履歴を引き継ぐ', '/account/history-migration') ?>
                 <?php endif; ?>
-            <?php elseif (!ReleaseMode::guest()) : ?>
-                <?= $this->Html->link('無料会員登録・ログイン', '/account/login') ?>
-            <?php endif; ?>
-        </div>
-        <?php if ($guest) : ?>
-            <div class="small text-body-secondary my-learning-guest">
-                <p class="mb-1">
-                    <?php if (isset($learning['expires_at'])) : ?>
-                        ゲスト履歴の保存期限 <?= h($localDate($learning['expires_at'])->format('Y/m/d H:i')) ?>（JST）
-                    <?php else : ?>
-                        ゲストの学習記録は利用開始から7日間、または最後の学習操作から24時間の早い方まで保存されます。
-                    <?php endif; ?>
-                </p>
-                <p class="mb-0">保存上限は回答500件、ブックマーク100件です。
-                    <?php if (!empty($learning['retained_answers'])) : ?>
-                        <span>保持中の演習の回答 <?= h($learning['retained_answers']) ?> 件</span>
-                    <?php endif; ?>
-                </p>
             </div>
-        <?php endif; ?>
-    </section>
+        </section>
+    <?php else : ?>
+        <div class="my-learning-section small text-body-secondary">
+            <p class="mb-1">
+                <?php if (isset($learning['expires_at'])) : ?>
+                    ゲスト履歴の保存期限 <?= h($localDate($learning['expires_at'])->format('Y/m/d H:i')) ?>（JST）
+                <?php else : ?>
+                    ゲストの学習記録は利用開始から7日間、または最後の学習操作から24時間の早い方まで保存されます。
+                <?php endif; ?>
+            </p>
+            <p class="mb-0">保存上限は回答500件、ブックマーク100件です。
+                <?php if (!empty($learning['retained_answers'])) : ?>
+                    <span>保持中の演習の回答 <?= h($learning['retained_answers']) ?> 件</span>
+                <?php endif; ?>
+            </p>
+        </div>
+    <?php endif; ?>
 </div>

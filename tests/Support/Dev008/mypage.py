@@ -8,7 +8,7 @@ import time
 
 from playwright.sync_api import expect, sync_playwright
 
-from browser import api_request, sql, uuid4
+from browser import api_request, bulk_catalog, fictional_metadata, sql, uuid4
 
 
 def add_qualifications(container, session, first, last):
@@ -39,6 +39,138 @@ def add_qualifications(container, session, first, last):
     """)
 
 
+def check_bookmarks(owner, other, origin, container, screenshots, stored):
+    mypage = origin + "/mypage?sort=progress&all=1"
+    bookmarks = owner.get_by_role("region", name="ブックマーク一覧")
+    rows = bookmarks.locator("tbody tr")
+    links = rows.get_by_role("link")
+    primary = "/questions/sample-1"
+    cross = "/questions/dev008-bulk-020"
+    assert owner.goto(origin + primary).ok
+    owner.get_by_role("button", name="ブックマーク登録").click()
+    assert owner.goto(mypage).ok
+    expect(rows).to_have_count(1)
+    expect(links).to_have_attribute("href", primary)
+
+    bulk_catalog(container, count=20)
+    sql(container, f"""
+        SET @first=(SELECT id FROM questions WHERE code='sample-1');
+        SET @other=(SELECT id FROM questions WHERE code='dev008-bulk-020');
+        SET @other_cert=(SELECT id FROM certifications WHERE code='sample-empty');
+        SET @old=(SELECT id FROM exam_versions WHERE code='2025' AND
+            certification_id=(SELECT certification_id FROM questions WHERE id=@first));
+        DELETE FROM exam_questions WHERE question_id=@other;
+        UPDATE questions SET certification_id=@other_cert WHERE id=@other;
+        INSERT INTO exam_questions
+            (exam_version_id,question_id,question_version_id,status,sort_order,created,modified)
+        SELECT c.default_exam_version_id,q.question_id,q.id,'ACTIVE',1,UTC_TIMESTAMP(),UTC_TIMESTAMP()
+        FROM question_versions q JOIN certifications c ON c.id=@other_cert WHERE q.question_id=@other;
+        UPDATE question_versions SET body=REPEAT('長い架空問題文',40) WHERE question_id=@other;
+        INSERT INTO question_versions
+            (question_id,version_no,knowledge_item_id,question_type,body,explanation,difficulty,content_hash,
+             status,required_selection_count,shuffle_enabled,change_type,predecessor_version_id,
+             inherits_history,created,modified)
+        SELECT question_id,2,knowledge_item_id,question_type,'過去の試験版の架空問題文',
+            'ブックマークに表示しない架空解説',difficulty,UNHEX(SHA2('fix01-old-version',256)),
+            status,required_selection_count,shuffle_enabled,'MINOR',id,1,UTC_TIMESTAMP(),UTC_TIMESTAMP()
+        FROM question_versions WHERE question_id=@first;
+        SET @old_version=LAST_INSERT_ID();
+        INSERT INTO question_choices
+            (question_version_id,code,body,is_correct,explanation,sort_order,created,modified)
+        SELECT @old_version,code,'ブックマークに表示しない架空選択肢',is_correct,explanation,sort_order,created,modified
+        FROM question_choices WHERE question_version_id=(SELECT id FROM question_versions
+            WHERE question_id=@first AND version_no=1);
+        UPDATE exam_questions SET status='SUPERSEDED' WHERE exam_version_id=@old AND question_id=@first;
+        INSERT INTO exam_questions
+            (exam_version_id,question_id,question_version_id,status,sort_order,created,modified)
+        VALUES (@old,@first,@old_version,'ACTIVE',1,UTC_TIMESTAMP(),UTC_TIMESTAMP());
+        {fictional_metadata('v.id = @old_version')}
+        INSERT INTO bookmarks (member_id,question_id,created,modified)
+        SELECT (SELECT MIN(id) FROM members),id,TIMESTAMP('2026-12-16 00:00:00')
+            + INTERVAL CAST(RIGHT(code,3) AS UNSIGNED) SECOND,UTC_TIMESTAMP()
+        FROM questions WHERE code LIKE 'dev008-bulk-%';
+        UPDATE bookmarks SET created='2026-12-16 01:00:00' WHERE question_id=@first;
+    """)
+    saved = stored()
+    assert owner.goto(mypage).ok
+    expect(bookmarks.get_by_role("columnheader")).to_have_text(["資格名", "問題"])
+    expect(bookmarks.get_by_role("link", name="復習メニュー", exact=True)).to_have_count(0)
+    expect(bookmarks.get_by_role("link", name="ブックマーク一覧", exact=True)).to_have_count(0)
+    expect(rows).to_have_count(20)
+    expected_links = [primary] + [f"/questions/dev008-bulk-{n:03}" for n in range(20, 1, -1)]
+    assert [link.get_attribute("href") for link in links.all()] == expected_links
+    expect(rows.nth(1).get_by_role("cell").first).to_have_text("架空 準備資格")
+    expect(links.first).to_contain_text("基礎の架空問題")
+    expect(links.nth(1)).to_contain_text("…")
+    assert owner.request.get(origin + "/learning-bookmarks/sample-1").status == 404
+    assert owner.request.post(origin + "/learning-bookmarks/sample-1", form={"return_to": "mypage"}).status == 403
+    assert other.goto(mypage).ok
+    expect(other.get_by_text("ブックマークした問題はありません。")).to_be_visible()
+    assert stored() == saved
+
+    # The standard version wins even if the old exam contains a newer question version.
+    # When the standard question fails the quality gate, both screens show the eligible fallback.
+    sql(container, """UPDATE question_versions v JOIN questions q ON q.id=v.question_id
+        SET v.approved_quality_review_id=NULL WHERE q.code='sample-1' AND v.version_no=1""")
+    owner.reload()
+    expect(links.first).to_have_text("過去の試験版の架空問題文")
+    link = links.first.get_attribute("href")
+    links.first.click()
+    expect(owner.get_by_text("過去の試験版の架空問題文", exact=True)).to_be_visible()
+    assert owner.url == origin + link
+    sql(container, """
+        UPDATE questions SET status='SUSPENDED' WHERE code='sample-1';
+        UPDATE certifications SET status='SUSPENDED' WHERE code='sample-empty';
+    """)
+    assert owner.goto(mypage).ok
+    expect(rows.locator("p", has_text="公開停止・利用不可")).to_have_count(2)
+    for path in (primary, cross):
+        assert owner.request.get(origin + path).status == 404
+        expect(rows.locator(f'a[href="{path}"]')).to_have_count(0)
+    for secret in ("過去の試験版の架空問題文", "長い架空問題文", "ブックマークに表示しない架空"):
+        expect(bookmarks).not_to_contain_text(secret)
+    assert stored() == saved
+    rows.first.get_by_role("button", name="ブックマーク解除").click()
+    expect(owner).to_have_url(mypage + "#learning-bookmarks")
+    expect(rows).to_have_count(20)
+    expect(rows.locator("p", has_text="公開停止・利用不可")).to_have_count(1)
+    sql(container, """UPDATE certifications SET status='PUBLISHED' WHERE code='sample-empty';
+        INSERT INTO bookmarks (member_id,question_id,created,modified)
+        SELECT (SELECT MIN(id) FROM members),id,'2026-12-16 01:00:00',UTC_TIMESTAMP()
+        FROM questions WHERE code='sample-1';
+        UPDATE questions SET status='PUBLISHED' WHERE code='sample-1';
+    """)
+
+    assert owner.goto(mypage).ok
+    bookmarks.get_by_role("link", name="次へ").click()
+    expect(owner).to_have_url(mypage + "&bookmark_page=2#learning-bookmarks")
+    expect(owner.locator(".my-learning-card")).to_have_count(22)
+    expect(owner.get_by_role("combobox", name="並び替え")).to_have_value("progress")
+    expect(rows).to_have_count(1)
+    expect(links).to_have_attribute("href", "/questions/dev008-bulk-001")
+    rows.get_by_role("button", name="ブックマーク解除").click()
+    expect(owner).to_have_url(mypage + "&bookmark_page=2#learning-bookmarks")
+    expect(rows).to_have_count(20)
+    expect(bookmarks.get_by_role("link", name="次へ")).to_have_count(0)
+
+    # Keep three distinct fixtures for review screenshots after checking the 20-row boundary.
+    sql(container, """
+        DELETE b FROM bookmarks b JOIN questions q ON q.id=b.question_id
+        WHERE b.member_id=(SELECT MIN(id) FROM members) AND q.code LIKE 'dev008-bulk-%'
+          AND q.code NOT IN ('dev008-bulk-019','dev008-bulk-020');
+    """)
+    for width in (1280, 390, 320):
+        owner.set_viewport_size({"width": width, "height": 900})
+        assert owner.goto(origin + "/mypage?sort=progress").ok
+        expect(rows).to_have_count(3)
+        assert owner.locator("html").evaluate("node => node.scrollWidth <= window.innerWidth"), width
+        owner.screenshot(path=screenshots / f"s021-bookmarks-{width}.png", full_page=True)
+        owner.locator("html").evaluate("node => node.style.fontSize = '200%'")
+        assert owner.locator("html").evaluate("node => node.scrollWidth <= window.innerWidth"), (width, "200% text")
+        if width == 320:
+            owner.screenshot(path=screenshots / "s021-bookmarks-320-text-200.png", full_page=True)
+
+
 def run(origin, container, executable, fixtures, screenshots):
     screenshots.mkdir(parents=True, exist_ok=True)
     tokens = json.loads(fixtures.read_text())
@@ -51,8 +183,8 @@ def run(origin, container, executable, fixtures, screenshots):
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=executable, args=["--no-sandbox"])
 
-        def learner(token=None):
-            context = browser.new_context(viewport={"width": 390, "height": 844})
+        def learner(token=None, javascript=True):
+            context = browser.new_context(viewport={"width": 390, "height": 844}, java_script_enabled=javascript)
             if token is not None:
                 context.add_cookies([{"name": "cw_member", "value": token, "url": origin, "httpOnly": True}])
             return context.new_page()
@@ -85,7 +217,11 @@ def run(origin, container, executable, fixtures, screenshots):
         expect(guest.get_by_role("link", name="資格を探す", exact=True)).to_be_visible()
         expect(guest.get_by_role("heading", name="演習を続ける")).to_have_count(0)
         expect(guest.locator(".my-learning-totals, .my-learning-card, .my-learning-history")).to_have_count(0)
+        expect(guest.get_by_text("ブックマークした問題はありません。")).to_be_visible()
         guest.screenshot(path=screenshots / "s021-empty-390.png", full_page=True)
+        guest.set_viewport_size({"width": 1280, "height": 900})
+        guest.screenshot(path=screenshots / "s021-empty-1280.png", full_page=True)
+        guest.set_viewport_size({"width": 390, "height": 844})
         guest.goto(question_url)
         storage = Path("tmp/sessions/guest-practice")
         previous_files = set(storage.glob("sess_*"))
@@ -109,12 +245,26 @@ def run(origin, container, executable, fixtures, screenshots):
         expect(guest.locator(".my-learning-card[open]")).to_have_count(1)
         expect(guest.locator(".my-learning-resume-row")).to_have_count(1)
         expect(guest.get_by_role("link", name="詳細学習状況")).to_have_count(0)
-        expect(guest.get_by_role("link", name="無料会員登録・ログイン")).to_be_visible()
+        expect(guest.get_by_role("link", name="ログイン", exact=True)).to_be_visible()
+        expect(guest.get_by_role("region", name="ブックマーク一覧").get_by_role("link")).to_have_attribute(
+            "href", f"/questions/{question}")
         expect(guest.get_by_text("ゲスト履歴の保存期限", exact=False)).to_be_visible()
         expect(guest.locator("dt:text-is('出題可能なブックマーク') + dd")).to_have_text("1 問")
         guest.screenshot(path=screenshots / "s021-guest.png", full_page=True)
-        guest.get_by_role("link", name="この試験版の復習メニュー", exact=True).click()
+        guest.get_by_role("link", name="資格詳細", exact=True).click()
+        expect(guest).to_have_url(origin + "/certifications/sample-ai")
+        show(guest)
+        guest.get_by_role("link", name="この資格の復習メニュー", exact=True).click()
+        expect(guest).to_have_url(origin + "/review?certification_code=sample-ai")
         expect(guest.get_by_text("出題可能 1問", exact=False)).to_be_visible()
+        expect(guest.locator('a[href*="mode=REVIEW_UNANSWERED"]')).to_have_attribute(
+            "href", re.compile("exam_version_code=2026&standard_review=1"))
+        show(guest)
+        guest.get_by_role("button", name="ブックマーク解除", exact=True).click()
+        expect(guest).to_have_url(mypage_url + "#learning-bookmarks")
+        expect(guest.get_by_text("ブックマークした問題はありません。")).to_be_visible()
+        assert guest.goto(question_url).ok
+        guest.get_by_role("button", name="ブックマーク登録").click()
         show(guest)
         guest.get_by_role("link", name="続きから解く").click()
         guest.get_by_role("button", name="再開", exact=True).click()
@@ -137,6 +287,7 @@ def run(origin, container, executable, fixtures, screenshots):
         show(guest)
         expect(guest.get_by_text("ゲスト学習データの期限が切れたか", exact=False)).to_be_visible()
         expect(guest.get_by_role("link", name=result_link)).to_have_count(0)
+        expect(guest.get_by_text("ブックマークした問題はありません。")).to_be_visible()
         assert guest_file.read_bytes() == expired, "GET /mypage must leave expired guest state untouched"
         guest.screenshot(path=screenshots / "s021-expired-390.png", full_page=True)
 
@@ -146,6 +297,9 @@ def run(origin, container, executable, fixtures, screenshots):
         answer(owner)
         show(owner)
         expect(owner.get_by_role("heading", name="学習全体")).to_be_visible()
+        expect(owner.get_by_role("link", name="アカウント設定", exact=True)).to_be_visible()
+        expect(owner.locator('a[href*="mode=REVIEW_UNANSWERED"]')).to_have_count(0)
+        expect(owner.locator("dt:text-is('未回答問題') + dd")).to_have_text("6 問")
         expect(owner.locator("dt:text-is('出題可能なブックマーク') + dd")).to_have_text("0 問")
         expect(owner.get_by_role("link", name=result_link)).to_have_attribute(
             "href", f"/practice/{owner_session}/result")
@@ -198,6 +352,7 @@ def run(origin, container, executable, fixtures, screenshots):
                 SELECT i.* FROM learning_session_items i JOIN learning_sessions s ON s.id=i.learning_session_id
                 WHERE s.member_id=@owner ORDER BY i.learning_session_id,i.position;
                 SELECT * FROM answers WHERE member_id=@owner ORDER BY id;
+                SELECT * FROM bookmarks WHERE member_id=@owner ORDER BY question_id;
                 SELECT operation_uuid, operation_type, HEX(request_hash), result_reference, expires_at, created, modified
                 FROM operation_receipts WHERE member_id=@owner ORDER BY operation_uuid;
             """)
@@ -339,7 +494,11 @@ def run(origin, container, executable, fixtures, screenshots):
         expect(results.nth(1).locator("..")).to_contain_text("正答率 100%")
         expect(results.first.locator("..").locator("time")).to_have_attribute("datetime", re.compile(r"\+09:00$"))
 
-        owner.get_by_role("link", name="学習進捗率順").click()
+        sort = owner.get_by_role("combobox", name="並び替え")
+        expect(sort).to_have_value("")
+        expect(owner.get_by_role("button", name="並び替えを適用")).to_be_hidden()
+        sort.select_option("progress")
+        expect(sort).to_have_value("progress")
         expect(cards.first.locator("summary")).to_contain_text("架空 ＡＩ　 資格")
         expect(owner.locator(".my-learning-card[open]")).to_have_count(1)
         collapsed = cards.nth(1).locator(":scope > summary")
@@ -352,6 +511,11 @@ def run(origin, container, executable, fixtures, screenshots):
         expect(cards).to_have_count(23)
         expect(cards.first.locator("summary")).to_contain_text("架空 ＡＩ　 資格")
         expect(owner.locator(".my-learning-card[open]")).to_have_count(1)
+        sort.select_option("")
+        expect(cards).to_have_count(23)
+        expect(cards.first.locator("summary")).to_contain_text("架空 学習資格 22")
+        sort.select_option("progress")
+        expect(cards.first.locator("summary")).to_contain_text("架空 ＡＩ　 資格")
         owner.get_by_role("link", name="上位3資格を表示").click()
         expect(cards).to_have_count(3)
         assert stored() == before_dashboard, "Dashboard sorting, viewing and resumption GET changed saved data"
@@ -375,6 +539,15 @@ def run(origin, container, executable, fixtures, screenshots):
         expect(total).to_have_text("22 資格")
         expect(cards.first.locator("summary")).to_contain_text("架空 学習資格 21")
 
+        no_script = learner(tokens["device"], javascript=False)
+        assert no_script.goto(mypage_url + "?all=1").ok
+        no_script.get_by_role("combobox", name="並び替え").select_option("progress")
+        no_script.get_by_role("button", name="並び替えを適用").click()
+        expect(no_script.get_by_role("combobox", name="並び替え")).to_have_value("progress")
+        expect(no_script.locator(".my-learning-card")).to_have_count(22)
+        expect(no_script.locator(".my-learning-card").first.locator("summary")).to_contain_text("架空 ＡＩ　 資格")
+        check_bookmarks(owner, other, origin, container, screenshots, stored)
+
         owner.get_by_role("button", name="ログアウト").click()
         show(owner)
         expect(owner.get_by_role("link", name=result_link)).to_have_count(0)
@@ -383,8 +556,8 @@ def run(origin, container, executable, fixtures, screenshots):
         sql(container, "UPDATE member_sessions SET revoked_at=UTC_TIMESTAMP(6) "
                        "WHERE member_id=(SELECT MIN(id) FROM members);")
         assert device.request.get(mypage_url).status == 401
-    print("DEV-013 S021/S023 PASS: guest/member/expiry, resume, history, ownership, full qualification scope, "
-          "sorting, keyboard, publication, read-only GET and responsive dashboard")
+    print("DEV-013 S021/S023 PASS: guest/member/expiry, resume, history, sorting with and without JavaScript, "
+          "bookmark version/visibility, pagination, removal, ownership, read-only GET and responsive dashboard")
 
 
 if __name__ == "__main__":

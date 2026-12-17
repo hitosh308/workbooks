@@ -926,12 +926,13 @@ html:has(.catalog-search-drawer[open]) { overflow: hidden; }
     margin-block-end: .75rem;
 }
 .my-learning-sort {
+    align-items: end;
     gap: .35rem;
+    max-width: 100%;
 }
-.my-learning-sort [aria-current="true"] {
-    background: color-mix(in srgb, var(--ui-primary) 10%, white);
-    color: var(--ui-primary-hover);
-    font-weight: 700;
+.my-learning-sort .ui-field {
+    margin-bottom: 0 !important;
+    max-width: 100%;
 }
 .my-learning-cards {
     display: grid;
@@ -1000,11 +1001,21 @@ html:has(.catalog-search-drawer[open]) { overflow: hidden; }
 .my-learning-buttons .btn {
     max-width: 100%;
 }
-.my-learning-other,
-.my-learning-guest {
+.my-learning-other {
     border-top: 1px solid var(--ui-border);
     margin-block-start: .75rem;
     padding-block-start: .65rem;
+}
+.my-learning-bookmarks {
+    table-layout: fixed;
+    overflow-wrap: anywhere;
+}
+.my-learning-bookmarks th:first-child {
+    width: 32%;
+}
+.my-learning-bookmarks form,
+.my-learning-bookmarks .btn {
+    max-width: 100%;
 }
 .my-learning-other summary {
     cursor: pointer;

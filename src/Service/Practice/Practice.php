@@ -382,16 +382,56 @@ final class Practice
      * Read My Page's full learning scope in the actor's read-only snapshot.
      *
      * @param bool $byProgress Sort qualifications by the displayed exam's progress.
+     * @param int $bookmarkPage Requested bookmark page.
      * @return array<string,mixed>
      */
-    public function dashboard(bool $byProgress): array
+    public function dashboard(bool $byProgress, int $bookmarkPage = 1): array
     {
         $data = $this->store->open(expire: false, scope: ['snapshot' => true, 'clearExpiredCookie' => false]);
         try {
-            return $this->withReadSnapshot(fn(): array => $this->dashboardData($data ?? [], $byProgress));
+            return $this->withReadSnapshot(fn(): array => $this->dashboardData($data ?? [], $byProgress) + [
+                'bookmarks' => $this->dashboardBookmarks($data ?? [], $bookmarkPage),
+            ]);
         } finally {
             $this->store->abort();
         }
+    }
+
+    /**
+     * Project the owned bookmark page and its removal form bases from the same snapshot.
+     *
+     * @param array<string,mixed> $data Owned learning state.
+     * @param int $page Requested bookmark page.
+     * @return array{page:int,pages:int,items:list<array<string,mixed>>}
+     */
+    private function dashboardBookmarks(array $data, int $page): array
+    {
+        $result = $this->bookmarkPage($data['bookmarks'] ?? [], $page, null);
+        if (!$result['items']) {
+            return $result;
+        }
+        $prompts = $this->catalog->individualBookmarkPrompts(array_map('intval', array_column($result['items'], 'id')));
+        $codes = [];
+        foreach ($result['items'] as $item) {
+            foreach ($this->bookmarkHashes($item['code']) as $hash) {
+                $codes[$hash] = $item['code'];
+            }
+        }
+        $operations = $this->store instanceof MemberStore
+            ? $this->store->bookmarkOperations(array_keys($codes))
+            : array_map(static fn(array $receipt): string => $receipt[0], $data['operations'] ?? []);
+        $bases = [];
+        foreach ($operations as $operation => $hash) {
+            if (isset($codes[$hash])) {
+                $bases[$codes[$hash]] = $operation;
+            }
+        }
+        foreach ($result['items'] as &$item) {
+            $item['prompt'] = $prompts[$item['id']] ?? null;
+            $item['bookmark_base'] = $bases[$item['code']] ?? '';
+        }
+
+        return $result;
     }
 
     /**
@@ -445,7 +485,7 @@ final class Practice
                 'last_studied_at' => $latest['last_studied_at'], 'progress' => $progress,
                 'rate' => $progress['total'] ? $progress['completed'] / $progress['total'] : -1,
                 'review' => array_map('count', self::reviewSets($projection, $bookmarks)),
-                'other_versions' => array_filter(
+                'other_versions' => $standard === null ? $versions : array_filter(
                     $versions,
                     static fn(array $exam): bool => (int)$exam['exam_id'] !== $id,
                 ),
@@ -1175,23 +1215,12 @@ final class Practice
                 $this->catalog->candidates($exam, [], null),
                 $bookmarks,
             );
-            $total = count($bookmarks);
-            $pageSize = 20;
-            $pages = max(1, (int)ceil($total / $pageSize));
-            $current = min($page ?? 1, $pages);
-            $items = [];
-            if ($page !== null && $bookmarks) {
-                ksort($bookmarks, SORT_NUMERIC);
-                arsort($bookmarks, SORT_NUMERIC);
-                $selected = array_slice($bookmarks, ($current - 1) * $pageSize, $pageSize, true);
-                $identities = $this->catalog->bookmarkIdentities(array_keys($selected), $exam);
-                $versions = array_intersect_key(array_column($eligible, 'version', 'question'), $selected);
-                $prompts = $exam === null ? [] : $this->catalog->bookmarkPrompts($exam, $versions);
-                foreach ($selected as $id => $marked) {
-                    if (isset($identities[$id])) {
-                        $items[] = $identities[$id] + ['marked' => (int)$marked, 'prompt' => $prompts[$id] ?? null];
-                    }
-                }
+            $result = $this->bookmarkPage($bookmarks, $page, $exam);
+            $ids = array_fill_keys(array_column($result['items'], 'id'), true);
+            $versions = array_intersect_key(array_column($eligible, 'version', 'question'), $ids);
+            $prompts = $exam === null ? [] : $this->catalog->bookmarkPrompts($exam, $versions);
+            foreach ($result['items'] as &$item) {
+                $item['prompt'] = $prompts[$item['id']] ?? null;
             }
 
             $available = count($eligible);
@@ -1200,11 +1229,39 @@ final class Practice
                 $available = $counts[$exam] ?? 0;
             }
 
-            return ['available' => $available, 'total' => $total, 'page' => $current,
-                'pages' => $pages, 'items' => $items];
+            return ['available' => $available, 'total' => count($bookmarks)] + $result;
         } finally {
             $this->store->abort();
         }
+    }
+
+    /**
+     * Page distinct, owned bookmarks newest first and resolve only this page's identities.
+     *
+     * @param array<int,int|float> $bookmarks Bookmark timestamps keyed by question ID.
+     * @param int|null $page Requested page, or null for counts only.
+     * @param int|null $exam Exam version for membership display.
+     * @return array{page:int,pages:int,items:list<array<string,mixed>>}
+     */
+    private function bookmarkPage(array $bookmarks, ?int $page, ?int $exam): array
+    {
+        $pageSize = 20;
+        $pages = max(1, (int)ceil(count($bookmarks) / $pageSize));
+        $current = min($page ?? 1, $pages);
+        $items = [];
+        if ($page !== null && $bookmarks) {
+            ksort($bookmarks, SORT_NUMERIC);
+            arsort($bookmarks, SORT_NUMERIC);
+            $selected = array_slice($bookmarks, ($current - 1) * $pageSize, $pageSize, true);
+            $identities = $this->catalog->bookmarkIdentities(array_keys($selected), $exam);
+            foreach ($selected as $id => $marked) {
+                if (isset($identities[$id])) {
+                    $items[] = $identities[$id] + ['marked' => (int)$marked];
+                }
+            }
+        }
+
+        return ['page' => $current, 'pages' => $pages, 'items' => $items];
     }
 
     /**

@@ -1,5 +1,11 @@
 'use strict';
 
+document.querySelectorAll('select[data-submit-on-change]').forEach((select) => {
+    const form = select.form;
+    select.addEventListener('change', () => form.requestSubmit());
+    form.querySelector('button[type="submit"]').hidden = true;
+});
+
 document.querySelectorAll('img[data-image-fallback]').forEach((image) => {
     const fallback = () => {
         image.alt = '';

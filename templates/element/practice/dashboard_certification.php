@@ -47,13 +47,13 @@ $reviews = [
                 <div>
                     <dt><?= h($label) ?></dt>
                     <dd><?= h($count) ?> <span>問</span></dd>
-                    <?php if ($count > 0) : ?>
+                    <?php if ($count > 0 && $mode !== Practice::UNANSWERED_REVIEW) : ?>
                         <?= $this->Html->link(
                             Practice::REVIEW_MODES[$mode] . 'の設定へ',
                             '/practice/setup?' . http_build_query($reviewSelection + ['mode' => $mode]),
                             ['class' => 'small'],
                         ) ?>
-                    <?php else : ?>
+                    <?php elseif ($count === 0) : ?>
                         <span class="small text-body-secondary">出題対象なし</span>
                     <?php endif; ?>
                 </div>
@@ -86,12 +86,12 @@ $reviews = [
             </p>
         <?php endif; ?>
         <div class="my-learning-links mt-2">
-            <?= $this->Html->link('試験版詳細', '/certifications/' . $examPath) ?>
-            <?= $this->Html->link('この試験版の復習メニュー', '/review?' . http_build_query($version)) ?>
+            <?= $this->Html->link('資格詳細', '/certifications/' . rawurlencode($card['certification_code'])) ?>
+            <?= $this->Html->link('この資格の復習メニュー', '/review?' . http_build_query($cert)) ?>
         </div>
         <?php if ($card['other_versions']) : ?>
             <details class="my-learning-other">
-                <summary>ほかの学習済み試験版（<?= h(count($card['other_versions'])) ?>件）</summary>
+                <summary><?= $card['standard'] ? 'ほかの学習済み試験版' : '学習済み試験版' ?>（<?= h(count($card['other_versions'])) ?>件）</summary>
                 <ul class="dashboard-list mb-0 mt-1">
                     <?php foreach ($card['other_versions'] as $other) :
                         $otherPath = rawurlencode($card['certification_code']) . '/' . rawurlencode($other['exam_code']);

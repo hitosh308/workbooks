@@ -116,12 +116,17 @@ final class PracticeActor
      * Populate a form already authorized for display, without creating a learning session.
      *
      * @param array<string,mixed> $input Form fields.
+     * @param string|null $bookmarkBase Bookmark receipt already read from the owned snapshot.
      * @return array<string,string>
      */
-    public function formFields(string $operation, array $input, mixed $id = null): array
-    {
+    public function formFields(
+        string $operation,
+        array $input,
+        mixed $id = null,
+        ?string $bookmarkBase = null,
+    ): array {
         try {
-            $issued = $this->issueContext($this->subject($this->formActor), $operation, $input, $id);
+            $issued = $this->issueContext($this->subject($this->formActor), $operation, $input, $id, $bookmarkBase);
         } catch (ServiceUnavailableException | ForbiddenException) {
             return [];
         }
@@ -139,13 +144,20 @@ final class PracticeActor
      * @param string $operation Approved operation.
      * @param array<string,mixed> $input Target fields.
      * @param mixed $id Target identifier.
+     * @param string|null $bookmarkBase Bookmark receipt already read from the owned snapshot.
      * @return array{operation_id:string,operation_context:string,expires_at:string}
      */
-    private function issueContext(array $subject, string $operation, array $input, mixed $id): array
-    {
+    private function issueContext(
+        array $subject,
+        string $operation,
+        array $input,
+        mixed $id,
+        ?string $bookmarkBase = null,
+    ): array {
         $target = OperationContext::target($operation, $input, $id);
-        $bookmarkBase = in_array($operation, ['register', 'remove'], true)
-            ? $this->practice()->bookmarkBase(Practice::code($id)) : null;
+        if (in_array($operation, ['register', 'remove'], true)) {
+            $bookmarkBase ??= $this->practice()->bookmarkBase(Practice::code($id));
+        }
 
         return $this->operations->issue($subject, $operation, $target, $bookmarkBase);
     }
