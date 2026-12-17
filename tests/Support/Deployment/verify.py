@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import time
 from urllib.parse import urlsplit
+from xml.etree import ElementTree
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -718,7 +719,8 @@ deploy("apply", *args, ok=False)
 deploy("apply", *args)
 run("bin/deploy", "status")
 if staging:
-    assert (public / "index.php").read_bytes() == (root / "deployment/staging-index.php").read_bytes()
+    assert (public / "index.php").read_text() == (root / "deployment/staging-index.php").read_text().replace(
+        "@STAGING_ACCESS_MODE@", "basic")
     tls = urlsplit(origin)
     file.rename(private / "environment.saved")
     assert stage_request("/", authenticated=True).endswith("\n503")
@@ -746,7 +748,8 @@ if staging:
     (public / "legacy-probe.php").unlink()
     assert stage_request("/").endswith("\n401")
     assert "Disallow: /" in stage_request("/robots.txt", authenticated=True)
-    assert stage_request("/sitemap.xml", authenticated=True).endswith("\n404")
+    assert stage_request("/sitemap.xml").endswith("\n401")
+    assert stage_request("/sitemap.xml", authenticated=True).endswith("\n200")
     assert not stage_request("/index.php", "--request", "POST", authenticated=True).endswith("\n503")
     assert stage_request("/account/login").endswith("\n401")
     assert "現在、Google ログインを利用できません。" in stage_request("/account/login", authenticated=True)
@@ -830,7 +833,7 @@ with sync_playwright() as playwright:
 
     urls = versions()
     assert all("?" in url for url in urls)
-    page.get_by_role("link", name="演習設定").click()
+    page.get_by_role("link", name="通常演習", exact=True).click()
     page.locator('select[name="question_count"]').select_option("5")
     assert page.locator('input[name="operation_id"]').first.input_value()
     assert page.locator('input[name="operation_context"]').first.input_value()
@@ -938,6 +941,100 @@ if staging:
     run("bin/deploy", "status")
     window.touch()
     print(f"PASS real staging coordinator: archive, SQL, inherited lock, apply and HTTPS ({time.monotonic()-auto_started:.3f}s)")
+
+    general = "--staging-access=general"
+    basic = "--staging-access=basic"
+    credentials_before = (htpasswd.read_bytes(), login.read_bytes())
+    controls_before = (active.read_bytes(), (public / "index.php").read_bytes())
+    assert "FAIL invalid staging access mode" in deploy("review", "--staging-access=", ok=False)
+    assert "FAIL invalid staging access mode" in deploy("review", basic, general, ok=False)
+    assert "basic -> general" in deploy("check", general)
+    assert "basic -> general" in deploy("dry-run", general)
+    deploy("apply", general, *no_controls, ok=False)
+    deploy("review", general)
+    deploy("apply", *args, ok=False)
+    assert controls_before == (active.read_bytes(), (public / "index.php").read_bytes())
+    assert stage_request("/__deployment_access_probe__").endswith("\n401")
+    switched = deploy("apply", general, *args)
+    assert "OK staging access control (basic)" in switched and "OK staging access control (general)" in switched
+    assert "general -> general" in run("bin/deploy", "status")
+    assert "Control " not in deploy("dry-run")
+    assert stage_request("/__deployment_access_probe__").endswith("\n204")
+    for method, path in [("POST", "/"), ("PUT", "/api/v1/analytics-consent"), ("GET", google_callback)]:
+        assert stage_request(path, "--request", method).endswith("\n503")
+    assert stage_request("/sitemap.xml", "--header", "Cookie: cw_guest=fake").endswith("\n503")
+    assert stage_request("/", "--header", "Host: invalid.example", "--header", f"X-Forwarded-Host: {tls.netloc}").endswith("\n403")
+    assert stage_request("/", "--header", f"Host: {tls.netloc}", "--header", "X-Forwarded-Proto: https",
+                         "--header", "HTTPS: on", port=os.environ["DEPLOY_TEST_HTTP_PORT"]).endswith("\n403")
+    for key, bad in [("APP_ENV", "production"), ("APP_FULL_BASE_URL", "https://invalid.example"),
+                     ("APP_WWW_ROOT", str(legacy_public))]:
+        file.write_text(json.dumps(env | {key: bad}))
+        assert stage_request("/").endswith("\n503")
+        deploy("check", ok=False)
+    file.write_text(json.dumps(env))
+    index = public / "index.php"
+    deployed_index = index.read_bytes()
+    index.write_bytes(deployed_index.replace(b"'general'", b"'invalid'", 1))
+    assert stage_request("/").endswith("\n403")
+    run("bin/deploy", "status", ok=False)
+    index.write_bytes(deployed_index)
+
+    window.unlink()
+    for path in ("/", "/certifications", "/certifications/sample-ai", "/css/ui.css", "/robots.txt", "/sitemap.xml"):
+        response = stage_request(path)
+        assert response.endswith("\n200"), path
+        assert "x-robots-tag: noindex, nofollow, noarchive" in response.lower()
+        assert "cache-control: private, no-store" in response.lower()
+        assert "www-authenticate:" not in response.lower()
+    assert stage_request("/robots.txt").split("\n\n", 1)[1] == "User-agent: *\nDisallow: /\n\n200"
+    sitemap_headers, sitemap_body = stage_request("/sitemap.xml?fixture=1").split("\n\n", 1)
+    assert "content-type: application/xml" in sitemap_headers.lower()
+    sitemap = ElementTree.fromstring(sitemap_body.removesuffix("\n200"))
+    ns = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+    assert {loc.text for loc in sitemap.findall("s:url/s:loc", ns)} == {
+        origin + path for path in ("/", "/certifications", "/certifications/sample-ai", "/certifications/sample-empty")}
+
+    for path in ("/admin", "/admin/members", "/admin/accounts", "/admin/api/v1/imports/1",
+                 "/account/settings", "/api/v1/history-migrations/preview"):
+        response = stage_request(path)
+        assert response.rsplit("\n", 1)[-1] in ("302", "303", "401", "403", "404"), (path, response[-4:])
+        if response.endswith(("\n302", "\n303")):
+            assert "location: /admin/login" in response.lower() or "location: " + origin + "/admin/login" in response.lower()
+    for path in ("/certifications/sample-draft", "/questions/sample-2", "/questions/sample-3"):
+        response = stage_request(path)
+        assert response.endswith("\n404") and "INTERNAL_QUESTION_BODY" not in response, path
+    stopped = stage_request("/certifications/sample-stopped")
+    assert stopped.endswith("\n200") and "クイック演習" not in stopped
+    (public / "legacy-probe.php").write_text('<?php echo "legacy probe";')
+    for path in ("/legacy-probe.php", "/config/app.php", "/.htaccess", "/old.txt"):
+        assert stage_request(path).endswith("\n403"), path
+    assert stage_request("/vendor/autoload.php").endswith("\n404")
+    (public / "legacy-probe.php").unlink()
+
+    # The coordinator preserves general access and still blocks releases with public control differences.
+    previous = target
+    template = root / "deployment/staging-htaccess.template"
+    template.write_text(template.read_text() + "\n# fixture public-control change\n")
+    commit("Staging access control review fixture")
+    run("git", "push", "origin", "main")
+    run("git", "switch", "-q", "-C", "main", previous)
+    failed = run("php", str(bootstrap), "run", target, ok=False)
+    assert "public_controls_require_individual_review" in failed, failed
+    assert window.is_file() and stop.is_file()
+    assert run("git", "rev-parse", "HEAD").strip() == previous
+    assert stage_request("/__deployment_access_probe__").endswith("\n204")
+    assert "general -> basic" in deploy("check", basic)
+    deploy("review", basic)
+    switched = deploy("apply", basic, *args)
+    assert "OK staging access control (general)" in switched and "OK staging access control (basic)" in switched
+    assert "basic -> basic" in run("bin/deploy", "status")
+    assert stage_request("/__deployment_access_probe__").endswith("\n401")
+    assert stage_request("/__deployment_access_probe__", authenticated=True).endswith("\n204")
+    assert stage_request("/sitemap.xml", authenticated=True).endswith("\n200")
+    assert credentials_before == (htpasswd.read_bytes(), login.read_bytes())
+    print("PASS reviewed staging Basic/general transitions, discovery, anonymous authorization and stop retention")
+else:
+    assert "FAIL staging access option or destination" in deploy("review", "--staging-access=general", ok=False)
 # Simulate termination while a child is in progress. Reconcile only in this disposable fixture.
 fake("rsync", f'''case "$*" in
   *--files-from=-*) touch "{sandbox}/entered"; sleep 1; touch "{sandbox}/child-finished"; exit 23 ;;

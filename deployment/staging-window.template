@@ -6,6 +6,6 @@ RewriteCond %{DOCUMENT_ROOT} =/home/heibon-salaryman/www/staging.workbooks [OR]
 RewriteCond %{REQUEST_FILENAME} ^/home/heibon-salaryman/www/staging\.workbooks(?:/|$)
 RewriteCond /home/heibon-salaryman/.staging.workbooks-private/write-window -f
 RewriteCond %{REQUEST_METHOD} !^(GET|HEAD)$ [OR]
-RewriteCond %{REQUEST_URI} !^/(?:index\.php|css/ui\.css|config/app\.php|__deployment_access_probe__)?$ [OR]
+RewriteCond %{REQUEST_URI} !^/(?:index\.php|css/ui\.css|config/app\.php|robots\.txt|sitemap\.xml|__deployment_access_probe__)?$ [OR]
 RewriteCond %{HTTP:Cookie} !^$
 RewriteRule ^ - [R=503,END]

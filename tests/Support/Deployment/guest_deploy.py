@@ -112,6 +112,9 @@ for name in changed:
         continue
     source_file = source / name
     dest = candidate / name
+    if not source_file.exists():
+        dest.unlink(missing_ok=True)
+        continue
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(source_file, dest)
 for name in [

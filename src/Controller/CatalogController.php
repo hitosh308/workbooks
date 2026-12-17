@@ -41,9 +41,6 @@ final class CatalogController extends AppController
     /** List canonical public discovery URLs, independent of request parameters. */
     public function sitemap(): Response
     {
-        if (getenv('APP_ENV') === 'staging') {
-            throw new NotFoundException();
-        }
         $catalog = new CertificationCatalog($this->getTableLocator());
         $urls = ['/', '/certifications'];
         foreach ($catalog->listing('', [])->all() as $row) {
