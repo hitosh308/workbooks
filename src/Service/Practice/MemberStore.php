@@ -195,17 +195,58 @@ final class MemberStore implements PracticeStore
     public function learningExams(): array
     {
         $rows = $this->db->execute(
-            "SELECT DISTINCT e.id AS exam_id, e.code AS exam_code, e.name AS exam,
-                    c.code AS certification_code, c.name AS certification
+            "SELECT e.id AS exam_id, e.code AS exam_code, e.name AS exam,
+                    c.id AS certification_id, c.code AS certification_code, c.name AS certification,
+                    UNIX_TIMESTAMP(MAX(COALESCE(s.completed_at,
+                        CASE WHEN s.modified = s.created THEN s.started_at ELSE s.modified END))) AS last_studied_at
              FROM learning_sessions s
              JOIN exam_versions e ON e.id = s.exam_version_id
              JOIN certifications c ON c.id = e.certification_id
              WHERE s.member_id = ? AND e.status = 'PUBLISHED' AND c.status = 'PUBLISHED'
+             GROUP BY e.id, e.code, e.name, c.id, c.code, c.name
              ORDER BY c.name, e.name, e.id",
             [$this->member],
         )->fetchAll('assoc');
 
         return array_values($rows);
+    }
+
+    /**
+     * Load owned exercises in bounded batches inside the dashboard snapshot.
+     *
+     * @param bool $terminal Select completed and terminated exercises, newest ending first.
+     * @return iterable<array<string,array<string,mixed>>>
+     */
+    public function dashboardSessions(bool $terminal): iterable
+    {
+        $date = $terminal ? 'COALESCE(s.completed_at, s.started_at)' : 's.started_at';
+        $states = $terminal ? "'COMPLETED', 'TERMINATED'" : "'IN_PROGRESS', 'PAUSED'";
+        $published = "(e.status = 'PUBLISHED' AND c.status = 'PUBLISHED')";
+        if ($terminal) {
+            $published = "($published OR EXISTS (SELECT 1 FROM test_results r WHERE r.learning_session_id = s.id))";
+        }
+        $batchSize = 20;
+        $cursor = '';
+        $params = [$this->member];
+        do {
+            $rows = $this->db->execute(
+                "SELECT s.id, $date AS exercise_date FROM learning_sessions s
+                 JOIN exam_versions e ON e.id = s.exam_version_id
+                 JOIN certifications c ON c.id = e.certification_id
+                 WHERE s.member_id = ? AND s.status IN ($states) AND $published $cursor
+                 ORDER BY exercise_date DESC, s.id DESC LIMIT $batchSize",
+                $params,
+            )->fetchAll('assoc');
+            if (!$rows) {
+                break;
+            }
+            $ids = array_column($rows, 'id');
+            yield array_replace(array_fill_keys($ids, []), $this->sessions($ids, false, false, null));
+            $last = $rows[array_key_last($rows)];
+            $cursor = "AND ($date < ? OR ($date = ? AND s.id < ?))";
+            $params = [$this->member, $last['exercise_date'], $last['exercise_date'], $last['id']];
+            $loaded = count($rows);
+        } while ($loaded === $batchSize);
     }
 
     /**

@@ -864,6 +864,213 @@ html:has(.catalog-search-drawer[open]) { overflow: hidden; }
 .learning-dashboard .dashboard-rate span { font-size: .875rem; font-weight: 400; }
 .learning-dashboard .form-select { min-width: 0; }
 
+/* My Page and learning statistics */
+.my-learning {
+    overflow-wrap: anywhere;
+}
+.my-learning-section {
+    margin-block: 1.5rem;
+}
+.my-learning-totals {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 5.75rem), 1fr));
+    gap: clamp(.35rem, 1.5vw, 1rem);
+    margin-block-end: .5rem;
+}
+.my-learning-totals > div {
+    padding: clamp(.5rem, 2vw, 1rem);
+    border: 1px solid var(--ui-border);
+    border-radius: var(--ui-radius);
+    background: white;
+}
+.my-learning-totals dt,
+.my-learning-totals dd span,
+.my-learning-card-metrics dt,
+.my-learning-card-metrics dd span {
+    font-size: .875rem;
+}
+.my-learning-totals dd,
+.my-learning-card-metrics dd {
+    margin-block: .2rem 0;
+    color: var(--ui-navy);
+}
+.my-learning-totals dd strong {
+    font-size: 1.5rem;
+}
+.my-learning .my-learning-resume {
+    border-inline-start: .24rem solid var(--ui-primary);
+    margin-block: 0;
+}
+.my-learning-resume-row,
+.my-learning .my-learning-history li {
+    display: grid;
+    gap: .65rem 1rem;
+    align-items: center;
+}
+.my-learning-heading,
+.my-learning-sort,
+.my-learning-card-count,
+.my-learning-buttons,
+.my-learning-links,
+.my-learning-history-score {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .5rem 1rem;
+}
+.my-learning-heading,
+.my-learning-card-count {
+    justify-content: space-between;
+}
+.my-learning-heading {
+    margin-block-end: .75rem;
+}
+.my-learning-sort {
+    gap: .35rem;
+}
+.my-learning-sort [aria-current="true"] {
+    background: color-mix(in srgb, var(--ui-primary) 10%, white);
+    color: var(--ui-primary-hover);
+    font-weight: 700;
+}
+.my-learning-cards {
+    display: grid;
+    gap: .65rem;
+}
+.my-learning-card {
+    min-width: 0;
+    border: 1px solid var(--ui-border);
+    border-radius: var(--ui-radius);
+    background: white;
+}
+.my-learning-card[open] {
+    box-shadow: var(--ui-shadow);
+}
+.my-learning-card > summary {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: .5rem 1rem;
+    align-items: center;
+    padding: .75rem clamp(.75rem, 2vw, 1.125rem);
+    border-radius: inherit;
+    cursor: pointer;
+    list-style: none;
+}
+.my-learning-card > summary::-webkit-details-marker { display: none; }
+.my-learning-card > summary::after {
+    content: "";
+    width: .65rem;
+    height: .65rem;
+    margin-inline-end: .2rem;
+    grid-area: 1 / 2;
+    border: solid var(--ui-primary-hover);
+    border-width: 0 .125rem .125rem 0;
+    transform: rotate(45deg);
+}
+.my-learning-card[open] > summary::after { transform: rotate(225deg); }
+.my-learning-cert-name {
+    display: block;
+    color: var(--ui-navy);
+    font-size: 1.0625rem;
+}
+.my-learning-date {
+    display: block;
+}
+.my-learning-card-progress { min-width: 0; grid-column: 1 / -1; }
+.my-learning-card-count { margin-block-end: .25rem; }
+.my-learning-card-body {
+    padding: .875rem clamp(.75rem, 2vw, 1.125rem);
+    border-top: 1px solid var(--ui-border);
+}
+.my-learning-card-metrics {
+    display: grid;
+    gap: .5rem;
+    margin-block-end: .875rem;
+}
+.my-learning-card-metrics > div {
+    min-width: 0;
+    padding: .55rem .75rem;
+    border-radius: var(--ui-control-radius);
+    background: var(--ui-surface);
+}
+.my-learning-card-metrics dd {
+    font-size: 1.125rem;
+    font-weight: 700;
+}
+.my-learning-buttons .btn {
+    max-width: 100%;
+}
+.my-learning-other,
+.my-learning-guest {
+    border-top: 1px solid var(--ui-border);
+    margin-block-start: .75rem;
+    padding-block-start: .65rem;
+}
+.my-learning-other summary {
+    cursor: pointer;
+    color: var(--ui-primary-hover);
+}
+.my-learning .my-learning-history {
+    margin-block: 0 .75rem;
+    padding-block: .25rem;
+    padding-inline: clamp(.75rem, 2vw, 1.125rem);
+}
+.my-learning .my-learning-history li {
+    padding-block: .75rem;
+}
+.my-learning-stat-progress {
+    border: 1px solid var(--ui-border);
+    border-radius: var(--ui-control-radius);
+    background: var(--ui-surface);
+    padding: .875rem;
+    margin-block-end: 1rem;
+}
+.my-learning-stat-progress .ui-progress {
+    height: .875rem;
+    margin-block-end: .5rem;
+}
+.my-learning-domain-rate {
+    padding-block-end: .75rem;
+}
+.my-learning-unmeasured {
+    background: repeating-linear-gradient(135deg, var(--ui-border) 0 3px, white 3px 6px);
+}
+@media (max-width: 575px) {
+    .my-learning-card-metrics > div {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: .1rem .5rem;
+        align-items: baseline;
+    }
+    .my-learning-card-metrics .small { grid-column: 1 / -1; }
+}
+@media (min-width: 576px) {
+    .my-learning-card-metrics {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .my-learning-resume-row {
+        grid-template-columns: minmax(0, 1fr) auto;
+    }
+    .my-learning .my-learning-history li {
+        grid-template-columns: minmax(0, 1fr) minmax(0, auto) auto;
+    }
+}
+@media (min-width: 768px) {
+    .my-learning-card > summary {
+        grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) auto;
+        column-gap: 1.5rem;
+    }
+    .my-learning-card > summary::after { grid-area: 1 / 3; }
+    .my-learning-card-progress { grid-column: 2; }
+    .my-learning-card-metrics {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+}
+@media (min-width: 992px) {
+    .my-learning-cards-all { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .my-learning-cards-all > [open] { grid-column: 1 / -1; }
+}
+
 /* Account flows and public information */
 .account-panel, .account-page > section, .admin-sheet {
     padding: clamp(1rem, 3vw, 2rem);

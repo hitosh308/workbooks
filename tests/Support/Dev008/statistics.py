@@ -246,24 +246,63 @@ def run(origin, container, executable, fixture, screenshots):
             if path.startswith(CATALOG):
                 expect(page.get_by_role("progressbar", name="学習進捗率")).to_have_attribute("value", "60")
             if path == "/mypage":
-                expect(page.locator('progress[value="60"]')).to_have_count(1)
-                expect(page.locator('progress[value="100"]')).to_have_count(1)
+                card = page.locator(".my-learning-card")
+                expect(card).to_have_count(1)
+                expect(card.get_by_role("progressbar", name="学習進捗率")).to_have_attribute("value", "60")
+                expect(page.locator("dt:text-is('回答済み問題') + dd")).to_have_text("4 問")
+                expect(page.locator("dt:text-is('ブックマーク') + dd")).to_have_text("1 件")
+                card.locator("summary").filter(has_text="ほかの学習済み試験版").click()
+                expect(card.locator(f'a[href="{old_dashboard}"]')).to_be_visible()
+                for mode in ("REVIEW_INCORRECT", "REVIEW_UNANSWERED", "REVIEW_BOOKMARK"):
+                    link = card.locator(f'a[href*="mode={mode}"]')
+                    target = link.get_attribute("href")
+                    assert "exam_version_code=2026&standard_review=1" in target
+                    assert page.request.get(origin + target).ok
         assert saved() == snapshot
         assert other[0].request.get(origin + "/mypage/history?session=" + first_session).status == 404
+
+        query("UPDATE certifications c JOIN exam_versions e ON e.certification_id=c.id AND e.code='2025' "
+              "SET c.default_exam_version_id=e.id WHERE c.code='sample-ai'")
+        try:
+            assert page.goto(origin + "/mypage").ok
+            card = page.locator(".my-learning-card")
+            expect(card).to_have_count(1)
+            expect(card.get_by_role("progressbar", name="学習進捗率")).to_have_attribute("value", "100")
+            expect(card.locator(f'a[href="{old_dashboard}"]')).to_be_visible()
+            expect(page.locator("dt:text-is('回答済み問題') + dd")).to_have_text("4 問")
+            expect(page.locator("dt:text-is('ブックマーク') + dd")).to_have_text("1 件")
+            expect(card.get_by_text("出題対象なし", exact=True)).to_have_count(2)
+            expect(card.get_by_role("button", name="実力テスト")).to_be_disabled()
+            card.get_by_role("link", name="問題演習を始める").click()
+            expect(page.locator('input[name="exam_version_code"]')).to_have_value("2025")
+            assert page.goto(origin + "/mypage").ok
+            page.get_by_role("link", name="続きから解く").click()
+            expect(page).to_have_url(origin + f"/mock-test/{pending['session_id']}")
+            expect(page.locator("#mock-draft")).to_be_visible()
+        finally:
+            query(f"UPDATE certifications SET default_exam_version_id={exam} WHERE code='sample-ai'")
+        assert saved() == snapshot, "Changing the designated version or opening the pinned exercise did not resave history"
 
         for width in (320, 390, 1280):
             page.set_viewport_size({"width": width, "height": 900})
             stats(owner, 3, 5, 6, fixed_rates)
             expect(page.get_by_role("heading", name=long_domain)).to_be_visible()
             assert page.locator("html").evaluate("(node) => node.scrollWidth <= window.innerWidth"), width
-            page.screenshot(path=screenshots / f"s022-{width}.png", full_page=True)
-        page.locator("html").evaluate("(node) => node.style.zoom = '200%'")
-        assert page.locator("html").evaluate("(node) => node.scrollWidth <= window.innerWidth")
+            page.locator("html").evaluate("node => node.style.fontSize = '200%'")
+            assert page.locator("html").evaluate("node => node.scrollWidth <= window.innerWidth"), (width, "200% text")
         page.get_by_role("link", name="復習メニュー", exact=True).focus()
         page.keyboard.press("Tab")
         expect(page.get_by_role("link", name="試験版詳細")).to_be_focused()
         page.keyboard.press("Enter")
         expect(page).to_have_url(origin + CATALOG + "/2026")
+        query(f"UPDATE exam_domains SET name='分野 Y' WHERE exam_version_id={exam} AND code='child-y'")
+        try:
+            for width in (390, 1280):
+                page.set_viewport_size({"width": width, "height": 900})
+                stats(owner, 3, 5, 6, fixed_rates)
+                page.screenshot(path=screenshots / f"s022-{width}.png", full_page=True)
+        finally:
+            query(f"UPDATE exam_domains SET name='{long_domain}' WHERE exam_version_id={exam} AND code='child-y'")
         print("GAP-004 fixed metrics, ownership, guest limits, read-only and viewport checks passed")
 
         query(f"UPDATE questions SET status='SUSPENDED' WHERE code='{e}'")
@@ -273,7 +312,9 @@ def run(origin, container, executable, fixture, screenshots):
             domain = page.get_by_role("heading", name=name).locator("..")
             expect(domain.locator("dt:text-is('演習可能問題数') + dd")).to_have_text(f"{eligible} 問")
             expect(domain.locator("dt:text-is('回答済み問題数') + dd")).to_have_text(f"{answered} 問")
-            expect(domain.locator("dt:text-is('最新正答率') + dd")).to_have_text(rate)
+            expect(domain.locator(".my-learning-domain-rate strong")).to_have_text(rate)
+            expect(domain.get_by_role("progressbar", name=f"{name}の最新正答率")).to_have_attribute(
+                "value", rate.removesuffix("%"))
         # Answer the previously unassigned D to prove that the overall tally does not sum domains.
         _, answered_d = answer(owner, d, True)
         stats(owner, 4, 4, 7, ["57.1% （4 / 7）", "50% （2 / 4）", "66.7% （2 / 3）", "50% （2 / 4）"])
@@ -351,7 +392,7 @@ def run(origin, container, executable, fixture, screenshots):
             FROM learning_sessions JOIN numbers WHERE id='{first_session}';
         """)
         assert page.goto(origin + "/mypage").ok
-        expect(page.get_by_text("累計回答数 3 件", exact=True)).to_be_visible()
+        expect(page.locator("dt:text-is('回答済み問題') + dd")).to_have_text("3 問")
         expect(page.locator(f'a[href="{DASHBOARD}"]')).to_have_text("詳細学習状況")
         assert page.goto(origin + "/mypage/history?page=2").ok
         expect(page.get_by_role("heading", name="学習履歴", exact=True)).to_be_visible()
@@ -366,7 +407,8 @@ def run(origin, container, executable, fixture, screenshots):
         for path in (CATALOG, CATALOG + "/2026", "/mypage"):
             assert guest_page.goto(origin + path).ok
             expect(guest_page.get_by_role("progressbar", name="学習進捗率")).to_have_attribute("value", "25")
-            assert "最新正答率" not in guest_page.content()
+            assert ("最新正答率" in guest_page.content()) == (path == "/mypage")
+            expect(guest_page.get_by_role("link", name="詳細学習状況")).to_have_count(0)
         assert guest_file.read_bytes() == guest_bytes
         guest_page.context.add_cookies([{"name": "cw_member", "value": tokens["other"], "url": origin}])
         stats(guest, 0, 4, 0, ["未測定"] * 4)
