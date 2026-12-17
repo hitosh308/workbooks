@@ -926,12 +926,13 @@ html:has(.catalog-search-drawer[open]) { overflow: hidden; }
     margin-block-end: .75rem;
 }
 .my-learning-sort {
+    align-items: end;
     gap: .35rem;
+    max-width: 100%;
 }
-.my-learning-sort [aria-current="true"] {
-    background: color-mix(in srgb, var(--ui-primary) 10%, white);
-    color: var(--ui-primary-hover);
-    font-weight: 700;
+.my-learning-sort .ui-field {
+    margin-bottom: 0 !important;
+    max-width: 100%;
 }
 .my-learning-cards {
     display: grid;
@@ -1000,12 +1001,137 @@ html:has(.catalog-search-drawer[open]) { overflow: hidden; }
 .my-learning-buttons .btn {
     max-width: 100%;
 }
-.my-learning-other,
-.my-learning-guest {
+.my-learning-other {
     border-top: 1px solid var(--ui-border);
     margin-block-start: .75rem;
     padding-block-start: .65rem;
 }
+.my-learning-bookmark-content {
+    container: bookmark-list / inline-size;
+}
+.my-learning-bookmarks {
+    table-layout: fixed;
+    overflow-wrap: anywhere;
+}
+.my-learning-bookmarks th:first-child {
+    width: 32%;
+}
+.my-learning-bookmark-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    gap: .35rem;
+}
+.my-learning-bookmark-remove {
+    position: relative;
+    color: var(--ui-primary-hover);
+}
+.my-learning-bookmark-remove > summary {
+    display: grid;
+    place-items: center;
+    inline-size: var(--ui-touch);
+    block-size: var(--ui-touch);
+    border: 1px solid var(--ui-input-border);
+    border-radius: var(--ui-control-radius);
+    cursor: pointer;
+    list-style: none;
+}
+.my-learning-bookmark-remove > summary::-webkit-details-marker { display: none; }
+.my-learning-bookmark-remove > summary:hover,
+.my-learning-bookmark-remove[open] > summary {
+    background: var(--ui-surface);
+}
+[data-mypage-bookmarks][aria-busy="true"] .my-learning-bookmark-remove > summary { cursor: progress; }
+.my-learning-bookmark-confirm {
+    position: absolute;
+    inset-block-start: calc(100% + .25rem);
+    inset-inline-end: 0;
+    z-index: 2;
+    inline-size: max-content;
+    max-inline-size: min(19rem, calc(100vw - 3rem));
+    overflow: auto;
+    padding: .75rem;
+    color: var(--bs-body-color);
+    background: var(--bs-body-bg);
+    border: 1px solid var(--ui-input-border);
+    border-radius: var(--ui-control-radius);
+    box-shadow: var(--ui-shadow);
+}
+.my-learning-bookmark-confirm-above {
+    inset-block-start: auto;
+    inset-block-end: calc(100% + .25rem);
+}
+.my-learning-bookmark-confirm-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: .5rem;
+}
+@container bookmark-list (width < 16rem) {
+    .my-learning-bookmarks,
+    .my-learning-bookmarks tbody,
+    .my-learning-bookmarks tbody tr,
+    .my-learning-bookmarks td {
+        display: block;
+    }
+    .my-learning-bookmarks thead {
+        position: absolute;
+        inline-size: 1px;
+        block-size: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+    }
+    .my-learning-bookmarks tbody tr {
+        --bookmark-trigger-size: max(44px, 1.5rem);
+        position: relative;
+        padding-block: .5rem;
+        border-block-end: 1px solid var(--bs-border-color);
+    }
+    .my-learning-bookmarks td {
+        padding: 0;
+        border: 0;
+    }
+    .my-learning-bookmarks td:first-child {
+        min-block-size: var(--bookmark-trigger-size);
+        margin-block-end: .25rem;
+        padding-inline-end: calc(var(--bookmark-trigger-size) + .5rem);
+        font-weight: 700;
+    }
+    .my-learning-bookmark-row {
+        display: block;
+    }
+    .my-learning-bookmark-remove {
+        position: absolute;
+        inset-block-start: .5rem;
+        inset-inline-end: 0;
+    }
+    .my-learning-bookmark-remove > summary {
+        inline-size: var(--bookmark-trigger-size);
+        block-size: var(--bookmark-trigger-size);
+        min-block-size: 0;
+    }
+    .my-learning-bookmark-confirm {
+        position: fixed;
+        inset: .5rem;
+        z-index: 11;
+        inline-size: auto;
+        block-size: fit-content;
+        max-inline-size: none;
+        max-block-size: calc(100dvh - 1rem);
+        margin: auto;
+        padding: .5rem;
+    }
+    .my-learning-bookmark-confirm-actions {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        justify-content: stretch;
+    }
+}
+.my-learning-bookmark-feedback p {
+    margin-block: .5rem 0;
+}
+.my-learning-bookmark-feedback p:empty { display: none; }
 .my-learning-other summary {
     cursor: pointer;
     color: var(--ui-primary-hover);

@@ -32,6 +32,19 @@ final class PublicQuestions
     }
 
     /**
+     * Resolve active inclusions across published exams for a bounded set of question identities.
+     *
+     * @param list<int> $questionIds Question IDs.
+     * @return \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface>
+     */
+    public function forQuestions(array $questionIds): SelectQuery
+    {
+        return $this->published()->where([
+            'ExamQuestions.question_id IN' => $questionIds, 'ExamQuestions.status' => 'ACTIVE',
+        ]);
+    }
+
+    /**
      * @param int $examId Exam version ID from the saved slot.
      * @param int $inclusionId Exact inclusion ID from the saved slot.
      * @param int $questionVersionId Exact question version ID from the saved slot.
@@ -71,16 +84,16 @@ final class PublicQuestions
     }
 
     /**
-     * @param list<int> $versionIds Selected exam version IDs.
+     * @param list<int>|null $versionIds Selected exam version IDs, or null for a question-scoped query.
      * @return \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface>
      */
-    private function published(array $versionIds): SelectQuery
+    private function published(?array $versionIds = null): SelectQuery
     {
-        if (!$versionIds) {
+        if ($versionIds === []) {
             throw new InvalidArgumentException('At least one exam version is required.');
         }
 
-        return $this->tables->get('ExamQuestions', ['allowFallbackClass' => true])->find()
+        $query = $this->tables->get('ExamQuestions', ['allowFallbackClass' => true])->find()
             ->innerJoin(['ev' => 'exam_versions'], 'ev.id = ExamQuestions.exam_version_id')
             ->innerJoin(['c' => 'certifications'], 'c.id = ev.certification_id')
             ->innerJoin(['q' => 'questions'], 'q.id = ExamQuestions.question_id AND q.certification_id = c.id')
@@ -89,13 +102,14 @@ final class PublicQuestions
                 'qv.id = ExamQuestions.question_version_id AND qv.question_id = q.id',
             )
             ->where([
-                'ExamQuestions.exam_version_id IN' => $versionIds,
                 'ev.status' => 'PUBLISHED',
                 'c.status' => 'PUBLISHED',
                 'q.status' => 'PUBLISHED',
                 'qv.status' => 'PUBLISHED',
                 'qv.content_hidden' => 0,
             ]);
+
+        return $versionIds === null ? $query : $query->where(['ExamQuestions.exam_version_id IN' => $versionIds]);
     }
 
     /**

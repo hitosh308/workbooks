@@ -1,6 +1,6 @@
 <?php
 if (isset($operationKind)) {
-    $fields += $operationFields($operationKind, $fields, $operationTarget ?? null);
+    $fields += $operationFields($operationKind, $fields, $operationTarget ?? null, $bookmarkBase ?? null);
 }
 ?>
 <?= $this->Form->create(null, ['url' => $url, 'class' => 'd-inline-block']) ?>

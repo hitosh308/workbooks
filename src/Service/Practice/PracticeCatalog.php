@@ -402,6 +402,32 @@ final class PracticeCatalog
     }
 
     /**
+     * Read excerpts using the same public question version as the individual screen.
+     *
+     * @param list<int> $ids Bookmarked question IDs on the current page.
+     * @return array<int,string>
+     */
+    public function individualBookmarkPrompts(array $ids): array
+    {
+        $versions = [];
+        foreach ($this->individualRows($ids) as $row) {
+            $versions[(int)$row['question']] ??= (int)$row['version'];
+        }
+        if (!$versions) {
+            return [];
+        }
+        $rows = $this->tables->get('QuestionVersions', ['allowFallbackClass' => true])->find()
+            ->select(['question_id', 'body'])->where(['id IN' => array_values($versions)])
+            ->disableHydration();
+        $prompts = [];
+        foreach ($rows as $row) {
+            $prompts[(int)$row['question_id']] = mb_strimwidth((string)$row['body'], 0, 160, '…');
+        }
+
+        return $prompts;
+    }
+
+    /**
      * Resolve a public question, preferring the standard exam version.
      *
      * @param string $code Public catalog code.
@@ -409,27 +435,36 @@ final class PracticeCatalog
      */
     public function individual(string $code): array
     {
-        $versions = $this->tables->get('ExamVersions', ['allowFallbackClass' => true])->find()
-            ->innerJoin(['c' => 'certifications'], 'c.id = ExamVersions.certification_id')
-            ->innerJoin(['q' => 'questions'], 'q.certification_id = c.id')
-            ->select(['ExamVersions.id', 'ExamVersions.code', 'certification_code' => 'c.code'])
-            ->where(
-                ['q.code' => $code, 'ExamVersions.status' => 'PUBLISHED', 'c.status' => 'PUBLISHED'],
-                ['q.code' => 'string'],
-            );
-        $versions->orderByDesc($versions->newExpr('ExamVersions.id = c.default_exam_version_id'))
-            ->orderByDesc('ExamVersions.valid_from')->orderByDesc('ExamVersions.id');
-        foreach ($versions->disableHydration()->all() as $version) {
-            if (!$this->candidates((int)$version['id'], [], $code)) {
-                continue;
-            }
-            $question = $this->reader->forNewExercise((int)$version['id'], $code);
+        $id = $this->bookmarkIdentity($code);
+        foreach ($this->individualRows($id === null ? [] : [$id]) as $version) {
+            $question = $this->reader->forNewExercise((int)$version['id'], $code, (int)$version['version']);
             if ($question !== null) {
-                return [$version, $question];
+                return [array_intersect_key($version, array_flip(['id', 'code', 'certification_code'])), $question];
             }
         }
 
         throw new NotFoundException('公開中の問題が見つかりません。');
+    }
+
+    /**
+     * Order eligible inclusions by standard exam first, then most recent exam.
+     *
+     * @param list<int> $ids Question IDs.
+     * @return list<array<string,mixed>>
+     */
+    private function individualRows(array $ids): array
+    {
+        if (!$ids) {
+            return [];
+        }
+        $rows = $this->public->forQuestions($ids)->select([
+            'id' => 'ev.id', 'code' => 'ev.code', 'certification_code' => 'c.code',
+            'question' => 'q.id', 'version' => 'qv.id',
+        ]);
+        $rows->orderByDesc($rows->newExpr('ev.id = c.default_exam_version_id'))
+            ->orderByDesc('ev.valid_from')->orderByDesc('ev.id');
+
+        return $this->public->readyRows($rows);
     }
 
     /**

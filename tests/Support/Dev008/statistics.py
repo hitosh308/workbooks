@@ -253,11 +253,16 @@ def run(origin, container, executable, fixture, screenshots):
                 expect(page.locator("dt:text-is('ブックマーク') + dd")).to_have_text("1 件")
                 card.locator("summary").filter(has_text="ほかの学習済み試験版").click()
                 expect(card.locator(f'a[href="{old_dashboard}"]')).to_be_visible()
-                for mode in ("REVIEW_INCORRECT", "REVIEW_UNANSWERED", "REVIEW_BOOKMARK"):
+                expect(card.locator('a[href*="mode=REVIEW_UNANSWERED"]')).to_have_count(0)
+                for mode in ("REVIEW_INCORRECT", "REVIEW_BOOKMARK"):
                     link = card.locator(f'a[href*="mode={mode}"]')
                     target = link.get_attribute("href")
                     assert "exam_version_code=2026&standard_review=1" in target
                     assert page.request.get(origin + target).ok
+                older_review = card.get_by_role("link", name="復習メニュー", exact=True)
+                expect(older_review).to_have_attribute(
+                    "href", "/review?certification_code=sample-ai&exam_version_code=2025")
+                expect(card.get_by_role("link", name="試験版詳細")).to_have_attribute("href", CATALOG + "/2025")
         assert saved() == snapshot
         assert other[0].request.get(origin + "/mypage/history?session=" + first_session).status == 404
 
@@ -273,6 +278,12 @@ def run(origin, container, executable, fixture, screenshots):
             expect(page.locator("dt:text-is('ブックマーク') + dd")).to_have_text("1 件")
             expect(card.get_by_text("出題対象なし", exact=True)).to_have_count(2)
             expect(card.get_by_role("button", name="実力テスト")).to_be_disabled()
+            card.get_by_role("link", name="この資格の復習メニュー").click()
+            expect(page.get_by_text("対象資格・試験版", exact=False)).to_contain_text("2025年度版")
+            expect(page.get_by_role("link", name="ブックマーク復習の設定へ")).to_have_attribute(
+                "href", "/practice/setup?certification_code=sample-ai&exam_version_code=2025"
+                        "&standard_review=1&mode=REVIEW_BOOKMARK")
+            assert page.goto(origin + "/mypage").ok
             card.get_by_role("link", name="問題演習を始める").click()
             expect(page.locator('input[name="exam_version_code"]')).to_have_value("2025")
             assert page.goto(origin + "/mypage").ok
@@ -282,6 +293,22 @@ def run(origin, container, executable, fixture, screenshots):
         finally:
             query(f"UPDATE certifications SET default_exam_version_id={exam} WHERE code='sample-ai'")
         assert saved() == snapshot, "Changing the designated version or opening the pinned exercise did not resave history"
+
+        query("UPDATE certifications SET default_exam_version_id=NULL WHERE code='sample-ai'")
+        try:
+            assert page.goto(origin + "/mypage").ok
+            card = page.locator(".my-learning-card")
+            card.get_by_role("link", name="この資格の復習メニュー").click()
+            expect(page.get_by_text("演習は準備中です。", exact=True)).to_be_visible()
+            assert page.goto(origin + "/mypage").ok
+            card.locator("summary").filter(has_text="学習済み試験版").click()
+            expect(card.locator('a[href="/review?certification_code=sample-ai&exam_version_code=2025"]')).to_be_visible()
+            expect(card.locator(f'a[href="{CATALOG}/2025"]')).to_be_visible()
+        finally:
+            query(f"UPDATE certifications SET default_exam_version_id={exam} WHERE code='sample-ai'")
+        assert saved() == snapshot
+
+        stats(owner, 3, 5, 6, fixed_rates)
 
         for width in (320, 390, 1280):
             page.set_viewport_size({"width": width, "height": 900})

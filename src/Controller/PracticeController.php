@@ -56,11 +56,17 @@ final class PracticeController extends AppController
     public function mypage(): Response
     {
         $this->request->allowMethod(['get', 'head']);
-        $byProgress = $this->request->getQuery('sort') === 'progress';
-        $showAll = $this->request->getQuery('all') === '1';
-        $this->set(compact('byProgress', 'showAll'));
+        $selection = $this->dashboardSelection($this->request->getQueryParams());
+        $byProgress = isset($selection['sort']);
+        $showAll = isset($selection['all']);
+        $showBookmarks = $this->request->getQuery('tab') === 'bookmarks';
+        $requestedBookmarkPage = $selection['bookmark_page'] ?? 1;
+        $this->set(compact('byProgress', 'showAll', 'showBookmarks', 'requestedBookmarkPage'));
         try {
-            $this->set('learning', $this->practice->dashboard($byProgress));
+            $this->set('learning', $this->practice->dashboard(
+                $byProgress,
+                $showBookmarks ? $requestedBookmarkPage : null,
+            ));
         } catch (GoneException $exception) {
             $this->set('learningNotice', $exception->getMessage());
         }
@@ -74,6 +80,26 @@ final class PracticeController extends AppController
         $this->set('title', 'マイページ');
 
         return $this->render('mypage');
+    }
+
+    /**
+     * Normalize the query state shared by My Page navigation and bookmark removal.
+     *
+     * @param array<string,mixed> $input Query or form data.
+     * @return array{sort?:string,all?:string,bookmark_page?:int}
+     */
+    private function dashboardSelection(array $input): array
+    {
+        $selection = array_filter([
+            'sort' => ($input['sort'] ?? null) === 'progress' ? 'progress' : null,
+            'all' => ($input['all'] ?? null) === '1' ? '1' : null,
+        ]);
+        $page = Practice::number($input['bookmark_page'] ?? 1);
+        if ($page > 1) {
+            $selection['bookmark_page'] = $page;
+        }
+
+        return $selection;
     }
 
     /**
@@ -573,6 +599,14 @@ final class PracticeController extends AppController
             $code,
         );
         $return = $input['return_to'] ?? null;
+        if ($return === 'mypage' && !$enabled) {
+            $selection = $this->dashboardSelection($input) + ['tab' => 'bookmarks'];
+            $this->practice->bookmark($code, false, $input, $base);
+
+            return $this->response->withStatus(303)->withLocation(
+                '/mypage?' . http_build_query($selection) . '#learning-bookmarks',
+            );
+        }
         if ($return === 'bookmarks' && !$enabled) {
             $selection = $this->reviewSelection($input);
             $page = Practice::number($input['page'] ?? 1);
