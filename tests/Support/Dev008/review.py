@@ -1,6 +1,7 @@
 """Bookmark review acceptance checks on isolated MySQL and Chromium."""
 
 import json
+import re
 from pathlib import Path
 import sys
 import subprocess
@@ -12,6 +13,7 @@ from playwright.sync_api import expect, sync_playwright
 from browser import (api_request, bookmark_button, check_bookmark_interruption, check_bookmark_order,
                      check_completed_bookmark_recovery, check_navigation, fictional_metadata,
                      mysql, question_navigation, signed_update, sql, uuid4)
+from mypage import add_qualifications
 
 
 def check_bookmark_form_order(browser, page, origin, item_path, actor, label):
@@ -250,9 +252,9 @@ def check_standard_switch(browser, origin, container, token):
             expect(page.get_by_role("heading", name="出題数の確認")).to_be_visible()
             stale_shortage = form(page)
             assert page.goto(origin + "/review" + certification).ok
-            expect(page.get_by_text("資格を選ぶ", exact=True)).to_be_visible()
+            expect(page.get_by_text("資格を選ぶ", exact=True)).to_have_count(0)
             expect(page.locator("details a[href*='exam_version_code']")).to_have_count(0)
-            page.get_by_role("link", name="未回答問題の演習の設定へ").click()
+            page.get_by_role("link", name="演習する（未回答問題）").click()
             standard_review = dict(parse_qsl(form(page)))
             assert standard_review["standard_review"] == "1"
             before = stored()
@@ -303,7 +305,7 @@ def check_standard_switch(browser, origin, container, token):
             assert page.goto(origin + "/review" + certification).ok
             expect(page.locator(".dashboard-context")).to_contain_text("2025年度版")
             assert page.goto(origin + "/review" + old_context).ok
-            page.get_by_role("link", name="未回答問題の演習の設定へ").click()
+            page.get_by_role("link", name="演習する（未回答問題）").click()
             expect(page.locator('input[name="standard_review"]')).to_have_count(0)
             page.locator('select[name="question_count"]').select_option("5")
             old_start = send(page, form(page))
@@ -322,13 +324,204 @@ def check_standard_switch(browser, origin, container, token):
 
 
 
+def check_dashboard(browser, origin, container, page, actor, other, screenshots):
+    review = origin + "/review"
+    parameters = "?certification_code=sample-ai&exam_version_code=2026"
+    sample = '[data-review-certification="sample-ai"]'
+    cards = "[data-review-certification]"
+    past = page.locator("#review-past")
+    start = api_request(page.context, origin, "/learning-sessions", "POST", {
+        "operation_id": uuid4(), "certification_code": "sample-ai", "exam_version_code": "2026",
+        "mode": "SINGLE_QUESTION", "question_code": "practice-example-1", "question_count": 1,
+    }, actor)
+    assert start.ok, start.text()
+    sid = start.json()["data"]["session_id"]
+    assert page.goto(origin + "/practice/" + sid).ok
+    wrong = sql(container, """
+        SELECT c.id FROM question_choices c JOIN question_versions v ON v.id=c.question_version_id
+        JOIN questions q ON q.id=v.question_id
+        WHERE q.code='practice-example-1' AND c.is_correct=0
+        ORDER BY v.version_no DESC, c.id LIMIT 1;
+    """).strip()
+    page.locator(f'#question-answer input[value="{wrong}"]').check()
+    page.get_by_role("button", name="回答する").click()
+    expect(page.get_by_role("heading", name="正解・解説")).to_be_visible()
+
+    def order(client=page):
+        return client.locator(f'{cards}:visible').evaluate_all(
+            "items => items.map(item => item.dataset.reviewCertification)"
+        )
+
+    def open_dashboard(client=page):
+        response = client.goto(review)
+        assert response.ok and response.headers["cache-control"] == "private, no-store"
+        expect(client.get_by_text("資格を選ぶ", exact=True)).to_have_count(0)
+        expect(client.get_by_role("link", name="ブックマーク一覧")).to_have_count(0)
+
+    open_dashboard()
+    assert order() == ["sample-ai"]
+    summary = api_request(page.context, origin, "/review/summary" + parameters, actor=actor).json()["data"]
+    for mode, key in (("REVIEW_INCORRECT", "incorrect"), ("REVIEW_UNANSWERED", "unanswered"),
+                      ("REVIEW_BOOKMARK", "bookmarked")):
+        count = summary[key]
+        assert count > 0, summary
+        metric = page.locator(f'{sample} [data-review-mode="{mode}"]')
+        expect(metric.locator(".review-count")).to_have_text(f"{count} 問")
+        metric.get_by_role("link").click()
+        expect(page.locator("main")).to_contain_text(f"出題可能 {count}問")
+        expect(page.locator('input[name="standard_review"]')).to_have_value("1")
+        assert "exam_version_code=2026" in page.url
+        open_dashboard()
+
+    unanswered = page.locator(f'{sample} [data-review-mode="REVIEW_UNANSWERED"]').get_by_role("link")
+    stale_link = unanswered.get_attribute("href")
+    change_standard = """
+        UPDATE certifications c JOIN exam_versions e ON c.id=e.certification_id
+        SET c.default_exam_version_id=e.id WHERE c.code='sample-ai' AND e.code='{}';
+    """
+    sql(container, change_standard.format("2025"))
+    try:
+        assert page.request.get(origin + stale_link).status == 409
+        open_dashboard()
+        expect(unanswered).to_have_attribute("href", re.compile(r"exam_version_code=2025&standard_review=1"))
+    finally:
+        sql(container, change_standard.format("2026"))
+
+    stop = """
+        UPDATE exam_versions e JOIN certifications c ON c.id=e.certification_id
+        SET e.status='{}' WHERE c.code='sample-ai' AND e.code='2026';
+    """
+    sql(container, stop.format("SUSPENDED"))
+    try:
+        open_dashboard()
+        assert order() == ["sample-ai"]
+        assert page.locator(sample).locator(".review-count").all_text_contents() == ["0 問"] * 3
+        assert page.locator(sample).get_by_role("button", name="対象なし").count() == 3
+        assert page.request.get(review + parameters).status == 404
+    finally:
+        sql(container, stop.format("PUBLISHED"))
+
+    add_qualifications(container, sid, 1, 2)
+
+    def date_qualifications(codes, offset):
+        sql(container, f"""
+            SET @review_member=(SELECT member_id FROM learning_sessions WHERE id='{sid}');
+            SET @review_date=UTC_TIMESTAMP(6) {offset};
+            UPDATE learning_sessions s JOIN exam_versions e ON s.exam_version_id=e.id
+            JOIN certifications c ON e.certification_id=c.id
+            SET s.started_at=@review_date,
+                s.completed_at=IF(s.completed_at IS NULL, NULL, @review_date),
+                s.created=@review_date, s.modified=@review_date
+            WHERE c.code IN ({','.join(repr(code) for code in codes)})
+              AND s.member_id=@review_member;
+        """)
+
+    date_qualifications(["dashboard-1", "dashboard-2"], "- INTERVAL 30 DAY + INTERVAL 1 MINUTE")
+    open_dashboard()
+    assert order() == ["sample-ai", "dashboard-1", "dashboard-2"]
+    expect(page.get_by_role("link", name="全件表示", exact=False)).to_have_count(0)
+    expected_date = sql(container, """
+        SELECT DATE_FORMAT(CONVERT_TZ(started_at,'+00:00','+09:00'),'%Y/%m/%d')
+        FROM learning_sessions s JOIN exam_versions e ON e.id=s.exam_version_id
+        JOIN certifications c ON c.id=e.certification_id WHERE c.code='dashboard-1';
+    """).strip()
+    expect(page.locator('[data-review-certification="dashboard-1"] time')).to_have_text(expected_date)
+
+    add_qualifications(container, sid, 3, 5)
+    date_qualifications(["dashboard-3"], "- INTERVAL 1 HOUR")
+    date_qualifications(["dashboard-4", "dashboard-5"], "- INTERVAL 30 DAY - INTERVAL 1 MINUTE")
+    date_qualifications(["sample-ai"], "- INTERVAL 1 DAY")
+    open_dashboard()
+    assert order() == ["dashboard-3", "sample-ai", "dashboard-1"]
+    expect(past.locator("summary")).to_have_text("過去に学習した資格（2資格）")
+    expect(past.locator("details")).not_to_have_attribute("open", "")
+    page.get_by_role("link", name="全件表示（4資格）").click()
+    assert order() == ["dashboard-3", "sample-ai", "dashboard-1", "dashboard-2"]
+    page.get_by_role("combobox", name="並び替え").select_option("incorrect")
+    expect(page).to_have_url(re.compile(r"sort=incorrect"))
+    assert order() == ["sample-ai", "dashboard-3", "dashboard-1", "dashboard-2"]
+    page.get_by_role("link", name="上位3資格を表示").click()
+    assert order() == ["sample-ai", "dashboard-3", "dashboard-1"]
+
+    page.set_viewport_size({"width": 1280, "height": 900})
+    tiles = page.locator(sample + " .review-menu")
+    positions = [tile.bounding_box() for tile in tiles.all()]
+    assert len({position["y"] for position in positions}) == 1
+    page.screenshot(path=screenshots / "imp-ui-009-desktop.png", full_page=True)
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.evaluate("scrollTo(0, 0)")
+    page.screenshot(path=screenshots / "imp-ui-009-mobile.png")
+    past.locator("summary").click()
+    assert order()[-2:] == ["dashboard-4", "dashboard-5"]
+    page.evaluate("scrollTo(0, 0)")
+    page.screenshot(path=screenshots / "imp-ui-009-mobile-past.png", full_page=True)
+    page.set_viewport_size({"width": 320, "height": 730})
+    for scale in ("100%", "200%"):
+        page.locator("html").evaluate("(el, scale) => el.style.fontSize = scale", scale)
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+        for control in page.locator(".review-menu:visible .btn").all():
+            box = control.bounding_box()
+            assert box is not None and 0 <= box["x"] < box["x"] + box["width"] <= 320
+            assert control.evaluate("""element => {
+                const range = document.createRange();
+                range.selectNodeContents(element);
+                return range.getClientRects().length === 1;
+            }"""), control.inner_text()
+    assert page.locator(".ui-bottom-nav .nav-link > span").evaluate_all("""labels => labels.every(label => {
+        const range = document.createRange();
+        range.selectNodeContents(label);
+        const fontSize = parseFloat(getComputedStyle(label).fontSize);
+        return Array.from(range.getClientRects()).every(rect => rect.width > 1.5 * fontSize);
+    })""")
+    page.screenshot(path=screenshots / "imp-ui-009-320-text-200.png", full_page=True)
+
+    add_qualifications(container, sid, 6, 24)
+    open_dashboard()
+    assert len(order()) == 3
+    page.get_by_role("link", name="全件表示（23資格）").click()
+    assert len(order()) == 23
+    old_codes = [f"dashboard-{i}" for i in range(6, 25)]
+    date_qualifications(old_codes, "- INTERVAL 90 DAY")
+    date_qualifications(["sample-ai"], "- INTERVAL 31 DAY")
+    open_dashboard(other)
+    expect(other.locator('[data-review-certification^="dashboard-"]')).to_have_count(0)
+    date_qualifications(["dashboard-3"], "- INTERVAL 32 DAY")
+    date_qualifications(["dashboard-1", "dashboard-2"], "- INTERVAL 30 DAY - INTERVAL 30 SECOND")
+
+    with browser.new_context(java_script_enabled=False, storage_state=page.context.storage_state(),
+                             viewport={"width": 390, "height": 844}, reduced_motion="reduce") as context:
+        fallback = context.new_page()
+        open_dashboard(fallback)
+        expect(fallback.get_by_role("heading", name="過去に学習した資格（25資格）")).to_be_visible()
+        assert order(fallback) == ["dashboard-1"]
+        fallback.get_by_role("combobox", name="並び替え").select_option("incorrect")
+        fallback.get_by_role("button", name="並び替えを適用").click()
+        expect(fallback).to_have_url(re.compile(r"sort=incorrect"))
+        assert order(fallback) == ["dashboard-1"]
+        fallback.locator("#review-past summary").press("Enter")
+        assert len(order(fallback)) == 11 and order(fallback)[1] == "sample-ai"
+        fallback.get_by_role("link", name="次へ").press("Enter")
+        assert len(order(fallback)) == 11 and "sample-ai" not in order(fallback)
+        fallback.get_by_role("link", name="前へ").press("Enter")
+        assert order(fallback)[1] == "sample-ai"
+        fallback.locator(sample).get_by_role("link", name="復習する（不正解問題）").press("Enter")
+        fallback.get_by_role("button", name="演習を開始").click()
+        fallback.get_by_role("button", name=re.compile(r"\d+問で開始")).click()
+        expect(fallback.get_by_role("heading", name="問題演習")).to_be_visible()
+
+    print("IMP-UI-009 PASS: member dashboard, JST boundary, stable sort, past pagination and no-JS start")
+
+
+
 def run(origin, container, executable, fixtures, screenshots):
     screenshots.mkdir(parents=True, exist_ok=True)
     tokens = json.loads(fixtures.read_text())
     question = "practice-example-1"
     parameters = "?certification_code=sample-ai&exam_version_code=2026"
     menu = origin + "/review" + parameters
-    listing = origin + "/review/bookmarks" + parameters
+    listing = origin + "/mypage?tab=bookmarks#learning-bookmarks"
+    bookmark_menu = '[data-review-mode="REVIEW_BOOKMARK"]'
+    bookmark_count = bookmark_menu + " .review-count"
     setup = origin + "/practice/setup" + parameters
     endpoint = "/bookmarks/" + question
 
@@ -345,10 +538,18 @@ def run(origin, container, executable, fixtures, screenshots):
 
         check_standard_switch(browser, origin, container, tokens["other"])
 
+        with browser.new_context() as anonymous:
+            empty_page = anonymous.new_page()
+            assert empty_page.goto(origin + "/review").ok
+            expect(empty_page.locator("[data-review-certification]")).to_have_count(0)
+            expect(empty_page.get_by_role("link", name="資格を探す", exact=True)).to_have_attribute("href", "/certifications")
+            expect(empty_page.get_by_text("ゲストの学習データは利用開始から7日間", exact=False)).to_be_visible()
+            assert not any(cookie["name"] == "cw_guest" for cookie in anonymous.cookies())
+
         guest, page, actor = learner()
         page.goto(menu)
-        expect(page.locator("main")).to_contain_text("出題可能 0問")
-        expect(page.get_by_role("link", name="ブックマーク復習の設定へ")).to_have_count(0)
+        expect(page.locator(bookmark_count)).to_have_text("0 問")
+        expect(page.get_by_role("link", name="復習する（ブックマーク）")).to_have_count(0)
         payload = {"operation_id": uuid4(), "certification_code": "sample-ai", "exam_version_code": "2026",
                    "mode": "REVIEW_BOOKMARK", "question_count": 5}
         empty = api_request(guest, origin, "/learning-sessions", "POST", payload, actor)
@@ -357,16 +558,25 @@ def run(origin, container, executable, fixtures, screenshots):
         page.goto(origin + "/questions/" + question)
         page.get_by_role("button", name="ブックマーク登録").click()
         expect(page.get_by_role("button", name="ブックマーク解除")).to_be_visible()
-        page.goto(menu)
-        expect(page.locator("main")).to_contain_text("出題可能 1問")
+        page.goto(origin + "/review")
+        expect(page.locator("[data-review-certification]")).to_have_count(1)
+        expect(page.locator('[aria-label="学習履歴なし"]')).to_be_visible()
+        expect(page.locator(bookmark_count)).to_have_text("1 問")
         page.screenshot(path=screenshots / "s015-review.png", full_page=True)
-        response = page.goto(listing)
-        assert response.headers["cache-control"] == "private, no-store"
+        legacy = page.request.get(
+            origin + "/review/bookmarks" + parameters + "&page=2&next=https://example.invalid", max_redirects=0,
+        )
+        assert legacy.status == 302
+        assert legacy.headers["cache-control"] == "private, no-store"
+        assert legacy.headers["location"].endswith("/mypage?tab=bookmarks&bookmark_page=2#learning-bookmarks")
+        assert page.goto(origin + "/review/bookmarks" + parameters).ok
+        expect(page).to_have_url(listing)
         expect(page.locator("main")).to_contain_text("登録総数 1件")
-        expect(page.locator("main")).to_contain_text("公開中・演習可能")
+        expect(page.locator(f'tbody a[href="/questions/{question}"]')).to_be_visible()
         page.screenshot(path=screenshots / "s016-bookmarks.png", full_page=True)
 
-        page.get_by_role("link", name="ブックマーク復習の設定へ").click()
+        page.goto(origin + "/review")
+        page.get_by_role("link", name="復習する（ブックマーク）").click()
         expect(page.locator("select[name=question_count]")).to_have_value("10")
         page.get_by_role("button", name="演習を開始").click()
         expect(page.get_by_role("heading", name="出題数の確認")).to_be_visible()
@@ -403,24 +613,27 @@ def run(origin, container, executable, fixtures, screenshots):
         page.goto(listing)
         expect(page.locator("main")).to_contain_text("登録総数 1件")
 
-        prompt = page.locator(".list-group-item p").nth(2).inner_text().split("公開中")[0].strip()
+        prompt = page.locator(f'tbody a[href="/questions/{question}"]').inner_text().strip()
         assert prompt
         try:
             sql(container, f"UPDATE questions SET status='SUSPENDED' WHERE code='{question}';")
             page.reload()
             expect(page.locator("main")).to_contain_text("登録総数 1件")
             expect(page.locator("main")).to_contain_text("公開停止・利用不可")
-            expect(page.locator("main")).to_contain_text("出題可能 0問")
             expect(page.locator("main")).not_to_contain_text(prompt)
             page.screenshot(path=screenshots / "s016-unavailable.png", full_page=True)
+            page.goto(origin + "/review")
+            expect(page.locator(bookmark_count)).to_have_text("0 問")
+            expect(page.locator(bookmark_menu).get_by_role("button", name="対象なし")).to_be_disabled()
         finally:
             sql(container, f"UPDATE questions SET status='PUBLISHED' WHERE code='{question}';")
         page.reload()
-        expect(page.locator("main")).to_contain_text("出題可能 1問")
+        expect(page.locator(bookmark_count)).to_have_text("1 問")
         sql(container, f"UPDATE questions SET status='SUSPENDED' WHERE code='{question}';")
         try:
-            page.reload()
-            page.get_by_role("button", name="ブックマーク解除").click()
+            page.goto(listing)
+            page.locator('summary[aria-label="ブックマーク解除"]').click()
+            page.get_by_role("button", name="解除する").click()
             expect(page.locator("main")).to_contain_text("登録総数 0件")
         finally:
             sql(container, f"UPDATE questions SET status='PUBLISHED' WHERE code='{question}';")
@@ -511,6 +724,7 @@ def run(origin, container, executable, fixtures, screenshots):
             check_publication_exhaustion(origin, container, member_page, member_actor, mode)
         print("CNT-112-I02-REV01 F01 PASS: guest/member practice and review publication exhaustion")
         check_review_navigation(browser, origin, container, member_page, member_actor, other_page)
+        check_dashboard(browser, origin, container, member_page, member_actor, other_page, screenshots)
         device.close()
         other.close()
         sql(container, "UPDATE member_sessions SET revoked_at=UTC_TIMESTAMP(6) WHERE member_id=(SELECT MIN(id) FROM members);")

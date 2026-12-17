@@ -11,6 +11,8 @@ use Cake\Http\Exception\GoneException;
 use Cake\Http\Exception\NotFoundException;
 use Cake\Utility\Text;
 use Closure;
+use DateTimeImmutable;
+use DateTimeZone;
 use InvalidArgumentException;
 
 /** @phpstan-import-type Projection from \App\Service\Practice\EffectiveAnswers */
@@ -408,7 +410,7 @@ final class Practice
      */
     private function dashboardBookmarks(array $data, int $page): array
     {
-        $result = $this->bookmarkPage($data['bookmarks'] ?? [], $page, null);
+        $result = $this->bookmarkPage($data['bookmarks'] ?? [], $page);
         if (!$result['items']) {
             return $result;
         }
@@ -445,19 +447,10 @@ final class Practice
     {
         $bookmarks = $data['bookmarks'] ?? [];
         $sessions = $data['sessions'] ?? [];
-        $exams = $this->learningExams($sessions);
+        $exams = $this->studiedExams($sessions);
         $qualified = [];
-        $guestDates = [];
-        foreach ($sessions as $session) {
-            $id = $session['exam_id'];
-            $date = max($session['started_at'], $session['ended_at'] ?? 0, $session['last_studied_at'] ?? 0);
-            foreach ($session['answers'] as $answer) {
-                $date = max($date, (int)strtotime($answer['answered_at']));
-            }
-            $guestDates[$id] = max($date, $guestDates[$id] ?? 0);
-        }
         foreach ($exams as $exam) {
-            $exam['last_studied_at'] = (int)($exam['last_studied_at'] ?? $guestDates[$exam['exam_id']]);
+            $exam['last_studied_at'] = (int)$exam['last_studied_at'];
             $qualified[(int)$exam['certification_id']][] = $exam;
         }
         $standards = $this->catalog->standardExams(array_keys($qualified));
@@ -676,6 +669,35 @@ final class Practice
     {
         return $this->store instanceof MemberStore ? $this->store->learningExams()
             : $this->catalog->learningExams(array_values(array_unique(array_column($sessions, 'exam_id'))));
+    }
+
+    /**
+     * Reuse the learning dates from both storage adapters at qualification level.
+     *
+     * @param array<array<string,mixed>> $sessions Guest sessions in the current snapshot.
+     * @param bool $includeStoppedVersions Include historical activity for still-public qualifications.
+     * @return list<array<string,mixed>>
+     */
+    private function studiedExams(array $sessions, bool $includeStoppedVersions = false): array
+    {
+        if ($this->store instanceof MemberStore) {
+            return $this->store->learningExams($includeStoppedVersions);
+        }
+        $dates = [];
+        foreach ($sessions as $session) {
+            $id = $session['exam_id'];
+            $date = max($session['started_at'], $session['ended_at'] ?? 0, $session['last_studied_at'] ?? 0);
+            foreach ($session['answers'] as $answer) {
+                $date = max($date, (int)strtotime($answer['answered_at']));
+            }
+            $dates[$id] = max($date, $dates[$id] ?? 0);
+        }
+        $exams = $this->catalog->learningExams(array_keys($dates), $includeStoppedVersions);
+        foreach ($exams as &$exam) {
+            $exam['last_studied_at'] = $dates[$exam['exam_id']];
+        }
+
+        return $exams;
     }
 
     /**
@@ -1202,60 +1224,114 @@ final class Practice
     }
 
     /**
-     * Read bookmark counts and a page of identities for the current learner.
+     * Read the learner's qualification cards without persisting any learning state.
      *
-     * @param int|null $exam Selected exam version.
-     * @param int|null $page Requested page, or null for counts only.
-     * @return array{available:int,total:int,page:int,pages:int,items:list<array<string,mixed>>}
+     * @param bool $byIncorrect Sort by the number of currently exercisable incorrect questions.
+     * @return array{current:list<array<string,mixed>>,past:list<array<string,mixed>>,featured:array<string,mixed>|null}
      */
-    public function bookmarkReview(?int $exam, ?int $page = null): array
+    public function reviewDashboard(bool $byIncorrect): array
     {
-        $data = $this->store->open(expire: false);
+        $data = $this->store->open(expire: false, scope: ['snapshot' => true, 'clearExpiredCookie' => false]);
         try {
-            $bookmarks = $data['bookmarks'] ?? [];
-            $eligible = $page === null || $exam === null || !$bookmarks ? [] : self::bookmarkedCandidates(
-                $this->catalog->candidates($exam, [], null),
-                $bookmarks,
-            );
-            $result = $this->bookmarkPage($bookmarks, $page, $exam);
-            $ids = array_fill_keys(array_column($result['items'], 'id'), true);
-            $versions = array_intersect_key(array_column($eligible, 'version', 'question'), $ids);
-            $prompts = $exam === null ? [] : $this->catalog->bookmarkPrompts($exam, $versions);
-            foreach ($result['items'] as &$item) {
-                $item['prompt'] = $prompts[$item['id']] ?? null;
-            }
-
-            $available = count($eligible);
-            if ($page === null && $exam !== null) {
-                $counts = $this->catalog->availableBookmarkCounts([$exam], array_map('intval', array_keys($bookmarks)));
-                $available = $counts[$exam] ?? 0;
-            }
-
-            return ['available' => $available, 'total' => count($bookmarks)] + $result;
+            return $this->withReadSnapshot(fn(): array => $this->reviewDashboardData($data ?? [], $byIncorrect));
         } finally {
             $this->store->abort();
         }
     }
 
     /**
+     * @param array<string,mixed> $data Owned snapshot.
+     * @param bool $byIncorrect Sort by incorrect count first.
+     * @return array{current:list<array<string,mixed>>,past:list<array<string,mixed>>,featured:array<string,mixed>|null}
+     */
+    private function reviewDashboardData(array $data, bool $byIncorrect): array
+    {
+        $qualifications = [];
+        foreach ($this->studiedExams($data['sessions'] ?? [], includeStoppedVersions: true) as $exam) {
+            $id = (int)$exam['certification_id'];
+            $qualifications[$id] ??= [
+                'certification' => $exam['certification'], 'certification_code' => $exam['certification_code'],
+                'last_studied_at' => 0.0, 'activity_at' => 0.0,
+            ];
+            $date = max($qualifications[$id]['last_studied_at'], (float)$exam['last_studied_at']);
+            $qualifications[$id]['last_studied_at'] = $qualifications[$id]['activity_at'] = $date;
+        }
+        $bookmarks = $data['bookmarks'] ?? [];
+        foreach (array_chunk(array_map('intval', array_keys($bookmarks)), 500) as $ids) {
+            foreach ($this->catalog->bookmarkIdentities($ids) as $question => $identity) {
+                $id = (int)$identity['certification_id'];
+                if (
+                    $identity['certification_status'] !== 'PUBLISHED' || isset($qualifications[$id]['last_studied_at'])
+                ) {
+                    continue;
+                }
+                $qualifications[$id] ??= [
+                    'certification' => $identity['certification'],
+                    'certification_code' => $identity['certification_code'],
+                    'last_studied_at' => null, 'activity_at' => 0.0,
+                ];
+                $qualifications[$id]['activity_at'] = max($qualifications[$id]['activity_at'], $bookmarks[$question]);
+            }
+        }
+
+        $standards = $this->catalog->standardExams(array_keys($qualifications));
+        $projections = (new EffectiveAnswers($this->catalog))->projectExams(
+            array_map('intval', array_column($standards, 'id')),
+            $data,
+            $this->store,
+        );
+        $cutoff = (float)(new DateTimeImmutable('now', new DateTimeZone('Asia/Tokyo')))
+            ->modify('-30 days')->format('U.u');
+        $current = $past = [];
+        foreach ($qualifications as $id => $card) {
+            $standard = $standards[$id] ?? null;
+            $projection = $standard === null
+                ? ['questions' => [], 'answers' => []] : $projections[(int)$standard['id']];
+            $card['review'] = array_map('count', self::reviewSets($projection, $bookmarks));
+            $card['setup'] = ['certification_code' => $card['certification_code']];
+            if ($standard !== null) {
+                $card['setup'] += ['exam_version_code' => $standard['code'], 'standard_review' => '1'];
+            }
+            if ($card['activity_at'] >= $cutoff) {
+                $current[] = $card;
+            } else {
+                $past[] = $card;
+            }
+        }
+        $recentFirst = static fn(array $a, array $b): int => $b['activity_at'] <=> $a['activity_at']
+            ?: strcmp($a['certification_code'], $b['certification_code']);
+        usort($past, $recentFirst);
+        $featured = $current ? null : array_shift($past);
+        if ($byIncorrect) {
+            $incorrectFirst = static fn(array $a, array $b): int => $b['review']['incorrect']
+                <=> $a['review']['incorrect'] ?: $recentFirst($a, $b);
+            usort($current, $incorrectFirst);
+            usort($past, $incorrectFirst);
+        } else {
+            usort($current, $recentFirst);
+        }
+
+        return compact('current', 'past', 'featured');
+    }
+
+    /**
      * Page distinct, owned bookmarks newest first and resolve only this page's identities.
      *
      * @param array<int,int|float> $bookmarks Bookmark timestamps keyed by question ID.
-     * @param int|null $page Requested page, or null for counts only.
-     * @param int|null $exam Exam version for membership display.
+     * @param int $page Requested page.
      * @return array{page:int,pages:int,items:list<array<string,mixed>>}
      */
-    private function bookmarkPage(array $bookmarks, ?int $page, ?int $exam): array
+    private function bookmarkPage(array $bookmarks, int $page): array
     {
         $pageSize = 20;
         $pages = max(1, (int)ceil(count($bookmarks) / $pageSize));
-        $current = min($page ?? 1, $pages);
+        $current = min($page, $pages);
         $items = [];
-        if ($page !== null && $bookmarks) {
+        if ($bookmarks) {
             ksort($bookmarks, SORT_NUMERIC);
             arsort($bookmarks, SORT_NUMERIC);
             $selected = array_slice($bookmarks, ($current - 1) * $pageSize, $pageSize, true);
-            $identities = $this->catalog->bookmarkIdentities(array_keys($selected), $exam);
+            $identities = $this->catalog->bookmarkIdentities(array_keys($selected));
             foreach ($selected as $id => $marked) {
                 if (isset($identities[$id])) {
                     $items[] = $identities[$id] + ['marked' => (int)$marked];

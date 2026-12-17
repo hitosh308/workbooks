@@ -226,36 +226,53 @@ final class PracticeController extends AppController
         return $this->render('setup');
     }
 
-    /** Render the review menu or the private bookmark list. */
+    /** Render the personal review dashboard or a qualification scoped by an existing link. */
     public function review(): Response
     {
         $this->request->allowMethod(['get', 'head']);
-        $listing = $this->request->getParam('bookmarkList') === true;
-        $selection = $this->reviewSelection((array)$this->request->getQueryParams());
+        if ($this->request->getParam('bookmarkList') === true) {
+            return $this->response->withLocation($this->bookmarkListUrl(
+                Practice::number($this->request->getQuery('page', 1)),
+            ));
+        }
+
+        $selection = $this->reviewSelection($this->request->getQueryParams());
         $cert = $selection['certification_code'] ?? null;
         $explicit = $selection['exam_version_code'] ?? null;
-        $standardReview = $cert !== null && $explicit === null;
-        $exam = $cert !== null
-            ? ($explicit === null ? $this->practice->catalog->standardExam($cert)
-                : $this->practice->catalog->exam($cert, $explicit))
-            : null;
-        $page = $listing ? Practice::number($this->request->getQuery('page', 1)) : null;
+        $sort = $this->request->getQuery('sort') === 'incorrect' ? 'incorrect' : '';
+        $showAll = $this->request->getQuery('all') === '1';
+        $pastPage = $cert === null ? $this->request->getQuery('past_page') : null;
+        $pastOpen = $pastPage !== null;
+        $pastPage = Practice::number($pastPage ?? 1);
+        $this->set(compact('cert', 'sort', 'showAll', 'pastOpen', 'pastPage'));
+
         try {
-            if ($listing) {
-                $bookmarks = $this->practice->bookmarkReview($exam === null ? null : (int)$exam['id'], $page);
-            } elseif ($exam !== null) {
-                $summary = $this->practice->reviewSummary((int)$exam['id']);
+            if ($cert === null) {
+                $this->set('dashboard', $this->practice->reviewDashboard($sort === 'incorrect'));
+            } else {
+                $exam = $explicit === null ? $this->practice->catalog->standardExam($cert)
+                    : $this->practice->catalog->exam($cert, $explicit);
+                if ($exam !== null) {
+                    $setup = $explicit === null
+                        ? $selection + ['exam_version_code' => $exam['code'], 'standard_review' => '1'] : $selection;
+                    $scopedCard = [
+                        'certification' => $exam['certification'], 'exam' => $exam['name'], 'setup' => $setup,
+                    ];
+                    $scopedCard['review'] = $this->practice->reviewSummary((int)$exam['id']);
+                }
             }
         } catch (GoneException $exception) {
             $this->set('warning', $exception->getMessage());
-            $bookmarks = ['available' => 0, 'total' => 0, 'page' => 1, 'pages' => 1, 'items' => []];
         }
-        $this->set(compact('listing', 'selection', 'exam', 'standardReview') + [
-            'bookmarks' => $bookmarks ?? null, 'summary' => $summary ?? null,
-        ]);
-        $this->set('certifications', $this->practice->catalog->reviewCertifications());
+        $this->set('scopedCard', $scopedCard ?? null);
 
         return $this->render('review');
+    }
+
+    /** Link legacy bookmark requests to the learner's own My Page tab. */
+    private function bookmarkListUrl(int $page): string
+    {
+        return '/mypage?tab=bookmarks' . ($page > 1 ? '&bookmark_page=' . $page : '') . '#learning-bookmarks';
     }
 
     /**
@@ -608,13 +625,10 @@ final class PracticeController extends AppController
             );
         }
         if ($return === 'bookmarks' && !$enabled) {
-            $selection = $this->reviewSelection($input);
             $page = Practice::number($input['page'] ?? 1);
             $this->practice->bookmark($code, false, $input, $base);
 
-            return $this->response->withStatus(303)->withLocation(
-                '/review/bookmarks?' . http_build_query($selection + ['page' => $page]),
-            );
+            return $this->response->withStatus(303)->withLocation($this->bookmarkListUrl($page));
         }
         if ($return === 'individual') {
             $this->practice->bookmark($code, $enabled, $input, $base);

@@ -831,18 +831,11 @@ html:has(.catalog-search-drawer[open]) { overflow: hidden; }
     gap: .75rem 1rem;
     margin-block: 1rem;
 }
-.learning-dashboard .dashboard-review-grid,
 .learning-dashboard .dashboard-questions {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
     gap: 1rem;
 }
-.learning-dashboard .dashboard-review {
-    margin: 0;
-    display: flex;
-    flex-direction: column;
-}
-.learning-dashboard .dashboard-review p:last-child { margin-top: auto; }
 .learning-dashboard .dashboard-list,
 .learning-dashboard .dashboard-questions { list-style: none; padding: 0; }
 .learning-dashboard .dashboard-list > li { padding-block: .4rem; }
@@ -863,6 +856,59 @@ html:has(.catalog-search-drawer[open]) { overflow: hidden; }
 .learning-dashboard .dashboard-rate { font-size: 1.45rem; font-weight: 700; color: var(--ui-navy); }
 .learning-dashboard .dashboard-rate span { font-size: .875rem; font-weight: 400; }
 .learning-dashboard .form-select { min-width: 0; }
+
+/* Review dashboard */
+.review-dashboard .review-card { margin-block: 0; }
+.review-dashboard .review-menus {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+    gap: .65rem;
+}
+.review-dashboard .review-menu {
+    display: grid;
+    align-content: start;
+    justify-items: start;
+    min-width: 0;
+    padding: .75rem;
+    border: 1px solid var(--ui-border);
+    border-radius: var(--ui-radius);
+    background: var(--ui-surface);
+}
+.review-dashboard .review-menu .btn:disabled {
+    color: var(--bs-secondary-color);
+    border-color: var(--ui-border);
+    opacity: 1;
+}
+.review-dashboard .review-count { color: var(--ui-navy); }
+.review-dashboard .review-menu strong { font-size: 1.5rem; }
+.review-dashboard .review-past > summary { cursor: pointer; }
+@media (max-width: 575.98px) {
+    .review-dashboard .review-card,
+    .review-dashboard .review-past,
+    .review-dashboard .review-menu {
+        padding: clamp(8px, 3vw, 14px);
+    }
+    .review-dashboard .review-menu .btn { padding-inline: clamp(8px, 3vw, 14px); }
+    .review-dashboard .review-menu-heading {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: .25rem .5rem;
+        width: 100%;
+    }
+}
+
+@media (max-width: 359.98px) {
+    .ui-standard:has(.review-dashboard) .ui-bottom-nav .ui-nav { gap: 0; }
+    .ui-standard:has(.review-dashboard) .ui-bottom-nav .nav-link {
+        padding-inline: 0;
+        font-size: .75rem;
+    }
+    .review-dashboard .my-learning-cert-name,
+    .ui-standard:has(.review-dashboard) .ui-bottom-nav .nav-link > span,
+    .ui-standard:has(.review-dashboard) .ui-footer a { text-wrap: balance; }
+}
 
 /* My Page and learning statistics */
 .my-learning {
