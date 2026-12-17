@@ -1,7 +1,8 @@
 # Codex引継ぎ
 ## 現在の作業状況
 
-- IMP-UI-009（`feature/imp-ui-009`、基準main `ac36004c`）は復習を本人の資格ごとのダッシュボードに変更。基準mainにはマイページをタブ化したIMP-UI-008-FIX01（PR #145）が統合済み。次回は復習ダッシュボードPRの最新HEADの全回帰CI・実測時間、PMレビューとオーナー承認を照合する。[実装・検証・画面キャプチャ](imp-ui-009.md) · [マイページの統合PR #145](https://github.com/hitosh308/workbooks/pull/145) · [基準mainの全回帰CI](https://github.com/hitosh308/workbooks/actions/runs/49968189392)
+- DEV-021-STG-OPEN01（`feature/dev-021-stg-open01`、基準main `b18a5399`）は検証専用の一般閲覧・動的サイトマップ・Basicへの切戻しを実装。次回はPR最新HEADの全回帰・実測時間、PMレビューとオーナー承認を確認する。実機での認証解除と再開はそれぞれ個別承認後の工程。[切替・切戻し手順](deployment.md#dev-021-stg-open01-検証環境の一般閲覧切替) · [設計と残存リスク](dev-021.md#dev-021-stg-open01-一般閲覧の設計)
+- IMP-UI-009は [PR #146](https://github.com/hitosh308/workbooks/pull/146) でmainに統合済み（`b18a5399`）。復習を本人の資格ごとのダッシュボードに変更。[実装・検証・画面キャプチャ](imp-ui-009.md)
 - IMP-ADM-004（`feature/imp-adm-004`、基準main `944cdb32`）は管理画面の「必須」バッジを統一し、既存の必須・任意条件や複数入力方法の条件を表示に反映。次回はPR最新HEADの全回帰CI結果・実測時間とオーナーレビューを確認する。[画面別の照合・検証・キャプチャ](imp-adm-004.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-adm-004)
 - IMP-UI-007（`feature/imp-ui-007`、基準main `10010d26`）はトップページのキャッチコピーを更新し、検索をキーワード入力と検索ボタンに整理。320〜1280pxの指定5幅、文字サイズ200%、ゲストと会員の検索経路を隔離環境で確認。次回はPR最新HEADの全回帰CI結果・実測時間とオーナーレビューを確認する。[実装・検証・画面キャプチャ](imp-ui-007.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ui-007)
 - IMP-UI-006は [PR #141](https://github.com/hitosh308/workbooks/pull/141) でmainに統合済み（`10010d26`）。資格詳細の無料問題演習を全幅のクイック演習と均等列の通常演習・実力テスト・復習に再編。[実装・検証・画面キャプチャ](imp-ui-006.md) · [統合後の全回帰CI](https://github.com/hitosh308/workbooks/actions/runs/49741859073)
@@ -94,7 +95,6 @@ D21-07AによりMVPの外部監視・アラート設定は延期。障害やバ�
 
 規約・プライバシーポリシー登録、GA4 ID発行、Search ConsoleのDNS所有権確認、楽天公式HTMLの下書きと未承認拒否、SMTP送受信はオーナー報告。実機でのHTML原本保持・不正HTML拒否・実GA4・実広告表示は未確認。ISSUE-MAIL-001とBUG-003候補を引き継ぐ。[検証実機記録](dev-021.md#dev-021-guest02-検証実機記録の更新)
 ## 本番公開前の残件
-
 1. ゲスト段階は会員ゼロの来歴、会員入口遮断、全入口の停止・排出、整合バックアップと専用DBへの復元、旧管理者・ゲストSessionと操作文脈の失効を受け入れる。初回記録・親子閉鎖を保全し、オーナーが通常配備・再開を別途承認する。[本番通常配備の条件](deployment.md#正式公開後の通常デプロイ未解禁)
 2. ゲスト段階のDEV-022で認可・キャッシュ・認証ログ・横断E2E、GA4・Search Console・ASP/広告・規約等を確認。問い合わせ実受付は無効、代替窓口はオーナー判断。実運用のCNT基準・権利とPOC-08の承認記録を確認し、DEV-023のコンテンツ登録後にDEV-024の公開判断へ進む。[ゲスト受入条件](dev-021-guest-release.md#10-受入条件)
 3. 第2段階は実Google/本人再認証、退会・ISS-001、外部独立台帳/証跡、共有短命状態、全媒体目録・鍵・復元不能証跡、会員規約・通知/定期運用を受け入れる。GAP-011-D02の期限付き主体照合とOWNER例外削除時の本人確認を決定し、総合試験とオーナーの切替承認を経る。[会員公開の必須ゲート](gap-005-011.md#本番公開前の必須ゲート) · [第2段階の条件](dev-021-guest-release.md#8-第2段階への移行条件)

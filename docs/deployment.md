@@ -541,7 +541,7 @@ vim -Nu NONE -n -i NONE -d "$PRIVATE/review/index.php.before" "$PRIVATE/review/i
 vim -Nu NONE -n -i NONE -d "$PRIVATE/review/.htaccess.before" "$PRIVATE/review/.htaccess.after"
 ```
 
-検証用 `deployment/staging-index.php` は公開側の `index.php` として配備される。Apacheの認証済みユーザー、HTTPS、検証用DocumentRoot、非公開設定を照合してから検証checkoutの `webroot/index.php` を呼ぶ。Apacheは静的配信前にも認証・正規Host・HTTPSを確認し、私有パスと想定外の直接PHPを拒否する。
+検証用 `deployment/staging-index.php` は公開側の `index.php` として配備される。HTTPS、検証用DocumentRoot、正規Host、非公開設定を照合し、BasicモードではApacheの認証済みユーザーも確認してから検証checkoutの `webroot/index.php` を呼ぶ。ApacheもHTTPSと正規Hostを制限し、私有パス、想定外のPHP、公開許可リスト外の静的ファイルを拒否する。アクセスモードを変更する回は、以下の個別手順を使う。[検証環境の一般閲覧切替](#dev-021-stg-open01-検証環境の一般閲覧切替)
 
 隔離試験は専用DBの実物を用い、CI応答は架空SHAに対応するテストデータに置き換える。`DEPLOY_TEST_MODE=staging`、`DEPLOY_TEST_NGINX`、`DEPLOY_TEST_HTTPD`、`DEPLOY_TEST_MODULES` を指定して `bin/codex-dev exec tests/Support/Deployment/run.sh` を実行する。nginxでTLSを終端し、Apacheへ非ローカルのクライアントとして渡す。Apacheの通常のHTTPS判定と分け、信頼済みの内部経路だけで環境変数を設定する。共有MySQLを再現する場合は `DEPLOY_TEST_DB_SCOPE=shared` を追加する。MySQL 8.0.46とJSTの既定値を試す場合は、`bin/codex-dev exec env WORKBOOKS_MYSQL_ROOT=<隔離MySQLのパス>` でランナーを起動し、`DEPLOY_TEST_MYSQL_VERSION=8.0.46 DEPLOY_TEST_MYSQL_ZONE=SYSTEM TZ=Asia/Tokyo` を設定する。PHP 8.3では、同じ版のモジュールを `DEPLOY_TEST_PHP_MODULE` に指定する。[再現ランナー](../tests/Support/Deployment/run.sh)
 
@@ -713,7 +713,39 @@ STG01時点で実機確認に残った項目の進捗は、以下の実機証跡
 3. 全ログと転送先の秘匿条件を確認する。実機の認証ログ最終確認は上記の手順で継続する。保留中に実施した初回配備とオーナー限定利用の承認範囲はSTG-J05・J06に記録する。[認証ログの確認記録](#認証ログの確認記録) · [正式承認](dev-021.md#stg-j05j07の正式承認)
 4. 既存の公開仕様の調査記録とオーナーの実機証跡を使い、検証専用の接続設定と自契約内のDB名を照合する。個別承認前はアプリの起動を伴わない方法で、検証専用のreader/writer双方に対応する接続でDB名・UUID・`@@hostname`・ポート・実認証アカウント、`partial_revokes`・ロール・GRANT・可視スキーマを読み取りで確認する。想定外の結果があれば閉鎖を維持して停止する。照合後、オーナーは証跡と残存リスクを記録し、対象構成を個別承認する。承認内容を `sakura-shared-mysql.json` に反映し、未エスケープGRANTは既存の厳密な検査に合う場合に限り個別承認の対象とする。[個別承認](#さくら共有mysqlの個別承認)
 5. ログ秘匿、停止と排出、配備経路、DB再照合・個別承認の各条件を満たした後、現行の整合バックアップを取得し、暗号化・読戻し・復元可能性を確認する。上位の書込み停止を維持して `check` → `dry-run` → 差分の `review`・承認 → `apply` → `status` の既存手順を使う。初回Basic認証の先行設定に必要な `review` は `check` の前に実施する。配備・投入・削除の都度DBと閉鎖を再検査し、未達があれば操作を停止する。[Basic認証の先行設定](#検証用basic認証と書込み停止) · [初回配備・日常更新](#初回配備日常更新)
-6. 配備後も閉鎖したままスモーク結果を保全する。オーナーが検証利用を承認してから、検証側の書込み停止だけを解除し、Basic認証・非公開パス拒否・主要アプリ動作を架空データで検証する。CSP、通常Safari、承認後のcronを確認する。本番の閉鎖・公開・復元ゲートは既存の本番手順で管理する。
+6. 配備後も書込みとジョブの停止を維持してスモーク結果を保全する。オーナーの再開承認後に検証側の停止を解除し、承認したアクセスモード、非公開パス拒否、主要アプリ動作を架空データで検証する。CSP、通常Safari、承認後のcronを確認する。本番の閉鎖・公開・復元ゲートは既存の本番手順で管理する。
+
+## DEV-021-STG-OPEN01 検証環境の一般閲覧切替
+
+`staging-shikakumo.heibon-salaryman.com` の既定はBasic認証あり。一般閲覧はオーナーが対象SHAと `--staging-access=general` を承認し、検証用の `index.php` と `.htaccess` の差分承認を経て切り替える。既存の `basic.htpasswd` と `deploy-basic.json` は私有領域に保管する。一般閲覧を配備済みの環境でオプションを省略した通常更新は、現行HEADから生成した一般閲覧用 `.htaccess` と稼働ファイルが完全に一致する場合にそのモードを引き継ぐ。不明な状態ではBasicとして検査し、HTTP応答が合わなければ停止する。自動ランナーは公開制御ファイルに差分があれば個別レビュー待ちで停止する。
+
+### 初回の切替と再開
+
+1. 現行 `bin/deploy status`、`git rev-parse HEAD`、最新mainと対象SHAの全回帰成功、検証専用のHost・DocumentRoot・DB識別・GRANT、現行の匿名401とBasic認証付き204を照合する。初期ドメイン・別名でも検証の制限を越えられないこと、HTTPSは信頼したTLS終端経路でのみ成立することを確認する。異常時に検証Host全体を外部から閉じられる事業者側の制御を用意する。[検証配備・運用の条件](#検証配備運用の条件)
+2. `write-window` と `aut-queue.stop` を有効にし、Web・cron・外部Work・自動作問・手動DB作業の新規実行を停止し、受付済みの要求、ジョブ、DB接続を排出する。停止前に無効だったジョブも記録する。現行SHAの整合点でDB・媒体を暗号化バックアップし、コード・設定・公開制御・AUT世代の原本も既存の承認済み保全手順で確保する。ハッシュ、ファイル読戻し、専用DBへの復元を確認する。archive方式では `verify`・`restore` と `prepare-deploy` を使い、読戻し済みの私有SQLを `BACKUP` に指定する。[AUTの保全と停止](#aut-005復元時の停止と独立再開) · [取得・読戻し・復元](aut-010-c-fix01.md#検証隔離復元)
+3. `deployment/staging-window.template` の親ルールの差分を子ルールと併せて個別レビューする。上位の検証専用範囲を照合し、承認後に親ルールへ固定の `/robots.txt` と `/sitemap.xml` のCookieなしGET/HEADを追加する。書込み、Cookie付き要求、OAuth callbackを含む他の経路には503を維持する。親ルールの適用前に保存した現行版と差分を私有記録に残す。
+4. `TARGET`、`PRIVATE`、対象SHAの私有 `deploy-$TARGET.php` を[初回配備・日常更新](#初回配備日常更新)の手順で準備する。以下を順に実行して差分を確認し、オーナーが対象SHA、切替方向、親子ルールの実差分を承認してから `apply` へ進む。公開ファイルの指定はレビュー対象と一致させる。
+
+   ```sh
+   php "$PRIVATE/deploy-$TARGET.php" check "$TARGET" --staging-access=general
+   php "$PRIVATE/deploy-$TARGET.php" dry-run "$TARGET" --staging-access=general
+   php "$PRIVATE/deploy-$TARGET.php" review "$TARGET" --staging-access=general
+   # 上記の .before / .after の差分承認と暗号化バックアップの読戻しを済ませてから実行
+   php "$PRIVATE/deploy-$TARGET.php" apply "$TARGET" --staging-access=general \
+     --window-confirmed --backup "$BACKUP" --approve-public index.php .htaccess
+   bin/deploy status
+   ```
+
+5. 変更前の検査は匿名401・認証付き204、変更後は匿名204を期待する。書込み停止中にトップHTMLとCSS、XML 200、robots.txt、正規Host/TLS、私有パス403と書込み503を照合する。サイトマップのURLは検証のトップ・資格一覧・公開資格詳細に限定する。書込み停止中の管理画面・会員画面等の503はアプリ認可の証拠と区別する。既存検証データの公開状態・表示権限を照合し、架空データを使う隔離試験と、必要に応じて外部を閉じた検証側で固定の読取り経路だけを許可する承認済みのスモークで、匿名の管理・会員・非公開APIの拒否と下書き・停止済み問題の非露出を確認する。
+6. 検証用Google OAuthの利用、稼働ジョブの範囲、架空データ、ログ秘匿と連携先を照合し、結果をオーナーに提出する。オーナーが再開を承認した後、HTTP書込みと自動作問・外部ジョブはそれぞれ承認された範囲で再開する。書込み再開後はアプリ認可と試験用ゲスト動作を再確認する。異常があれば検証Host全体を外部から閉じ、停止状態を保って切戻す。
+
+### Basic認証への切戻し
+
+検証の書込み・自動作問・外部ジョブを再度停止して排出し、現在の配備SHAと暗号化バックアップの読戻しを確認する。正常な配備状態からは、上と同じ `check`・`dry-run`・`review`・`apply` を `--staging-access=basic` で実行する。同じ配備SHAが最新mainなら、そのSHAでも切戻せる。変更前は匿名204、変更後は匿名401・認証付き204、私有パス403、書込み503を確認する。認証付きサイトマップは200を返す。
+
+`deployment.json` が残る中断や公開設定ドリフトでは、上位の検証専用閉鎖を維持する。最後に動作を確認したBasic構成の私有コピーを、対象パス・ハッシュ・権限を照合して `.htaccess`、`index.php` の順で原子的に戻す。新旧コード、DB migration、資産、AUT世代の整合と必要な復元を確認し、失敗記録を保全してから既存の障害復旧手順に従う。書込みやジョブの再開にはオーナーの別承認が必要。[確認、切戻し、cron](#確認切戻しcron)
+
+検証の `robots.txt` は全クロール禁止で、サイトマップを含む応答の `X-Robots-Tag` は `noindex, nofollow, noarchive`。巡回・掲載抑止はクローラーが指示に従うことに依存し、検証URLが検索結果に出る場合がある。アクセスの可否はHTTPS・Host制限と認証・認可で決まる。検証サイトマップをGoogle Search Console等に送信しない。[設計と残存リスク](dev-021.md#dev-021-stg-open01-一般閲覧の設計)
 
 ## 検証環境のGoogle会員ログイン
 

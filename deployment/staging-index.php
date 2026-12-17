@@ -3,8 +3,9 @@ declare(strict_types=1);
 
 $root = dirname(__DIR__, 2) . '/staging.workbooks';
 $environment = $root . '/config/environment.php';
-if (($_SERVER['HTTPS'] ?? null) !== 'on' || ($_SERVER['AUTH_TYPE'] ?? null) !== 'Basic'
-    || empty($_SERVER['REMOTE_USER'])) {
+$mode = '@STAGING_ACCESS_MODE@';
+if (($_SERVER['HTTPS'] ?? null) !== 'on' || !in_array($mode, ['basic', 'general'], true)
+    || ($mode === 'basic' && (($_SERVER['AUTH_TYPE'] ?? null) !== 'Basic' || empty($_SERVER['REMOTE_USER'])))) {
     http_response_code(403);
     return;
 }
@@ -17,8 +18,14 @@ try {
         throw new RuntimeException();
     }
     require_once $environment;
-    if (getenv('APP_WWW_ROOT') !== __DIR__ || realpath($_SERVER['DOCUMENT_ROOT'] ?? '') !== __DIR__) {
+    if ($root !== WORKBOOKS_STAGING_ROOT || getenv('APP_ENV') !== 'staging'
+        || getenv('APP_FULL_BASE_URL') !== WORKBOOKS_STAGING_ORIGIN
+        || getenv('APP_WWW_ROOT') !== __DIR__ || ($_SERVER['DOCUMENT_ROOT'] ?? null) !== __DIR__) {
         throw new RuntimeException();
+    }
+    if (strtolower($_SERVER['HTTP_HOST'] ?? '') !== substr(WORKBOOKS_STAGING_ORIGIN, strlen('https://'))) {
+        http_response_code(403);
+        return;
     }
 } catch (Throwable) {
     http_response_code(503);
