@@ -1,25 +1,42 @@
 <?php
 $tab = $reviewMode ? 'quality' : 'imports';
 $base = '/admin/' . $tab;
+$panel = $panel ?? ($reviewMode ? 'manual' : 'upload');
+$historyActive = in_array($panel, ['history', 'reviews'], true);
+$showScopeCodes = $panel !== 'aut';
 $context = $reviewMode ? $qualityQuery : ($scope?->query() ?? []);
+$scopeQuery = $scope?->query() ?? [];
+$linkTo = static fn(string $path, array $query, string $anchor = ''): string =>
+    $path . ($query ? '?' . http_build_query($query) : '') . $anchor;
 $url = static function (string $path = '', array $changes = [], string $anchor = '') use ($base, $context): string {
     $query = http_build_query($changes + $context);
 
     return $base . $path . ($query === '' ? '' : '?' . $query) . $anchor;
 };
 ?>
-<?= $this->element('admin_question_tabs', compact('tab', 'scope', 'listState', 'qualityQuery')) ?>
-<?php if (isset($reviews)) : ?>
-    <ul class="list-inline mb-3">
-        <li class="list-inline-item"><a href="#aut-publication">自動作問</a></li>
-        <li class="list-inline-item"><a href="#manual-quality">手動登録</a></li>
-        <li class="list-inline-item"><a href="#approval-sets">承認セット</a></li>
-        <li class="list-inline-item"><a href="#publication-history">公開履歴</a></li>
-    </ul>
-    <?php if (isset($aut)) : ?>
-        <?= $this->element('aut_publication', compact('context', 'url')) ?>
-    <?php endif; ?>
+<?= $this->element('admin_question_tabs', compact('tab', 'scope', 'listState', 'qualityQuery', 'historyActive', 'showScopeCodes')) ?>
+<?php if ($historyActive) : ?>
+    <nav class="mb-3 d-flex gap-3 flex-wrap" aria-label="履歴・証跡の管理項目">
+        <?= $this->Html->link('登録履歴', $linkTo('/admin/imports', $scopeQuery + ['panel' => 'history']),
+            !$reviewMode ? ['aria-current' => 'page'] : []) ?>
+        <?= $this->Html->link('レビュー履歴', $linkTo('/admin/quality', $scopeQuery + ['panel' => 'reviews']),
+            $panel === 'reviews' ? ['aria-current' => 'page'] : []) ?>
+        <?= $this->Html->link('承認セット', $linkTo('/admin/quality', $scopeQuery + ['panel' => 'history'], '#approval-sets')) ?>
+        <?= $this->Html->link('公開履歴・監査証跡', $linkTo('/admin/quality', $scopeQuery + ['panel' => 'history'], '#publication-history')) ?>
+    </nav>
+<?php elseif ($reviewMode) : ?>
+    <nav class="mb-3 d-flex gap-3 flex-wrap" aria-label="品質・公開管理の操作">
+        <?= $this->Html->link('自動作問', $linkTo($base, $scopeQuery),
+            $panel === 'aut' ? ['aria-current' => 'page'] : []) ?>
+        <?= $this->Html->link('手動登録の品質レビュー', $linkTo($base, $scopeQuery + ['panel' => 'manual']),
+            $panel === 'manual' ? ['aria-current' => 'page'] : []) ?>
+    </nav>
 <?php endif; ?>
+<?php if ($panel === 'aut') : ?>
+    <?= $this->element('aut_publication', compact('aut', 'autApproval', 'autError', 'autSelected', 'context', 'url')) ?>
+<?php elseif ($reviewMode && in_array($panel, ['history', 'reviews'], true)) : ?>
+    <?= $this->element('publication', compact('context', 'url', 'panel')) ?>
+<?php elseif (!$historyActive) : ?>
 <section id="manual-quality" aria-labelledby="manual-upload-title">
 <h2 id="manual-upload-title"><?= $reviewMode ? '手動登録の品質レビュー' : 'コンテンツファイルの検証' ?></h2>
 <?php if (!$reviewMode) : ?>
@@ -67,16 +84,26 @@ $url = static function (string $path = '', array $changes = [], string $anchor =
 <button class="btn btn-primary">再検証して全件登録</button>
         <?= $this->Form->end() ?>
     <?php endif; ?>
-    <?= $this->Html->link('登録履歴へ', $url(anchor: '#manual-quality')) ?>
-<?php else : ?>
-<h2 class="mt-4">自分の登録履歴（最新100件）</h2>
-<ul><?php foreach ($history as $row) : ?>
-<li><?= $this->Html->link($row['package_uuid'], $url('/' . $row['batch_id'])) ?> · <?= $this->element('admin_status', ['status' => $row['status']]) ?> · <?= h(gmdate('Y-m-d H:i', strtotime($row['modified'] . ' UTC') + 32400)) ?> JST</li>
-    <?php endforeach; ?></ul>
+    <?= $this->Html->link('登録履歴へ', $linkTo($base, $scopeQuery + [
+        'panel' => $reviewMode ? 'reviews' : 'history',
+    ])) ?>
 <?php endif; ?>
 </section>
-<?php if (isset($reviews)) : ?>
-    <?= $this->element('publication', compact('context', 'url')) ?>
-<?php elseif ($reviewMode && isset($batch_id)) : ?>
-    <p class="mt-3"><?= $this->Html->link('問題版別レビューへ', $url(anchor: '#manual-reviews')) ?></p>
+    <?php if (isset($reviews)) : ?>
+        <?= $this->element('publication', compact('context', 'url', 'panel')) ?>
+    <?php elseif ($reviewMode && isset($batch_id)) : ?>
+        <p class="mt-3"><?= $this->Html->link('問題版別レビューへ',
+            $url(changes: ['panel' => 'manual'], anchor: '#manual-reviews')) ?></p>
+    <?php endif; ?>
+<?php endif; ?>
+<?php if (isset($history) && $historyActive) : ?>
+    <h2 class="mt-4"><?= $reviewMode ? '自分のレビュー登録履歴' : '自分の登録履歴' ?>（最新100件）</h2>
+    <?php if (!$history) : ?><p>表示できる登録履歴はありません。</p><?php endif; ?>
+    <ul class="text-break">
+    <?php foreach ($history as $row) : ?>
+        <li><?= $this->Html->link($row['package_uuid'], $url('/' . $row['batch_id'])) ?>
+            · <?= $this->element('admin_status', ['status' => $row['status']]) ?>
+            · <?= h(gmdate('Y-m-d H:i', strtotime($row['modified'] . ' UTC') + 32400)) ?> JST</li>
+    <?php endforeach; ?>
+    </ul>
 <?php endif; ?>

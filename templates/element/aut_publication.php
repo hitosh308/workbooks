@@ -1,231 +1,240 @@
 <?php
 use App\Service\Content\AutPublication;
-use App\Service\Question\QuestionMarkdown;
 
 $package = $aut['package'];
-$receipts = array_column($aut['receipts'], null, 'id');
-if ($package !== null && !isset($receipts[$package['id']])) {
-    $receipts = [$package['id'] => $package] + $receipts;
-}
-$rows = $aut['rows'];
-$receipt = $aut['receipt'];
+$receipts = $aut['receipts'];
+$request = $receipts[$package['id'] ?? 0] ?? null;
 $counts = $aut['counts'];
+$receipt = $aut['receipt'];
+$rows = $aut['rows'];
+$candidates = $aut['candidates'];
 $page = $aut['page'];
-$owner = $aut['owner'];
+$pages = $aut['pages'];
 $base = '/admin/quality';
 $jump = static fn(array $query): string => $url(changes: $query, anchor: '#aut-publication');
 $jst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTimeZone('UTC')))
-    ->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d H:i:s T');
+    ->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y/m/d H:i:s');
+$statusLabels = ['REGISTERED' => '登録済み', 'HELD' => '登録保留', 'REJECTED' => '登録不可'];
+$receiptTime = static fn(array $row): string =>
+    !empty($row['created_at']) ? '制作 ' . $jst($row['created_at']) : '受付 ' . $jst($row['processed_at']);
+$stateLabels = ['published' => '公開済み', 'pending' => '公開承認待ち', 'held' => '保留'];
+$production = $package ? json_decode($package['result'], true) : [];
+$this->Html->script('aut-publication', ['block' => true, 'defer' => true]);
 ?>
-<section class="my-4" id="aut-publication" aria-labelledby="aut-publication-title">
+<section id="aut-publication" aria-labelledby="aut-publication-title"
+    data-aut-scope="<?= h(implode(':', [$package['id'] ?? '', $context['cert'] ?? '', $context['exam'] ?? ''])) ?>">
 <h2 id="aut-publication-title">自動作問の登録結果・承認</h2>
+<?php if ($autError !== null) : ?>
+    <p class="alert alert-danger" role="alert" tabindex="-1" autofocus><?= h($autError) ?></p>
+<?php endif; ?>
 <?php if ($autApproval !== null) : ?>
     <div class="alert alert-success" role="status">
-        <?= count($autApproval['members']) ?>件を公開しました。承認セット <code><?= h($autApproval['group']) ?></code>
-        · 管理者 #<?= (int)$autApproval['admin'] ?> · <?= h($jst($autApproval['created'])) ?>
-        <ul class="mb-0">
-        <?php foreach ($autApproval['members'] as $member) : ?>
-            <li><?= h($member['code']) ?> 第<?= (int)$member['version'] ?>版
-                · 収録 #<?= (int)$member['inclusion'] ?> · 採用レビュー #<?= (int)$member['review'] ?></li>
+        <strong><?= count($autApproval['members']) ?>件を公開しました。</strong>
+        <ul class="mb-2">
+        <?php foreach ($autApproval['summary'] as $target) : ?>
+            <li><?= h($target['certification'] . ' / ' . $target['exam']) ?> · <?= $target['count'] ?>件
+                · <?= h(match (true) {
+                    $target['certOpened'] && $target['examOpened'] => '資格・試験版を初公開',
+                    $target['certOpened'] => '資格を初公開',
+                    $target['examOpened'] => '試験版を初公開',
+                    default => '初公開なし',
+                }) ?></li>
         <?php endforeach; ?>
         </ul>
+        <details>
+            <summary>承認セットの詳細</summary>
+            <p class="text-break">承認セット <?= h($autApproval['group']) ?> · 管理者 #<?= (int)$autApproval['admin'] ?>
+                · <?= h($jst($autApproval['created'])) ?> JST</p>
+            <ul class="mb-0 text-break">
+            <?php foreach ($autApproval['members'] as $member) : ?>
+                <li><?= h($member['code']) ?> 第<?= (int)$member['version'] ?>版
+                    · 収録 #<?= (int)$member['inclusion'] ?> · 採用レビュー #<?= (int)$member['review'] ?></li>
+            <?php endforeach; ?>
+            </ul>
+        </details>
     </div>
 <?php endif; ?>
 <?php if ($receipts) : ?>
-    <?= $this->Form->create(null, ['url' => $base . '#aut-publication', 'type' => 'get']) ?>
-    <?php foreach (array_diff_key($context, ['aut_result' => true, 'aut_page' => true, 'aut_group' => true]) as $name => $value) : ?>
+    <?= $this->Form->create(null, ['url' => $base . '#aut-publication', 'type' => 'get', 'id' => 'aut-receipt-form',
+        'class' => 'd-flex gap-2 flex-wrap align-items-end mb-2']) ?>
+    <?php foreach (array_intersect_key($context, array_flip(['cert', 'exam', 'aut_before'])) as $name => $value) : ?>
         <?= $this->Form->hidden($name, ['value' => $value]) ?>
     <?php endforeach; ?>
-    <?= $this->Ui->adminControl('aut_result', [
-        'type' => 'select', 'label' => '制作依頼・登録パッケージ', 'value' => $package['id'] ?? null,
-        'options' => array_column(array_map(static fn($r) => $r + ['label' =>
-            ($r['request_id'] ?? '制作依頼ID不明') . ' · ' . ($r['package_id'] ?? 'パッケージID不明')
-            . ' · ' . $jst($r['processed_at'])], $receipts), 'label', 'id'),
+    <div class="aut-receipt-select">
+        <?= $this->Ui->adminControl('aut_result', [
+            'type' => 'select', 'label' => '制作依頼', 'value' => $package['id'] ?? null,
+            'options' => array_map(static fn(array $row): string => implode(' · ', array_filter([
+                $row['certification_name'] ?? '対象情報なし', $row['exam_name'], $receiptTime($row),
+                $statusLabels[$row['status']] ?? $row['status'],
+            ])), $receipts),
         ]) ?>
+    </div>
+    <button class="btn btn-outline-primary">登録結果を表示</button>
+    <?= $this->Form->end() ?>
+    <div class="d-flex flex-wrap gap-3">
     <?php if ($this->request->getQuery('aut_before')) : ?>
         <?= $this->Html->link('最新の登録結果へ', $jump(['aut_before' => null, 'aut_result' => null,
-            'aut_page' => null, 'aut_group' => null])) ?>
+            'aut_page' => null, 'aut_group' => null]), ['data-aut-switch' => true]) ?>
     <?php endif; ?>
-    <button class="btn btn-outline-primary btn-sm my-2">登録結果を表示</button>
-    <?= $this->Form->end() ?>
     <?php if ($aut['older']) : ?>
-        <?= $this->Html->link('以前の登録結果', $jump(['aut_before' => $aut['older'], 'aut_result' => null, 'aut_page' => null, 'aut_group' => null])) ?>
+        <?= $this->Html->link('以前の登録結果', $jump(['aut_before' => $aut['older'],
+            'aut_result' => null, 'aut_page' => null, 'aut_group' => null]), ['data-aut-switch' => true]) ?>
     <?php endif; ?>
+    </div>
 <?php endif; ?>
 <?php if ($package === null) : ?>
-    <p>自動制作の登録結果はありません。</p>
+    <p class="mt-3">自動制作の登録結果はありません。</p>
 <?php else : ?>
-    <p>
-        <?= h($package['request_id'] ?? '制作依頼ID不明') ?> ·
-        <?= h($jst($package['processed_at'])) ?> · <?= h($package['status']) ?>
-        <?php if ($receipt !== null) : ?>
-            · <?= h($receipt['certification'] . ' / ' . $receipt['exam']) ?> · <?= h($receipt['rule_version']) ?>
-        <?php endif; ?>
-    </p>
-    <?php if ($package['package_id']) : ?>
-        <p>パッケージ <code class="text-break"><?= h($package['package_id']) ?></code></p>
+    <?php if ($request !== null && $request['certification_name']) : ?>
+        <p class="mb-1 mt-3 fw-semibold"><?= h($request['certification_name'] . ' / ' . $request['exam_name']) ?></p>
     <?php endif; ?>
-    <?php if (isset($receipt['quality_summary'])) : ?>
-        <p>重大不備の検出 <?= (int)$receipt['quality_summary']['detected_major_defects'] ?>件
-            · 合格・登録候補への残存 0件 · 公開候補は承認時に再確認</p>
-    <?php endif; ?>
-    <p>登録 <?= $receipt === null ? array_sum($counts) : count($receipt['reviews']) ?>件 · 公開済み <?= $counts['published'] ?>件
-        · 公開承認待ち <?= $counts['pending'] ?>件 · 保留 <?= $counts['held'] ?>件</p>
-    <?php if ($aut['issue']) : ?><p class="alert alert-warning"><?= h($aut['issue']) ?></p><?php endif; ?>
-    <?php if ($package['status'] !== 'REGISTERED') : ?>
-        <p>処理結果 <?= h(json_decode($package['result'], true)['error'] ?? $package['status']) ?></p>
-    <?php endif; ?>
-<?php endif; ?>
-<?php if (!$owner && $rows) : ?><p>承認・公開の操作にはオーナー権限が必要です。</p><?php endif; ?>
-<?php if ($rows) : ?>
+    <p class="mb-2 text-body-secondary"><?= h($receiptTime($request ?? $package)) ?> JST</p>
     <?php
-    $canSelect = $owner && in_array('pending', array_column($rows, 'state'), true);
-    if ($canSelect) :
-        $this->Html->script('aut-publication', ['block' => true, 'defer' => true]);
-        echo $this->Form->create(null, ['url' => $url('/aut/publish'), 'id' => 'aut-approve-form']);
-        echo $this->Form->hidden('result', ['value' => $package['id']]);
-        ?>
-        <fieldset>
-        <legend class="h6">公開対象の問題版（1件以上）<?= $this->Ui->requiredBadge(group: true) ?></legend>
-        <label data-aut-select-all hidden><input type="checkbox"> このページの公開承認待ちをすべて選択</label>
-    <?php endif; ?>
-    <?php foreach ($rows as $row) :
-        $id = (int)$row['question_version_id'];
-        $review = $row['review'];
-        $item = $row['item'];
-        $content = $row['content'];
-        $selectable = $canSelect && $row['state'] === 'pending';
-        $selection = $id . ':' . ($row['basis']['revision'] ?? '');
-        $selected = [['selected[]' => $selection]];
-        ?>
-        <fieldset class="border rounded p-3 mb-3">
-            <legend class="float-none w-auto fs-5"><?= h($row['question_code']) ?> 第<?= (int)$row['version_no'] ?>版</legend>
-            <?php if ($selectable) : ?>
-                <label>
-                    <input type="checkbox" name="selected[]" value="<?= h($selection) ?>">
-                    公開対象に選択
-                </label>
-            <?php endif; ?>
-            <p>
-                <?= h($row['certification'] . ' / ' . $row['exam']) ?> · 収録 #<?= (int)$row['exam_question_id'] ?> ·
-                <?= $this->element('admin_status', ['status' => $row['status']]) ?> /
-                <?= $this->element('admin_status', ['status' => $row['inclusion_status']]) ?> ·
-                <?= h(['published' => '公開済み', 'pending' => '公開承認待ち', 'held' => '保留'][$row['state']]) ?>
-                <?php if ($review) : ?>
-                    <?= isset($review['score']) ? '· ' . (int)$review['score'] . '点' : '· 必須8項目' ?> · <?= h($review['decision']) ?>
-                    · レビュー <?= h($jst($review['reviewed_at'])) ?>
-                <?php endif; ?>
-            </p>
-            <?php if ($row['blocked']) : ?><p class="alert alert-warning"><?= h($row['blocked']) ?></p><?php endif; ?>
-            <?php if ($row['prior_id'] && (int)$row['prior_id'] !== $id) : ?>
-                <p>置換前の有効収録 第<?= (int)$row['prior_no'] ?>版（問題版 #<?= (int)$row['prior_id'] ?>）</p>
-            <?php endif; ?>
-            <?php if ($row['predecessor_version_id'] !== null) : ?>
-                <p>制作時の前版 #<?= (int)$row['predecessor_version_id'] ?> ·
-                    <?= h(['MINOR' => '軽微修正', 'SCORING' => '採点影響修正'][$row['change_type']] ?? $row['change_type']) ?>
-                    · <?= h($row['change_reason']) ?></p>
-            <?php endif; ?>
-            <?php if ($selectable && $row['prior_id']) : ?>
-                <label><input type="checkbox" name="replace[<?= $id ?>]" value="1"> 表示の有効収録を置換する<?= $this->Ui->requiredBadge($selected) ?></label>
-                <?php if ($row['change_type'] === 'MINOR') : ?>
-                    <label>学習履歴の継承<?= $this->Ui->requiredBadge($selected) ?> <select name="inherit[<?= $id ?>]">
-                        <option value="">選択</option><option value="0">継承しない</option><option value="1">継承する</option>
-                    </select></label>
-                <?php else : ?>
-                    <p>採点影響修正のため履歴継承はできません。</p>
-                    <input type="hidden" name="inherit[<?= $id ?>]" value="0">
-                <?php endif; ?>
-            <?php endif; ?>
-            <?php if ($selectable && in_array('DRAFT', [$row['cert_status'], $row['exam_status']], true)) : ?>
-                <p><label><input type="checkbox" name="parents[<?= $id ?>]" value="1"> 表示の下書き資格・試験版も初公開する<?= $this->Ui->requiredBadge($selected) ?></label></p>
-            <?php endif; ?>
-            <details>
-                <summary>問題・解説・根拠資料・登録前レビューを確認</summary>
-                <p class="mt-2"><?= nl2br(h($content['body'])) ?></p>
-                <ol>
-                <?php foreach ($content['choices'] as $choice) : ?>
-                    <li><?= h($choice['code']) ?> · <?= h($choice['body']) ?>
-                        <?= $choice['is_correct'] ? '（正解）' : '' ?><br><?= h($choice['explanation']) ?></li>
-                <?php endforeach; ?>
-                </ol>
-                <p>解説 <?= nl2br(h($content['explanation'])) ?></p>
-                <p>根拠資料<?= $item ? '（登録前レビュー時）' : '' ?></p>
-                <ul>
-                <?php foreach ($item['sources'] ?? $content['sources'] as $source) : ?>
-                    <li><?= h($source['code'] . ' · ' . $source['reference_location'] . ' · ' . $source['purpose']) ?>
-                        <?php if (isset($source['url']) && QuestionMarkdown::isAllowedLink($source['url'])) : ?>
-                            <?= $this->Html->link('根拠資料を開く', $source['url'], ['target' => '_blank', 'rel' => 'noopener noreferrer']) ?>
-                        <?php endif; ?>
-                    </li>
-                <?php endforeach; ?>
-                </ul>
-                <?php if ($review && $item) :
-                    $choiceCodes = array_column($item['neutral_mapping']['choices'], 'code', 'id');
-                    $answer = array_map(static fn($key) => $choiceCodes[$key] ?? $key, $review['independent_answer_ids']);
-                    ?>
-                    <p>独立解答 <?= h(implode('、', $answer)) ?> · <?= h($jst($review['answered_at'])) ?></p>
-                    <p>制作ID <?= h($row['production_id']) ?> · 改訂 <?= (int)$row['production_revision'] ?>
-                        · 作問 <?= h($review['author']['id']) ?> · レビュー <?= h($review['reviewer']['id']) ?>
-                        · 自動登録 <?= h($package['actor']) ?></p>
-                    <p>収録適合性 <?= h($review['suitability_evidence']) ?></p>
-                    <details>
-                    <?php if (isset($review['recommendations'])) : ?>
-                        <summary>必須8項目・推奨事項・改訂証跡</summary>
-                        <pre class="text-wrap"><?= h(json_encode([
-                            'checks' => $review['checks'], 'recommendations' => $review['recommendations'],
-                            'history' => $item['history'], 'comparison_sha256' => $item['comparison_sha256'],
-                            'sources' => $item['sources'],
-                        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)) ?></pre>
-                    <?php else : ?>
-                        <summary>7項目の評価・正式14チェック・NG-01〜10・改訂証跡</summary>
-                        <pre class="text-wrap"><?= h(json_encode([
-                            'ratings' => $review['ratings'], 'checks' => $review['checks'],
-                            'critical_findings' => $review['critical_findings'], 'major_defects' => $review['major_defects'],
-                            'history' => $item['history'], 'duplicate_checks' => $item['duplicate_checks'],
-                            'sources' => $item['sources'],
-                        ], JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)) ?></pre>
-                    <?php endif; ?>
-                    </details>
-                <?php endif; ?>
-            </details>
-        </fieldset>
+    $totals = $production['counts'] ?? [];
+    $held = isset($totals['held'], $totals['failed']) ? $totals['held'] + $totals['failed'] + $counts['held'] : null;
+    $summary = [
+        '制作' => $totals['produced'] ?? null, '合格' => $totals['passed'] ?? null,
+        '登録' => $totals['registered'] ?? array_sum($counts), '公開済み' => $counts['published'],
+        '公開承認待ち' => $counts['pending'], '保留・不合格' => $held,
+    ];
+    ?>
+    <dl class="aut-summary mb-2">
+    <?php foreach ($summary as $label => $total) : ?>
+        <div><dt><?= h($label) ?></dt><dd><?= $total === null ? '—' : (int)$total . '件' ?></dd></div>
     <?php endforeach; ?>
-    <?php if ($canSelect) : ?>
-        </fieldset>
+    </dl>
+    <?php if ($aut['issue']) : ?>
+        <p class="alert alert-warning"><?= h($aut['issue']) ?></p>
+    <?php elseif ($package['status'] !== 'REGISTERED') : ?>
+        <p class="alert alert-warning"><?= h(match ($production['error'] ?? null) {
+            'request_mismatch' => '制作依頼と登録パッケージの対象を確認してください。',
+            'rule_unapproved' => '制作依頼の品質ルールが承認済みか確認してください。',
+            'package_invalid' => '登録パッケージの内容を確認してください。',
+            'package_collision', 'request_registered' => '同じ制作依頼の登録結果を確認してください。',
+            default => $statusLabels[$package['status']] . '。登録結果の詳細を確認してください。',
+        }) ?></p>
+    <?php elseif (isset($receipt['quality_summary']['detected_major_defects']) && $receipt['quality_summary']['detected_major_defects'] > 0) : ?>
+        <p class="alert alert-warning py-2">重大不備の検出 <?= (int)$receipt['quality_summary']['detected_major_defects'] ?>件。
+            合格・登録候補への残存 0件。</p>
+    <?php elseif ($receipt !== null && !$aut['warnings']) : ?>
+        <p class="mb-2 text-success-emphasis">品質検証済み</p>
+    <?php endif; ?>
+    <?php if (!$aut['issue'] && $aut['warnings']) : ?>
+        <ul class="alert alert-warning ps-4 mb-2">
+        <?php foreach ($aut['warnings'] as $message => $count) : ?>
+            <li><?= $count ?>件 · <?= h($message) ?></li>
+        <?php endforeach; ?>
+        </ul>
+    <?php endif; ?>
+    <details class="mb-3 text-break">
+        <summary>登録結果の詳細</summary>
+        <dl class="mt-2">
+            <dt>制作依頼ID</dt><dd><?= h($package['request_id'] ?? '記録なし') ?></dd>
+            <dt>パッケージUUID</dt><dd><?= h($package['package_id'] ?? '記録なし') ?></dd>
+            <dt>登録結果ID・受付日時</dt><dd><?= (int)$package['id'] ?> · <?= h($jst($package['processed_at'])) ?> JST</dd>
+            <dt>登録状態</dt><dd><?= h($package['status']) ?> <?= h($production['error'] ?? '') ?></dd>
+            <?php if ($receipt !== null) : ?>
+                <dt>資格・試験版コード</dt><dd><?= h($receipt['certification'] . ' / ' . $receipt['exam']) ?></dd>
+                <dt>品質ルール</dt><dd><?= h($receipt['rule_version']) ?></dd>
+            <?php endif; ?>
+        </dl>
+    </details>
+<?php endif; ?>
+
+<?php if (!$aut['owner'] && $rows) : ?><p>承認・公開の操作にはオーナー権限が必要です。</p><?php endif; ?>
+<?php if ($candidates) : ?>
+    <div class="border rounded p-2 p-md-3 mb-3" data-aut-controls hidden>
+        <div class="d-flex flex-wrap gap-2 align-items-center">
+            <button type="button" class="btn btn-primary" data-aut-review>承認・公開</button>
+            <output class="fw-semibold" data-aut-count aria-live="polite">0件選択中</output>
+        </div>
+        <div class="d-flex flex-wrap gap-2 mt-2">
+            <label class="btn btn-sm btn-outline-secondary" data-aut-select-all>
+                <input type="checkbox" class="form-check-input me-1"> 表示ページの承認待ち
+            </label>
+            <label class="btn btn-sm btn-outline-secondary">
+                <input type="checkbox" class="form-check-input me-1" data-aut-all> 制作依頼の承認待ち全<?= count($candidates) ?>件
+            </label>
+        </div>
+        <p class="alert alert-warning py-2 mb-0 mt-2" data-aut-error role="alert" hidden></p>
+    </div>
+    <noscript><p class="alert alert-warning">公開対象の選択と承認にはJavaScriptを有効にしてください。</p></noscript>
+    <?= $this->Form->create(null, ['url' => $url('/aut/publish', ['aut_result' => $package['id'],
+        'aut_page' => $context['aut_page'] ?? null, 'aut_group' => null, 'panel' => null]),
+        'id' => 'aut-approve-form', 'valueSources' => []]) ?>
+    <?= $this->Form->hidden('result', ['value' => $package['id']]) ?>
+    <dialog class="aut-confirm rounded border p-3 p-md-4" aria-labelledby="aut-confirm-title">
+        <h2 class="h4" id="aut-confirm-title">公開内容を確認</h2>
+        <p class="fw-semibold" data-aut-confirm-count></p>
+        <div data-aut-targets></div>
+        <div class="mt-3" data-aut-replacements></div>
         <?= $this->Ui->adminControl('current', ['label' => '本人のパスワード', 'type' => 'password',
-            'required' => true, 'autocomplete' => 'current-password', 'id' => 'aut-current']) ?>
-        <button class="btn btn-primary my-2">承認・公開</button>
-        <?= $this->Form->end() ?>
-    <?php endif; ?>
-    <?php foreach ($rows as $row) :
-        $maintenance = $row['maintenance'];
-        if ($maintenance === null) {
-            continue;
-        }
-        ?>
-        <details class="mb-3">
-            <summary><?= h($row['question_code']) ?> 第<?= (int)$row['version_no'] ?>版の停止後の管理</summary>
-            <?= $this->Form->create(null, ['url' => $url('/aut/republish')]) ?>
-            <?= $this->Form->hidden('result', ['value' => $package['id']]) ?>
-            <input type="hidden" name="selected[]" value="<?= $maintenance['id'] ?>">
-            <input type="hidden" name="revision[<?= $maintenance['id'] ?>]" value="<?= h($maintenance['revision']) ?>">
-            <?= $this->Ui->adminControl('reason', ['label' => '停止後の操作理由', 'required' => true, 'maxlength' => 500,
-                'id' => 'aut-reason-' . $maintenance['id']]) ?>
-            <?= $this->Ui->adminControl('current', ['label' => '本人のパスワード', 'type' => 'password', 'required' => true,
-                'id' => 'aut-current-' . $maintenance['id']]) ?>
-            <button class="btn btn-outline-primary my-2">再公開</button>
-            <?php if ($row['status'] === 'SUSPENDED') : ?>
-                <button class="btn btn-outline-danger my-2" formaction="<?= h($url('/aut/archive')) ?>">アーカイブ</button>
+            'required' => true, 'autocomplete' => 'current-password', 'value' => '', 'id' => 'aut-current']) ?>
+        <div class="d-flex flex-wrap gap-2 mt-3">
+            <button type="submit" class="btn btn-primary" data-aut-submit>公開する</button>
+            <button type="button" class="btn btn-outline-secondary" data-aut-cancel>戻る</button>
+        </div>
+    </dialog>
+    <div data-aut-payload></div>
+    <?= $this->Form->end() ?>
+    <template data-aut-candidates><?= h(json_encode([
+        'candidates' => $candidates, 'selected' => $autSelected, 'limit' => AutPublication::PAGE_SIZE,
+    ], JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR)) ?></template>
+<?php endif; ?>
+
+<?php if ($rows) : ?>
+    <div class="table-responsive" tabindex="0" role="region" aria-label="公開対象の問題一覧">
+    <table class="table table-sm align-middle aut-question-table">
+        <thead><tr>
+            <?php if ($aut['owner']) : ?><th scope="col" class="aut-select-column">選択</th><?php endif; ?>
+            <th scope="col">問題文</th><th scope="col" class="aut-quality-column">品質</th>
+            <th scope="col" class="aut-state-column">公開状態</th><th scope="col" class="aut-detail-column"><span class="visually-hidden">詳細</span></th>
+        </tr></thead>
+        <tbody>
+        <?php foreach ($rows as $row) :
+            $key = (int)$row['question_version_id'];
+            $text = trim(preg_replace('/\s+/u', ' ', $row['content']['body']) ?? $row['content']['body']);
+            $excerpt = mb_strimwidth($text, 0, 104, '…');
+            ?>
+            <tr>
+                <?php if ($aut['owner']) : ?>
+                    <td>
+                        <?php if ($row['state'] === 'pending') : ?>
+                            <input type="checkbox" class="form-check-input" data-aut-row disabled
+                                aria-label="<?= h('公開対象に選択 ' . $excerpt) ?>"
+                                value="<?= h($key . ':' . $row['basis']['revision']) ?>">
+                        <?php else : ?>
+                            <span aria-label="公開対象外">—</span>
+                        <?php endif; ?>
+                    </td>
+                <?php endif; ?>
+                <td class="text-break"><span class="aut-question-excerpt"><?= h($excerpt) ?></span>
+                    <small class="d-block text-truncate text-body-secondary"><?= h($row['knowledge_name']) ?></small></td>
+                <td><?= ($row['review']['decision'] ?? null) === 'PASS' ? '合格' : h($row['review']['decision'] ?? '—') ?></td>
+                <td><?= h($stateLabels[$row['state']]) ?></td>
+                <td><button type="button" class="btn btn-sm btn-outline-secondary" data-aut-detail
+                    aria-controls="aut-question-<?= $key ?>" aria-expanded="false"
+                    aria-label="<?= h('詳細 ' . $excerpt) ?>">詳細</button></td>
+            </tr>
+            <tr id="aut-question-<?= $key ?>" hidden>
+                <td colspan="<?= $aut['owner'] ? 5 : 4 ?>" class="py-3">
+                    <?= $this->element('aut_question_detail', compact('row', 'package', 'jst', 'url')) ?>
+                </td>
+            </tr>
+        <?php endforeach; ?>
+        </tbody>
+    </table>
+    </div>
+    <?php if ($pages > 1) : ?>
+        <nav aria-label="問題一覧のページ" class="d-flex flex-wrap gap-3 align-items-center">
+            <?php if ($page > 1) : ?>
+                <?= $this->Html->link('前の問題ページ', $jump(['aut_result' => $package['id'], 'aut_page' => $page - 1])) ?>
             <?php endif; ?>
-            <?= $this->Form->end() ?>
-        </details>
-    <?php endforeach; ?>
-    <?php $paging = ['aut_result' => $package['id'], 'aut_before' => $this->request->getQuery('aut_before')]; ?>
-    <?php if ($page > 1) : ?>
-        <?= $this->Html->link('前の問題ページ', $jump($paging + ['aut_page' => $page - 1])) ?>
-    <?php endif; ?>
-    <?php if ($page * AutPublication::PAGE_SIZE < array_sum($counts)) : ?>
-        <?= $this->Html->link('次の問題ページ', $jump($paging + ['aut_page' => $page + 1])) ?>
+            <span><?= $page ?> / <?= $pages ?>ページ</span>
+            <?php if ($page < $pages) : ?>
+                <?= $this->Html->link('次の問題ページ', $jump(['aut_result' => $package['id'], 'aut_page' => $page + 1])) ?>
+            <?php endif; ?>
+        </nav>
     <?php endif; ?>
 <?php endif; ?>
 </section>

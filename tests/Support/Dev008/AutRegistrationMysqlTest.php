@@ -1695,32 +1695,66 @@ final class AutRegistrationMysqlTest extends DriveClientTest
 
     public function testPublishingAFullPageLeavesTheNextPageInDraft(): void
     {
-        $this->fixture();
+        $mode = getenv('AUT006_BROWSER_FIXTURE');
+        $batch = $mode === 'batch47';
+        $additional = $mode === 'batch-additional';
+        $browser = $batch || $additional;
+        $this->fixture(seed: !$browser);
+        if ($browser) {
+            $this->documents = json_decode(strtr(self::encode($this->documents), [
+                'FIXTURE-CERT' => 'FIXTURE-BATCH-CERT', 'FIXTURE-EXAM' => 'FIXTURE-BATCH-EXAM',
+                'FIXTURE-SOURCE' => 'FIXTURE-BATCH-SOURCE',
+                '架空の資格' => '架空の資格（50問制作）', '架空の試験版' => '2026年度版',
+            ]), true, flags: JSON_THROW_ON_ERROR);
+            $this->documents['manifest.json']['package_id'] = $batch
+                ? 'ab22f55a-60ae-4bf3-8d3d-52fb9d311775' : 'ab22f55a-60ae-4bf3-8d3d-52fb9d311776';
+            $this->documents['manifest.json']['request_id'] = $batch ? 'BATCH-47-REQUEST' : 'BATCH-ADDITIONAL-REQUEST';
+            if ($batch) {
+                $this->seedMasters();
+                $this->captureSupport();
+            }
+        }
+        $total = $batch ? 47 : ($additional ? 1 : 101);
         $manifest = &$this->documents['manifest.json'];
         $content = &$this->documents['content.json'];
         $reviews = &$this->documents['reviews.json']['reviews'];
         $items = &$this->documents['evidence.json']['items'];
-        $manifest['counts'] = ['requested' => 101, 'produced' => 101, 'passed' => 101, 'held' => 0, 'failed' => 0];
-        $content['manifest']['expected_counts']['questions'] = $content['manifest']['expected_counts']['exam_questions'] = 101;
-        for ($i = 3; $i <= 101; $i++) {
+        $manifest['counts'] = ['requested' => $batch ? 50 : $total, 'produced' => $batch ? 50 : $total,
+            'passed' => $total, 'held' => $batch ? 2 : 0, 'failed' => $batch ? 1 : 0];
+        $content['manifest']['expected_counts']['questions'] = $content['manifest']['expected_counts']['exam_questions'] = $total;
+        for ($i = $browser ? 1 : 3; $i <= $total; $i++) {
             $local = "sample-page-$i";
             $production = "PRODUCTION-$i";
-            $body = $content['questions'][0]['body'] . "\n\n隔離試験番号 $i";
-            $content['questions'][] = ['local_id' => $local, 'body' => $body] + $content['questions'][0];
-            $content['exam_questions'][] = ['question' => $local, 'sort_order' => $i] + $content['exam_questions'][0];
+            $body = $additional ? '次回制作分の架空の問題。' : $content['questions'][0]['body'] . "\n\n隔離試験番号 $i";
+            $index = $i - 1;
+            $content['questions'][$index] = ['local_id' => $local, 'body' => $body] + $content['questions'][0];
+            $content['exam_questions'][$index] = ['question' => $local, 'sort_order' => $i] + $content['exam_questions'][0];
             $review = $reviews[0];
             $review['target']['production_id'] = $production;
-            $reviews[] = $review;
+            $reviews[$index] = $review;
             $item = $items[0];
             $item['blind']['body'] = $body;
             $item['blind']['question_id'] = $item['neutral_mapping']['question_id'] = "neutral-page-$i";
             $item['neutral_mapping']['production_id'] = $production;
             $item['history'][0]['blind_sha256'] = ImportPackage::digest($item['blind']);
-            $items[] = $item;
+            $items[$index] = $item;
+        }
+        if ($additional) {
+            $content['questions'] = array_slice($content['questions'], 0, 1);
+            $content['exam_questions'] = array_slice($content['exam_questions'], 0, 1);
+            $reviews = array_slice($reviews, 0, 1);
+            $items = array_slice($items, 0, 1);
         }
         $this->pack();
-        $result = $this->registerPackage()['registration'];
+        $result = $this->registerPackage($browser ? fn(array $record) => $this->request($record, [
+            'certification' => 'FIXTURE-BATCH-CERT', 'exam' => 'FIXTURE-BATCH-EXAM',
+        ]) : null)['registration'];
         self::assertSame('REGISTERED', $result['status'], $result['error'] ?? '');
+        if ($browser) {
+            $this->db = null;
+
+            return;
+        }
         $db = $this->db;
         $auth = new AdminAuth($db);
         $this->ownsApprovalAdmin = true;

@@ -10,13 +10,15 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 from zipfile import ZipFile
 
+from playwright.sync_api import expect
+
 from browser import api_request, sql
 from required_badges import check as check_badge
 
 
 def verify(origin, container, manager, password, learner, directory, guest_release=False):
     query = lambda statement: sql(container, statement).strip()
-    response = manager.goto(origin + "/admin/quality")
+    response = manager.goto(origin + "/admin/quality?panel=manual")
     assert response.ok, (response.status, response.text()[-1500:])
     csrf = manager.locator("input[name=_csrfToken]").first.input_value()
     headers = {"X-CSRF-Token": csrf}
@@ -42,7 +44,7 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
         return response
 
     def selection(review_id):
-        response = manager.goto(origin + "/admin/quality")
+        response = manager.goto(origin + "/admin/quality?panel=manual")
         assert response.ok, response.text()
         revision = manager.locator(f'input[name="revision[{review_id}]"]').input_value()
         return {"selected": [review_id], "revision": {str(review_id): revision}}
@@ -182,7 +184,7 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
     action("resolve", selected | {"item": {good: item}})
     action("verify", selected, 409)
     selection(good)
-    form = manager.locator('form[action="/admin/quality/actions/approve"]')
+    form = manager.locator('form[action^="/admin/quality/actions/approve"]')
     form.locator(f'input[name="selected[]"][value="{good}"]').check()
     form.locator('input[name="current"]').fill(password)
     form.locator('[name="reason"]').fill("警告処理と根拠を確認")
@@ -212,11 +214,14 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
     group = query(f"SELECT approval_group_uuid FROM publication_events WHERE target_id={version} AND action='approve'")
     location = urlsplit(result.headers["location"])
     assert location.path == "/admin/quality" and location.fragment == "approval-sets"
-    assert parse_qs(location.query) == {"cert": [cert_id], "exam": [exam_id], "group": [group]}
+    assert parse_qs(location.query) == {"cert": [cert_id], "exam": [exam_id], "group": [group], "panel": ["history"]}
     assert manager.goto(origin + result.headers["location"]).ok
-    assert manager.locator(f'input[name="revision[{good}]"]').count() == 1
-    assert manager.locator(f'input[name="revision[{other_review}]"]').count() == 1
+    assert manager.locator(f'input[name="revision[{good}]"]').count() == 0
     assert manager.locator('#approval-sets ~ ul').first.locator("li").count() == 2
+    manager.get_by_role("link", name="レビュー履歴", exact=True).click()
+    expect(manager.get_by_role("heading", name="問題版別レビュー履歴")).to_be_visible()
+    manager.locator(f'a[href$="#review-{good}"]').click()
+    expect(manager.locator(f'input[name="revision[{other_review}]"]')).to_have_count(1)
     other_cert = query("SELECT id FROM certifications WHERE code='sample-ai'")
     assert manager.goto(origin + f"/admin/quality?cert={other_cert}&group={group}").ok
     assert manager.locator(f'input[name="revision[{good}]"]').count() == 0
@@ -477,7 +482,7 @@ def verify_revised_first_publication(origin, query, preview, commit, action, sel
     candidate = initial(review_id)
     action("approve", candidate | {"inherit": {review_id: "1"}}, 409)
     action("approve", candidate | {"change": {review_id: "MINOR"}}, 409)
-    form = manager.locator('form[action="/admin/quality/actions/approve"]')
+    form = manager.locator('form[action^="/admin/quality/actions/approve"]')
     form.locator(f'input[name="selected[]"][value="{review_id}"]').check()
     choice = form.locator(f'input[name="change[{review_id}]"][value="INITIAL"]')
     assert choice.is_visible()
@@ -597,8 +602,8 @@ def add_aut_scope(origin, owner, csrf, post, code, digest, answer):
     ingest("reviews", template | {"package_id": batch, "rule_version": "ISOLATED-TEST", "reviews": [assessment]})
 
     def selection():
-        assert owner.goto(origin + "/admin/quality").ok
-        form = owner.locator('form[action="/admin/quality/actions/approve"]')
+        assert owner.goto(origin + "/admin/quality?panel=manual").ok
+        form = owner.locator('form[action^="/admin/quality/actions/approve"]')
         revision = form.locator('input[name^="revision["]').first
         review_id = revision.get_attribute("name").removeprefix("revision[").removesuffix("]")
         return review_id, {"selected": [review_id], "revision": {review_id: revision.input_value()}}
@@ -621,7 +626,7 @@ def verify_aut(origin, container, executable, directory, pin):
     from threading import Barrier
     from urllib.parse import urlsplit
 
-    from playwright.sync_api import expect, sync_playwright
+    from playwright.sync_api import sync_playwright
 
     shot_dir = Path(os.environ.get("DEV008_SCREENSHOTS", "tmp/aut006-screenshots"))
     shot_dir.mkdir(parents=True, exist_ok=True)
@@ -641,8 +646,13 @@ def verify_aut(origin, container, executable, directory, pin):
             return browser.new_context(viewport=viewport or {"width": 1280, "height": 950},
                                        ignore_https_errors=True, extra_http_headers=fixture_header).new_page()
 
+        tokens = {}
+
         def csrf(p):
-            return p.locator('input[name="_csrfToken"]').first.input_value()
+            field = p.locator('input[name="_csrfToken"]').first
+            if field.count():
+                tokens[p] = field.input_value()
+            return tokens[p]
 
         def post(p, path, data, token=True):
             headers = fixture_header | ({"X-CSRF-Token": csrf(p)} if token else {})
@@ -671,7 +681,7 @@ def verify_aut(origin, container, executable, directory, pin):
             form = p.locator("#aut-approve-form")
             assert form.count() == 1, p.locator("#aut-publication").inner_text()
             assert form.locator('[name="reason"]').count() == 0
-            fields = form.locator('input[name="selected[]"]').evaluate_all("els => els.map(el => el.value)")
+            fields = p.locator('[data-aut-row]').evaluate_all("els => els.map(el => el.value)")
             result = form.locator('input[name="result"]').input_value()
             return form, fields, result
 
@@ -739,19 +749,32 @@ def verify_aut(origin, container, executable, directory, pin):
         assert blocked.locator("#aut-approve-form").count() == 0
         blocked.locator("#aut-publication").screenshot(path=shot_dir / "candidate-mobile.png")
 
-        candidates = form.locator('input[name="selected[]"]')
-        first = candidates.first.locator("xpath=ancestor::fieldset[1]")
-        draft_parent = first.get_by_role("checkbox", name="表示の下書き資格・試験版も初公開する")
-        check_badge(draft_parent, visible=False)
-        form.locator('[data-aut-select-all] input').check()
-        check_badge(draft_parent)
-        assert form.locator('input[name="selected[]"]:checked').count() == 2
+        candidates = owner.locator('[data-aut-row]')
+        open_confirmation = owner.get_by_role("button", name="承認・公開", exact=True)
+        dialog = owner.get_by_role("dialog")
+        open_confirmation.click()
+        expect(owner.get_by_role("alert").filter(has_text="公開対象を1件以上選択してください。")).to_be_visible()
+        owner.locator('[data-aut-select-all] input').check()
+        expect(owner.locator('[data-aut-count]')).to_have_text("2件選択中")
         candidates.nth(1).uncheck()
-        assert form.locator('input[name="selected[]"]:checked').count() == 1
-        first.locator("summary").first.click()
-        expect(first.get_by_text("独立解答", exact=False)).to_be_visible()
-        draft_parent.check()
-        form.screenshot(path=shot_dir / "selection-desktop.png")
+        expect(owner.locator('[data-aut-count]')).to_have_text("1件選択中")
+        owner.locator("[data-aut-detail]").first.click()
+        expect(owner.get_by_text("独立解答", exact=False).first).to_be_visible()
+        owner.locator("[data-aut-detail]").first.click()
+        open_confirmation.click()
+        expect(dialog.get_by_role("checkbox", name="この資格と試験版を初公開する（必須）")).to_have_count(1)
+        dialog.get_by_label("本人のパスワード").fill(password)
+        dialog.get_by_role("button", name="公開する", exact=True).click()
+        expect(dialog).to_be_visible()
+        dialog.get_by_role("button", name="戻る", exact=True).click()
+        expect(form.get_by_label("本人のパスワード")).to_have_value("")
+
+        missing = post(owner, endpoint, single | {"parents": {}})
+        assert missing.status == 409 and "下書きの資格・試験版を初公開するか確認してください。" in missing.text()
+        assert "管理者認証エラー" not in missing.text() and password not in missing.text()
+        assert post(owner, endpoint, single | {"selected": []}).status == 422
+        assert post(owner, endpoint, single | {"selected": ["999999:" + "0" * 64]}).status == 409
+        assert post(owner, endpoint + f"?cert={wrong_cert}&exam={wrong_exam}", single).status == 409
 
         # An audit failure occurs after all updates. The business transaction must still roll back.
         query("CREATE TRIGGER aut006_audit_fault BEFORE INSERT ON admin_audit_logs FOR EACH ROW "
@@ -795,7 +818,7 @@ def verify_aut(origin, container, executable, directory, pin):
         assert params["cert"] == [cert] and params["exam"] == [exam]
         assert params["aut_result"] == [result] and params["aut_page"] == ["1"] and params["aut_group"]
         assert owner.goto(origin + location).ok
-        expect(owner.locator("#aut-publication").get_by_role("status")).to_contain_text("1件を公開しました")
+        expect(owner.locator("#aut-publication").get_by_role("status").filter(has_text="1件を公開しました")).to_be_visible()
         owner.locator("#aut-publication").screenshot(path=shot_dir / "published-desktop.png")
 
         assert query("SELECT COUNT(*) FROM quality_reviews WHERE review_type='AUT_PREREGISTRATION'") == "1"
@@ -954,21 +977,21 @@ def verify_aut(origin, container, executable, directory, pin):
         form, choices, successor = selection(owner)
         assert len(choices) == 1 and successor != result
         version = choices[0].split(":")[0]
-        expect(form.get_by_text("置換前の有効収録 第1版", exact=False)).to_be_visible()
-        expect(form.get_by_text("採点影響修正のため履歴継承はできません。")).to_be_visible()
+        owner.locator("[data-aut-detail]").first.click()
+        expect(owner.get_by_text("置換前の有効収録 第1版", exact=False)).to_be_visible()
         revised = {"result": successor, "selected": choices, "current": password, "inherit": {version: "0"}}
         assert post(owner, endpoint, revised).status == 409
         revised["replace"] = {version: "1"}
         assert post(owner, endpoint, revised | {"inherit": {version: "1"}}).status == 409
-        replacement = form.get_by_role("checkbox", name="表示の有効収録を置換する", exact=True)
-        check_badge(replacement, visible=False)
-        form.locator('input[name="selected[]"]').check()
-        check_badge(replacement)
-        replacement.check()
-        form.screenshot(path=shot_dir / "replacement-desktop.png")
-        form.get_by_label("本人のパスワード").fill(password)
-        form.get_by_role("button", name="承認・公開").click()
-        expect(owner.locator("#aut-publication").get_by_role("status")).to_contain_text("1件を公開しました")
+        owner.locator('[data-aut-row]').check()
+        open_confirmation.click()
+        expect(dialog.get_by_text("資格・試験版の初公開なし")).to_be_visible()
+        expect(dialog.get_by_text("採点影響修正", exact=False)).to_be_visible()
+        dialog.get_by_role("checkbox", name="表示の有効収録を置換する（必須）").check()
+        dialog.screenshot(path=shot_dir / "replacement-desktop.png")
+        dialog.get_by_label("本人のパスワード").fill(password)
+        dialog.get_by_role("button", name="公開する", exact=True).click()
+        expect(owner.locator("#aut-publication").get_by_role("status").filter(has_text="1件を公開しました")).to_be_visible()
         assert read_item(start_version())["item"]["question_version"] == 2
         assert read_item(pinned) == before
         assert read_item(path)["explanation"] == explanation
@@ -989,11 +1012,153 @@ def verify_aut(origin, container, executable, directory, pin):
         stop(owner, version, "serious")
         assert post(owner, endpoint, held).status == 409
         assert owner.goto(previous_package).ok
-        expect(owner.locator("#aut-publication").get_by_text("重大な公開停止の後は再レビューが必要です。")).to_be_visible()
+        expect(owner.locator("#aut-publication").get_by_text("重大な公開停止の後は再レビューが必要です。").first).to_be_visible()
         assert query(f"SELECT status FROM question_versions WHERE id={ids[1]}") == "DRAFT"
         assert query(f"SELECT status FROM question_versions WHERE id={version}") == "SUSPENDED"
         serious = post(owner, quality + "/aut/republish", maintenance_fields(successor) | {"reason": "重大停止後の隔離試験"})
         assert serious.status == 409 and "採点無効" in serious.text(), (serious.status, serious.text()[-1200:])
+
+        seeded = subprocess.run(
+            ["vendor/bin/phpunit", "tests/Support/Dev008/AutRegistrationMysqlTest.php",
+             "--filter", "testPublishingAFullPageLeavesTheNextPageInDraft"],
+            env=os.environ | {"AUT006_BROWSER_FIXTURE": "batch47"}, text=True, capture_output=True,
+        )
+        assert seeded.returncode == 0, seeded.stdout + seeded.stderr
+        batch_id = query("SELECT id FROM aut_registration_results WHERE request_id='BATCH-47-REQUEST'")
+        batch_url = origin + quality + "?aut_result=" + batch_id
+        assert owner.goto(batch_url).ok
+        batch = owner.locator("#aut-publication")
+        assert post(owner, endpoint, single | {"result": batch_id}).status == 409
+        expect(batch.locator(".aut-summary")).to_contain_text("制作50件")
+        expect(batch.locator(".aut-summary")).to_contain_text("保留・不合格3件")
+        expect(batch.get_by_text("品質検証済み", exact=True)).to_be_visible()
+        expect(owner.locator('[data-aut-row]')).to_have_count(20)
+        page_toggle = owner.locator('[data-aut-select-all] input')
+        all_toggle = owner.locator('[data-aut-all]')
+        selected_count = owner.locator('[data-aut-count]')
+        page_toggle.check()
+        expect(selected_count).to_have_text("20件選択中")
+        owner.get_by_role("link", name="次の問題ページ").click()
+        expect(selected_count).to_have_text("20件選択中")
+        expect(owner.locator('[data-aut-row]:checked')).to_have_count(0)
+        all_toggle.check()
+        expect(selected_count).to_have_text("47件選択中")
+        owner.get_by_role("link", name="次の問題ページ").click()
+        expect(owner.locator('[data-aut-row]:checked')).to_have_count(7)
+        owner.locator('[data-aut-row]').last.uncheck()
+        expect(selected_count).to_have_text("46件選択中")
+        all_toggle.check()
+        all_toggle.uncheck()
+        expect(selected_count).to_have_text("0件選択中")
+        all_toggle.check()
+
+        receipt_picker = owner.locator("#aut-receipt-form")
+        receipt_picker.get_by_label("制作依頼").select_option(result)
+        receipt_picker.get_by_role("button", name="登録結果を表示").click()
+        receipt_picker.get_by_label("制作依頼").select_option(batch_id)
+        receipt_picker.get_by_role("button", name="登録結果を表示").click()
+        expect(selected_count).to_have_text("0件選択中")
+        all_toggle.check()
+        owner.evaluate("window.scrollTo(0, 0)")
+        owner.screenshot(path=shot_dir / "imp-ad-008-pc.png", animations="disabled")
+        phone = page(mobile)
+        login(phone, "auto-owner", password)
+        assert phone.goto(batch_url).ok
+        phone.locator('[data-aut-all]').check()
+        phone.evaluate("document.getElementById('aut-publication').scrollIntoView()")
+        phone.screenshot(path=shot_dir / "imp-ad-008-mobile.png", animations="disabled")
+        for width in (390, 320):
+            phone.set_viewport_size({"width": width, "height": 844})
+            assert phone.evaluate("document.documentElement.scrollWidth <= innerWidth"), phone.evaluate(
+                """() => [...document.querySelectorAll('main *')].filter(el => el.getBoundingClientRect().right > innerWidth)
+                      .slice(0, 8).map(el => [el.tagName, el.className, el.getBoundingClientRect().right])""")
+        phone.set_viewport_size(mobile)
+        phone.get_by_role("button", name="承認・公開", exact=True).click()
+        expect(phone.get_by_role("dialog").get_by_role("checkbox")).to_have_count(1)
+        phone.screenshot(path=shot_dir / "imp-ad-008-mobile-confirm.png", animations="disabled")
+
+        # Registration originals bind one package to one edition. Check the dialog's second-target
+        # presentation with a synthetic display-only entry and keep the real POST on the 47 originals.
+        def second_target(route):
+            response = route.fetch()
+            source = response.text()
+            marker = '<template data-aut-candidates>'
+            prefix, metadata = source.split(marker, 1)
+            data, suffix = metadata.split("</template>", 1)
+            from html import escape, unescape
+            configuration = json.loads(unescape(data))
+            target = next(iter(configuration["candidates"].values()))
+            target.update(target="second", certification="別の資格", exam="別の試験版")
+            route.fulfill(response=response, body=prefix + marker + escape(
+                json.dumps(configuration, ensure_ascii=False)) + "</template>" + suffix)
+
+        other.route(batch_url, second_target)
+        assert other.goto(batch_url).ok
+        other.locator('[data-aut-all]').check()
+        other.get_by_role("button", name="承認・公開", exact=True).click()
+        expect(other.get_by_role("dialog").get_by_role("checkbox")).to_have_count(2)
+        expect(other.get_by_role("dialog").get_by_text("別の資格 / 別の試験版", exact=False)).to_be_visible()
+        other.get_by_role("dialog").get_by_role("button", name="戻る", exact=True).click()
+
+        open_confirmation.click()
+        expect(dialog).to_contain_text("公開対象 47件")
+        confirm = dialog.get_by_role("checkbox", name="この資格と試験版を初公開する（必須）")
+        expect(confirm).to_have_count(1)
+        confirm.check()
+        blank = dialog.get_by_label("本人のパスワード")
+        blank.fill(password)
+        # Send the actual browser form once without a confirmation to exercise SSR error recovery.
+        with owner.expect_navigation() as rejected:
+            owner.evaluate("""() => {
+                const form = document.querySelector('#aut-approve-form');
+                const claims = JSON.parse(document.querySelector('[data-aut-candidates]').content.textContent).candidates;
+                for (const value of Object.keys(claims)) {
+                    const input = document.createElement('input');
+                    Object.assign(input, {type: 'hidden', name: 'selected[]', value});
+                    form.append(input);
+                }
+                HTMLFormElement.prototype.submit.call(form);
+            }""")
+        assert rejected.value.status == 409
+        expect(batch.get_by_role("alert").filter(has_text="初公開するか確認")).to_be_visible()
+        expect(selected_count).to_have_text("47件選択中")
+        open_confirmation.click()
+        expect(blank).to_have_value("")
+        expect(confirm).not_to_be_checked()
+        confirm.check()
+        blank.fill(password)
+        dialog.get_by_role("button", name="公開する", exact=True).click()
+        result_status = batch.get_by_role("status").filter(has_text="47件を公開しました")
+        expect(result_status).to_contain_text("47件を公開しました")
+        expect(result_status).to_contain_text("資格・試験版を初公開")
+        expect(owner.locator('[data-aut-row]')).to_have_count(0)
+        expect(result_status.get_by_text("採用レビュー #", exact=False).first).not_to_be_visible()
+        result_status.get_by_text("承認セットの詳細", exact=True).click()
+        expect(result_status.get_by_text("採用レビュー #", exact=False).first).to_be_visible()
+        result_status.get_by_text("承認セットの詳細", exact=True).click()
+        owner.evaluate("window.scrollTo(0, 0)")
+        owner.screenshot(path=shot_dir / "imp-ad-008-pc-published.png", animations="disabled")
+        owner.get_by_role("link", name="履歴・証跡", exact=True).click()
+        expect(owner.get_by_role("heading", name="公開操作の監査履歴")).to_be_visible()
+        assert query("SELECT COUNT(*) FROM aut_preregistration_reviews a JOIN question_versions v "
+                     f"ON v.id=a.question_version_id WHERE a.result_id={batch_id} AND v.status='PUBLISHED'") == "47"
+        seeded = subprocess.run(
+            ["vendor/bin/phpunit", "tests/Support/Dev008/AutRegistrationMysqlTest.php",
+             "--filter", "testPublishingAFullPageLeavesTheNextPageInDraft"],
+            env=os.environ | {"AUT006_BROWSER_FIXTURE": "batch-additional"}, text=True, capture_output=True,
+        )
+        assert seeded.returncode == 0, seeded.stdout + seeded.stderr
+        assert owner.goto(origin + quality).ok
+        owner.locator('[data-aut-row]').check()
+        open_confirmation.click()
+        expect(dialog.get_by_text("資格・試験版の初公開なし")).to_be_visible()
+        expect(dialog.get_by_role("checkbox")).to_have_count(0)
+        dialog.get_by_label("本人のパスワード").fill(password)
+        dialog.get_by_role("button", name="公開する", exact=True).click()
+        expect(batch.get_by_role("status").filter(has_text="1件を公開しました")).to_contain_text("初公開なし")
+
+        print("IMP-AD-008 PASS: 47 questions, cross-page selection, result switch, grouped confirmation, "
+              "input recovery, compact result, audit and mobile")
 
         browser.close()
         print("AUT-006 PASS: S051, selection, CSRF, OWNER, rollback, concurrent approval, replacement, pinned learning data and stop")

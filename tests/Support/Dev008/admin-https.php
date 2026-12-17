@@ -37,7 +37,9 @@ if (
                 $container->add(AutPublication::class, static fn() => new AutPublication(
                     $db,
                     static fn(array $r): bool => $db instanceof Connection
-                        && $r['certification'] === 'FIXTURE-CERT' && $r['exam'] === 'FIXTURE-EXAM'
+                        && in_array([$r['certification'], $r['exam']], [
+                            ['FIXTURE-CERT', 'FIXTURE-EXAM'], ['FIXTURE-BATCH-CERT', 'FIXTURE-BATCH-EXAM'],
+                        ], true)
                         && $r['rule_version'] === AutContentPackage::RULE_VERSION,
                 ));
             });
