@@ -1006,6 +1006,9 @@ html:has(.catalog-search-drawer[open]) { overflow: hidden; }
     margin-block-start: .75rem;
     padding-block-start: .65rem;
 }
+.my-learning-bookmark-content {
+    container: bookmark-list / inline-size;
+}
 .my-learning-bookmarks {
     table-layout: fixed;
     overflow-wrap: anywhere;
@@ -1057,6 +1060,73 @@ html:has(.catalog-search-drawer[open]) { overflow: hidden; }
 .my-learning-bookmark-confirm-above {
     inset-block-start: auto;
     inset-block-end: calc(100% + .25rem);
+}
+.my-learning-bookmark-confirm-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: .5rem;
+}
+@container bookmark-list (width < 16rem) {
+    .my-learning-bookmarks,
+    .my-learning-bookmarks tbody,
+    .my-learning-bookmarks tbody tr,
+    .my-learning-bookmarks td {
+        display: block;
+    }
+    .my-learning-bookmarks thead {
+        position: absolute;
+        inline-size: 1px;
+        block-size: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+    }
+    .my-learning-bookmarks tbody tr {
+        --bookmark-trigger-size: max(44px, 1.5rem);
+        position: relative;
+        padding-block: .5rem;
+        border-block-end: 1px solid var(--bs-border-color);
+    }
+    .my-learning-bookmarks td {
+        padding: 0;
+        border: 0;
+    }
+    .my-learning-bookmarks td:first-child {
+        min-block-size: var(--bookmark-trigger-size);
+        margin-block-end: .25rem;
+        padding-inline-end: calc(var(--bookmark-trigger-size) + .5rem);
+        font-weight: 700;
+    }
+    .my-learning-bookmark-row {
+        display: block;
+    }
+    .my-learning-bookmark-remove {
+        position: absolute;
+        inset-block-start: .5rem;
+        inset-inline-end: 0;
+    }
+    .my-learning-bookmark-remove > summary {
+        inline-size: var(--bookmark-trigger-size);
+        block-size: var(--bookmark-trigger-size);
+        min-block-size: 0;
+    }
+    .my-learning-bookmark-confirm {
+        position: fixed;
+        inset: .5rem;
+        z-index: 11;
+        inline-size: auto;
+        block-size: fit-content;
+        max-inline-size: none;
+        max-block-size: calc(100dvh - 1rem);
+        margin: auto;
+        padding: .5rem;
+    }
+    .my-learning-bookmark-confirm-actions {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        justify-content: stretch;
+    }
 }
 .my-learning-bookmark-feedback p {
     margin-block: .5rem 0;

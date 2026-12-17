@@ -9,20 +9,23 @@ $bookmarkUrl = static fn(int $page): string => $dashboardUrl(
 <section class="my-learning-section dashboard-panel" aria-labelledby="learning-bookmarks"
          data-mypage-bookmarks="<?= h($url) ?>">
     <h2 class="h4" id="learning-bookmarks" tabindex="-1">ブックマーク一覧</h2>
-    <div data-bookmark-content>
+    <div class="my-learning-bookmark-content" data-bookmark-content>
         <p class="small text-body-secondary">登録総数 <?= h(number_format($learning['bookmarked'] ?? 0)) ?>件</p>
         <?php if (!$bookmarks['items']) : ?>
             <p class="mb-0">ブックマークした問題はありません。</p>
         <?php else : ?>
-            <table class="table my-learning-bookmarks align-top">
-                <thead>
-                    <tr><th scope="col">資格名</th><th scope="col">問題</th></tr>
+            <table class="table my-learning-bookmarks align-top" role="table">
+                <thead role="rowgroup">
+                    <tr role="row">
+                        <th scope="col" role="columnheader">資格名</th>
+                        <th scope="col" role="columnheader">問題</th>
+                    </tr>
                 </thead>
-                <tbody>
+                <tbody role="rowgroup">
                     <?php foreach ($bookmarks['items'] as $item) : ?>
-                        <tr>
-                            <td><?= h($item['certification']) ?></td>
-                            <td>
+                        <tr role="row">
+                            <td role="cell"><?= h($item['certification']) ?></td>
+                            <td role="cell">
                                 <div class="my-learning-bookmark-row">
                                     <?php if ($item['prompt'] === null) : ?>
                                         <p class="mb-0 text-body-secondary">公開停止・利用不可</p>
@@ -57,7 +60,7 @@ $bookmarkUrl = static fn(int $page): string => $dashboardUrl(
                                         ]) ?>
                                         <?= $this->element('ui/practice_fields', ['fields' => $fields]) ?>
                                         <p class="mb-2">ブックマークを解除しますか？</p>
-                                        <div class="d-flex flex-wrap justify-content-end gap-2">
+                                        <div class="my-learning-bookmark-confirm-actions">
                                             <?= $this->Html->link('キャンセル', $bookmarkUrl($bookmarkPage), [
                                                 'class' => 'btn btn-sm btn-outline-secondary',
                                                 'data-bookmark-cancel' => true,

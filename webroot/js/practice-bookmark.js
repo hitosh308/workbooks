@@ -219,8 +219,13 @@
             if (!expanded) {
                 return;
             }
-            const trigger = expanded.getBoundingClientRect();
             const popup = expanded.querySelector('form');
+            if (getComputedStyle(popup).position === 'fixed') {
+                popup.style.removeProperty('max-height');
+                popup.classList.remove('my-learning-bookmark-confirm-above');
+                return;
+            }
+            const trigger = expanded.getBoundingClientRect();
             const nav = bottomNav?.getBoundingClientRect();
             const bottom = nav?.height ? Math.min(window.innerHeight, nav.top) : window.innerHeight;
             const below = bottom - trigger.bottom;

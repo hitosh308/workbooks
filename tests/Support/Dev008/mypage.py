@@ -237,27 +237,72 @@ def check_bookmarks(owner, other, no_script, origin, container, screenshots, sto
         assert owner.goto(origin + "/mypage?sort=progress&tab=bookmarks").ok
         expect(rows).to_have_count(3)
         assert owner.locator("html").evaluate("node => node.scrollWidth <= window.innerWidth"), width
+        cells = rows.first.get_by_role("cell")
+        assert cells.first.bounding_box()["x"] < cells.last.bounding_box()["x"], width
         owner.screenshot(path=screenshots / f"s021-bookmarks-{width}.png", full_page=True)
         owner.locator("html").evaluate("node => node.style.fontSize = '200%'")
         assert owner.locator("html").evaluate("node => node.scrollWidth <= window.innerWidth"), (width, "200% text")
         if width == 320:
+            owner.set_viewport_size({"width": 320, "height": 568})
+            expect(owner.locator("html")).to_have_css("font-size", "32px")
+            expect(bookmarks.get_by_role("columnheader")).to_have_text(["資格名", "問題"])
+            qualification = cells.first.bounding_box()
+            question = cells.last.bounding_box()
+            table = bookmarks.get_by_role("table").bounding_box()
+            assert question["y"] >= qualification["y"] + qualification["height"]
+            assert question["width"] >= table["width"] * 0.95
             owner.screenshot(path=screenshots / "s021-bookmarks-320-text-200.png", full_page=True)
         else:
             owner.locator("html").evaluate("node => node.style.fontSize = ''")
-        rows.first.locator("summary[aria-label=ブックマーク解除]").click()
+        trigger = rows.first.locator("summary[aria-label=ブックマーク解除]")
+        trigger.click()
         expect(dialog).to_be_visible()
         bounds = dialog.bounding_box()
         assert bounds["x"] >= 0 and bounds["x"] + bounds["width"] <= width, (width, bounds)
-        assert bounds["y"] >= 0 and bounds["y"] + bounds["height"] <= 900, (width, bounds)
-        owner.screenshot(path=screenshots / f"s021-confirm-{width}.png", full_page=True)
-        owner.keyboard.press("Escape")
+        assert bounds["y"] >= 0 and bounds["y"] + bounds["height"] <= owner.viewport_size["height"], (width, bounds)
+        if width != 320:
+            owner.screenshot(path=screenshots / f"s021-confirm-{width}.png", full_page=True)
+            owner.keyboard.press("Escape")
+            expect(dialog).to_have_count(0)
+            continue
+
+        cancel = dialog.get_by_role("link", name="キャンセル")
+        remove = dialog.get_by_role("button", name="解除する")
+        for action in (cancel, remove):
+            expect(action).to_be_in_viewport(ratio=1)
+            bounds = action.bounding_box()
+            assert bounds["width"] >= 44 and bounds["height"] >= 44
+            assert action.evaluate("""node => {
+                const text = document.createRange();
+                text.selectNodeContents(node);
+                return text.getClientRects().length === 1;
+            }""")
+        assert cancel.bounding_box()["y"] < remove.bounding_box()["y"]
+        owner.screenshot(path=screenshots / "s021-confirm-320.png")
+        before_cancel = stored()
+        cancel.click()
         expect(dialog).to_have_count(0)
+        expect(trigger).to_be_focused()
+        expect(bookmarks.get_by_text("登録総数 3件")).to_be_visible()
+        assert stored() == before_cancel
+
+        owner.evaluate("window.inPlaceBookmarkUpdate = true")
+        trigger.click()
+        with owner.expect_response(primary_api) as response:
+            remove.click()
+        assert response.value.ok
+        expect(rows).to_have_count(2)
+        expect(bookmarks.get_by_text("登録総数 2件")).to_be_visible()
+        expect(rows.locator(f'a[href="{primary}"]')).to_have_count(0)
+        expect(owner.get_by_role("link", name="ブックマーク一覧", exact=True)).to_have_attribute("aria-current", "page")
+        assert owner.evaluate("window.inPlaceBookmarkUpdate") is True
+        owner.screenshot(path=screenshots / "s021-removed-320-text-200.png", full_page=True)
 
     assert no_script.goto(mypage).ok
     no_script_bookmarks = no_script.get_by_role("region", name="ブックマーク一覧")
     confirm_removal(no_script, no_script_bookmarks.locator("tbody tr").first)
     expect(no_script).to_have_url(mypage + "#learning-bookmarks")
-    expect(no_script_bookmarks.get_by_text("登録総数 2件")).to_be_visible()
+    expect(no_script_bookmarks.get_by_text("登録総数 1件")).to_be_visible()
 
 
 def run(origin, container, executable, fixtures, screenshots):

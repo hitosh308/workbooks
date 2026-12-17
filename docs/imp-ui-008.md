@@ -73,3 +73,15 @@ PHP 8.4.28、隔離MySQL 8.4.13、Chromium 156と架空データを使用した�
 | 解除確認 | [1280px](ui-design/imp-ui-008-fix01/s021-confirm-1280.png) | [390px](ui-design/imp-ui-008-fix01/s021-confirm-390.png) · [320px・文字サイズ200%](ui-design/imp-ui-008-fix01/s021-confirm-320.png) |
 
 PMレビューとオーナー承認を待つ。次回は最新PR HEADの全回帰CIの結果と所要時間を確認する。[ブランチのCI一覧](https://github.com/hitosh308/workbooks/actions?query=branch%3Afix%2Fimp-ui-008-fix01)
+
+### 320px・文字サイズ200%の追加対応
+
+一覧の表示領域が本文文字サイズの16倍を下回る場合は、資格名と解除アイコンを上段に配置し、問題文は下段の全幅を使う。通常のPC・スマートフォンでは従来の2列で表示する。狭い表示では確認ポップアップを画面内に配置し、「キャンセル」と「解除する」を上下に並べる。
+
+隔離MySQLとChromiumのDEV-013（35.9秒）で、320×568px・文字サイズ200%のときに問題文が行の全幅を使い、両ボタンのラベルがそれぞれ1行で画面内に収まることを確認した。「キャンセル」を押すと件数と保存データが維持され、解除アイコンにフォーカスが戻る。「解除する」を押すと既存APIが成功し、画面再読込みなしで対象行と件数が更新された。1280px・390pxの通常表示では従来の列配置と確認表示を確認した。
+
+DEV-012（42.1秒）で既存の演習・復習画面のブックマーク、非同期の再送、複数タブとの競合、認可を確認した。PHP・JavaScript・Pythonの構文検査と `git diff --check` も成功した。
+
+[一覧](ui-design/imp-ui-008-fix01/s021-bookmarks-320-text-200.png) · [解除確認](ui-design/imp-ui-008-fix01/s021-confirm-320.png) · [解除後](ui-design/imp-ui-008-fix01/s021-removed-320-text-200.png)
+
+追加対応の基点 `cca80b9` の全回帰CIは17ジョブ成功、所要時間5分24秒。[基点のCI](https://github.com/hitosh308/workbooks/actions/runs/49959950075) · [PR #145](https://github.com/hitosh308/workbooks/pull/145)
