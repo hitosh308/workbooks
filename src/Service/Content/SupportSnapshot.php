@@ -80,11 +80,11 @@ final class SupportSnapshot
     }
 
     /**
-     * Serialize the same DB read view for support.zip and preregistration comparisons.
+     * Serialize the DB read view for support.zip.
      *
      * @return array{coverage:string,counts:array<string,int>}
      */
-    public static function read(Connection $db, StreamInterface $authoring, int $limit): array
+    private static function read(Connection $db, StreamInterface $authoring, int $limit): array
     {
         $counts = ContentExport::write($db, $authoring, $limit);
         $coverage = SupportCoverage::collect($db);

@@ -41,6 +41,7 @@ if ($command === '--help' && $argc === 2) {
     echo "Fixed file roles: support, results (queue.json is managed by queue commands)\n";
     echo "Staging queue commands: queue-initialize, queue-state, queue-tick, queue-register,\n";
     echo "  queue-hold, queue-resume, queue-official\n";
+    echo "Owner-approved staging recovery: queue-recover-aut-req-011\n";
     echo "Owner issuance: queue-tick --manual-issue (bypass only the JST daily limit)\n";
     echo "Staging production configuration (requires the private CLI account):\n";
     echo "  production-config-master CERT EXAM\n";
@@ -56,6 +57,7 @@ $expected = [
     'register-package' => 3, 'resend-results' => 2,
     'queue-initialize' => 2, 'queue-state' => 2, 'queue-tick' => 2, 'queue-register' => 2,
     'queue-hold' => 2, 'queue-resume' => 2, 'queue-official' => 2,
+    'queue-recover-aut-req-011' => 2,
     'production-config-master' => 4, 'production-config-dry-run' => 3, 'production-config-apply' => 10,
     'production-config-rollback' => 2, 'production-config-queue' => 5, 'production-config-index-sha' => 2,
 ];
@@ -76,7 +78,7 @@ $automation = $configOperation || $queueOperation
     || in_array($command, ['refresh-support', 'register-package', 'resend-results'], true);
 $target = match ($command) {
     'list' => 'pending',
-    'queue-register' => 'queue',
+    'queue-register', 'queue-recover-aut-req-011' => 'queue',
     'refresh-support' => 'support',
     'resend-results' => 'results',
     'metadata', 'download', 'register-package' => 'sha256:' . hash('sha256', $id),
@@ -221,7 +223,9 @@ try {
         }
         if ($queueOperation) {
             $input = [];
-            if (!in_array($command, ['queue-initialize', 'queue-register', 'queue-tick', 'queue-official'], true)) {
+            if (!in_array($command, [
+                'queue-initialize', 'queue-register', 'queue-tick', 'queue-official', 'queue-recover-aut-req-011',
+            ], true)) {
                 $bytes = stream_get_contents(STDIN, 1048577);
                 QueueDocument::check(is_string($bytes) && strlen($bytes) <= 1048576, 'queue_capacity');
                 $input = trim($bytes) === '{}' ? [] : QueueDocument::decode($bytes);
@@ -316,7 +320,7 @@ try {
         'failed',
         $reason ?? ($failure instanceof DriveFailure ? $failure->category : 'private_configuration'),
         $failure instanceof DriveFailure && $failure->updateUnconfirmed,
-        in_array($command, ['queue-tick', 'queue-register'], true) ? [
+        in_array($command, ['queue-tick', 'queue-register', 'queue-recover-aut-req-011'], true) ? [
             'outcome' => $failure instanceof DriveFailure && $failure->retryable ? 'retry_pending' : 'needs_attention',
         ] : [],
     );
@@ -324,7 +328,7 @@ try {
     exit(1);
 }
 ob_end_clean();
-if (in_array($command, ['queue-tick', 'queue-register'], true)) {
+if (in_array($command, ['queue-tick', 'queue-register', 'queue-recover-aut-req-011'], true)) {
     $state = $result['state'] ?? null;
     $audit('succeeded', $result['error'] ?? null, details: [
         'outcome' => match (true) {

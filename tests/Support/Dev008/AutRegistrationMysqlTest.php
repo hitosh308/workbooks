@@ -211,7 +211,6 @@ final class AutRegistrationMysqlTest extends DriveClientTest
                     $path,
                     'staging',
                     $file,
-                    self::LIMIT,
                     static fn() => $trusted,
                     static function (): void {
                     },
@@ -981,7 +980,6 @@ final class AutRegistrationMysqlTest extends DriveClientTest
             $path,
             'staging',
             $file,
-            self::LIMIT,
             static fn() => $evidence instanceof AutRegistrationRequest ? $evidence : new AutRegistrationRequest(
                 'staging',
                 $binding['request_id'],
@@ -1932,17 +1930,51 @@ final class AutRegistrationMysqlTest extends DriveClientTest
         self::assertSame(0, $this->questionCount());
     }
 
-    public function testMissingMastersAreHeldAndLatestDigestPreventsRegistration(): void
+    public function testMissingMastersAreHeld(): void
     {
         $this->fixture(seed: false);
         $this->pack();
         self::assertSame('draft_conflict', $this->registerPackage()['registration']['error']);
         self::assertSame(0, $this->questionCount());
-        $this->seedMasters();
-        $this->documents['manifest.json']['package_id'] = 'dc02920b-715f-4000-b50a-9e105ec88825';
-        $this->pack(comment: 'Database changed after the support snapshot');
-        self::assertSame('support_stale', $this->registerPackage()['registration']['error']);
         self::assertSame(0, $this->reviewCount());
+    }
+
+    #[TestWith(['certification'])]
+    #[TestWith(['publication'])]
+    #[TestWith(['version'])]
+    public function testUnrelatedDatabaseChangesAllowLegacyRegistration(string $change): void
+    {
+        $this->fixture();
+        $this->pack();
+        $db = $this->db;
+        $cert = $db->execute("SELECT id,name,description FROM certifications WHERE code='sample-ai'")->fetch('assoc');
+        $question = $db->execute("SELECT q.id,q.status FROM questions q WHERE q.code='sample-1'
+            AND q.certification_id=?", [$cert['id']])->fetch('assoc');
+        $versionId = null;
+        try {
+            if ($change === 'certification') {
+                $db->update('certifications', ['name' => '別資格の新名称', 'description' => '説明の更新'], ['id' => $cert['id']]);
+            } elseif ($change === 'publication') {
+                $db->update('questions', ['status' => 'SUSPENDED'], ['id' => $question['id']]);
+            } else {
+                $db->execute("INSERT INTO question_versions (question_id,version_no,knowledge_item_id,question_type,
+                    body,explanation,difficulty,shuffle_enabled,content_hash,status,created,modified)
+                    SELECT question_id,2,knowledge_item_id,question_type,'unrelated version',explanation,difficulty,
+                    shuffle_enabled,UNHEX(SHA2('unrelated version',256)),'DRAFT',UTC_TIMESTAMP(),UTC_TIMESTAMP()
+                    FROM question_versions WHERE question_id=? AND version_no=1", [$question['id']]);
+                $versionId = $db->execute('SELECT LAST_INSERT_ID()')->fetchColumn(0);
+            }
+            $result = $this->registerPackage()['registration'];
+            self::assertSame('REGISTERED', $result['status'], self::encode($result));
+            self::assertSame(2, $result['counts']['registered']);
+            self::assertSame(2, $this->reviewCount());
+        } finally {
+            $db->update('certifications', ['name' => $cert['name'], 'description' => $cert['description']], ['id' => $cert['id']]);
+            $db->update('questions', ['status' => $question['status']], ['id' => $question['id']]);
+            if ($versionId !== null) {
+                $db->delete('question_versions', ['id' => $versionId]);
+            }
+        }
     }
 
     public function testMasterChangesAndMissingPersistedScopeLeaveNoDrafts(): void
@@ -2046,13 +2078,14 @@ final class AutRegistrationMysqlTest extends DriveClientTest
 
             public function execute(string $sql, array $params = [], array $types = []): StatementInterface
             {
-                if ($this->beforePlanning !== null && str_contains($sql, 'CAST(v.body AS BINARY)')) {
+                $statement = parent::execute($sql, $params, $types);
+                if ($this->beforePlanning !== null && str_contains($sql, 'FROM question_version_media FORCE INDEX')) {
                     $check = $this->beforePlanning;
                     $this->beforePlanning = null;
                     $check();
                 }
 
-                return parent::execute($sql, $params, $types);
+                return $statement;
             }
 
             public function commitTransaction(): bool
@@ -2091,7 +2124,7 @@ final class AutRegistrationMysqlTest extends DriveClientTest
             ) {
                 try {
                     $other->execute($sql);
-                    self::fail('Concurrent content write was allowed after the comparison.');
+                    self::fail('Concurrent content write was allowed after the registration locks.');
                 } catch (QueryException $failure) {
                     self::assertStringContainsString('Lock wait timeout exceeded', $failure->getMessage());
                     $blocked[] = $sql;
@@ -2134,7 +2167,7 @@ final class AutRegistrationMysqlTest extends DriveClientTest
                 ...json_decode($argv[3], true, flags: JSON_THROW_ON_ERROR)
             );
             App\Service\Content\AutRegistration::process(
-                $db, $argv[1], $argv[1] . '/completion.zip', 'staging', $record, 33554432,
+                $db, $argv[1], $argv[1] . '/completion.zip', 'staging', $record,
                 static fn() => $request, static fn() => null
             );
             PHP;
