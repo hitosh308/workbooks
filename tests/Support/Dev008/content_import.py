@@ -307,6 +307,7 @@ def verify(origin, container, directory, manager, other):
     expect(manager).to_have_url(origin + f"/admin/imports/{warned['batch_id']}/commit?{context}")
     expect(manager.get_by_role("navigation", name="問題の管理項目").locator("[aria-current=page]")).to_have_text("一括登録")
     manager.get_by_role("link", name="登録履歴へ").click()
+    expect(manager.get_by_role("heading", name="自分の登録履歴（最新100件）")).to_be_visible()
     manager.get_by_role("link", name=similar_package["manifest"]["package_id"], exact=True).click()
     expect(manager).to_have_url(origin + f"/admin/imports/{warned['batch_id']}?{context}")
     saved = manager.request.get(base + "/" + warned["batch_id"]).json()["data"]

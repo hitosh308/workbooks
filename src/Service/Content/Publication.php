@@ -303,11 +303,19 @@ final class Publication
      * @param array<string,mixed> $input Selections with the displayed revision and owner's decisions.
      * @return array{id:int,group:string}
      */
-    public function approveAut(array $input, int $admin): array
+    public function approveAut(array $input, int $admin, ?QuestionScope $scope = null): array
     {
         $aut = $this->aut ??= new AutPublication($this->db);
         $aut->reset();
-        $targets = $aut->select($input);
+        $targets = $aut->select($input, $scope);
+        foreach ($targets as $version => [$target]) {
+            if (
+                in_array('DRAFT', [$target['cert_status'], $target['exam_status']], true)
+                && ($input['parents'][$version] ?? null) !== '1'
+            ) {
+                throw new AdminDenied('下書きの資格・試験版を初公開するか確認してください。', 409);
+            }
+        }
         $group = Text::uuid();
         foreach ($targets as $version => [$target, $basis, $review]) {
             $prior = $target['active']['question_version_id'] ?? null;
@@ -386,27 +394,50 @@ final class Publication
             return null;
         }
         $rows = $this->db->execute(
-            "SELECT p.admin_id,p.created,a.reason FROM publication_events a
+            "SELECT p.admin_id,p.created,a.reason,c.id AS cert_id,e.id AS exam_id,
+                    c.name AS certification,e.name AS exam FROM publication_events a
              JOIN publication_events p ON p.approval_group_uuid=a.approval_group_uuid
                  AND p.target_id=a.target_id AND p.target_type='question_versions' AND p.action='publish'
+             LEFT JOIN exam_questions i ON i.id=JSON_EXTRACT(IF(JSON_VALID(a.reason),a.reason,NULL),'$.inclusion')
+             LEFT JOIN exam_versions e ON e.id=i.exam_version_id LEFT JOIN certifications c ON c.id=e.certification_id
              WHERE a.approval_group_uuid=? AND a.action='adopt-preregistration' ORDER BY a.id",
             [$group],
         )->fetchAll('assoc');
         if (!$rows) {
             return null;
         }
-        $members = [];
+        $initial = $this->db->execute(
+            "SELECT target_type,target_id FROM publication_events WHERE approval_group_uuid=?
+            AND action='publish' AND previous_status='DRAFT' AND new_status='PUBLISHED'
+            AND target_type IN ('certifications','exam_versions')",
+            [$group],
+        )->fetchAll('assoc');
+        $opened = [];
+        foreach ($initial as $event) {
+            $opened[$event['target_type']][$event['target_id']] = true;
+        }
+        $members = $summary = [];
         foreach ($rows as $row) {
             $adoption = json_decode($row['reason'], true, flags: JSON_THROW_ON_ERROR);
-            $members[] = ['review' => $adoption['review'], 'code' => $adoption['record']['question_code'],
-                'version' => $adoption['record']['version_no'], 'inclusion' => $adoption['record']['inclusion_id']];
+            $record = $adoption['record'];
+            $target = $row['exam_id'] ?? $record['certification'] . '/' . $record['exam'];
+            $summary[$target] ??= [
+                'certification' => $row['certification'] ?? $record['certification'],
+                'exam' => $row['exam'] ?? $record['exam'],
+                'count' => 0,
+                'certOpened' => isset($opened['certifications'][$row['cert_id']]),
+                'examOpened' => isset($opened['exam_versions'][$row['exam_id']]),
+            ];
+            $summary[$target]['count']++;
+            $members[] = ['review' => $adoption['review'], 'code' => $record['question_code'],
+                'version' => $record['version_no'], 'inclusion' => $record['inclusion_id']];
         }
 
         $first = json_decode($rows[0]['reason'], true, flags: JSON_THROW_ON_ERROR);
 
         return [
             'group' => $group, 'admin' => $rows[0]['admin_id'], 'result' => $first['record']['registration_result_id'],
-            'created' => $rows[0]['created'], 'members' => $members,
+            'created' => $rows[0]['created'], 'members' => $members, 'summary' => array_values($summary),
         ];
     }
 

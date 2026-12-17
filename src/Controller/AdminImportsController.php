@@ -35,42 +35,87 @@ final class AdminImportsController extends AdminController
     /** Display the upload form and scoped history. */
     public function index(?AutPublication $autService = null): Response
     {
+        return $this->importIndex($autService);
+    }
+
+    /** @param array<mixed>|null $selection Posted selection for an authorized business error. */
+    private function importIndex(
+        ?AutPublication $autService,
+        ?AdminDenied $error = null,
+        ?int $resultId = null,
+        ?array $selection = null,
+    ): Response {
         $index = function (
             ImportBatches $batches,
             int $admin,
             ImportFiles $files,
             ?QuestionScope $scope,
-        ) use ($autService): array {
-            $history = ['history' => $batches->history($admin)];
-            if (!$this->request->getParam('reviews')) {
-                return $history;
+        ) use (
+            $autService,
+            $error,
+            $resultId,
+            $selection,
+): array {
+            if ($error === null && !$this->request->getParam('reviews')) {
+                return ['panel' => $this->request->getQuery('panel') === 'history' ? 'history' : 'upload',
+                    'history' => $batches->history($admin)];
             }
-            $beforeReview = filter_var($this->request->getQuery('before_review'), FILTER_VALIDATE_INT);
-            $beforeEvent = filter_var($this->request->getQuery('before_event'), FILTER_VALIDATE_INT);
+            $panel = $error === null ? $this->qualityPanel() : 'aut';
+            $publication = new Publication($this->db);
+            if ($panel !== 'aut') {
+                $history = $panel === 'reviews' ? $batches->history($admin) : [];
+
+                return compact('panel', 'history') + $publication->dashboard(
+                    AutPublication::id($this->request->getQuery('before_review')) ?? PHP_INT_MAX,
+                    AutPublication::id($this->request->getQuery('before_event')) ?? PHP_INT_MAX,
+                    $this->request->getQuery('group'),
+                    $scope,
+                );
+            }
 
             $role = $this->db->execute('SELECT role FROM admins WHERE id=?', [$admin])->fetchColumn(0);
-            $publication = new Publication($this->db);
-            $approval = $publication->autResult($this->request->getQuery('aut_group'));
+            $approval = $error === null ? $publication->autResult($this->request->getQuery('aut_group')) : null;
             $aut = ($autService ?? new AutPublication($this->db))->dashboard(
-                AutPublication::id($this->request->getQuery('aut_result')) ?? $approval['result'] ?? 0,
+                $resultId ?? AutPublication::id($this->request->getQuery('aut_result')) ?? $approval['result'] ?? 0,
                 AutPublication::id($this->request->getQuery('aut_before')) ?? PHP_INT_MAX,
                 AutPublication::id($this->request->getQuery('aut_page')) ?? 1,
                 $role === 'OWNER',
                 $scope,
+                AutPublication::DISPLAY_PAGE_SIZE,
             );
-            if ($scope !== null && (int)($aut['package']['id'] ?? 0) !== ($approval['result'] ?? 0)) {
+            if ((int)($aut['package']['id'] ?? 0) !== ($approval['result'] ?? 0)) {
                 $approval = null;
             }
 
-            return $history + ['aut' => $aut, 'autApproval' => $approval] + $publication->dashboard(
-                $beforeReview ?: PHP_INT_MAX,
-                $beforeEvent ?: PHP_INT_MAX,
-                $this->request->getQuery('group'),
-                $scope,
-            );
+            $selected = $selection === null ? null : array_keys(array_intersect_key(
+                array_fill_keys(array_filter($selection, 'is_string'), true),
+                $aut['candidates'],
+            ));
+
+            return compact('panel', 'aut') + ['autApproval' => $approval, 'autError' => $error?->getMessage(),
+                'autSelected' => $selected];
         };
 
-        return $this->handle('import-history', $index);
+        return $this->handle(
+            'import-history',
+            $index,
+            status: $error?->getCode() ?? 200,
+            reviewOverride: $error === null ? null : true,
+        );
+    }
+
+    /** Route current tabs and earlier history URLs to their corresponding view. */
+    private function qualityPanel(): string
+    {
+        $panel = $this->request->getQuery('panel');
+        if (in_array($panel, ['aut', 'manual', 'history', 'reviews'], true)) {
+            return $panel;
+        }
+        if ($this->request->getQuery('group') || $this->request->getQuery('before_event')) {
+            return 'history';
+        }
+
+        return $this->request->getQuery('before_review') ? 'manual' : 'aut';
     }
 
     /** Submit a human quality decision through the same authenticated admission gate. */
@@ -97,9 +142,10 @@ final class AdminImportsController extends AdminController
                 $query['group'] = $input['group'];
             }
 
-            return $this->qualityRedirect($query, in_array($operation, ['approve', 'publish'], true)
-                ? '#approval-sets'
-                : '#manual-reviews');
+            $history = in_array($operation, ['approve', 'publish'], true);
+            $query['panel'] = $history ? 'history' : 'manual';
+
+            return $this->qualityRedirect($query, $history ? '#approval-sets' : '#manual-reviews');
         } catch (AdminDenied $error) {
             return $this->rejected($error);
         }
@@ -114,11 +160,11 @@ final class AdminImportsController extends AdminController
                 $this->token,
                 'quality-aut-' . $operation,
                 function (int $admin) use ($operation, $input, $autService): array {
-                    $this->questionScope();
+                    $scope = $this->questionScope();
                     $publication = new Publication($this->db, $autService);
 
                     return $operation === 'publish'
-                        ? $publication->approveAut($input, $admin)
+                        ? $publication->approveAut($input, $admin, $scope)
                         : $publication->change($operation, $input, $admin, aut: true);
                 },
                 password: is_string($input['current'] ?? null) ? $input['current'] : '',
@@ -131,10 +177,22 @@ final class AdminImportsController extends AdminController
             $query = array_filter([
                 'aut_result' => AutPublication::id($input['result'] ?? null),
                 'aut_group' => $result['group'] ?? null,
-            ]) + $this->qualityQuery();
+            ]) + array_intersect_key($this->qualityQuery(), array_flip([
+                'cert', 'exam', 'aut_result', 'aut_before', 'aut_page',
+            ]));
 
             return $this->qualityRedirect($query, '#aut-publication');
         } catch (AdminDenied $error) {
+            if ($operation === 'publish' && in_array($error->getCode(), [409, 422], true)) {
+                return $this->importIndex(
+                    $autService,
+                    $error,
+                    AutPublication::id($input['result'] ?? null) ?? 0,
+                    is_array($input['selected'] ?? null)
+                        ? array_slice($input['selected'], 0, AutPublication::PAGE_SIZE) : [],
+                );
+            }
+
             return $this->rejected($error);
         }
     }
@@ -143,6 +201,10 @@ final class AdminImportsController extends AdminController
     private function qualityQuery(): array
     {
         $query = [];
+        $panel = $this->request->getQuery('panel');
+        if (in_array($panel, ['aut', 'manual', 'history', 'reviews'], true)) {
+            $query['panel'] = $panel;
+        }
         foreach (['cert', 'exam', 'before_review', 'before_event', 'aut_result', 'aut_before', 'aut_page'] as $key) {
             $value = $this->request->getQuery($key);
             if (AutPublication::id($value) !== null) {
@@ -228,14 +290,18 @@ final class AdminImportsController extends AdminController
     }
 
     /** Dispatch through the shared authority and transaction boundary. */
-    private function handle(string $action, Closure $work): Response
-    {
+    private function handle(
+        string $action,
+        Closure $work,
+        int $status = 200,
+        ?bool $reviewOverride = null,
+    ): Response {
         $api = str_starts_with($this->request->getUri()->getPath(), '/admin/api/');
         try {
             $files = null;
             $scope = null;
             $listState = [];
-            $review = (bool)$this->request->getParam('reviews');
+            $review = $reviewOverride ?? (bool)$this->request->getParam('reviews');
             $run = function (int $admin) use ($work, $review, $api, &$files, &$scope, &$listState) {
                 $scope = $api ? null : $this->questionScope();
                 if ($scope !== null) {
@@ -262,6 +328,8 @@ final class AdminImportsController extends AdminController
             $this->set($result + compact('scope', 'listState') + [
                 'operation' => Text::uuid(), 'qualityQuery' => $this->qualityQuery(),
             ]);
+
+            $this->setResponse($this->response->withStatus($status));
 
             return $this->render('index');
         } catch (AdminDenied $error) {

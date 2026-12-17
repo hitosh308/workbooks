@@ -205,7 +205,7 @@ def verify(origin, container, directory, manager, password, learner, second, sec
             if panel != "imports":
                 tab.click()
             expect(tab).to_have_attribute("aria-current", "page")
-            expect(question_tabs.get_by_role("link")).to_have_count(3)
+            expect(question_tabs.get_by_role("link")).to_have_count(4)
             sidebar = manager.locator('aside nav [aria-current="page"]')
             assert sidebar.evaluate_all("links => links.map(a => a.pathname)") == ["/admin/questions"] * 2
             if panel == "questions":

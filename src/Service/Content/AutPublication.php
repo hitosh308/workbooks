@@ -19,6 +19,7 @@ final class AutPublication
     public const CONTRACT = 'aut-preregistration-publication-1';
     public const REASON = '自動制作問題の公開承認';
     public const PAGE_SIZE = 100;
+    public const DISPLAY_PAGE_SIZE = 20;
 
     /**
      * @var array<int,array<string,mixed>>
@@ -48,6 +49,7 @@ final class AutPublication
         int $page,
         bool $owner,
         ?QuestionScope $scope = null,
+        int $pageSize = self::PAGE_SIZE,
     ): array {
         $scopeSql = '';
         $scopeParams = [];
@@ -57,28 +59,42 @@ final class AutPublication
                 WHERE m.result_id=r.id AND e.certification_id=? AND (? IS NULL OR e.id=?))';
             $scopeParams = [$scope->certification, $scope->exam, $scope->exam];
         }
+        $receiptFields = "SELECT r.id,r.status,r.processed_at,c.name AS certification_name,e.name AS exam_name,
+            CASE WHEN JSON_VALID(CONVERT(r.reviews USING utf8mb4))
+                THEN JSON_UNQUOTE(JSON_EXTRACT(CONVERT(r.reviews USING utf8mb4),'$.created_at'))
+            END AS created_at
+            FROM aut_registration_results r
+            LEFT JOIN exam_questions i ON i.id=(
+                SELECT a.exam_question_id FROM aut_preregistration_reviews a
+                WHERE a.result_id=r.id ORDER BY a.question_version_id LIMIT 1
+            )
+            LEFT JOIN exam_versions e ON e.id=i.exam_version_id
+            LEFT JOIN certifications c ON c.id=e.certification_id";
         $receipts = $this->db->execute(
-            "SELECT id,package_id,request_id,status,processed_at FROM aut_registration_results r
-             WHERE id<? $scopeSql ORDER BY id DESC LIMIT 21",
+            "$receiptFields WHERE r.id<? $scopeSql ORDER BY r.id DESC LIMIT 21",
             [$before, ...$scopeParams],
         )->fetchAll('assoc');
         $older = count($receipts) > 20 ? (int)$receipts[19]['id'] : null;
-        $receipts = array_slice($receipts, 0, 20);
+        $receipts = array_column(array_slice($receipts, 0, 20), null, 'id');
         if ($resultId === 0) {
-            $resultId = (int)($receipts[0]['id'] ?? 0);
-        } elseif (
-            $scope !== null && !$this->db->execute(
-                "SELECT 1 FROM aut_registration_results r WHERE id=? $scopeSql",
+            $resultId = (int)(array_key_first($receipts) ?? 0);
+        } elseif (!isset($receipts[$resultId])) {
+            $selected = $this->db->execute(
+                "$receiptFields WHERE r.id=? $scopeSql",
                 [$resultId, ...$scopeParams],
-            )->fetchColumn(0)
-        ) {
-            $resultId = 0;
+            )->fetch('assoc');
+            if ($selected) {
+                $receipts = [$resultId => $selected] + $receipts;
+            } else {
+                $resultId = 0;
+            }
         }
         $package = $resultId ? $this->receiptRow($resultId, false) : null;
         $receipt = null;
         $issue = null;
         $counts = ['published' => 0, 'pending' => 0, 'held' => 0];
-        $rows = [];
+        $rows = $candidates = $warnings = [];
+        $pages = 1;
         if ($package && $package['status'] === 'REGISTERED') {
             try {
                 $receipt = $this->documents($package);
@@ -89,7 +105,8 @@ final class AutPublication
             if ($receipt !== null && !$this->sameMemberSet($receipt, array_column($mapping, 'production_id'))) {
                 $issue = '登録結果と問題版・収録の対応件数が一致しません。';
             }
-            $page = min($page, max(1, (int)ceil(count($mapping) / self::PAGE_SIZE)));
+            $pages = max(1, (int)ceil(count($mapping) / $pageSize));
+            $page = min($page, $pages);
             foreach (array_values($mapping) as $index => $row) {
                 $version = (int)$row['question_version_id'];
                 $row['review'] = $receipt['reviews'][$row['production_id']] ?? null;
@@ -99,7 +116,7 @@ final class AutPublication
                 $row['maintenance'] = null;
                 $row['blocked'] = $issue;
                 $state = 'held';
-                $visible = intdiv($index, self::PAGE_SIZE) + 1 === $page;
+                $visible = intdiv($index, $pageSize) + 1 === $page;
                 if ($row['status'] === 'PUBLISHED' && $row['inclusion_status'] === 'ACTIVE') {
                     $state = 'published';
                 } elseif ($receipt !== null && $issue === null) {
@@ -108,11 +125,30 @@ final class AutPublication
                         $this->requireWorkflow($target, false);
                         $row['basis'] = $basis;
                         $state = 'pending';
+                        if ($owner) {
+                            $candidates[$version . ':' . $basis['revision']] = [
+                                'target' => $row['certification_id'] . ':' . $row['exam_id'],
+                                'certification' => $row['certification_name'], 'exam' => $row['exam_name'],
+                                'certDraft' => $row['cert_status'] === 'DRAFT',
+                                'examDraft' => $row['exam_status'] === 'DRAFT',
+                                'replacement' => $target['active'] === null ? null : [
+                                    'body' => mb_strimwidth($target['content']['body'], 0, 96, '…'),
+                                    'prior' => (int)$row['prior_no'], 'version' => (int)$row['version_no'],
+                                    'change' => $target['change_type'], 'reason' => $target['change_reason'],
+                                ],
+                            ];
+                        }
                     } catch (AdminDenied $error) {
                         $row['blocked'] = $error->getMessage();
                     }
                 }
                 $counts[$state]++;
+                if ($row['blocked'] !== null) {
+                    // The full message (including any matching codes) is available in the row details.
+                    $message = str_starts_with($row['blocked'], '本文一致候補があります。')
+                        ? '本文一致候補があります。' : $row['blocked'];
+                    $warnings[$message] = ($warnings[$message] ?? 0) + 1;
+                }
                 if ($visible) {
                     $row['content'] = $target['content'] ?? QuestionContent::read($this->db, $version);
                     if (
@@ -132,7 +168,20 @@ final class AutPublication
             }
         }
 
-        return compact('receipts', 'older', 'package', 'receipt', 'rows', 'counts', 'page', 'owner', 'issue');
+        return compact(
+            'receipts',
+            'older',
+            'package',
+            'receipt',
+            'rows',
+            'counts',
+            'page',
+            'pages',
+            'owner',
+            'issue',
+            'candidates',
+            'warnings',
+        );
     }
 
     /**
@@ -141,7 +190,7 @@ final class AutPublication
      * @param array<string,mixed> $input Submitted selections and optional version decisions.
      * @return array<int,array{array<string,mixed>,array<string,mixed>,array<string,mixed>}>
      */
-    public function select(array $input): array
+    public function select(array $input, ?QuestionScope $scope = null): array
     {
         $id = self::id($input['result'] ?? null);
         $selected = $input['selected'] ?? [];
@@ -165,7 +214,10 @@ final class AutPublication
         $targets = [];
         foreach ($claims as $version => $revision) {
             $member = $mapping[$version] ?? null;
-            if ($member === null) {
+            if (
+                $member === null || ($scope !== null && ((int)$member['certification_id'] !== $scope->certification
+                    || ($scope->exam !== null && (int)$member['exam_id'] !== $scope->exam)))
+            ) {
                 throw new AdminDenied('選択した問題が登録結果と一致しません。', 409);
             }
             try {
@@ -303,10 +355,12 @@ final class AutPublication
                 v.status,v.version_no,v.change_type,v.change_reason,v.predecessor_version_id,
                 prior.version_no AS prior_no,prior.id AS prior_id,
                 q.code AS question_code,c.code AS certification,e.code AS exam,
-                c.status AS cert_status,e.status AS exam_status,
+                c.status AS cert_status,e.status AS exam_status,c.id AS certification_id,e.id AS exam_id,
+                c.name AS certification_name,e.name AS exam_name,k.name AS knowledge_name,
                 i.status AS inclusion_status,v.approved_quality_review_id
             FROM aut_preregistration_reviews a JOIN question_versions v ON v.id=a.question_version_id
             JOIN questions q ON q.id=v.question_id JOIN exam_questions i ON i.id=a.exam_question_id
+            JOIN knowledge_items k ON k.id=v.knowledge_item_id
             JOIN exam_versions e ON e.id=i.exam_version_id JOIN certifications c ON c.id=e.certification_id
             LEFT JOIN exam_questions active ON active.exam_version_id=i.exam_version_id
                 AND active.question_id=q.id AND active.status='ACTIVE'

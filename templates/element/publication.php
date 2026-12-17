@@ -1,3 +1,4 @@
+<?php if ($panel === 'manual') : ?>
 <h2 id="manual-reviews">問題版別レビュー</h2>
 <?php if (!$reviews) : ?>
     <p>表示できるレビューはありません。</p>
@@ -11,7 +12,7 @@
     $selected = [['selected[]' => (string)$id]];
     $warnItems = array_filter($r['items'], static fn(array $item): bool => $item['result'] === 'WARN' && !$item['resolved_at']);
     ?>
-<fieldset class="border rounded p-3 mb-3">
+<fieldset class="border rounded p-3 mb-3" id="review-<?= $id ?>">
 <legend class="float-none w-auto"><?= h($record['question_code'] . ' 第' . $record['version_no'] . '版') ?></legend>
 <label><input type="checkbox" name="selected[]" value="<?= $id ?>"> レビュー #<?= $id ?> を選択</label>
 <p><?= $this->element('admin_status', ['status' => $r['status']]) ?> · <?= h($record['certification'] . ' / ' . $record['exam'] . ' · ' . $r['result'] . ' · ' . $record['score'] . '点') ?></p>
@@ -81,9 +82,10 @@
 <?php if (count($reviews) === 100) : ?>
 <?= $this->Html->link('以前のレビュー', $url(changes: ['before_review' => (int)end($reviews)['id']], anchor: '#manual-reviews')) ?>
 <?php endif; ?>
+<?php elseif ($panel === 'history') : ?>
 <h2 id="approval-sets">承認セットの公開</h2>
 <?= $this->Form->create(null, ['url' => '/admin/quality#approval-sets', 'type' => 'get']) ?>
-<?php foreach (array_diff_key($context, ['group' => true]) as $name => $value) : ?>
+<?php foreach (['panel' => 'history'] + array_diff_key($context, ['group' => true]) as $name => $value) : ?>
     <?= $this->Form->hidden($name, ['value' => $value]) ?>
 <?php endforeach; ?>
 <?= $this->Ui->adminControl('group', ['label' => '承認セットID', 'value' => $group, 'required' => true]) ?>
@@ -127,5 +129,25 @@
 管理者 #<?= (int)$event['admin_id'] ?> <?php if ($event['approval_group_uuid']) : ?><?= $this->Html->link('承認セット ' . $event['approval_group_uuid'], $groupUrl) ?><?php endif; ?> <?= h($reason) ?></li>
 <?php endforeach; ?></ul>
 <?php if (count($events) === 100) : ?>
-<?= $this->Html->link('以前の監査履歴', $url(changes: ['before_event' => (int)end($events)['id']], anchor: '#publication-history')) ?>
+<?= $this->Html->link('以前の監査履歴', $url(changes: ['panel' => 'history', 'before_event' => (int)end($events)['id']], anchor: '#publication-history')) ?>
+<?php endif; ?>
+<?php else : ?>
+<h2>問題版別レビュー履歴</h2>
+<?php if (!$reviews) : ?><p>表示できるレビューはありません。</p><?php endif; ?>
+<ul>
+<?php foreach ($reviews as $review) :
+    $record = $review['record'];
+    ?>
+    <li><?= $this->Html->link(
+        $record['question_code'] . ' 第' . $record['version_no'] . '版（レビュー #' . (int)$review['id'] . '）',
+        $url(changes: ['panel' => 'manual'], anchor: '#review-' . (int)$review['id']),
+    ) ?> · <?= h($record['certification'] . ' / ' . $record['exam']) ?>
+        · <?= $this->element('admin_status', ['status' => $review['result']]) ?>
+        · <?= $this->element('admin_status', ['status' => $review['status']]) ?>
+        · <?= h(gmdate('Y-m-d H:i:s', strtotime($review['reviewed_at'] . ' UTC') + 32400)) ?> JST</li>
+<?php endforeach; ?>
+</ul>
+<?php if (count($reviews) === 100) : ?>
+    <?= $this->Html->link('以前のレビュー', $url(changes: ['before_review' => (int)end($reviews)['id']])) ?>
+<?php endif; ?>
 <?php endif; ?>
