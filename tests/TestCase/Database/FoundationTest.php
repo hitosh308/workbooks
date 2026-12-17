@@ -286,14 +286,28 @@ final class FoundationTest extends TestCase
         $db->execute("UPDATE categories SET icon_key='it' WHERE code='sample-it'");
         ConnectionManager::alias(self::CONNECTION, 'default');
         try {
-            $this->get('/');
+            $this->get('/?ignored=fixture');
             $this->assertResponseOk();
-            $this->assertResponseContains('無料で学べる');
-            $this->assertResponseContains('資格問題集『シカクモ』');
+            $this->assertResponseContains('<h1>資格試験の無料問題集で、合格を目指そう。</h1>');
+            $this->assertResponseContains('<title>資格試験の無料問題集・問題演習サイト | シカクモ</title>');
+            $description = '資格試験・検定の無料問題集サイト「シカクモ」。'
+                . '問題演習、詳しい解説、復習、実力テストで資格取得をサポート。スマートフォンでも手軽に学習できます。';
+            $this->assertResponseContains('<meta name="description" content="' . $description . '">');
+            $this->assertResponseContains('<meta property="og:description" content="' . $description . '">');
+            $this->assertResponseContains('<meta property="og:title" content="資格試験の無料問題集・問題演習サイト">');
             $this->assertResponseContains('分野から資格を探す');
             $this->assertResponseContains('data-category-icon="it"');
             $this->assertResponseContains('data-category-icon="default"');
             $this->assertResponseNotContains('中断中の演習');
+            $this->get('/robots.txt');
+            $this->assertResponseOk();
+            $this->assertResponseContains("Allow: /\nDisallow: /api/\nDisallow: /admin/\nSitemap: ");
+            $this->get('/sitemap.xml');
+            $this->assertResponseOk();
+            $this->assertResponseContains('/certifications</loc>');
+            $this->assertResponseContains('/certifications/sample-ai</loc>');
+            $this->assertResponseNotContains('/certifications/sample-draft</loc>');
+            $this->assertResponseNotContains('/certifications/search');
             $this->get('/certifications');
             $this->assertResponseOk();
             $this->assertResponseContains('収録 1問');
@@ -306,6 +320,8 @@ final class FoundationTest extends TestCase
             $this->assertResponseContains('架空 準備資格');
             $this->get('/certifications/search?' . http_build_query(['q' => '準備資格', 'category' => 'sample-it']));
             $this->assertResponseOk();
+            $this->assertResponseContains('<title>資格検索結果 | シカクモ</title>');
+            $this->assertResponseContains('content="資格検索結果から、収録資格と公開問題数を確認できます。"');
             $this->assertResponseContains('1件');
             $this->assertResponseContains('架空 準備資格');
             $this->get('/categories/sample-ai');
@@ -334,6 +350,8 @@ final class FoundationTest extends TestCase
             );
             $this->get('/certifications/sample-ai');
             $this->assertResponseOk();
+            $this->assertResponseContains('<title>架空 ＡＩ　 資格 | シカクモ</title>');
+            $this->assertResponseContains('content="架空 ＡＩ　 資格の対応試験版・公開問題数・学習情報を確認できます。"');
             $this->assertResponseContains('関連資格');
             $this->assertResponseContains('href="/certifications/sample-empty"');
             $this->assertResponseContains('対応試験版　2026年度版');

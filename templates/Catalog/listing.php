@@ -1,13 +1,15 @@
 <?php
-$description = $home ? '資格試験の問題集で無料で学習できます。資格名や分野から探しましょう。'
+$description = $home ? '資格試験・検定の無料問題集サイト「シカクモ」。'
+    . '問題演習、詳しい解説、復習、実力テストで資格取得をサポート。スマートフォンでも手軽に学習できます。'
     : $title . 'から、収録資格と公開問題数を確認できます。';
 require __DIR__ . '/seo.php';
 ?>
 <?php if ($home) : ?>
     <header class="catalog-hero mb-4">
         <div class="catalog-intro">
-            <h1><span class="d-block">無料で学べる</span>資格問題集『シカクモ』</h1>
-            <p>スキマ時間を、合格への一歩に。</p>
+            <h1>資格試験の無料問題集で、合格を目指そう。</h1>
+            <p class="fw-semibold mb-2">スキマ時間を、合格への一歩に。</p>
+            <p>問題演習・解説・復習・実力テスト。会員登録なしでも無料で学習できます。</p>
             <?= $this->element('catalog/search') ?>
         </div>
         <?= $this->Html->image('brand/shikakumo-character.webp', [
