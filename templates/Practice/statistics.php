@@ -24,14 +24,16 @@ $accuracy = [
 
     <section class="dashboard-panel">
         <h2 class="h4">学習指標</h2>
+        <div class="my-learning-stat-progress">
+            <?= $this->element('practice/learning_progress', $progress) ?>
+            <p class="small text-body-secondary mb-0">演習可能な問題のうち、有効回答がある問題の割合です。</p>
+        </div>
         <dl class="dashboard-facts">
             <dt>演習可能問題数</dt><dd><?= h($progress['total']) ?> 問</dd>
             <dt>回答済み問題数</dt><dd><?= h($progress['completed']) ?> 問</dd>
             <dt>累計回答数</dt><dd><?= h($metrics['answers']) ?> 件
                 <span class="d-block small">同じ問題への再回答も含めた、有効回答の件数です。</span></dd>
         </dl>
-        <?= $this->element('practice/learning_progress', $progress) ?>
-        <p class="small">演習可能な問題のうち、有効回答がある問題の割合です。</p>
         <div class="row g-3">
             <?php foreach ($accuracy as [$label, $numerator, $denominator, $description]) : ?>
                 <div class="col-12 col-sm-6">
@@ -82,13 +84,24 @@ $accuracy = [
                     <div class="col-12 col-md-6">
                         <section class="card p-3 h-100">
                             <h3 class="h5 text-break"><?= h($domain['name']) ?></h3>
+                            <div class="my-learning-domain-rate">
+                                <div class="d-flex flex-wrap justify-content-between gap-1 small mb-1">
+                                    <span>最新正答率</span>
+                                    <strong><?= h($percent($correct, $answered)) ?></strong>
+                                </div>
+                                <?php if ($answered > 0) : ?>
+                                    <progress class="ui-progress" max="100" value="<?= h(round(100 * $correct / $answered, 1)) ?>"
+                                        aria-label="<?= h($domain['name']) ?>の最新正答率"><?= h($percent($correct, $answered)) ?></progress>
+                                <?php else : ?>
+                                    <span class="ui-progress my-learning-unmeasured" aria-hidden="true"></span>
+                                <?php endif; ?>
+                            </div>
                             <?= $this->element('practice/learning_progress', $domainProgress) ?>
-                            <dl class="dashboard-facts mt-2 mb-0">
+                            <dl class="dashboard-facts mt-3 mb-0">
                                 <dt>演習可能問題数</dt><dd><?= h($available) ?> 問</dd>
                                 <dt>回答済み問題数</dt><dd><?= h($answered) ?> 問</dd>
                                 <dt>未回答問題数</dt><dd><?= h($available - $answered) ?> 問</dd>
                                 <dt>最新不正解問題数</dt><dd><?= h($answered - $correct) ?> 問</dd>
-                                <dt>最新正答率</dt><dd><?= h($percent($correct, $answered)) ?></dd>
                             </dl>
                         </section>
                     </div>

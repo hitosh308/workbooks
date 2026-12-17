@@ -68,6 +68,29 @@ final class PracticeCatalog
     }
 
     /**
+     * Read the designated public exercise versions for the dashboard in one query.
+     *
+     * @param list<int> $certifications Qualification IDs.
+     * @return array<int,array<string,mixed>> Versions keyed by qualification ID.
+     */
+    public function standardExams(array $certifications): array
+    {
+        if (!$certifications) {
+            return [];
+        }
+
+        $rows = $this->publishedExams()->where([
+            'c.id IN' => $certifications, 'ExamVersions.id = c.default_exam_version_id',
+        ])->all();
+        $exams = [];
+        foreach ($rows as $row) {
+            $exams[(int)$row['certification_id']] = $row;
+        }
+
+        return $exams;
+    }
+
+    /**
      * Hold the certification row through session creation, in the same order as the admin update.
      *
      * @return array<string,mixed>
@@ -259,7 +282,8 @@ final class PracticeCatalog
         $rows = $this->tables->get('ExamVersions', ['allowFallbackClass' => true])->find()
             ->innerJoin(['c' => 'certifications'], 'c.id = ExamVersions.certification_id')
             ->select(['exam_id' => 'ExamVersions.id', 'exam_code' => 'ExamVersions.code',
-                'exam' => 'ExamVersions.name', 'certification_code' => 'c.code', 'certification' => 'c.name'])
+                'exam' => 'ExamVersions.name', 'certification_id' => 'c.id',
+                'certification_code' => 'c.code', 'certification' => 'c.name'])
             ->where(['ExamVersions.id IN' => $ids, 'ExamVersions.status' => 'PUBLISHED', 'c.status' => 'PUBLISHED'])
             ->orderBy(['c.name' => 'ASC', 'ExamVersions.name' => 'ASC', 'ExamVersions.id' => 'ASC'])
             ->disableHydration()->all()->toList();

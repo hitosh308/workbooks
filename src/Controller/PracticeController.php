@@ -56,8 +56,11 @@ final class PracticeController extends AppController
     public function mypage(): Response
     {
         $this->request->allowMethod(['get', 'head']);
+        $byProgress = $this->request->getQuery('sort') === 'progress';
+        $showAll = $this->request->getQuery('all') === '1';
+        $this->set(compact('byProgress', 'showAll'));
         try {
-            $this->set('learning', $this->practice->overview(bounded: true));
+            $this->set('learning', $this->practice->dashboard($byProgress));
         } catch (GoneException $exception) {
             $this->set('learningNotice', $exception->getMessage());
         }
@@ -94,12 +97,7 @@ final class PracticeController extends AppController
     {
         $this->request->allowMethod(['get', 'head']);
         $this->actor->requireMember();
-        $modes = [
-            'PRACTICE' => '通常・クイック演習',
-            'SINGLE_QUESTION' => '個別問題',
-            ...Practice::REVIEW_MODES,
-            Practice::MOCK_TEST => '実力テスト',
-        ];
+        $modes = Practice::MODE_LABELS;
         $states = [
             'IN_PROGRESS' => '進行中', 'PAUSED' => '中断', 'COMPLETED' => '完了', 'TERMINATED' => '途中終了',
         ];

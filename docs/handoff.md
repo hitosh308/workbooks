@@ -1,6 +1,7 @@
 # Codex引継ぎ
 ## 現在の作業状況
 
+- IMP-UI-008（`feature/imp-ui-008`、基準main `759d020a`）はマイページを全資格の集計、再開、資格別進捗、直近履歴のダッシュボードに更新し、詳細学習状況に分野別最新正答率の横棒を追加。次回はPR最新HEADの全回帰CIの結果・実測時間と、PMレビュー・オーナー承認を確認する。[実装・検証・画面キャプチャ](imp-ui-008.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ui-008)
 - IMP-ADM-004（`feature/imp-adm-004`、基準main `944cdb32`）は管理画面の「必須」バッジを統一し、既存の必須・任意条件や複数入力方法の条件を表示に反映。次回はPR最新HEADの全回帰CI結果・実測時間とオーナーレビューを確認する。[画面別の照合・検証・キャプチャ](imp-adm-004.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-adm-004)
 - IMP-UI-007（`feature/imp-ui-007`、基準main `10010d26`）はトップページのキャッチコピーを更新し、検索をキーワード入力と検索ボタンに整理。320〜1280pxの指定5幅、文字サイズ200%、ゲストと会員の検索経路を隔離環境で確認。次回はPR最新HEADの全回帰CI結果・実測時間とオーナーレビューを確認する。[実装・検証・画面キャプチャ](imp-ui-007.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ui-007)
 - IMP-UI-006は [PR #141](https://github.com/hitosh308/workbooks/pull/141) でmainに統合済み（`10010d26`）。資格詳細の無料問題演習を全幅のクイック演習と均等列の通常演習・実力テスト・復習に再編。[実装・検証・画面キャプチャ](imp-ui-006.md) · [統合後の全回帰CI](https://github.com/hitosh308/workbooks/actions/runs/49741859073)
@@ -92,7 +93,6 @@ DEV-021-OAUTH01（PR #72）はmainに統合済み。検証のGoogle OAuth実機�
 D21-07AによりMVPの外部監視・アラート設定は延期。障害やバックアップ失敗の発見が遅れるリスクを残し、当面はオーナーがバックアップログ等を手動確認する。サービス成長後に再評価する。[オーナー決定](dev-021.md#d21-07a-mvpの外部監視アラート延期)
 
 規約・プライバシーポリシー登録、GA4 ID発行、Search ConsoleのDNS所有権確認、楽天公式HTMLの下書きと未承認拒否、SMTP送受信はオーナー報告。実機でのHTML原本保持・不正HTML拒否・実GA4・実広告表示は未確認。ISSUE-MAIL-001とBUG-003候補を引き継ぐ。[検証実機記録](dev-021.md#dev-021-guest02-検証実機記録の更新)
-
 ## 本番公開前の残件
 
 1. ゲスト段階は会員ゼロの来歴、会員入口遮断、全入口の停止・排出、整合バックアップと専用DBへの復元、旧管理者・ゲストSessionと操作文脈の失効を受け入れる。初回記録・親子閉鎖を保全し、オーナーが通常配備・再開を別途承認する。[本番通常配備の条件](deployment.md#正式公開後の通常デプロイ未解禁)
