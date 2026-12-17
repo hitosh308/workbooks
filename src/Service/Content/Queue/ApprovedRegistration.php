@@ -13,15 +13,23 @@ use WorkbooksPrivateJson;
 final readonly class ApprovedRegistration
 {
     /** @param array<string,mixed> $entry Verified selection from the queue journal. */
-    public function __construct(private string $private, private array $entry)
-    {
+    public function __construct(
+        private string $private,
+        private array $entry,
+        private ?string $recoverHeldResultId = null,
+    ) {
     }
 
     /** Recheck the selected attempt and current approval under the existing deployment lock. */
     public function admit(): void
     {
-        $entry = self::entry($this->private, $this->entry['request']['request_id'], active: true);
-        QueueDocument::check($entry['state'] === 'RECEIVED' && $entry['db_resolution_required']
+        $recovery = $this->recoverHeldResultId !== null;
+        $entry = self::entry($this->private, $this->entry['request']['request_id'], active: !$recovery);
+        $selected = $recovery
+            ? $entry['state'] === 'HELD' && !$entry['db_resolution_required']
+                && ($entry['result']['result_id'] ?? null) === $this->recoverHeldResultId
+            : $entry['state'] === 'RECEIVED' && $entry['db_resolution_required'];
+        QueueDocument::check($selected
             && $entry['request'] === $this->entry['request']
             && $entry['completion'] === $this->entry['completion']
             && $entry['evidence'] === $this->entry['evidence']

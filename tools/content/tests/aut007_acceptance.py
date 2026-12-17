@@ -868,7 +868,7 @@ def batch_fixture(directory, raw, common=False, original=None, scenario="default
                    "major_defects": [], "rights": {"rights_checked_at": c.now(), "authorship_rights": rights,
                    "sources": [reference | {"url": source["url"], "rights": rights, "basis": "fixture",
                                 "checked_at": c.now()} for reference in drafts[key]["question"]["sources"]]}}
-            if key == revised_id:
+            if key == revised_id or (scenario == "recovery" and key == "P0003"):
                 out["checks"][0]["result"] = "NOT_CHECKED"
             if scenario == "all_fail" or (scenario not in {"full", "one_pass"} and (
                     key == "P0001" or (not common and key == "P0002") or (source_mismatch and key == "P0003"))):
@@ -927,6 +927,7 @@ def batch_fixture(directory, raw, common=False, original=None, scenario="default
               for ident, pairs in machine["pairs"].items() if ident in contexts}
     reasons = {key: "fixture exception" for key in request["plan"] if scenario == "all_fail" or key not in contexts or
                (scenario != "full" and (key == "P0001" or (key == "P0002" and not common)
+                                        or (scenario == "recovery" and key == "P0003")
                                         or (source_mismatch and key == "P0003")))}
     comparison = {"machine": machine, "checked_at": c.now(), "semantic": checks, "reasons": reasons}
     if official["format"] == "aut-official-public-reference-1":
@@ -972,7 +973,7 @@ def batch_fixture(directory, raw, common=False, original=None, scenario="default
         assert not (directory / "completion.zip").exists()
         batch.evidence(directory)
         return
-    expected_passed = {"full": 50, "one_pass": 1, "legacy_mismatch": 47, "review_guard": 46,
+    expected_passed = {"full": 50, "one_pass": 1, "legacy_mismatch": 47, "recovery": 47, "review_guard": 46,
                        "finish_guard": 46}.get(scenario, 48)
     assert result["counts"]["passed"] == expected_passed
     if scenario in {"review_guard", "finish_guard"}:
@@ -1136,9 +1137,10 @@ def verify_approved_completion(directory, completion, request, identity, validat
         for name, info in manifest["files"].items():
             assert info == c.file_record(archive.read(name))
         produced = 1 if scenario == "one_pass" else 50
-        failed = 2 if scenario == "default" else 0
-        assert manifest["counts"] == {"requested": 50, "produced": produced, "passed": produced - failed,
-                                      "held": 0, "failed": failed}
+        failed = 2 if scenario in {"default", "recovery"} else 0
+        held = 1 if scenario == "recovery" else 0
+        assert manifest["counts"] == {"requested": 50, "produced": produced, "passed": produced - failed - held,
+                                      "held": held, "failed": failed}
         content = documents["content.json"]
         for question, inclusion, review in zip(content["questions"], content["exam_questions"],
                                                documents["reviews.json"]["reviews"], strict=True):

@@ -100,7 +100,6 @@ final class RegistrationDrive
                 $path,
                 $settings->environment,
                 $file,
-                $settings->maxBytes(),
                 $provider,
                 $admit,
                 $staging,

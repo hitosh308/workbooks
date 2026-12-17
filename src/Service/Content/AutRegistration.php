@@ -8,15 +8,11 @@ use App\Service\Content\Queue\ApprovedProduction;
 use App\Service\Content\Queue\ApprovedRegistration;
 use App\Service\Deletion\MemberAdmission;
 use App\Service\Drive\DriveFailure;
-use App\Service\Drive\DriveFiles;
 use App\Service\Drive\QueueRegistrationAdmission;
-use App\Service\Drive\SupportArchive;
 use App\Service\Drive\SupportReceipts;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Closure;
-use Laminas\Diactoros\Stream;
-use LengthException;
 use Throwable;
 
 /** Register one verified completion and its evidence on the same database connection. */
@@ -51,6 +47,7 @@ final class AutRegistration
      * @param array{id:string,mimeType:string,size:int,sha256Checksum:string,version:string} $file Verified Drive record.
      * @param \Closure(array{id:string,mimeType:string,size:int,sha256Checksum:string,version:string}):?\App\Service\Content\AutRegistrationRequest $request
      * @param \Closure():void $admit Recheck the filesystem write-stop gate before starting a transaction.
+     * @param string|null $recoverHeldResultId Terminal receipt selected by the staging recovery command.
      * @return array<string,mixed> Public registration result from the durable ledger.
      */
     public static function process(
@@ -59,11 +56,14 @@ final class AutRegistration
         string $path,
         string $environment,
         array $file,
-        int $limit,
         Closure $request,
         Closure $admit,
         ?QueueRegistrationAdmission $staging = null,
+        ?string $recoverHeldResultId = null,
     ): array {
+        if ($recoverHeldResultId !== null && $staging === null) {
+            throw new DriveFailure('registration_disabled');
+        }
         $started = hrtime(true);
         $verifyDatabase = $staging === null ? self::requireIsolatedDatabase(...) : $staging->verify(...);
         $verifyDatabase($db);
@@ -73,8 +73,9 @@ final class AutRegistration
         }
         $prior = AutRegistrationResults::previous($db, $sha256);
         self::requireResultEnvironment($prior, $environment);
-        if ($prior !== null && !$prior['retryable']) {
-            return $prior;
+        $result = self::replay($prior, $recoverHeldResultId);
+        if ($result !== null) {
+            return $result;
         }
 
         $pkg = null;
@@ -94,7 +95,7 @@ final class AutRegistration
             throw new DriveFailure('request_unavailable', retryable: true);
         }
         try {
-            $pkg = self::verify($work, $path, $environment, $file, $limit, $trusted);
+            $pkg = self::verify($work, $path, $environment, $file, $trusted);
         } catch (DriveFailure $error) {
             if ($staging !== null) {
                 throw $error;
@@ -102,8 +103,7 @@ final class AutRegistration
             $failure = $error;
         }
 
-        // The queue lookup, ZIP verification and private file setup happen outside the DB transaction.
-        $output = new Stream((new DriveFiles($work))->scratch());
+        // The queue lookup and ZIP verification happen outside the DB transaction.
         try {
             $admit();
             $approved = $trusted?->approved;
@@ -128,18 +128,28 @@ final class AutRegistration
             $db->execute('SELECT id FROM aut_registration_results FORCE INDEX (PRIMARY) FOR UPDATE')->closeCursor();
             $prior = AutRegistrationResults::previous($db, $sha256, lock: true);
             self::requireResultEnvironment($prior, $environment);
-            $result = $prior !== null && !$prior['retryable'] ? $prior : self::register(
-                $db,
-                $output,
-                $limit,
-                $environment,
-                $file,
-                $pkg,
-                $failure,
-                $prior,
-                $started,
-                $approved,
-            );
+            $result = self::replay($prior, $recoverHeldResultId);
+            if ($result === null) {
+                if (
+                    $recoverHeldResultId !== null && $db->execute(
+                        'SELECT 1 FROM aut_preregistration_reviews WHERE result_id=? LIMIT 1 FOR UPDATE',
+                        [$recoverHeldResultId],
+                    )->fetchColumn(0) !== false
+                ) {
+                    throw new DriveFailure('recovery_result');
+                }
+                $result = self::register(
+                    $db,
+                    $environment,
+                    $file,
+                    $pkg,
+                    $failure,
+                    $prior,
+                    $started,
+                    $approved,
+                    $recoverHeldResultId,
+                );
+            }
             if (!$db->commit()) {
                 throw new DriveFailure('database_retry', retryable: true);
             }
@@ -158,17 +168,45 @@ final class AutRegistration
                 $verifyDatabase($db);
                 $saved = AutRegistrationResults::previous($db, $sha256);
                 self::requireResultEnvironment($saved, $environment);
+                $replayed = self::replay($saved, $recoverHeldResultId);
             } catch (Throwable) {
                 throw new DriveFailure('database_unconfirmed', retryable: true);
             }
-            if ($saved !== null && (!$saved['retryable'] || $saved !== $prior)) {
+            if ($replayed !== null) {
+                return $replayed;
+            }
+            if ($recoverHeldResultId === null && $saved !== null && $saved !== $prior) {
                 return $saved;
             }
 
             throw $error instanceof DriveFailure ? $error : new DriveFailure('database_retry', retryable: true);
-        } finally {
-            $output->close();
         }
+    }
+
+    /**
+     * @param array<string,mixed>|null $result Latest receipt for the original ZIP.
+     * @return array<string,mixed>|null A finalized receipt, or null when a new transaction may register the ZIP.
+     */
+    private static function replay(?array $result, ?string $recoverHeldResultId): ?array
+    {
+        if ($recoverHeldResultId === null) {
+            return $result !== null && !$result['retryable'] ? $result : null;
+        }
+        if (
+            ($result['recovered_from_result_id'] ?? null) === $recoverHeldResultId
+            && $result['status'] === 'REGISTERED'
+        ) {
+            return $result;
+        }
+        if (
+            ($result['result_id'] ?? null) !== $recoverHeldResultId || $result['status'] !== 'HELD'
+            || $result['error'] !== 'support_stale' || $result['retryable'] !== false
+            || ($result['counts']['registered'] ?? null) !== 0 || $result['registered'] !== []
+        ) {
+            throw new DriveFailure('recovery_result');
+        }
+
+        return null;
     }
 
     /** @param array<string,mixed>|null $result Stored outcome. */
@@ -187,7 +225,6 @@ final class AutRegistration
         string $path,
         string $environment,
         array $file,
-        int $limit,
         ?AutRegistrationRequest $request,
     ): AutContentPackage {
         if ($request === null) {
@@ -248,8 +285,6 @@ final class AutRegistration
      */
     private static function register(
         Connection $db,
-        Stream $output,
-        int $limit,
         string $environment,
         array $file,
         ?AutContentPackage $pkg,
@@ -257,6 +292,7 @@ final class AutRegistration
         ?array $prior,
         int $started,
         ?ApprovedRegistration $approved,
+        ?string $recoverHeldResultId,
     ): array {
         $manifest = $pkg?->manifest;
         $reviews = [];
@@ -269,7 +305,6 @@ final class AutRegistration
                 }
                 self::requireUnregistered($db, $pkg);
                 SupportSnapshot::lockForRegistration($db);
-                self::requireCurrent($db, $output, $limit, $pkg);
                 $plan = new ImportPlan($db, $pkg->content, draftRegistration: true);
                 if ($plan->counts['errors'] || $plan->counts['warnings']) {
                     throw new DriveFailure('draft_conflict');
@@ -296,6 +331,9 @@ final class AutRegistration
                 }
                 $failure = $error;
             }
+        }
+        if ($recoverHeldResultId !== null && $failure !== null) {
+            throw $failure;
         }
         if ($prior !== null && $failure !== null && $prior['error'] === $failure->category) {
             return $prior;
@@ -332,6 +370,9 @@ final class AutRegistration
         ];
         if ($approved !== null && $pkg !== null) {
             $result['approved_production'] = $approved->receipt($pkg);
+        }
+        if ($recoverHeldResultId !== null) {
+            $result['recovered_from_result_id'] = $recoverHeldResultId;
         }
 
         return AutRegistrationResults::save($db, $result, $reviews, $pkg, $started);
@@ -372,39 +413,6 @@ final class AutRegistration
             ->fetchColumn(0) !== false
         ) {
             throw new DriveFailure('package_collision');
-        }
-    }
-
-    /** Compare AUT-003 payloads from the locked writer view. */
-    private static function requireCurrent(Connection $db, Stream $output, int $limit, AutContentPackage $pkg): void
-    {
-        try {
-            $snapshot = SupportSnapshot::read($db, $output, $limit);
-        } catch (LengthException) {
-            throw new DriveFailure('capacity', retryable: true);
-        }
-        $size = $output->getSize();
-        $output->rewind();
-        $context = hash_init('sha256');
-        $resource = $output->detach();
-        if (!is_resource($resource)) {
-            throw new DriveFailure('local_io', retryable: true);
-        }
-        try {
-            $read = hash_update_stream($context, $resource);
-        } finally {
-            fclose($resource);
-        }
-        $hash = hash_final($context);
-        if ($read === 0 || $read !== $size) {
-            throw new DriveFailure('local_io', retryable: true);
-        }
-        $digest = SupportArchive::comparisonDigest($hash, hash('sha256', $snapshot['coverage']));
-        if (
-            $digest !== $pkg->manifest['support']['comparison_digest']
-            || $snapshot['counts']['questions'] !== $pkg->evidence['support']['registered_versions']
-        ) {
-            throw new DriveFailure('support_stale');
         }
     }
 

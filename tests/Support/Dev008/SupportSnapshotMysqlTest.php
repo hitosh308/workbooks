@@ -11,6 +11,7 @@ use App\Service\Content\AutContentArchive;
 use App\Service\Content\AutContentPackage;
 use App\Service\Content\AutPublication;
 use App\Service\Content\AutQualityRule;
+use App\Service\Content\AutRegistrationResults;
 use App\Service\Content\ContentExport;
 use App\Service\Content\ImportPackage;
 use App\Service\Content\Publication;
@@ -310,7 +311,7 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
             }
         } : $this->reader;
         putenv('APP_ENV=staging');
-        $command = fn(string $name = 'queue-tick', array $input = [], bool $isolated = true) => $run->exclusive(fn() => (new BatchCommands(
+        $command = fn(string $name = 'queue-tick', array $input = [], bool $isolated = true, ?array $recovery = null) => $run->exclusive(fn() => (new BatchCommands(
             $private,
             $this->work,
             $settings,
@@ -323,6 +324,7 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
             },
             isolatedApprovalPath: $isolated,
             isolatedRegistration: $formal,
+            recoveryFixture: $recovery,
         ))->execute($name, $input));
         if (!$formal) {
             $this->failure('queue_plan_scope', fn() => $command(isolated: false));
@@ -444,7 +446,7 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
                 self::assertSame('HELD', $held['state']);
                 self::assertSame('approval_inactive', $held['result']['error']);
                 self::assertSame(0, $held['result']['counts']['registered']);
-                self::assertSame(98, $this->countApprovedDrafts());
+                self::assertSame(97, $this->countApprovedDrafts());
                 $entries[] = $held;
                 $state = QueueDocument::read($path);
                 $state['last_day'] = '2020-01-01';
@@ -454,7 +456,7 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
         }
         self::assertSame($legacyBytes, file_get_contents("$private/aut-queue-state.json"));
         self::assertSame(['used'], QueueDocument::read($path)['used']);
-        self::assertSame($formal ? 4 : 0, (int)$this->reader->execute('SELECT COUNT(*) FROM aut_registration_results')->fetchColumn(0));
+        self::assertSame($formal ? 5 : 0, (int)$this->reader->execute('SELECT COUNT(*) FROM aut_registration_results')->fetchColumn(0));
     }
 
     /**
@@ -798,7 +800,7 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
         Closure $configure,
         array $approvals,
     ): array {
-        $this->submitApprovedFixture($entry, $official, ['full', 'default', 'all_fail'][$idx]);
+        $this->submitApprovedFixture($entry, $official, ['full', 'recovery', 'all_fail'][$idx]);
         if ($idx === 0) {
             QueueDocument::save($this->private . '/aut-queue.stop', ['test' => true]);
             $this->failure('queue_stopped', fn() => $command('queue-register'));
@@ -820,21 +822,127 @@ final class SupportSnapshotMysqlTest extends DriveClientTest
             }
             $this->loseDbCommit = true;
         }
-        $done = $command('queue-register');
+        if ($idx === 0) {
+            $name = $this->writer->execute("SELECT name FROM certifications WHERE code='sample-empty'")->fetchColumn(0);
+            $this->writer->execute("UPDATE certifications SET name='Change after production' WHERE code='sample-empty'");
+            try {
+                $done = $command('queue-register');
+            } finally {
+                $this->writer->execute("UPDATE certifications SET name=? WHERE code='sample-empty'", [$name]);
+            }
+        } elseif ($idx === 1) {
+            $done = $this->recoverApprovedFixture($command, $configure, $approvals);
+        } else {
+            $done = $command('queue-register');
+        }
         self::assertSame($idx === 2 ? 'HELD' : 'DONE', $done['state'], json_encode($done, JSON_UNESCAPED_UNICODE));
-        self::assertSame([50, 48, 0][$idx], $done['counts']['passed']);
+        self::assertSame([50, 47, 0][$idx], $done['counts']['passed']);
         self::assertFalse($this->loseDbCommit);
         self::assertSame(50, $done['counts']['produced']);
         self::assertSame([0, 2, 50][$idx], $done['counts']['failed']);
-        self::assertSame([50, 98, 98][$idx], $this->countApprovedDrafts());
+        self::assertSame([50, 97, 97][$idx], $this->countApprovedDrafts());
         self::assertSame('IDLE', $command('queue-register')['state']);
-        self::assertSame([50, 98, 98][$idx], $this->countApprovedDrafts());
+        self::assertSame([50, 97, 97][$idx], $this->countApprovedDrafts());
         if ($idx === 2) {
             self::assertArrayNotHasKey('result', $done);
 
             return $done;
         }
         $this->checkApprovedDrafts($done, $idx, $configure, $approvals);
+
+        return $done;
+    }
+
+    /** @return array<string,mixed> Recovered queue entry. */
+    private function recoverApprovedFixture(Closure $command, Closure $configure, array $approvals): array
+    {
+        $configure([$approvals[0], ['enabled' => false] + $approvals[1], $approvals[2]]);
+        $held = $command('queue-register');
+        self::assertSame('approval_inactive', $held['error']);
+        self::assertSame(50, $this->countApprovedDrafts());
+
+        // Recreate the old regression's terminal receipt in the isolated DB and emulated Drive.
+        $journal = $this->private . '/aut-batch-state.json';
+        $id = $held['request']['request_id'];
+        $old = array_replace($held['result'], ['error' => 'support_stale']);
+        $oldId = $old['result_id'];
+        $this->writer->execute("UPDATE aut_registration_results SET result=JSON_SET(result,'$.error','support_stale')
+            WHERE id=?", [$oldId]);
+        $state = QueueDocument::read($journal);
+        $state['entries'][$id]['result'] = $state['checkpoint'] = $old;
+        $state['entries'][$id]['error'] = $old['error'];
+        QueueDocument::save($journal, $state);
+        $remote = QueueDocument::decode($this->approvedRemote['results']['body']);
+        $remote['results'][1] = $old;
+        $this->approvedRemote['results']['body'] = json_encode($remote, JSON_THROW_ON_ERROR);
+        $target = [
+            'request' => array_intersect_key($held['request'], array_flip([
+                'request_id', 'run_id', 'environment', 'certification', 'exam',
+            ])),
+            'attempt_id' => $held['attempt_id'], 'package_id' => $held['package_id'],
+            'completion' => array_intersect_key($held['completion'], ['id' => true, 'sha256Checksum' => true]),
+            'evidence' => array_intersect_key($held['evidence'], ['id' => true, 'sha256Checksum' => true]),
+            'counts' => ['requested' => 50, 'produced' => 50, 'passed' => 47, 'held' => 1, 'failed' => 2],
+            'result_id' => $oldId,
+        ];
+        $recover = fn() => $command('queue-recover-aut-req-011', recovery: $target);
+        $this->failure('recovery_selection', fn() => $command('queue-recover-aut-req-011'));
+        self::assertSame('IDLE', $command('queue-register')['state']);
+        $this->failure('approval_inactive', $recover);
+        $configure($approvals);
+
+        $evidence = $target['evidence']['id'];
+        $original = $this->approvedRemote[$evidence]['body'];
+        $this->approvedRemote[$evidence]['body'] .= 'changed';
+        $this->failure('changed', $recover);
+        $this->approvedRemote[$evidence]['body'] = $original;
+        $this->writer->execute("CREATE TRIGGER aut016_recovery_rollback BEFORE INSERT ON aut_preregistration_reviews
+            FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='isolated recovery fault'");
+        try {
+            $this->failure('database_retry', $recover);
+            self::assertSame($old, AutRegistrationResults::previous($this->reader, $target['completion']['sha256Checksum']));
+            self::assertSame(50, $this->countApprovedDrafts());
+        } finally {
+            $this->writer->execute('DROP TRIGGER aut016_recovery_rollback');
+        }
+        $this->loseDbCommit = true;
+        $exchange = $this->override;
+        $this->override = static fn(RequestInterface $http) => str_ends_with($http->getUri()->getPath(), '/display:batchUpdate')
+            ? [503, 'unavailable'] : $exchange($http);
+        try {
+            $this->failure('transport', $recover);
+            $pending = QueueDocument::read($journal)['entries'][$id];
+            self::assertSame('DONE', $pending['state']);
+            self::assertFalse($pending['results_pending']);
+            self::assertTrue($pending['sheet_pending']);
+        } finally {
+            $this->override = $exchange;
+        }
+        $done = $recover();
+        self::assertSame($pending['result'], $done['result']);
+        self::assertSame($oldId, $done['result']['recovered_from_result_id']);
+        self::assertSame(47, $done['result']['counts']['registered']);
+        $productionIds = $this->reader->execute(
+            'SELECT production_id FROM aut_preregistration_reviews WHERE result_id=?',
+            [$done['result']['result_id']],
+        )->fetchAll('num');
+        self::assertSame(47, count($productionIds));
+        foreach (['P0001', 'P0002', 'P0003'] as $excluded) {
+            self::assertNotContains([$excluded], $productionIds);
+        }
+        self::assertSame($done, $recover());
+        self::assertSame($old, AutRegistrationResults::byId($this->reader, $oldId));
+        $ledger = QueueDocument::decode($this->approvedRemote['results']['body'])['results'];
+        self::assertSame($old, $ledger[1]);
+        self::assertSame($done['result'], $ledger[2]);
+        $saved = QueueDocument::read($journal);
+        self::assertNull($saved['active']);
+        $sheet = array_combine(BatchQueue::HEADER, $saved['sheet'][array_search($id, array_column($saved['sheet'], 0), true)]);
+        self::assertSame('DONE', $sheet['state']);
+        self::assertSame(47, $sheet['registered']);
+        self::assertSame($done['result']['result_id'], $sheet['result_id']);
+        self::assertFalse($done['results_pending']);
+        self::assertFalse($done['sheet_pending']);
 
         return $done;
     }

@@ -27,6 +27,25 @@ use Throwable;
 /** Profile 3 uses the same two CLI slots, lock, admission, transaction and ledger as the old queue. */
 final class BatchCommands
 {
+    private const RECOVERY = [
+        'request' => [
+            'request_id' => 'AUT-REQ-011', 'environment' => 'staging', 'certification' => 'NOUKEN-3',
+            'exam' => 'text-2024', 'run_id' => 'run-5e1f8482e43d2e73cd043f7d9ba9a4ea',
+        ],
+        'attempt_id' => '530afe86-3c04-477f-8e19-70aace980b1e',
+        'package_id' => 'ea7e2347-49c4-4653-932f-eb19c3e77d41',
+        'completion' => [
+            'id' => '1pJ-3_7Ag8PiZe-muvDSsY-tWYJDQxfMh',
+            'sha256Checksum' => '21abef54ca4e8afadbabca96458c89c2f84b0e2a08d0936b0e8f22360d28dfb7',
+        ],
+        'evidence' => [
+            'id' => '1IU-NHF7R4LWJ0Fx9ecZfN4uJrpb5Ultn',
+            'sha256Checksum' => '17bc65d5bc22e5479ac8c79a5109835ee447b663292983eec2343b07f0675ce4',
+        ],
+        'counts' => ['requested' => 50, 'produced' => 50, 'passed' => 47, 'held' => 1, 'failed' => 2],
+        'result_id' => '6',
+    ];
+
     private BatchQueue $queue;
     private DriveClient $drive;
     private Connection $db;
@@ -36,6 +55,7 @@ final class BatchCommands
      * @param \Closure():\App\Service\Drive\DriveClient $client
      * @param \Closure():\Cake\Database\Connection $database
      * @param (\Closure(array<string,mixed>):void)|null $audit
+     * @param array<string,mixed>|null $recoveryFixture Pins for the isolated MySQL fixture.
      */
     public function __construct(
         private string $private,
@@ -48,6 +68,7 @@ final class BatchCommands
         private ?Closure $audit = null,
         private bool $isolatedApprovalPath = false,
         private bool $isolatedRegistration = false,
+        private ?array $recoveryFixture = null,
     ) {
     }
 
@@ -59,6 +80,11 @@ final class BatchCommands
     {
         $this->settings->resultsSheetUrl();
         $queue = $this->queue = new BatchQueue($this->private, $this->profile, $command === 'queue-initialize');
+        if ($command === 'queue-recover-aut-req-011') {
+            $target = $this->isolatedRegistration ? $this->recoveryFixture : null;
+
+            return $this->recover($target ?? self::RECOVERY);
+        }
         $entry = $queue->active();
         $requested = $command === 'queue-state' && isset($input['request_id'])
             ? $queue->state()['entries'][$input['request_id']] ?? null : $entry;
@@ -159,14 +185,7 @@ final class BatchCommands
         $fixed = $approved ? ApprovedProduction::restore($this->private, $this->work, $entry) : null;
         QueueDocument::check($approved || $entry['profile'] === $this->profile->digest, 'queue_profile_changed');
         if ($approved) {
-            QueueDocument::check(
-                $request['created_by'] === $this->profile->worker
-                && $request['generation'] === $this->profile->generation
-                && $request['environment'] === $this->settings->environment
-                && $request['completion_folder_id'] === $this->settings->id('pending_folder_id')
-                && $request['evidence_folder_id'] === $this->settings->id('evidence_folder_id'),
-                'queue_profile_changed',
-            );
+            $this->requireProfile($request);
         }
         if ($entry['db_resolution_required']) {
             $prior = AutRegistrationResults::previous($this->db, $entry['completion']['sha256Checksum']);
@@ -243,6 +262,130 @@ final class BatchCommands
             $this->drive,
             $this->profile->environment,
             $this->settings->maxBytes(),
+        );
+    }
+
+    /**
+     * Recover the pinned terminal receipt, then reconcile the existing result destinations.
+     *
+     * @param array<string,mixed> $target
+     * @return array<string,mixed>
+     */
+    private function recover(array $target): array
+    {
+        $this->settings->requireQueueRegistration();
+        $this->run->admitQueue();
+        $this->queue->legacy();
+        $id = $target['request']['request_id'];
+        $state = $this->queue->state();
+        $entry = $state['entries'][$id] ?? [];
+        $oldId = $target['result_id'];
+        QueueDocument::check(
+            $this->settings->environment === 'staging' && $this->queue->active() === null
+            && isset($state['waiting'][$id]) && ($entry['published'] ?? false)
+            && !$entry['db_resolution_required'] && empty($entry['batch_hold']) && empty($entry['findings'])
+            && in_array($entry['state'], ['HELD', 'DONE'], true)
+            && ($entry['attempt_id'] ?? null) === $target['attempt_id']
+            && ($entry['package_id'] ?? null) === $target['package_id'],
+            'recovery_selection',
+        );
+        foreach (['request', 'completion', 'evidence', 'counts'] as $key) {
+            QueueDocument::check(
+                ImportPackage::digest(array_intersect_key($entry[$key], $target[$key]))
+                    === ImportPackage::digest($target[$key]),
+                'recovery_selection',
+            );
+        }
+        $request = $entry['request'];
+        $this->requireProfile($request);
+        $approved = $request['format'] === ApprovedProduction::FORMAT;
+        QueueDocument::check(!$approved || $this->settings->approvedProductionEnabled(), 'approval_path_inactive');
+
+        $this->db = ($this->database)();
+        $admission = new QueueRegistrationAdmission($this->settings, $this->isolatedRegistration);
+        $admission->verify($this->db);
+        $checkpoint = $state['checkpoint'];
+        if ($checkpoint !== null) {
+            QueueDocument::check(ImportPackage::digest($checkpoint) === ImportPackage::digest(
+                AutRegistrationResults::byId($this->db, $checkpoint['result_id']),
+            ), 'queue_generation');
+        }
+        $old = AutRegistrationResults::byId($this->db, $oldId);
+        QueueDocument::check(
+            ($old['status'] ?? null) === 'HELD' && $old['error'] === 'support_stale'
+            && $old['retryable'] === false && $old['counts']['registered'] === 0 && $old['registered'] === [],
+            'recovery_result',
+        );
+        $this->requireResult($entry, $old);
+        $latest = AutRegistrationResults::previous($this->db, $entry['completion']['sha256Checksum']);
+        $registered = $latest !== null && ($latest['recovered_from_result_id'] ?? null) === $oldId
+            && $latest['status'] === 'REGISTERED' ? $latest : null;
+        $journalResult = $entry['result'] ?? null;
+        $expected = $entry['state'] === 'DONE' ? $registered : $old;
+        QueueDocument::check(
+            $expected !== null && ImportPackage::digest($journalResult) === ImportPackage::digest($expected)
+            && ($registered !== null || ImportPackage::digest($latest) === ImportPackage::digest($old)),
+            'recovery_result',
+        );
+
+        $this->drive = ($this->client)();
+        $this->files = new BatchFiles($this->work, $this->drive, $this->settings->maxBytes());
+        $this->ledger();
+        if ($registered === null) {
+            $fixed = $approved ? ApprovedProduction::restore($this->private, $this->work, $entry) : null;
+            if (!$approved) {
+                $production = isset($entry['production_ref'])
+                    ? ProductionSnapshot::restore($this->private, $entry['production_ref'])
+                    : $entry['production_snapshot'] ?? null;
+                QueueDocument::check(is_array($production), 'queue_profile_changed');
+                $this->profile = $this->profile->withProduction($production, $this->settings->queueScope());
+                QueueDocument::check($entry['profile'] === $this->profile->digest, 'queue_profile_changed');
+            }
+            $official = $fixed['official'] ?? (new OfficialExampleIndex($this->private, $this->profile))->population();
+            QueueDocument::check($request['official_sha256'] === ImportPackage::digest($official), 'official_index');
+            $support = $this->pinnedSupport($request, $fixed['production'] ?? null);
+            $path = $this->files->preserve($entry['completion'], $request['run_id'], 'batch-completion');
+            $this->files->preserve($entry['evidence'], $request['run_id'], 'batch-evidence');
+            [$proof, $evidence, $completion] = $this->files->select($entry, $support, $official)
+                ?? throw new DriveFailure('recovery_selection');
+            QueueDocument::check(
+                DriveClient::matches($entry['evidence'], $evidence ?? [])
+                && DriveClient::matches($entry['completion'], $completion ?? [])
+                && $proof->submission['package_id'] === $target['package_id']
+                && !$proof->report['batch_hold']
+                && ImportPackage::digest($proof->report['counts']) === ImportPackage::digest($target['counts']),
+                'recovery_selection',
+            );
+            $this->register($entry, $proof, $path, $oldId);
+        } elseif ($entry['state'] === 'HELD') {
+            $this->record($entry, $registered, $oldId);
+        }
+        if ($entry['results_pending']) {
+            $this->run->admitQueue();
+            RegistrationDrive::resend($this->settings, $this->db, $this->drive, $this->work);
+            $entry['results_pending'] = false;
+            $this->queue->put($entry, $oldId);
+        }
+        if ($entry['sheet_pending']) {
+            $this->run->admitQueue();
+            $this->queue->sync($this->drive);
+            $entry['sheet_pending'] = false;
+            $this->queue->put($entry, $oldId);
+        }
+
+        return $entry;
+    }
+
+    /** @param array<string,mixed> $request */
+    private function requireProfile(array $request): void
+    {
+        QueueDocument::check(
+            $request['created_by'] === $this->profile->worker
+            && $request['generation'] === $this->profile->generation
+            && $request['environment'] === $this->settings->environment
+            && $request['completion_folder_id'] === $this->settings->id('pending_folder_id')
+            && $request['evidence_folder_id'] === $this->settings->id('evidence_folder_id'),
+            'queue_profile_changed',
         );
     }
 
@@ -385,36 +528,8 @@ final class BatchCommands
     {
         $request = $entry['request'];
         $run = $request['run_id'];
-        if ($production !== null) {
-            $receipt = SupportReceipts::readIssuance($this->work, $request['support']['manifest']['snapshot_id']);
-            QueueDocument::check(
-                ImportPackage::digest($receipt) === ImportPackage::digest($request['support']),
-                'support_integrity',
-            );
-            $support = BatchFiles::readSupport(
-                ProductionSnapshot::supportPath($this->work, $request['support']),
-                $request['support'],
-                $this->settings->maxBytes(),
-            );
-            $plan = $this->profile->withProduction($production, $this->settings->queueScope())
-                ->plan(50, $support['coverage'], $request);
-            QueueDocument::check(
-                ImportPackage::digest($plan) === ImportPackage::digest($request['plan']),
-                'queue_plan_scope',
-            );
-        } else {
-            $support = $this->files->support($request['support']);
-        }
-        $current = $this->files->projection($this->queue, $this->db);
-        if (
-            $support['projection']['rows'] !== $current['rows']
-            || ($support['projection']['incomplete'] ?? []) !== ($current['incomplete'] ?? [])
-            || $support['projection']['registered_originals'] !== $current['registered_originals']
-        ) {
-            $this->hold($entry, 'comparison_changed');
-
-            return;
-        }
+        $support = $production === null ? $this->files->support($request['support'])
+            : $this->pinnedSupport($request, $production);
         $observed = $this->files->inventory($run);
         try {
             self::observe($entry, $observed);
@@ -495,6 +610,35 @@ final class BatchCommands
         }
     }
 
+    /**
+     * @param array<string,mixed> $request
+     * @param array<string,mixed>|null $production Restored v3 production inputs.
+     * @return array{authoring:array<string,mixed>,coverage:array<string,mixed>,projection:array<string,mixed>}
+     */
+    private function pinnedSupport(array $request, ?array $production): array
+    {
+        $receipt = SupportReceipts::readIssuance($this->work, $request['support']['manifest']['snapshot_id']);
+        QueueDocument::check(
+            ImportPackage::digest($receipt) === ImportPackage::digest($request['support']),
+            'support_integrity',
+        );
+        $support = BatchFiles::readSupport(
+            ProductionSnapshot::supportPath($this->work, $receipt),
+            $receipt,
+            $this->settings->maxBytes(),
+        );
+        if ($production !== null) {
+            $plan = $this->profile->withProduction($production, $this->settings->queueScope())
+                ->plan(50, $support['coverage'], $request);
+            QueueDocument::check(
+                ImportPackage::digest($plan) === ImportPackage::digest($request['plan']),
+                'queue_plan_scope',
+            );
+        }
+
+        return $support;
+    }
+
     /** @param array<string,mixed> $request */
     private function auditInvalid(Throwable $error, array $request, ?string $attempt, string $phase): void
     {
@@ -549,8 +693,12 @@ final class BatchCommands
     }
 
     /** @param array<string,mixed> $entry */
-    private function register(array &$entry, BatchEvidence $proof, string $path): void
-    {
+    private function register(
+        array &$entry,
+        BatchEvidence $proof,
+        string $path,
+        ?string $recoverHeldResultId = null,
+    ): void {
         $request = $entry['request'];
         $file = $entry['completion'];
         $admission = new QueueRegistrationAdmission($this->settings, $this->isolatedRegistration);
@@ -579,29 +727,31 @@ final class BatchCommands
             $request['support']['manifest']['snapshot_id'],
             evidenceVerification: $proof,
             approved: $request['format'] === ApprovedProduction::FORMAT
-                ? new ApprovedRegistration($this->private, $entry) : null,
+                ? new ApprovedRegistration($this->private, $entry, $recoverHeldResultId) : null,
         );
-        $entry['db_resolution_required'] = true;
-        $this->queue->put($entry);
+        if ($recoverHeldResultId === null) {
+            $entry['db_resolution_required'] = true;
+            $this->queue->put($entry);
+        }
         $result = AutRegistration::process(
             $this->db,
             $this->work,
             $path,
             $request['environment'],
             $file,
-            $this->settings->maxBytes(),
             static fn() => $trusted,
             $this->run->admitQueue(...),
             $admission,
+            $recoverHeldResultId,
         );
-        $this->record($entry, $result);
+        $this->record($entry, $result, $recoverHeldResultId);
     }
 
     /**
      * @param array<string,mixed> $entry
      * @param array<string,mixed> $result
      */
-    private function record(array &$entry, array $result): void
+    private function requireResult(array $entry, array $result): void
     {
         $file = $entry['completion'];
         QueueDocument::check($result['request_id'] === $entry['request']['request_id']
@@ -610,6 +760,15 @@ final class BatchCommands
             && $result['zip_sha256'] === $file['sha256Checksum']
             && $result['drive_file_id'] === $file['id']
             && $result['drive_version'] === $file['version'], 'queue_result');
+    }
+
+    /**
+     * @param array<string,mixed> $entry
+     * @param array<string,mixed> $result
+     */
+    private function record(array &$entry, array $result, ?string $recoverHeldResultId = null): void
+    {
+        $this->requireResult($entry, $result);
         foreach ($entry['attempts'] as $id => $attempt) {
             if ($id !== $entry['attempt_id']) {
                 foreach ($attempt['evidence'] ?? [] as $duplicate) {
@@ -625,7 +784,7 @@ final class BatchCommands
         if (!$result['retryable']) {
             $entry['state'] = $result['status'] === 'REGISTERED' ? 'DONE' : 'HELD';
         }
-        $this->queue->put($entry);
+        $this->queue->put($entry, $recoverHeldResultId);
     }
 
     /** @param array<string,mixed> $entry */

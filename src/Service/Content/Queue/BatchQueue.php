@@ -10,6 +10,7 @@ use App\Service\Drive\BatchFiles;
 use App\Service\Drive\DriveClient;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveSettings;
+use App\Service\Drive\QueuePublication;
 use DateTimeImmutable;
 use DateTimeZone;
 
@@ -300,11 +301,22 @@ final class BatchQueue
     }
 
     /** @param array<string,mixed> $entry */
-    public function put(array $entry): void
+    public function put(array $entry, ?string $recoverHeldResultId = null): void
     {
         $id = $entry['request']['request_id'];
-        QueueDocument::check($id === $this->state['active'], 'queue_transition');
-        $previous = $this->active();
+        if ($recoverHeldResultId === null) {
+            QueueDocument::check($id === $this->state['active'], 'queue_transition');
+            $previous = $this->active();
+        } else {
+            $previous = $this->state['entries'][$id] ?? null;
+            QueueDocument::check(
+                $this->state['active'] === null && $entry['state'] === 'DONE'
+                && $entry['result']['recovered_from_result_id'] === $recoverHeldResultId
+                && (($previous['state'] ?? null) === 'HELD' && $previous['result']['result_id'] === $recoverHeldResultId
+                    || ($previous['state'] ?? null) === 'DONE' && $previous['result'] === $entry['result']),
+                'recovery_result',
+            );
+        }
         if ($previous !== null && ($previous['request']['format'] ?? null) === ApprovedProduction::FORMAT) {
             foreach (['request', 'input', 'production_ref'] as $field) {
                 QueueDocument::check(
@@ -321,7 +333,10 @@ final class BatchQueue
         if ($entry['db_resolution_required']) {
             QueueDocument::check($entry['state'] === 'RECEIVED', 'database_unconfirmed');
         }
-        if (isset($entry['result'])) {
+        if (
+            isset($entry['result']) && ($recoverHeldResultId === null || $this->state['checkpoint'] === null
+            || QueuePublication::newer($entry['result']['result_id'], $this->state['checkpoint']['result_id']))
+        ) {
             $this->state['checkpoint'] = $entry['result'];
         }
         $this->state['entries'][$id] = $entry;

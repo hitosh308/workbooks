@@ -72,6 +72,7 @@ final readonly class QueueCommands
                 $this->audit,
             ))->execute($command, $input, $manualIssue);
         }
+        QueueDocument::check($command !== 'queue-recover-aut-req-011', 'queue_command');
         $queue = new ProductionQueue(
             $this->private . '/aut-queue-state.json',
             $profile,
