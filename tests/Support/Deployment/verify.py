@@ -786,10 +786,12 @@ def verify_auto_staging():
     shutil.copyfile(root / "bin/deploy-staging", bootstrap)
     installed = private / "deploy-staging.php"
     shutil.copyfile(bootstrap, installed)
-    entry = sandbox / "deploy-stg"
-    entry.write_text((root / "bin/deploy-stg").read_text()
+    entry = sandbox / "deploy-shikakumo-stg"
+    launcher = (root / "bin" / entry.name).read_text()
+    fixed_path = "PATH=/usr/local/bin:/usr/bin:/bin:/home/heibon-salaryman/bin"
+    assert fixed_path + " " in launcher
+    entry.write_text(launcher.replace(fixed_path, "PATH=" + shlex.quote(os.environ["PATH"]))
                      .replace("/home/heibon-salaryman", str(sandbox))
-                     .replace("PATH=/usr/local/bin:/usr/bin:/bin", "PATH=" + shlex.quote(os.environ["PATH"]))
                      .replace("/usr/local/bin/php", shlex.quote(shutil.which("php")))
                      .replace("APP_ENV=staging GIT_TERMINAL_PROMPT=0",
                               "APP_ENV=staging GIT_TERMINAL_PROMPT=0 COMPOSER_DISABLE_NETWORK=1 "
@@ -804,7 +806,8 @@ def verify_auto_staging():
     controller.write_text(r'''<?php
 $input = json_decode(stream_get_contents(STDIN), true);
 $expected = !isset($input['approval']) ? $input['target'] : ($argv[1] === 'preflight' ? false : '1');
-if (getenv('SHIKAKUMO_OWNER_STOP_CONFIRMED') !== $expected) { exit(1); }
+if (getenv('SHIKAKUMO_OWNER_STOP_CONFIRMED') !== $expected
+    || (isset($input['approval']) && $input['approval'] !== 'deploy-stg')) { exit(1); }
 echo json_encode(["ok"=>true,"snapshot"=>["external_running"=>false]]);
 ''')
     (private / "deploy-staging-jobs.sha256").write_text(hashlib.sha256(controller.read_bytes()).hexdigest())

@@ -396,7 +396,7 @@ curl 7.80.0の `-q`、`--resolve`、`--noproxy`、`--max-time`、`--request`、`
 
 ## DEV-021-DEPLOY-AUTO02 検証のワンコマンド配備
 
-検証用SSHに接続し、初回設置後は `deploy-stg` を実行する。起動を通常配備・外部ジョブ停止と排出・AUT共通制作設定の同期・元の状態への復帰の承認として記録する。配備対象は `hitosh308/workbooks` の最新 `main` の完全SHAに固定する。`checks` と `Full regression` は同じSHAのmain push CIの最新attemptで成功を確認する。最大15分待機し、失敗・時間切れなら停止マーカーを追加せず終了する。配備済みの最新SHAは既存のstatus照合後に `already_deployed` で正常終了する。公開制御ファイルに差分がある場合は既存の個別レビュー手順を使う。
+検証用SSHに接続し、初回設置後は `deploy-shikakumo-stg` を実行する。コマンド名は `deploy-サービス名-環境名` とする。商用の `deploy-shikakumo-prod` はDEV-021-DEPLOY-AUTO03で扱う。起動を通常配備・外部ジョブ停止と排出・AUT共通制作設定の同期・元の状態への復帰の承認として記録する。配備対象は `hitosh308/workbooks` の最新 `main` の完全SHAに固定する。`checks` と `Full regression` は同じSHAのmain push CIの最新attemptで成功を確認する。最大15分待機し、失敗・時間切れなら停止マーカーを追加せず終了する。配備済みの最新SHAは既存のstatus照合後に `already_deployed` で正常終了する。公開制御ファイルに差分がある場合は既存の個別レビュー手順を使う。
 
 夜間バッチの発行から作問・受信・照合が終わるまでの稼働時間帯は配備しない。日中の作業窓で起動し、CI待機中も既存の `deploy.lock` を保持する。障害対応で手動配備が必要な場合は [AUTO01の手動配備](#手動配備) を使う。
 
@@ -405,7 +405,7 @@ curl 7.80.0の `-q`、`--resolve`、`--noproxy`、`--max-time`、`--request`、`
 1. 既存のstaging専用DB照合・上位HTTP制御・暗号化archiveを受入済みにする。オーナーが承認した最新mainの完全SHAで [AUTO01の私有ランナー設置](#初回設置と更新) を実行する。AUTO02対応版が `/home/heibon-salaryman/.staging.workbooks-private/deploy-staging.php` に入る。
 2. 既存の [現地ジョブ制御](#外部ジョブの接続条件) に読取り専用の `preflight` を追加し、更新した実バイトのSHA-256を私有の `deploy-staging-jobs.sha256` に反映する。Web・手動DB・cron・外部Workの全対象を実測できる構成を受け入れる。応答は `{"ok":true}` とし、JST 04:00の発行から実際の作問・定期受信・照合終了までの現地時間枠や次の起動予定、稼働中Work、未照合の外部成果物を調べる。判定不能または安全な作業窓を確保できない場合は非0か `{"ok":false}` を返す。`stop` は安全条件を再確認してから停止し、`drained` は同じ世代の停止・排出を実測する。定期スケジュールは維持し、現地の受付ゲートで制御する。
 3. `approval: "deploy-stg"` は本経路の包括承認を表す。ランナーは排他下でアダプターの停止・排出・復帰プロセスにだけ `SHIKAKUMO_OWNER_STOP_CONFIRMED=1` を渡す。現地アダプターは承認と実測結果の両方を確認する。初回の現地接続と受入が運用開始条件になる。
-4. 同じ承認済みSHAからSSHユーザーのPATHに入口を置く。私有ランナーと同様に既存の承認済みPHP（64ビット8.3以上）・Git・Composerを使う。`bin/deploy-stg` のPHP絶対パスと固定PATHが実機の承認済みツール位置と一致することを確認する。
+4. 同じ承認済みSHAからSSHユーザーのPATHに入口を置く。私有ランナーと同様に既存の承認済みPHP（64ビット8.3以上）・Git・Composerを使う。`bin/deploy-shikakumo-stg` のPHP絶対パスと固定PATH `/usr/local/bin:/usr/bin:/bin:/home/heibon-salaryman/bin` を確認する。検証実機のComposerは `/home/heibon-salaryman/bin/composer` にある。
 
 ```sh
 (
@@ -415,27 +415,53 @@ curl 7.80.0の `-q`、`--resolve`、`--noproxy`、`--max-time`、`--request`、`
     TARGET='<承認したmainの完全40桁SHA>'
     test "$(git rev-parse refs/remotes/origin/main)" = "$TARGET"
     mkdir -p "$HOME/bin"
-    ENTRY=$(mktemp "$HOME/bin/.deploy-stg.XXXXXXXX")
+    ENTRY=$(mktemp "$HOME/bin/.deploy-shikakumo-stg.XXXXXXXX")
     trap 'rm -f "$ENTRY"' EXIT
-    git show "$TARGET:bin/deploy-stg" > "$ENTRY"
+    git show "$TARGET:bin/deploy-shikakumo-stg" > "$ENTRY"
     chmod 700 "$ENTRY"
-    mv "$ENTRY" "$HOME/bin/deploy-stg"
+    mv "$ENTRY" "$HOME/bin/deploy-shikakumo-stg"
 )
 ```
 
 必要な場合は初回だけSSHログイン時のPATHに `$HOME/bin` を追加する。次回からの起動コマンドは以下のとおり。
 
 ```sh
-deploy-stg
+deploy-shikakumo-stg
 ```
 
 配備・スモーク成功後に、配備記録と実checkoutを照合し、管理画面と同じ更新処理で共通制作設定を同期する。対応済み品質ルールの整合と発行済み依頼・未発行予約・資格別設定・有効状態・日次上限の保全を検査する。更新は配備の監査主体 `deploy-stg` としてDB監査に記録し、実行記録と旧・新SHAで照合できる。停止時と再開前にローカル原本・外部世代も再照合する。全工程が成功した場合は元からの停止を保持し、この回が止めた対象だけを戻す。
 
 AUT-017提出物は登録済みの検証結果、または [08F-FIX01の終了後再照合](aut-017.md#08f-fix01の終了後再照合) で全枠を照合した比較原本に結び付ける。発行を確認済みで、終了時に未確認だった受信を再照合で解決できた依頼は配備対象に含める。記録されたDrive ID・親・版・ファイル名・MIME型・サイズ・SHA-256と読戻しを照合する。未確認、未解決、部分提出、保全原本に差分がある場合は配備を止める。
 
-進捗はstderr、最終JSONはstdoutに出る。私有 `deploy-run-*.json` に対象SHA・バックアップID・失敗工程・所要時間・復帰状態が残る。配備開始後の障害や中断では `deploy-auto.pending.json` を保持し、次回起動を拒否する。残った `deploy.lock` の保持者、停止マーカー、私有結果・ジョブ記録、配備記録と暗号化バックアップを既存の障害時手順で照合し、復旧承認後に整合を回復する。単に記録や停止マーカーを削除して再実行しない。
+進捗はstderrに `2026-12-18 20:15:01 JST START backup-readback` の形式で出る。最終JSONはstdoutに出る。JSON、DB・監査記録の日時、バックアップID、私有実行記録のファイル名はUTCを維持する。私有 `deploy-run-*.json` に対象SHA・バックアップID・失敗工程・所要時間・復帰状態が残る。配備開始後の障害や中断では `deploy-auto.pending.json` を保持し、次回起動を拒否する。残った `deploy.lock` の保持者、停止マーカー、私有結果・ジョブ記録、配備記録と暗号化バックアップを既存の障害時手順で照合し、復旧承認後に整合を回復する。単に記録や停止マーカーを削除して再実行しない。
 
 隔離試験は既存ランナーの `DEPLOY_TEST_MODE=staging-archive` を使う。実HTTPS・実配備処理のAUTO02受入に絞る場合は、Apache・nginx・PHPを指定した `DEPLOY_TEST_MODE=staging` に `DEPLOY_TEST_STAGING_AUTO_ONLY=1` を追加する。
+
+### 既設環境のコマンド切替（AUTO02-FIX02）
+
+1. PMレビューとマージ後、配備が稼働していない作業窓で、承認済みmainの完全SHAを指定して [私有ランナー設置と更新](#初回設置と更新) を実行する。同じSHAで上の設置ブロックを実行する。既存の `deploy-staging-jobs.php` と `deploy-staging-jobs.sha256` をそのまま使う。包括承認と監査主体の値は `deploy-stg` を維持する。
+2. 以下を同じSSHユーザーの `sh` で実行する。新コマンドがPATH上で選ばれ、構文・実行権限・私有ランナーのヘルプと固定PATH上のComposerを確認できた場合に旧入口を私有領域へ退避する。配備の起動は承認済みの作業窓で行う。
+
+```sh
+(
+    set -eu
+    umask 077
+    PRIVATE="$HOME/.staging.workbooks-private"
+    hash -r
+    test "$(command -v deploy-shikakumo-stg)" = "$HOME/bin/deploy-shikakumo-stg"
+    test -x "$HOME/bin/deploy-shikakumo-stg"
+    sh -n "$HOME/bin/deploy-shikakumo-stg"
+    HELP=$(/usr/local/bin/php "$PRIVATE/deploy-staging.php" --help)
+    printf '%s\n' "$HELP" | grep -F 'Usage: deploy-shikakumo-stg |'
+    COMPOSER=$(PATH=/usr/local/bin:/usr/bin:/bin:/home/heibon-salaryman/bin command -v composer)
+    test "$COMPOSER" = /home/heibon-salaryman/bin/composer
+    test -x "$COMPOSER"
+    SAVED=$(mktemp -d "$PRIVATE/retired-deploy.XXXXXXXX")
+    mv "$HOME/bin/deploy-stg" "$SAVED/"
+    hash -r
+    ! command -v deploy-stg
+)
+```
 
 ## DEV-021-DEPLOY-AUTO01 検証の通常更新
 

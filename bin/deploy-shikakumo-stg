@@ -2,10 +2,10 @@
 # Install under the staging SSH user's PATH, pointing to the private AUTO02 launcher.
 set -eu
 if [ "$#" -ne 0 ] || [ "${APP_ENV-staging}" != staging ]; then
-    printf '%s\n' 'FAIL deploy-stg: staging only, no arguments' >&2
+    printf '%s\n' 'FAIL deploy-shikakumo-stg: staging only, no arguments' >&2
     exit 1
 fi
 cd /home/heibon-salaryman/staging.workbooks
-exec /usr/bin/env -i HOME=/home/heibon-salaryman PATH=/usr/local/bin:/usr/bin:/bin \
+exec /usr/bin/env -i HOME=/home/heibon-salaryman PATH=/usr/local/bin:/usr/bin:/bin:/home/heibon-salaryman/bin \
     APP_ENV=staging GIT_TERMINAL_PROMPT=0 /usr/local/bin/php \
     /home/heibon-salaryman/.staging.workbooks-private/deploy-staging.php auto

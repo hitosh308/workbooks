@@ -1,5 +1,5 @@
 """Exercise both staging backup entry points with a disposable MySQL and checkout."""
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
 import json
@@ -13,6 +13,7 @@ import subprocess
 import time
 import sys
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 if not __debug__:
     raise SystemExit("The staging archive regression requires Python assertions.")
@@ -374,6 +375,7 @@ write_json(private / 'success.json', {'commit': previous})
 git('clone', '-q', '--bare', root, remote)
 git('remote', 'add', 'origin', str(remote))
 shutil.copyfile(root / 'bin/deploy-staging', runner)
+assert run('php', runner, '--help').startswith(b'Usage: deploy-shikakumo-stg | ')
 
 
 def next_target():
@@ -712,9 +714,18 @@ def auto_command(case="", extra_env=None):
 
 def auto(case="", reason=None, extra_env=None):
     argv, env = auto_command(case, extra_env)
+    started = datetime.now(timezone.utc).replace(microsecond=0)
     p = subprocess.run(argv, cwd=root, env=env, capture_output=True)
+    finished = datetime.now(timezone.utc)
     assert all(secret not in p.stdout + p.stderr for secret in (key, password.encode(), b"SECRET_DO_NOT_PRINT"))
     assert ("START select-target" in p.stderr.decode())
+    for line in p.stderr.decode().splitlines():
+        if line.startswith("FAIL staging runner:"):
+            continue
+        progress = re.fullmatch(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) JST (START|OK|FAIL|WAIT|RUNNING) .+", line)
+        assert progress is not None, line
+        observed = datetime.fromisoformat(progress[1]).replace(tzinfo=ZoneInfo("Asia/Tokyo"))
+        assert started <= observed <= finished, line
     if not p.stdout:
         assert p.returncode != 0 and reason in p.stderr.decode(), (case, p.returncode, p.stderr)
         return None
@@ -723,6 +734,11 @@ def auto(case="", reason=None, extra_env=None):
     if reason is not None:
         assert reason in (record.get("reason"), record.get("child_phase")), (case, record)
     assert record["duration_ms"] >= 0 and record["target"] == target
+    for field in ("started_at", "finished_at"):
+        recorded = datetime.fromisoformat(record[field])
+        assert recorded.utcoffset() == timedelta(0) and started <= recorded <= finished, record[field]
+    assert re.fullmatch(r"deploy-run-\d{8}T\d{6}Z-[0-9a-f]{16}\.json", record["run_id"])
+    assert json.loads((private / record["run_id"]).read_bytes()) == record
     if case == "wait":
         assert b"WAIT target-main-ci" in p.stderr
         assert b"START sync-aut-settings" in p.stderr and b"OK resume" in p.stderr
@@ -815,6 +831,9 @@ aut_rows = b"SELECT * FROM aut_jobs ORDER BY id; SELECT * FROM aut_profiles; SEL
 before_rows = sql(aut_rows)
 result = auto("wait", extra_env={"SHIKAKUMO_OWNER_STOP_CONFIRMED": "caller-value-ignored"})
 assert result["aut_settings"] == {"previous_sha": catalog_head, "target": target, "result": "success"}
+created_at = datetime.fromisoformat(result["backup"]["created_at"])
+assert created_at.utcoffset() == timedelta(0)
+assert result["backup"]["backup_id"].startswith(created_at.strftime("wba1-%Y%m%dT%H%M%SZ-"))
 assert result["operation_state"] == "previous" and not pending.exists()
 assert profile_stop.read_text() == "before automatic deployment" and not (private / "write-window").exists()
 no_op = auto()
@@ -824,8 +843,13 @@ assert (drive_work / f"in-aut017-{evidence_sha}.zip").read_bytes() == evidence_b
 assert (drive_work / f"production-aut017-{production_sha}.json").read_bytes() == production_bytes
 assert sql(b"SELECT enabled, daily_question_limit, skill_version, quality_rule_version FROM aut_system_settings;") == (
     f"1\t43\t{target}\tAUT012-PRE-1.0\n".encode())
-audit = json.loads(sql(b"SELECT details FROM admin_audit_logs WHERE action='aut-production-deploy' AND admin_id IS NULL;"))
+details, created = sql(b"SELECT details, created FROM admin_audit_logs "
+                       b"WHERE action='aut-production-deploy' AND admin_id IS NULL;").decode().strip().split("\t")
+audit = json.loads(details)
 assert audit["previous_skill"] == catalog_head and audit["deployment"] == target and audit["run_id"] == result["run_id"]
+assert audit["actor"] == "deploy-stg"
+assert (datetime.fromisoformat(result["started_at"]) <= datetime.fromisoformat(created).replace(tzinfo=timezone.utc)
+        < datetime.fromisoformat(result["finished_at"]) + timedelta(seconds=1))
 
 # Each failure after fencing retains both stops and blocks unconditional retries.
 target = next_target()
@@ -891,5 +915,6 @@ result = auto("settings", "aut_settings_deployment")
 assert result["failed_step"] == "sync-aut-settings" and result["aut_settings"]["result"] == "failure"
 assert pending.is_file() and profile_stop.is_file() and (private / "write-window").is_file()
 assert not (private / "fixture-restored").exists()
-print("PASS deploy-stg: CI wait/fail/timeout, night and pending gates, real AUT sync/audit, unchanged originals,"
-      " no-op, failed DB update/smoke, interruption, double launch and settings failure")
+print("PASS automatic staging: JST progress, UTC JSON/backup/audit, CI wait/fail/timeout, night and pending gates,"
+      " real AUT sync/audit, unchanged originals, no-op, failed DB update/smoke, interruption, double launch"
+      " and settings failure")
