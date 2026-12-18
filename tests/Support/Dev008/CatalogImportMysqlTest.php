@@ -140,6 +140,56 @@ final class CatalogImportMysqlTest extends TestCase
         ));
     }
 
+    public function testReceiptApprovalIsAtomicAndBindsTheEntireSelectionToOneDecision(): void
+    {
+        $receipt = $this->save($this->example());
+        $decisions = $this->decisions();
+        $selection = [];
+        foreach (array_slice($receipt['draft_ids'], 0, 2) as $id) {
+            $review = $decisions->review($id);
+            self::assertSame([], $review['plan']['holds']);
+            $selection[$id] = [
+                'revision' => (int)$review['item']['revision'], 'hash' => $review['plan']['planHash'],
+                'republish' => false, 'videoConfirmed' => false,
+            ];
+        }
+        $batch = $receipt['id'];
+        $cert = $receipt['certification_id'];
+        $uuid = Text::uuid();
+        $approve = fn(array $entries) => (new AdminAuth($this->db))->approvePresentationReceipt(
+            $this->token,
+            self::PASSWORD,
+            $decisions,
+            $batch,
+            $cert,
+            $uuid,
+            'correction',
+            $entries,
+        );
+        $stale = $selection;
+        $stale[array_key_last($stale)]['hash'] = str_repeat('0', 64);
+        $this->denied(409, fn() => $approve($stale));
+        self::assertEquals(0, $this->scalar(
+            "SELECT COUNT(*) FROM catalog_import_items WHERE batch_id=? AND status='APPLIED'",
+            [$batch],
+        ));
+        self::assertEquals(0, $this->scalar(
+            'SELECT COUNT(*) FROM certification_profiles WHERE certification_id=?',
+            [$cert],
+        ));
+        $first = $approve($selection);
+        self::assertFalse($first['replayed']);
+        self::assertSame(2, $first['count']);
+        $this->denied(409, fn() => $approve(array_slice($selection, 1, 1, true)));
+        self::assertTrue($approve(array_reverse($selection, true))['replayed']);
+        self::assertEquals(2, $this->scalar(
+            "SELECT COUNT(*) FROM admin_audit_logs a JOIN catalog_import_items i ON i.id=a.target_id
+             WHERE i.batch_id=? AND a.action='catalog-draft-approve' AND a.result='OK'
+                 AND JSON_UNQUOTE(JSON_EXTRACT(a.details,'$.bulk_decision_id'))=?",
+            [$batch, $uuid],
+        ));
+    }
+
     public function testProductionCreatesMultipleEditionsAndOwnerApprovalRequiresReauthentication(): void
     {
         $document = $this->example(format: CatalogImportInput::AUT_FORMAT);

@@ -4,7 +4,9 @@ declare(strict_types=1);
 namespace App\Controller;
 
 use App\Service\Admin\AdminDenied;
+use App\Service\Admin\CatalogImportInput;
 use App\Service\Admin\ContentChanges;
+use App\Service\Admin\PresentationApprovalFailure;
 use App\Service\Admin\PresentationCatalog;
 use App\Service\Admin\PresentationDecisions;
 use App\Service\Admin\PresentationImport;
@@ -16,9 +18,11 @@ use Cake\Datasource\ConnectionManager;
 use Cake\Http\Response;
 use Cake\Utility\Text;
 use Closure;
+use PDOException;
 use Psr\Http\Message\UploadedFileInterface;
 use RuntimeException;
 
+/** @phpstan-import-type ApprovalSelection from \App\Service\Admin\PresentationDecisions */
 final class AdminPresentationController extends AdminController
 {
     private Connection $db;
@@ -185,6 +189,130 @@ final class AdminPresentationController extends AdminController
         } catch (AdminDenied $error) {
             return $this->rejected($error);
         }
+    }
+
+    /** Inspect the entire integrated receipt and atomically approve the selected items. */
+    public function receiptApproval(string $batch): Response
+    {
+        $path = '/admin/catalog/drafts/batches/' . $batch . '/approval';
+        $decisions = new PresentationDecisions($this->db, $this->catalog);
+        $result = null;
+        try {
+            $batchId = ContentChanges::id($batch);
+            if ($this->request->is('post')) {
+                $result = $this->auth->approvePresentationReceipt(
+                    $this->token,
+                    $this->password(),
+                    $decisions,
+                    $batchId,
+                    ContentChanges::id($this->request->getData('cert')),
+                    $this->uuid($this->request->getData('decision_id')),
+                    $this->reason(),
+                    $this->approvalSelection(),
+                );
+            }
+
+            return $this->receiptApprovalScreen($decisions, $batchId, $path, $result);
+        } catch (AdminDenied $error) {
+            if (!isset($batchId) || !$this->request->is('post') || in_array($error->getCode(), [401, 403], true)) {
+                return $this->rejected($error);
+            }
+        } catch (PresentationApprovalFailure $failure) {
+            $error = new AdminDenied($failure->getMessage(), $failure->getCode());
+        } catch (PDOException) {
+            $error = new AdminDenied('一括承認の結果を確認できませんでした。受付を開き直して確認してください。', 503);
+        }
+
+        if (!isset($batchId)) {
+            return $this->rejected($error);
+        }
+
+        return $this->certificationError(
+            $error,
+            $path,
+            'この受付の下書きを一括承認',
+            'publication',
+            fn(): array => $this->catalog->scope(
+                'profile',
+                (int)$decisions->approvalReceipt($batchId)['certification_id'],
+                0,
+            ),
+        );
+    }
+
+    /**
+     * Load the receipt and each still-pending decision for the history screen.
+     *
+     * @param array<string,mixed>|null $result Confirmed or replayed operation.
+     */
+    private function receiptApprovalScreen(
+        PresentationDecisions $decisions,
+        int $batchId,
+        string $path,
+        ?array $result,
+    ): Response {
+        $data = $this->auth->contentScreen($this->token, function (string $role) use ($decisions, $batchId): array {
+            $receipt = $decisions->approvalReceipt($batchId);
+            $certId = (int)$receipt['certification_id'];
+            $max = CatalogImportInput::MAX_PRESENTATION_ROWS;
+            $items = $decisions->history($batchId, 0, null, $certId, $max + 1);
+            if (count($items) > $max) {
+                throw new AdminDenied('この受付の明細数を確認してください。', 409);
+            }
+            $reviews = [];
+            foreach ($items as $item) {
+                if ($item['status'] === 'DRAFT') {
+                    $reviews[$item['id']] = $decisions->review((int)$item['id']);
+                }
+            }
+
+            return compact('receipt', 'certId', 'items', 'reviews')
+                + $this->catalog->scope('profile', $certId, 0) + ['owner' => $role === 'OWNER'];
+        });
+        $this->set($data + compact('result') + [
+            'view' => 'approval', 'approvalPath' => $path, 'decisionId' => Text::uuid(),
+        ]);
+
+        return $this->render('drafts');
+    }
+
+    /** @return ApprovalSelection */
+    private function approvalSelection(): array
+    {
+        $selected = $this->request->getData('selected');
+        $items = $this->request->getData('items');
+        if (
+            !is_array($selected) || !$selected || count($selected) > CatalogImportInput::MAX_PRESENTATION_ROWS
+            || !is_array($items) || count($items) > CatalogImportInput::MAX_PRESENTATION_ROWS
+        ) {
+            throw new AdminDenied('一括承認する明細を選択してください。', 422);
+        }
+        if ($this->request->getData('impact_confirmed') !== '1') {
+            throw new AdminDenied('選択した明細の差分と影響範囲を確認してください。', 422);
+        }
+        $selection = [];
+        foreach ($selected as $value) {
+            $id = ContentChanges::id($value);
+            $entry = $items[$id] ?? null;
+            $hash = is_array($entry) ? ($entry['plan_hash'] ?? null) : null;
+            if (
+                $id === 0 || isset($selection[$id]) || !is_array($entry)
+                || !is_string($hash) || strlen($hash) !== 64 || !ctype_xdigit($hash)
+            ) {
+                throw new AdminDenied('明細 #' . $id . ' の選択と承認内容を確認してください。', 422);
+            }
+            try {
+                $revision = ContentChanges::id($entry['revision'] ?? null);
+            } catch (AdminDenied $error) {
+                throw new AdminDenied('明細 #' . $id . ' の改訂を確認してください。', 422, $error);
+            }
+            $selection[$id] = compact('revision', 'hash') + [
+                'republish' => ($entry['republish'] ?? null) === '1',
+                'videoConfirmed' => ($entry['video_confirmed'] ?? null) === '1',
+            ];
+        }
+
+        return $selection;
     }
 
     /** Review and decide one item, including a draft saved by the individual editor. */

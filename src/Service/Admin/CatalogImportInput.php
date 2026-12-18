@@ -20,8 +20,8 @@ final class CatalogImportInput
     public const FORMAT = 'certification-catalog-1';
     public const AUT_FORMAT = 'certification-catalog-2';
     public const MAX_BYTES = 2 * 1024 * 1024;
+    public const MAX_PRESENTATION_ROWS = 100;
     private const MAX_MASTER_ROWS = 1000;
-    private const MAX_PRESENTATION_ROWS = 100;
     private const MAX_SCHEMA_ERRORS = 12;
 
     private const MASTER_ROWS = [

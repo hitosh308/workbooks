@@ -173,7 +173,7 @@ final class CatalogImportPresentation
         $code = $kind === 'schedule' ? $scope['exam']['code'] . '/' . $identity : $identity;
         $holds = $value['holds'];
         if ($value['classification'] !== 'UNCHANGED') {
-            $holds[] = '公開には表示情報の個別承認が必要です。';
+            $holds[] = '公開には表示情報の下書きの承認が必要です。';
             if ($scope['cert']['status'] !== 'PUBLISHED' || ($scope['exam']['status'] ?? 'PUBLISHED') !== 'PUBLISHED') {
                 $holds[] = '対象資格・試験版の公開までは、その画面に表示されません。';
             }
@@ -194,7 +194,7 @@ final class CatalogImportPresentation
                 $row['before'],
                 $row['after'],
                 [$target],
-                holds: $row['changed'] ? ['公開には教材明細の個別承認が必要です。'] : [],
+                holds: $row['changed'] ? ['公開には教材明細の承認が必要です。'] : [],
             );
         }
         foreach ($value['offerDetails'] as $i => $row) {

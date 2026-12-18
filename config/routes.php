@@ -163,6 +163,8 @@ return function (RouteBuilder $routes): void {
             ->setPatterns(['kind' => '(?:create|patch)(?:-v2)?'])->setPass(['kind']);
         $builder->connect('/admin/catalog/imports', 'AdminPresentation::imports')->setMethods(['GET', 'HEAD', 'POST']);
         $builder->get('/admin/catalog/drafts', 'AdminPresentation::drafts');
+        $builder->connect('/admin/catalog/drafts/batches/{batch}/approval', 'AdminPresentation::receiptApproval')
+            ->setMethods(['GET', 'HEAD', 'POST'])->setPatterns(['batch' => '[1-9][0-9]*'])->setPass(['batch']);
         $builder->connect('/admin/catalog/drafts/{item}', 'AdminPresentation::draft')
             ->setMethods(['GET', 'HEAD', 'POST'])->setPatterns(['item' => '[1-9][0-9]*'])->setPass(['item']);
         $builder->connect('/admin/catalog/{cert}/{exam}/{kind}', 'AdminPresentation::manage')
