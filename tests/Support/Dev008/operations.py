@@ -70,16 +70,22 @@ def verify(origin, container, member, admin, guest, password):
     assert 'dev 01' in admin.locator('main').inner_text()
     admin.get_by_role('link', name='誤り報告管理').click()
     admin.get_by_role('link', name='詳細', exact=False).first.click()
-    for name in ('priority', 'status', 'reason', 'current'):
+    for name in ('priority', 'status'):
         check_badge(admin.locator(f'main [name="{name}"]'))
     admin.get_by_label('対応状態').select_option('CHECKING')
     admin.get_by_label('優先度').select_option('HIGH')
-    admin.get_by_label('理由', exact=True).fill('verification')
-    admin.get_by_label('管理者パスワード').fill(password)
+    admin.get_by_role('button', name='確定する').click()
+    dialog = admin.get_by_role('dialog')
+    for name in ('reason', 'current'):
+        check_badge(dialog.locator(f'[name="{name}"]'))
+    dialog.get_by_label('理由', exact=True).fill('verification')
+    dialog.get_by_label('現在のパスワード').fill(password)
     form_node = admin.locator('main form').last
     action_url = form_node.evaluate('f => f.action')
     posted = form_node.evaluate('f => Object.fromEntries(new FormData(f))')
-    admin.get_by_role('button', name='確定する').click()
+    with admin.expect_response(lambda response: response.request.method == "POST") as submitted:
+        dialog.get_by_role('button', name='対応状態を変更').click()
+    assert submitted.value.status == 303, submitted.value.text()
     assert admin.request.post(action_url, form=posted, max_redirects=0).status == 303
     assert admin.request.post(action_url, form=posted | {'priority': 'URGENT'}, max_redirects=0).status == 409
     assert query("SELECT COUNT(*) FROM admin_audit_logs WHERE action='report-update' AND result='OK'") == '1'
@@ -95,9 +101,13 @@ def verify(origin, container, member, admin, guest, password):
     check_badge(admin.get_by_label('操作', exact=True))
     for action, state in [('suspend', 'SUSPENDED'), ('resume', 'ACTIVE'), ('revoke', 'ACTIVE')]:
         admin.get_by_label('操作', exact=True).select_option(action)
-        admin.get_by_label('理由', exact=True).fill('verification')
-        admin.get_by_label('管理者パスワード').fill(password)
         admin.get_by_role('button', name='確定する').click()
+        dialog.get_by_label('理由', exact=True).fill('verification')
+        dialog.get_by_label('現在のパスワード').fill(password)
+        label = {'suspend': '利用停止', 'resume': '利用停止の解除', 'revoke': '全端末失効'}[action]
+        with admin.expect_response(lambda response: response.request.method == "POST") as submitted:
+            dialog.get_by_role('button', name=label, exact=True).click()
+        assert submitted.value.status == 303, submitted.value.text()
         assert query("SELECT status FROM members WHERE google_sub='operations-control'") == state
         if action == "suspend":
             assert query("SELECT COUNT(*) FROM member_sessions s JOIN members m ON m.id=s.member_id "

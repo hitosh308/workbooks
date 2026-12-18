@@ -168,8 +168,25 @@ def verify(origin, container, page, password, guest):
         assert sql(container, "SELECT COUNT(*) FROM material_images WHERE code='fixture-material-cover'").strip() == "0"
     finally:
         sql(container, "DROP TRIGGER catalog_image_audit_fault")
-    first = send(upload)
-    assert first.status == 303, first.text()
+    assert page.goto(origin + image_path + "?edit=1").ok
+    image_form = page.locator('form[enctype="multipart/form-data"]')
+    for field in ("code", "alt_text", "rights_notes"):
+        image_form.locator(f'[name="{field}"]').fill(upload[field])
+    file = image_form.locator('[name="image"]')
+    file.set_input_files({"name": "cover.png", "mimeType": "image/png", "buffer": picture})
+    image_form.locator('[name="rights_confirmed"]').check()
+    trigger = image_form.get_by_role("button", name="画像を下書き登録")
+    trigger.click()
+    dialog = page.get_by_role("dialog")
+    expect(dialog).to_contain_text(upload["code"])
+    dialog.get_by_role("button", name="キャンセル").click()
+    assert file.evaluate("field => field.files[0].name") == upload["image"]["name"]
+    trigger.click()
+    dialog.get_by_label("操作理由").select_option("rights")
+    dialog.get_by_label("現在のパスワード").fill(password)
+    with page.expect_response(lambda response: response.request.method == "POST") as sent:
+        dialog.get_by_role("button", name="画像を下書き登録").click()
+    assert sent.value.status == 303, sent.value.text()
     assert send(upload).status == 303
     assert send(upload | {"alt_text": "差し替えは禁止"}).status == 422
     admin_image = origin + "/admin/catalog/images/fixture-material-cover"

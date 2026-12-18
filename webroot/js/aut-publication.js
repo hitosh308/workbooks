@@ -54,17 +54,9 @@
     const allToggle = controls.querySelector('[data-aut-all]');
     const count = controls.querySelector('[data-aut-count]');
     const error = controls.querySelector('[data-aut-error]');
-    const review = controls.querySelector('[data-aut-review]');
-    const dialog = form.querySelector('dialog');
-    const targets = dialog.querySelector('[data-aut-targets]');
-    const replacements = dialog.querySelector('[data-aut-replacements]');
-    const confirmCount = dialog.querySelector('[data-aut-confirm-count]');
-    const password = form.elements.current;
-    const submit = dialog.querySelector('[data-aut-submit]');
     const payload = form.querySelector('[data-aut-payload]');
     const initial = posted ?? restore();
     let selected = new Set(initial.filter(claim => Object.hasOwn(candidates, claim)));
-    let submitting = false;
 
     function toggleState(toggle, checked, total) {
         toggle.disabled = total === 0;
@@ -118,9 +110,9 @@
         payload.append(input);
     }
 
-    function groupTargets() {
+    function groupTargets(selection) {
         const groups = new Map();
-        for (const claim of selected) {
+        for (const claim of selection) {
             const candidate = candidates[claim];
             if (!groups.has(candidate.target)) groups.set(candidate.target, { ...candidate, claims: [] });
             groups.get(candidate.target).claims.push(claim);
@@ -130,24 +122,34 @@
 
     let parentDecisions = [];
     let replacementDecisions = [];
+    let confirmedSelection = [];
 
-    function showConfirmation() {
+    function prepareConfirmation(event) {
+        confirmedSelection = [];
         if (selected.size === 0) {
             message('公開対象を1件以上選択してください。');
+            event.preventDefault();
             return;
         }
         if (selected.size > limit) {
             message(`一度に公開できる上限は${limit}件です。選択を${limit}件以下にしてください。`);
+            event.preventDefault();
             return;
         }
 
         message('');
-        targets.replaceChildren();
-        replacements.replaceChildren();
-        confirmCount.textContent = `公開対象 ${selected.size}件`;
+        const confirmation = event.detail;
+        const count = document.createElement('p');
+        count.className = 'fw-semibold';
+        count.textContent = `公開対象 ${selected.size}件`;
+        const targets = document.createElement('div');
+        const replacements = document.createElement('div');
+        replacements.className = 'mt-3';
+        confirmation.append(count, targets, replacements);
+        const selection = [...selected];
         parentDecisions = [];
         replacementDecisions = [];
-        for (const group of groupTargets()) {
+        for (const group of groupTargets(selection)) {
             const heading = document.createElement('p');
             heading.className = 'mb-1 fw-semibold text-break';
             heading.textContent = `${group.certification} / ${group.exam} · ${group.claims.length}件`;
@@ -166,7 +168,7 @@
             }
         }
 
-        for (const claim of selected) {
+        for (const claim of selection) {
             const replacement = candidates[claim].replacement;
             if (!replacement) continue;
             const heading = document.createElement('p');
@@ -194,9 +196,7 @@
             }
             replacementDecisions.push({ version: claim.split(':')[0], control, inherit });
         }
-
-        password.value = '';
-        dialog.showModal();
+        confirmedSelection = selection;
     }
 
     rows.forEach(row => {
@@ -205,21 +205,16 @@
     });
     pageToggle.addEventListener('change', () => changeSelection(rows.map(row => row.value), pageToggle.checked));
     allToggle.addEventListener('change', () => changeSelection(claims, allToggle.checked));
-    review.addEventListener('click', showConfirmation);
-    dialog.querySelector('[data-aut-cancel]').addEventListener('click', () => {
-        password.value = '';
-        dialog.close();
-    });
-    dialog.addEventListener('cancel', () => { password.value = ''; });
+    form.addEventListener('admin-reauth:prepare', prepareConfirmation);
 
     form.addEventListener('submit', event => {
-        if (submitting || !dialog.open || event.submitter !== submit || !form.reportValidity()) {
+        if (!event.submitter?.matches('[data-reauth-submit]') || !confirmedSelection.length) {
             event.preventDefault();
             return;
         }
 
         payload.replaceChildren();
-        for (const claim of selected) field('selected[]', claim);
+        for (const claim of confirmedSelection) field('selected[]', claim);
         for (const { claims: confirmed, control } of parentDecisions) {
             if (!control.checked) continue;
             for (const claim of confirmed) field(`parents[${claim.split(':')[0]}]`, '1');
@@ -228,16 +223,11 @@
             if (control.checked) field(`replace[${version}]`, '1');
             field(`inherit[${version}]`, inherit?.value ?? '0');
         }
-        submitting = true;
-        submit.disabled = true;
     });
 
     window.addEventListener('pageshow', event => {
-        password.value = '';
         if (!event.persisted) return;
-        submitting = false;
-        submit.disabled = false;
-        if (dialog.open) dialog.close();
+        payload.replaceChildren();
         selected = new Set(restore().filter(claim => Object.hasOwn(candidates, claim)));
         update();
     });

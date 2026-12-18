@@ -68,7 +68,11 @@ $this->assign('title', $title);
         </div>
     <?php endif; ?>
 </fieldset>
-<div class="mt-4"><?= $this->element('catalog_authorize', ['prefix' => 'certification']) ?></div>
+<?= $this->element('catalog_authorize') ?>
 <input type="hidden" name="category_ids[]" value="<?= h(CertificationManagement::CATEGORY_LIST_END) ?>">
-<button class="btn btn-primary mt-3" type="submit"><?= $creating ? '下書きで登録' : '保存する' ?></button>
+<?= $this->element('admin_reauth_button', [
+    'label' => $creating ? '下書きで登録' : '保存する',
+    'target' => $creating ? '新規資格' : $certification['code'],
+    'options' => ['class' => 'btn btn-primary mt-3', 'data-reauth-action' => $title, 'data-reauth-target-field' => 'name'],
+]) ?>
 <?= $this->Form->end() ?>

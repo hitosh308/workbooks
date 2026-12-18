@@ -111,10 +111,12 @@ def verify(origin, container, owner, password, admin, anonymous, member):
         post(owner, create, valid | changes, 422)
     assert sql(container, f"SELECT COUNT(*) FROM certifications WHERE code='{code}'").strip() == "0"
 
-    owner.get_by_label("操作理由").select_option("correction")
-    owner.get_by_label("本人のパスワード", exact=False).fill(password)
+    owner.get_by_role("button", name="下書きで登録").click()
+    dialog = owner.get_by_role("dialog")
+    dialog.get_by_label("操作理由").select_option("correction")
+    dialog.get_by_label("現在のパスワード").fill(password)
     with owner.expect_navigation(wait_until="domcontentloaded") as saved:
-        owner.get_by_role("button", name="下書きで登録").click()
+        dialog.get_by_role("button", name="下書きで登録").click()
     assert saved.value.ok, owner.locator("main").inner_text()
     detail = owner.url
     assert "/admin/certifications?" in detail

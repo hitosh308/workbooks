@@ -19,6 +19,7 @@ $edition = $detail['exam'];
         ) ?> · <?= $this->element('admin_status', ['status' => $book['status']]) ?></h3>
         <?= $this->element('admin_content_action', compact('cert', 'id', 'detail', 'section') + [
             'action' => 'detach-material', 'target' => $book['id'], 'label' => 'この試験版の対応教材から外す',
+            'targetLabel' => $edition['name'] . ' ／ ' . $book['title'],
         ]) ?>
     </section>
 <?php endforeach; ?>

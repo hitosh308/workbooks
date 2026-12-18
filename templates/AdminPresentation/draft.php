@@ -76,8 +76,11 @@ $pending = $item['status'] === 'DRAFT';
                     <label class="d-block mb-2"><input class="form-check-input" type="checkbox" name="video_confirmed"
                         value="1" required> YouTube動画が現在公開されていることを確認した<?= $this->Ui->requiredBadge() ?></label>
                 <?php endif; ?>
-                <?= $this->element('catalog_authorize', ['prefix' => 'approve']) ?>
-                <button class="btn btn-primary mt-3" name="operation" value="approve">この明細を承認して公開</button>
+                <?= $this->element('catalog_authorize') ?>
+                <?= $this->element('admin_reauth_button', [
+                    'label' => 'この明細を承認して公開', 'target' => $label . ' #' . $item['id'] . ' ／ ' . $cert['name'],
+                    'options' => ['class' => 'btn btn-primary mt-3', 'name' => 'operation', 'value' => 'approve'],
+                ]) ?>
                 <?= $this->Form->end() ?>
             </section>
         <?php elseif (!$owner) : ?>
@@ -90,8 +93,11 @@ $pending = $item['status'] === 'DRAFT';
         <?= $this->Form->hidden('decision_id', ['value' => $cancelId]) ?>
         <?= $this->Form->hidden('draft_revision', ['value' => $item['revision']]) ?>
         <?= $this->Form->hidden('plan_hash', ['value' => $cancelHash]) ?>
-        <?= $this->element('catalog_authorize', ['prefix' => 'cancel']) ?>
-        <button class="btn btn-outline-danger mt-3" name="operation" value="cancel">この下書きを取消</button>
+        <?= $this->element('catalog_authorize') ?>
+        <?= $this->element('admin_reauth_button', [
+            'label' => 'この下書きを取消', 'target' => $label . ' #' . $item['id'] . ' ／ ' . $cert['name'],
+            'options' => ['class' => 'btn btn-outline-danger mt-3', 'name' => 'operation', 'value' => 'cancel'],
+        ]) ?>
         <?= $this->Form->end() ?>
     </details>
 <?php endif; ?>

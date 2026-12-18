@@ -50,6 +50,21 @@ def verify(origin, container, owner, password, admin, anonymous, certificate):
         assert navigation.value.status == status, page.locator("main").inner_text()[:2000]
         assert "no-store" in navigation.value.headers["cache-control"]
 
+    def confirm(page, status=200, secret=password, twice=False):
+        label = "確認した内容で確定登録"
+        page.get_by_role("button", name=label, exact=True).click()
+        dialog = page.get_by_role("dialog")
+        dialog.get_by_label("操作理由").select_option("correction")
+        dialog.get_by_label("現在のパスワード").fill(secret)
+        button = dialog.get_by_role("button", name=label, exact=True)
+        with page.expect_navigation(wait_until="domcontentloaded") as navigation:
+            if twice:
+                button.evaluate("button => { button.click(); button.click(); }")
+            else:
+                button.click()
+        assert navigation.value.status == status, page.locator("main").inner_text()[:2000]
+        assert "no-store" in navigation.value.headers["cache-control"]
+
     def paste(page, raw, status=200, reload=True):
         if reload:
             assert page.goto(url).ok
@@ -146,6 +161,16 @@ def verify(origin, container, owner, password, admin, anonymous, certificate):
         owner.set_viewport_size({"width": width, "height": 740})
         assert owner.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
         expect(owner.get_by_role("button", name="確認した内容で確定登録")).to_be_visible()
+        trigger = owner.get_by_role("button", name="確認した内容で確定登録")
+        trigger.click()
+        dialog = owner.get_by_role("dialog", name="操作の再認証")
+        expect(dialog).to_contain_text(code)
+        assert dialog.evaluate("""el => {
+            const rect = el.getBoundingClientRect();
+            return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight;
+        }""")
+        dialog.get_by_role("button", name="キャンセル").click()
+        expect(dialog).not_to_be_visible()
     owner.set_viewport_size({"width": 320, "height": 740})
     assert snapshot() == before
 
@@ -154,12 +179,21 @@ def verify(origin, container, owner, password, admin, anonymous, certificate):
     catalog_post(owner, url, {key: value for key, value in approved.items() if key != "_csrfToken"}, 403)
     catalog_post(owner, url, approved | {"reason": ""}, 422)
     wrong = "invalid-browser-only-reauthentication-password"
-    rejected = catalog_post(owner, url, approved | {"current": wrong}, 401)
-    assert wrong not in rejected.text() and "パスワード" in rejected.text()
+    confirm(owner, 401, wrong)
+    assert wrong not in owner.content() and "パスワード" in owner.locator("main").inner_text()
     assert sql(container, f"SELECT COUNT(*) FROM certifications WHERE code='{code}'").strip() == "0"
-    owner.locator("#integrated-reason").select_option("correction")
-    owner.locator("#integrated-current").fill(password)
-    submit(owner, "確認した内容で確定登録", 200)
+    paste(owner, raw)
+    approved = confirmation(owner)
+    requests = []
+
+    def submitted(request):
+        if request.method == "POST" and request.url == url:
+            requests.append(request.url)
+
+    owner.on("request", submitted)
+    confirm(owner, twice=True)
+    owner.remove_listener("request", submitted)
+    assert requests == [url]
     expect(owner.locator("main")).to_contain_text("表示情報の下書きはありません")
     receipt = catalog_post(owner, url, approved | {"draft_count": "999"}, 200).text()
     assert "同じ入力の再送" in receipt and "999件" not in receipt and password not in receipt
@@ -190,9 +224,7 @@ def verify(origin, container, owner, password, admin, anonymous, certificate):
     paste(owner, source(patch))
     expect(detail(owner, "/certification").locator("pre")).to_have_text(['"先行更新"', "null"])
     fields = confirmation(owner)
-    owner.locator("#integrated-reason").select_option("correction")
-    owner.locator("#integrated-current").fill(password)
-    submit(owner, "確認した内容で確定登録", 200)
+    confirm(owner)
     expect(owner.locator("main")).to_contain_text(patch["request_id"])
     expect(owner.locator("main")).to_contain_text("1件")
     listed = owner.get_by_role("link", name="この受付の下書き一覧").get_attribute("href")
@@ -220,9 +252,7 @@ def verify(origin, container, owner, password, admin, anonymous, certificate):
     expect(admin.locator('[data-path="/aut_production/1"]')).to_contain_text("予約不可")
     paste(owner, source(v2))
     expect(owner.locator('[data-path="/aut_production/0"]')).to_contain_text("承認済みの作問設定")
-    owner.locator("#integrated-reason").select_option("correction")
-    owner.locator("#integrated-current").fill(password)
-    submit(owner, "確認した内容で確定登録", 200)
+    confirm(owner)
     expect(owner.locator("main")).to_contain_text("作問設定 第1版 承認済み")
     expect(owner.locator("main")).to_contain_text("未承認（この候補は予約不可）")
 
@@ -231,9 +261,7 @@ def verify(origin, container, owner, password, admin, anonymous, certificate):
     pending.update(request_id=str(uuid4()), aut_production=[candidate])
     paste(owner, source(pending))
     expect(owner.locator('[data-path="/aut_production/0"]')).to_contain_text("有効な設定版を維持")
-    owner.locator("#integrated-reason").select_option("correction")
-    owner.locator("#integrated-current").fill(password)
-    submit(owner, "確認した内容で確定登録", 200)
+    confirm(owner)
     expect(owner.locator("main")).to_contain_text("有効な設定 第1版を維持")
     print("PASS AUT-017-08A integrated catalog preview, owner confirmation and preservation of the active revision")
 
@@ -249,9 +277,7 @@ def verify(origin, container, owner, password, admin, anonymous, certificate):
         updated["formats"][0]["weight"] += 1
         patch = {key: v2[key] for key in ("format", "certification_code")}
         paste(owner, source(patch | dict(request_id=str(uuid4()), aut_production=[updated])))
-        owner.locator("#integrated-reason").select_option("correction")
-        owner.locator("#integrated-current").fill(password)
-        submit(owner, "確認した内容で確定登録", 200)
+        confirm(owner)
         expect(owner.get_by_role("link", name="この試験版の作問を予約")).to_have_count(1)
 
     verify_aut_reservations(origin, container, owner, password, admin, anonymous, approve_next_revision, certificate)
@@ -342,7 +368,13 @@ def verify_aut_reservations(origin, container, owner, password, admin, anonymous
         assert limit_input.evaluate(f"el => el.validity.{validity}")
         assert "日次制作上限は1〜500問" in post(owner, "limit", 422, dict(expected=50, limit=limit, current=password))
     assert scalar("SELECT daily_question_limit FROM aut_system_settings WHERE id=1") == "50"
-    post(owner, "limit", 303, dict(expected=50, limit=1, current=password))
+    limit_input.fill("1")
+    owner.get_by_role("button", name="上限を変更").click()
+    dialog = owner.get_by_role("dialog")
+    expect(dialog).to_contain_text("自動作問の日次制作上限（問） ／ 1")
+    dialog.get_by_label("現在のパスワード").fill(password)
+    dialog.get_by_role("button", name="上限を変更").click()
+    expect(owner.get_by_text("日次制作上限を変更しました。")).to_be_visible()
     assert owner.goto(url).ok
     expect(owner.locator("#aut-count")).to_have_value("1")
     expect(owner.locator("#aut-count")).to_have_attribute("max", "1")

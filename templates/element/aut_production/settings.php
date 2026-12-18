@@ -19,8 +19,10 @@ $limit = (int)$system['daily_question_limit'];
         <?= $this->Form->hidden('deployment', ['value' => $deployedSkill]) ?>
         <?= $this->Form->hidden('expected', ['value' => $system['skill_version'] ?? '']) ?>
         <p class="mb-2">配備済みコミット <code><?= h($deployedSkill) ?></code> ／ 品質ルール <?= h($deployedRule) ?></p>
-        <?= $this->element('aut_production/password', ['id' => 'aut-skill-current']) ?>
-        <button class="btn btn-outline-primary mt-2" type="submit">配備済みの共通制作設定を適用</button>
+        <?= $this->element('admin_reauth_button', [
+            'label' => '配備済みの共通制作設定を適用', 'target' => $deployedSkill . ' ／ ' . $deployedRule,
+            'options' => ['class' => 'btn btn-outline-primary mt-2'],
+        ]) ?>
         <?= $this->Form->end() ?>
     <?php elseif ($deployedSkill === null) : ?>
         <p>配備済みの共通制作スキルを確認できません。</p>
@@ -28,7 +30,7 @@ $limit = (int)$system['daily_question_limit'];
     <?= $this->element('aut_production/toggle', [
         'operation' => $running ? 'stop' : 'resume', 'enabled' => $running,
         'button' => $running ? 'システム全体を停止' : 'システム全体を再開',
-        'id' => 'aut-system', 'profile' => null,
+        'id' => 'aut-system', 'profile' => null, 'target' => '自動作問システム全体',
     ]) ?>
     <?= $this->Form->create(null, ['url' => $path . '/limit', 'class' => 'row g-2 align-items-end mb-4']) ?>
     <?= $this->Form->hidden('expected', ['value' => $limit]) ?>
@@ -37,10 +39,12 @@ $limit = (int)$system['daily_question_limit'];
         <input class="form-control" id="aut-limit" name="limit" type="number" min="1"
                max="<?= h(AutProduction::MAX_DAILY_LIMIT) ?>" value="<?= h($limit) ?>" required>
     </div>
-    <div class="col-sm-auto">
-        <?= $this->element('aut_production/password', ['id' => 'aut-limit-current']) ?>
+    <div class="col-auto">
+        <?= $this->element('admin_reauth_button', [
+            'label' => '上限を変更', 'target' => '自動作問の日次制作上限（問）',
+            'options' => ['class' => 'btn btn-outline-primary', 'data-reauth-target-field' => 'limit'],
+        ]) ?>
     </div>
-    <div class="col-auto"><button class="btn btn-outline-primary" type="submit">上限を変更</button></div>
     <?= $this->Form->end() ?>
 <?php endif; ?>
 <h2 class="h5">資格・試験版ごとの作問設定</h2>
@@ -103,6 +107,7 @@ $limit = (int)$system['daily_question_limit'];
                 'operation' => $enabled ? 'disable' : 'enable', 'enabled' => $enabled,
                 'button' => $enabled ? 'この試験版を無効にする' : 'この試験版を有効にする',
                 'id' => 'aut-edition-' . $profile, 'profile' => $profile,
+                'target' => $edition['cert_name'] . ' ／ ' . $edition['exam_name'],
             ]) ?>
         <?php endif; ?>
     </section>

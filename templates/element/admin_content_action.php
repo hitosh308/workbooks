@@ -4,6 +4,15 @@ use App\Service\Admin\ContentChanges;
 
 $exam = (int)($exam ?? 0);
 $revision = ContentCatalog::revision($detail, $action, (int)$target, $exam);
+$targetLabel = $targetLabel ?? match ($section) {
+    'certifications' => $detail['certification']['name'],
+    'exam-versions' => $detail['exam']['name'],
+    default => $detail['question']['code'] . match ($action) {
+        'stop-version', 'edit-draft' => ' 第' . $detail['versions'][$target]['version_no'] . '版',
+        'new-version', 'stop-inclusion' => ' ／ 収録 #' . $target,
+        default => '',
+    },
+};
 $reasons = ContentChanges::REASONS + ($action === 'stop-version' ? ContentChanges::VERSION_STOPS : []);
 if ($action === 'stop-version' && $detail['versions'][$target]['status'] === 'SUSPENDED') {
     $reasons = ContentChanges::stoppedVersionReasons($detail['versions'][$target]);
@@ -64,11 +73,10 @@ if ($action === 'stop-version' && $detail['versions'][$target]['status'] === 'SU
         <option value="1" <?= $choice['is_correct'] ? 'selected' : '' ?>>正解</option></select></label></fieldset>
     <?php endforeach; ?>
 <?php endif; ?>
-<label class="d-block">操作理由<?= $this->Ui->requiredBadge() ?> <select name="reason" required>
-<option value="">選択してください</option>
-<?php foreach ($reasons as $key => $text) : ?><option value="<?= h($key) ?>"><?= h($text) ?></option><?php endforeach; ?>
-</select></label>
-<label class="d-block">本人のパスワード（再認証）<?= $this->Ui->requiredBadge() ?><input type="password" name="current" required autocomplete="current-password"></label>
-<button class="btn <?= $destructive ? 'btn-outline-danger' : 'btn-outline-primary' ?> my-2"><?= h($label) ?></button>
+<?= $this->element('admin_reauth_reason', ['options' => ['options' => $reasons, 'empty' => '選択してください']]) ?>
+<?= $this->element('admin_reauth_button', [
+    'label' => $label, 'target' => $targetLabel,
+    'options' => ['class' => 'btn ' . ($destructive ? 'btn-outline-danger' : 'btn-outline-primary') . ' my-2'],
+]) ?>
 <?= $this->Form->end() ?>
 </details>

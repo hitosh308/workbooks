@@ -69,15 +69,19 @@ def verify(origin, container, owner, password, guest):
     check(input_for("icon_key").first, visible=False)
 
     show("/admin/certifications/create")
-    fields(required=("code", "name", "reason", "current"), optional=("description", "organization", "official_url"))
+    fields(required=("code", "name"), optional=("description", "organization", "official_url"))
     layout("certification-create")
+    form = owner.locator("main form")
+    input_for("code").fill("required-badge-fixture")
+    input_for("name").fill(" ")
+    form.get_by_role("button", name="下書きで登録").click()
+    dialog = owner.get_by_role("dialog")
+    for name in ("reason", "current"):
+        check(dialog.locator(f'[name="{name}"]'))
+    dialog.get_by_label("操作理由").select_option("correction")
+    dialog.get_by_label("現在のパスワード").fill(password)
     with owner.expect_response(lambda response: response.request.method == "POST") as response:
-        form = owner.locator("main form")
-        input_for("code").fill("required-badge-fixture")
-        input_for("name").fill(" ")
-        input_for("reason").select_option("correction")
-        input_for("current").fill(password)
-        form.get_by_role("button", name="下書きで登録").click()
+        dialog.get_by_role("button", name="下書きで登録").click()
     assert response.value.status == 422
     expect(owner.get_by_role("alert")).to_contain_text("資格名")
 

@@ -45,4 +45,8 @@ $this->Html->script('admin-required-badges', ['block' => true, 'defer' => true])
         </div>
     </main>
 </div>
+<?php if ($this->fetch('adminReauth')) : ?>
+    <?= $this->element('admin_reauth_dialog') ?>
+    <?php $this->Html->script('admin-reauth', ['block' => true, 'defer' => true]); ?>
+<?php endif; ?>
 <?= $this->element('ui/document_end') ?>

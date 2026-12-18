@@ -31,7 +31,7 @@ def verify(origin, container, owner, password, admin, anonymous):
 
     def identity(page):
         page.get_by_label("操作理由").select_option("correction")
-        page.get_by_label("本人のパスワード", exact=False).fill(password)
+        page.get_by_label("現在のパスワード").fill(password)
 
     def create(key, title, *, parent="", icon="標準", status="DRAFT"):
         assert owner.goto(base + "/create").ok
@@ -41,9 +41,11 @@ def verify(origin, container, owner, password, admin, anonymous):
         owner.get_by_label("親分野").select_option(parent)
         owner.get_by_label("公開状態").select_option(status)
         owner.get_by_role("radio", name=icon, exact=True).check()
-        identity(owner)
+        owner.get_by_role("button", name="保存する").click()
+        dialog = owner.get_by_role("dialog")
+        identity(dialog)
         with owner.expect_navigation() as navigation:
-            owner.get_by_role("button", name="保存する").click()
+            dialog.get_by_role("button", name="保存する").click()
         assert navigation.value.ok, owner.locator("main").inner_text()
         expect(owner.get_by_role("heading", name=title, exact=True)).to_be_visible()
         return sql(container, f"SELECT id FROM categories WHERE code='{key}'").strip()
@@ -97,8 +99,7 @@ def verify(origin, container, owner, password, admin, anonymous):
         owner.set_viewport_size({"width": width, "height": 900})
         assert_no_overflow(owner)
         screenshot(owner, f"editor-{width}")
-    identity(owner)
-    fields = form(owner)
+    fields = form(owner) | {"reason": "correction", "current": password}
     post(admin, edit, fields | {"_csrfToken": admin_csrf}, 403)
     post(owner, edit, fields | {"code": "changed-category-code"}, 422)
     message = post(owner, edit, fields | {"parent_id": child}, 422)
@@ -127,16 +128,16 @@ def verify(origin, container, owner, password, admin, anonymous):
     expect(owner.locator("main article dd").last).to_have_text(f"{count}件")
 
     assert owner.goto(base + "/delete/" + child).ok
-    identity(owner)
-    post(owner, base + "/delete/" + child, form(owner), 303)
+    fields = form(owner) | {"reason": "correction", "current": password}
+    post(owner, base + "/delete/" + child, fields, 303)
     assert owner.goto(edit).ok
     fields = form(owner) | {"reason": "correction", "current": password, "status": "SUSPENDED", "icon_key": "default"}
     post(owner, edit, fields, 303)
     assert anonymous.goto(origin + "/categories/" + code).status == 404
     assert sql(container, f"SELECT status,icon_key FROM categories WHERE id={root}").strip() == "SUSPENDED\tNULL"
     assert owner.goto(base + "/delete/" + root).ok
-    identity(owner)
-    post(owner, base + "/delete/" + root, form(owner), 303)
+    fields = form(owner) | {"reason": "correction", "current": password}
+    post(owner, base + "/delete/" + root, fields, 303)
     assert sql(container, f"SELECT COUNT(*) FROM categories WHERE id IN ({root},{child})").strip() == "0"
     audit = sql(container, "SELECT action, result, JSON_UNQUOTE(JSON_EXTRACT(details,'$.code')) "
                            "FROM admin_audit_logs WHERE action LIKE 'catalog-category-%'")

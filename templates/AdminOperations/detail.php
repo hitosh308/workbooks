@@ -29,7 +29,14 @@ $path = '/admin/' . $section;
 <?= $this->Ui->adminControl('status', ['label' => '対応状態', 'options' => AdminOperations::STATES,
     'value' => $row['status'], 'requiredBadge' => true]) ?>
 <?php endif; ?>
-<?= $this->Ui->adminControl('reason', ['label' => '理由', 'type' => 'textarea', 'maxlength' => 1000, 'required' => true]) ?>
-<?= $this->Ui->adminControl('current', ['label' => '管理者パスワード', 'type' => 'password', 'autocomplete' => 'current-password', 'required' => true]) ?>
-<?= $this->Form->button('確定する', ['class' => $members ? 'btn btn-outline-danger' : 'btn btn-primary']) ?><?= $this->Form->end() ?>
+<?= $this->element('admin_reauth_reason', ['options' => ['label' => '理由', 'type' => 'textarea', 'maxlength' => 1000]]) ?>
+<?= $this->element('admin_reauth_button', [
+    'label' => '確定する',
+    'target' => $members ? $row['email'] . '（ID ' . $row['id'] . '）' : $row['code'] . '（誤り報告 #' . $row['id'] . '）',
+    'options' => ['class' => $members ? 'btn btn-outline-danger' : 'btn btn-primary',
+        'data-reauth-action-field' => $members ? 'action' : null,
+        'data-reauth-confirm' => $members ? null : '対応状態を変更',
+        'data-reauth-action' => $members ? null : '対応状態の変更'],
+]) ?>
+<?= $this->Form->end() ?>
 <?= $this->Html->link('一覧に戻る', $path) ?>

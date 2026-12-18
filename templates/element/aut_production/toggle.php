@@ -4,8 +4,11 @@
 <?php if ($profile !== null) : ?>
     <?= $this->Form->hidden('profile', ['value' => $profile]) ?>
 <?php endif; ?>
-<?php if (!$enabled) : ?>
-    <div><?= $this->element('aut_production/password', ['id' => $id . '-current']) ?></div>
+<?php if ($enabled) : ?>
+    <button class="btn btn-outline-danger" type="submit"><?= h($button) ?></button>
+<?php else : ?>
+    <?= $this->element('admin_reauth_button', [
+        'label' => $button, 'target' => $target, 'options' => ['class' => 'btn btn-outline-primary'],
+    ]) ?>
 <?php endif; ?>
-<button class="btn <?= $enabled ? 'btn-outline-danger' : 'btn-outline-primary' ?>" type="submit"><?= h($button) ?></button>
 <?= $this->Form->end() ?>

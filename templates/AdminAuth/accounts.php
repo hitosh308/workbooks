@@ -29,10 +29,14 @@
 <?= $this->Ui->adminControl('role', ['class' => 'form-select mb-2', 'label' => '権限',
     'options' => ['ADMIN' => 'ADMIN', 'OWNER' => 'OWNER'], 'requiredBadge' => true]) ?>
 <?php endif; ?>
-<?= $this->Ui->adminControl('reason', ['id' => $action . '-reason', 'label' => '操作理由', 'class' => 'form-select mb-2',
-    'options' => \App\Service\Admin\AdminAuth::REASONS, 'empty' => '選択してください', 'required' => true]) ?>
-<?= $this->Ui->adminControl('current', ['id' => $action . '-current', 'label' => '本人のパスワード（再認証）', 'type' => 'password', 'class' => 'form-control mb-2', 'autocomplete' => 'current-password', 'required' => true]) ?>
-<button class="btn <?= $action === 'disable' ? 'btn-outline-danger' : 'btn-outline-primary' ?> mt-2"><?= h($label) ?></button>
+<?= $this->element('admin_reauth_reason', ['options' => [
+    'options' => \App\Service\Admin\AdminAuth::REASONS, 'empty' => '選択してください',
+]]) ?>
+<?= $this->element('admin_reauth_button', [
+    'label' => $label,
+    'options' => ['class' => 'btn ' . ($action === 'disable' ? 'btn-outline-danger' : 'btn-outline-primary') . ' mt-2',
+        'data-reauth-target-field' => 'login_id'],
+]) ?>
 <?= $this->Form->end() ?>
 </section>
 <?php endforeach; ?>
