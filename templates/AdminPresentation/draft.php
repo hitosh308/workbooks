@@ -1,4 +1,5 @@
 <?php
+use App\Service\Admin\CatalogImportInput;
 use App\Service\Admin\PresentationCatalog;
 use App\Service\Admin\PresentationDecisions;
 
@@ -23,7 +24,11 @@ $pending = $item['status'] === 'DRAFT';
 <?php if ($this->getRequest()->getQuery('decided') === '1') : ?>
     <p class="alert alert-success" role="status">明細の決定結果を表示しています。</p>
 <?php endif; ?>
-<p><a href="/admin/catalog/drafts?batch=<?= (int)$item['batch_id'] ?>&amp;cert=<?= (int)$cert['id'] ?>">このバッチの明細へ</a>
+<p><?php if (in_array($item['format'], [CatalogImportInput::FORMAT, CatalogImportInput::AUT_FORMAT], true)) : ?>
+        <a href="/admin/catalog/drafts/batches/<?= (int)$item['batch_id'] ?>/approval">この受付の明細へ</a>
+    <?php else : ?>
+        <a href="/admin/catalog/drafts?batch=<?= (int)$item['batch_id'] ?>&amp;cert=<?= (int)$cert['id'] ?>">このバッチの明細へ</a>
+    <?php endif; ?>
     · <a href="/admin/catalog/drafts?cert=<?= (int)$cert['id'] ?>">この資格の下書き・登録履歴</a></p>
 <section class="card p-3 p-md-4 mb-4" aria-labelledby="catalog-item">
     <h2 class="h5" id="catalog-item"><?= h($label) ?> #<?= (int)$item['id'] ?>

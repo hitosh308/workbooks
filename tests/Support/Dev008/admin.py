@@ -355,10 +355,14 @@ def verify(origin, container, executable, directory, pin):
         scheduler_temp = issued(action(old, "add", recovered_pw, "scheduler", "OWNER"))
         activate(scheduler, "scheduler", scheduler_temp, scheduler_pw)
         verify_bulk(origin, container, catalog_manager, catalog_pw, old, recovered_pw, page())
-        verify_integrated(origin, container, scheduler, scheduler_pw, catalog_manager, page(), directory / "cert.pem")
+        bulk_owner, bulk_pw = page(), token_hex(24)
+        bulk_temp = issued(action(old, "add", recovered_pw, "bulk-approval-owner", "OWNER"))
+        activate(bulk_owner, "bulk-approval-owner", bulk_temp, bulk_pw)
+        verify_integrated(origin, container, scheduler, scheduler_pw, catalog_manager, page(),
+                          directory / "cert.pem", bulk_owner, bulk_pw)
         verify_workspace(origin, container, old, catalog_manager, page())
         secrets = [recovery, root_pw, root_temp, reset, new_pw, temp, superseded, scheduler_temp, scheduler_pw,
-                   next(c["value"] for c in cookies if c["name"] == "__Host-workbooks-admin")]
+                   bulk_temp, bulk_pw, next(c["value"] for c in cookies if c["name"] == "__Host-workbooks-admin")]
         for log in [directory / "server.log", *Path("logs").glob("*.log")]:
             contents = log.read_bytes()
             assert all(secret.encode() not in contents for secret in secrets), "Credential found in application log"

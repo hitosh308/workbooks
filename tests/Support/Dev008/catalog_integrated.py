@@ -19,7 +19,7 @@ from browser import mysql, sql
 from catalog_presentation import catalog_post, decision_form
 
 
-def verify(origin, container, owner, password, admin, anonymous, certificate):
+def verify(origin, container, owner, password, admin, anonymous, certificate, bulk_owner, bulk_password):
     url = origin + "/admin/catalog/integrated-imports"
     max_bytes = 2 * 1024 * 1024
     code = "integrated-browser-fixture"
@@ -217,7 +217,7 @@ def verify(origin, container, owner, password, admin, anonymous, certificate):
     expect(changed).to_contain_text("公開中のマスターを更新します")
     expect(changed.locator("pre")).to_have_text(['""', "null"])
     expect(detail(owner, "/certification/aliases/0")).to_contain_text("別名による資格検索")
-    expect(detail(owner, "/profile")).to_contain_text("公開には表示情報の個別承認が必要です")
+    expect(detail(owner, "/profile")).to_contain_text("公開には表示情報の下書きの承認が必要です")
     sql(container, f"UPDATE certifications SET description='先行更新' WHERE id={cert_id};")
     conflict = catalog_post(owner, url, confirmation(owner), 409).text()
     assert "対象の状態が変更されています" in conflict and patch["request_id"] in conflict
@@ -227,16 +227,16 @@ def verify(origin, container, owner, password, admin, anonymous, certificate):
     confirm(owner)
     expect(owner.locator("main")).to_contain_text(patch["request_id"])
     expect(owner.locator("main")).to_contain_text("1件")
-    listed = owner.get_by_role("link", name="この受付の下書き一覧").get_attribute("href")
-    direct = owner.get_by_role("link", name="個別承認", exact=False).get_attribute("href")
+    listed = owner.get_by_role("link", name="この受付の下書きを一括承認").get_attribute("href")
+    expect(owner.get_by_role("link", name="個別承認", exact=False)).to_have_count(0)
     assert owner.goto(origin + listed).ok
-    expect(owner.locator(f'a[href="{direct}"]')).to_be_visible()
+    direct = owner.get_by_role("link", name="個別確認・承認").get_attribute("href")
     assert sql(container, f"SELECT COUNT(*) FROM certification_profiles WHERE certification_id={cert_id}").strip() == "0"
     approval = decision_form(owner, origin + direct, password)
     catalog_post(owner, origin + direct, approval, 303)
     assert sql(container, f"SELECT status FROM certification_profiles WHERE certification_id={cert_id}").strip() == "PUBLISHED"
     replay = catalog_post(owner, url, fields, 200).text()
-    assert direct in replay and "同じ入力の再送" in replay
+    assert listed in replay and direct not in replay and "同じ入力の再送" in replay
 
     collision = patch | {"certification": {"name": "同じ受付IDで異なるデータ"}}
     paste(owner, source(collision))
@@ -244,6 +244,7 @@ def verify(origin, container, owner, password, admin, anonymous, certificate):
     assert "新しいUUID" in conflict and "同じ受付IDで異なるデータ" in conflict
     assert sql(container, f"SELECT COUNT(*) FROM catalog_import_batches WHERE certification_id={cert_id}").strip() == "2"
     print("PASS IMP-ADM-002-C integrated catalog preview, confirmation, replay and individual approval")
+    verify_receipt_approval(origin, container, bulk_owner, bulk_password, admin, paste, confirm)
 
     v2 = json.loads(Path("resources/catalog/certification-catalog-2.create.example.json").read_text())
     v2["request_id"] = str(uuid4())
@@ -282,6 +283,214 @@ def verify(origin, container, owner, password, admin, anonymous, certificate):
 
     verify_aut_reservations(origin, container, owner, password, admin, anonymous, approve_next_revision, certificate)
 
+
+
+def verify_receipt_approval(origin, container, owner, password, admin, paste, confirm):
+    """Exercise the same receipt controls and durable decisions against the isolated database."""
+    checked = datetime.now(ZoneInfo("Asia/Tokyo")).date().isoformat()
+    large_code = "receipt-large-fixture"
+    foreign_code = "receipt-other-fixture"
+    large_occurrences = list(range(1, 53))
+    original_viewport = owner.viewport_size
+
+    def query(statement):
+        return sql(container, statement).strip()
+
+    def occurrence(number):
+        return {"exam_version_code": "v1", "code": f"date-{number}", "title": f"試験日程 {number}",
+                "kind": "CBT", "rolling": 1, "official_url": "https://example.invalid/calendar", "checked_on": checked}
+
+    def register(code, occurrences, create=False, materials=()):
+        document = {"format": "certification-catalog-1", "request_id": str(uuid4()), "certification_code": code,
+                    "occurrences": occurrences, "materials": list(materials)}
+        if create:
+            document |= {
+                "certification": {"name": "隔離試験用の新規資格 " + code},
+                "exam_versions": [{"exam_version_code": "v1", "name": "隔離試験版"}],
+            }
+        paste(owner, json.dumps(document))
+        confirm(owner, secret=password)
+        path = owner.get_by_role("link", name="この受付の下書きを一括承認").get_attribute("href")
+        return origin + path, int(path.split("/")[-2])
+
+    video = {"code": "receipt-bulk-video", "type": "YOUTUBE", "title": "隔離の学習動画",
+             "canonical_url": "https://www.youtube.com/watch?v=BULKRECEIPT", "source_url": "https://example.invalid/video",
+             "checked_on": checked, "editions": [{"exam_version_code": "v1", "sort_order": 4}]}
+    large, batch = register(large_code, [occurrence(n) for n in large_occurrences], create=True, materials=[video])
+    hold = {"code": "receipt-bulk-hold", "type": "REFERENCE", "title": "公開保留の教材",
+            "canonical_url": "https://publisher.invalid/held-book", "source_url": "https://publisher.invalid/held-source",
+            "editions": [{"exam_version_code": "v1", "sort_order": 4}]}
+    partial, partial_batch = register(large_code, [occurrence(60), occurrence(61), occurrence(62)], materials=[hold])
+    foreign, foreign_batch = register(foreign_code, [occurrence(1), occurrence(2)], create=True)
+    assert owner.goto(partial).ok
+    cancel = owner.locator("[data-approval-item]").filter(has_text="試験日程 62").get_attribute("data-approval-item")
+    cancel_url = origin + "/admin/catalog/drafts/" + cancel
+    catalog_post(owner, cancel_url, decision_form(owner, cancel_url, password, operation="cancel"), 303)
+
+    form_selector = "#catalog-receipt-approval"
+    def open_receipt(url):
+        assert owner.goto(url).ok
+        form = owner.locator(form_selector)
+        assert form.evaluate("form => form.action") == url
+        return form
+
+    def ids(form):
+        return form.locator("[data-approval-select]").evaluate_all("rows => rows.map(row => row.value)")
+
+    def fields(form):
+        data = form.evaluate("form => Object.fromEntries(new FormData(form))")
+        return data | {"current": password, "reason": "correction", "impact_confirmed": "1"}
+
+    def post(page, url, data, selected, status):
+        body = urlencode(list(data.items()) + [("selected[]", value) for value in selected])
+        result = page.request.post(url, data=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
+        assert result.status == status, (result.status, result.text()[-1800:])
+        return result.text()
+
+    other_items = open_receipt(foreign)
+    other_id = ids(other_items)[0]
+    foreign_fields = fields(other_items)
+    partial_items = open_receipt(partial)
+    same_id = ids(partial_items)[0]
+    same_fields = fields(partial_items)
+    bulk = open_receipt(large)
+    all_ids = ids(bulk)
+    assert len(all_ids) == 53
+    video_id = bulk.locator("[data-approval-item]").filter(has_text=video["title"]).get_attribute("data-approval-item")
+    last = str(max(map(int, all_ids)))
+    allowed = fields(bulk) | {f"items[{video_id}][video_confirmed]": "1"}
+    assert admin.goto(large).ok
+    expect(admin.locator(form_selector)).to_have_count(0)
+    token = unquote(next(c["value"] for c in admin.context.cookies() if c["name"] == "__Host-workbooks-admin-csrf"))
+    post(admin, large, allowed | {"_csrfToken": token}, all_ids, 403)
+    post(owner, large, {k: v for k, v in allowed.items() if k != "_csrfToken"}, all_ids, 403)
+    post(owner, large, allowed | {"current": "incorrect-isolated-owner-secret"}, all_ids, 401)
+    post(owner, large, allowed | {"cert": foreign_fields["cert"]}, all_ids, 409)
+    for outside_id, outside in ((same_id, same_fields), (other_id, foreign_fields)):
+        prefix = f"items[{outside_id}]"
+        data = allowed | {k: v for k, v in outside.items() if k.startswith(prefix)}
+        invalid = post(owner, large, data, [all_ids[-1], outside_id], 409)
+        assert f"明細 #{outside_id}" in invalid and "受付に属していません" in invalid
+    post(owner, large, allowed | {"impact_confirmed": "0"}, all_ids, 422)
+    invalid = post(owner, large, allowed | {f"items[{last}][plan_hash]": "0" * 64}, all_ids, 409)
+    assert f"明細 #{last}" in invalid and "最新の変更差分" in invalid
+    sql(container, f"UPDATE catalog_import_items SET revision=revision+1 WHERE id={last}")
+    stale = post(owner, large, allowed, all_ids, 409)
+    assert f"明細 #{last}" in stale and "改訂" in stale
+    allowed = fields(open_receipt(large)) | {f"items[{video_id}][video_confirmed]": "1"}
+    missing = post(owner, large, allowed | {f"items[{video_id}][video_confirmed]": "0"}, all_ids, 422)
+    assert f"明細 #{video_id}" in missing and "YouTube動画" in missing
+
+    def assert_unpublished():
+        assert query(f"SELECT COUNT(*) FROM catalog_import_items WHERE batch_id={batch} AND status='APPLIED'") == "0"
+        assert query(f"SELECT COUNT(*) FROM exam_occurrences o JOIN exam_versions e ON e.id=o.exam_version_id "
+                     f"WHERE e.certification_id={allowed['cert']}") == "0"
+        assert query(f"SELECT COUNT(*) FROM certification_profiles WHERE certification_id={allowed['cert']}") == "0"
+        assert query(f"SELECT COUNT(*) FROM admin_audit_logs a JOIN catalog_import_items i ON i.id=a.target_id "
+                     f"WHERE i.batch_id={batch} AND a.target_type='catalog_import_items' AND a.result='OK'") == "0"
+
+    assert_unpublished()
+    for table, condition in (
+        ("catalog_import_items", f"NEW.id={last} AND NEW.status='APPLIED'"),
+        ("admin_audit_logs", f"NEW.target_id={last} AND NEW.action='catalog-draft-approve' AND NEW.result='OK'"),
+    ):
+        event = "UPDATE" if table == "catalog_import_items" else "INSERT"
+        sql(container, f"""DELIMITER //
+            CREATE TRIGGER bulk_fixture_failure BEFORE {event} ON {table} FOR EACH ROW
+            BEGIN IF {condition} THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='fixture failed'; END IF; END//
+            DELIMITER ;""")
+        try:
+            failure = post(owner, large, allowed, all_ids, 503)
+            assert f"明細 #{last}" in failure and "fixture failed" not in failure
+            assert_unpublished()
+        finally:
+            sql(container, "DROP TRIGGER bulk_fixture_failure")
+
+    def click_confirm(form, count, twice=False):
+        label = f"選択した{count}件を一括承認"
+        form.get_by_label("選択した明細の差分と影響範囲を確認した").check()
+        form.get_by_role("button", name=label, exact=True).click()
+        dialog = owner.get_by_role("dialog", name="操作の再認証")
+        dialog.get_by_label("操作理由").select_option("correction")
+        dialog.get_by_label("現在のパスワード").fill(password)
+        button = dialog.get_by_role("button", name=label, exact=True)
+        with owner.expect_navigation(wait_until="domcontentloaded") as navigation:
+            if twice:
+                button.evaluate("el => { el.click(); el.click(); }")
+            else:
+                button.click()
+        assert navigation.value.ok, (navigation.value.status, navigation.value.url, owner.locator("body").inner_text()[:1500])
+        expect(owner.get_by_role("status").filter(has_text=f"{count}件を承認・公開しました")).to_be_visible()
+
+    owner.set_viewport_size({"width": 390, "height": 844})
+    bulk = open_receipt(large)
+    replay_data = fields(bulk) | {f"items[{video_id}][video_confirmed]": "1"}
+    bulk.get_by_role("button", name="全件選択").click()
+    expect(bulk.locator("[data-approval-count]")).to_have_text("53件選択中")
+    expect(bulk.locator("[data-approval-select]:checked")).to_have_count(53)
+    assert owner.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    bulk.get_by_role("button", name="全件解除").click()
+    expect(bulk.locator("[data-approval-count]")).to_have_text("0件選択中")
+    bulk.get_by_role("button", name="全件選択").click()
+    bulk.get_by_role("button", name="選択した明細の差分を開く").click()
+    expect(bulk.locator("details[open][data-approval-details]")).to_have_count(53)
+    bulk.get_by_label("この明細のYouTube動画が現在公開されていることを確認した").check()
+    posts = []
+
+    def capture(request):
+        if request.method == "POST" and request.url == large:
+            posts.append(request.url)
+
+    owner.on("request", capture)
+    click_confirm(bulk, 53, twice=True)
+    owner.remove_listener("request", capture)
+    assert posts == [large]
+    assert query(f"SELECT COUNT(*) FROM catalog_import_items WHERE batch_id={batch} AND status='APPLIED'") == "53"
+    assert query(f"SELECT COUNT(*) FROM exam_occurrences o JOIN exam_versions e ON e.id=o.exam_version_id "
+                 f"WHERE e.certification_id={allowed['cert']} AND o.status='PUBLISHED'") == "52"
+    assert query(f"SELECT CONCAT(c.status, '/', e.status) FROM certifications c JOIN exam_versions e "
+                 f"ON e.certification_id=c.id WHERE c.id={allowed['cert']}") == "DRAFT/DRAFT"
+    assert "確定済みの結果" in post(owner, large, replay_data, list(reversed(all_ids)), 200)
+    post(owner, large, replay_data, all_ids[:-1], 409)
+    post(owner, large, replay_data | {"reason": "rights"}, all_ids, 409)
+    assert query(f"SELECT COUNT(*) FROM admin_audit_logs WHERE action='catalog-batch-approve' AND "
+                 f"target_id={batch} AND result='OK'") == "1"
+    assert query(f"SELECT COUNT(*) FROM admin_audit_logs a JOIN catalog_import_items i ON i.id=a.target_id "
+                 f"WHERE i.batch_id={batch} AND a.action='catalog-draft-approve' AND a.result='OK' AND "
+                 f"JSON_UNQUOTE(JSON_EXTRACT(a.details,'$.bulk_decision_id'))='{replay_data['decision_id']}'") == "53"
+
+    owner.set_viewport_size({"width": 1280, "height": 800})
+    bulk = open_receipt(foreign)
+    bulk.get_by_role("button", name="全件選択").click()
+    click_confirm(bulk, 2)
+    assert query(f"SELECT COUNT(*) FROM catalog_import_items WHERE batch_id={foreign_batch} AND status='APPLIED'") == "2"
+
+    bulk = open_receipt(partial)
+    bulk.get_by_role("button", name="全件選択").click()
+    expect(bulk.locator("[data-approval-select]:checked")).to_have_count(2)
+    for state in ("公開保留の教材", "試験日程 62"):
+        expect(bulk.locator("[data-approval-item]").filter(has_text=state).get_by_role("checkbox").first).to_be_disabled()
+    bulk.get_by_role("button", name="全件解除").click()
+    bulk.locator("[data-approval-select]").first.check()
+    click_confirm(bulk, 1)
+    assert query(f"SELECT status,COUNT(*) FROM catalog_import_items WHERE batch_id={partial_batch} "
+                 "GROUP BY status ORDER BY status") == "APPLIED\t1\nCANCELLED\t1\nDRAFT\t2"
+
+    sql(container, f"UPDATE exam_occurrences o JOIN exam_versions e ON e.id=o.exam_version_id "
+                   f"SET o.status='SUSPENDED' WHERE e.certification_id={allowed['cert']} AND o.code='date-1'")
+    republish, _ = register(large_code, [occurrence(1) | {"title": "隔離の再公開"}])
+    bulk = open_receipt(republish)
+    target = ids(bulk)
+    missing = post(owner, republish, fields(bulk), target, 422)
+    assert "停止済み情報を再公開" in missing
+    bulk.get_by_role("button", name="全件選択").click()
+    bulk.get_by_role("button", name="選択した明細の差分を開く").click()
+    bulk.get_by_label("この明細の停止済み情報を再公開する").check()
+    click_confirm(bulk, 1)
+    expect(owner.get_by_text("承認・反映済み", exact=False)).to_be_visible()
+    owner.set_viewport_size(original_viewport)
+    print("PASS IMP-ADM-BULK-APPROVAL-01 full and selective approvals, 53 items, roles, scope, confirmations, "
+          "atomic failures, audit, duplicate submission, replay and Chromium layouts")
 
 def verify_aut_reservations(origin, container, owner, password, admin, anonymous, approve_next_revision, certificate):
     """Verify the booking transaction and the three admin tabs against runner-owned MySQL."""

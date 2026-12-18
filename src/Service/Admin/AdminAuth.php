@@ -9,7 +9,9 @@ use App\Service\Release\GuestAdmission;
 use App\Service\Release\ReleaseMode;
 use Cake\Database\Connection;
 use Closure;
+use PDOException;
 
+/** @phpstan-import-type ApprovalSelection from \App\Service\Admin\PresentationDecisions */
 final class AdminAuth
 {
     public const COOKIE = '__Host-workbooks-admin';
@@ -192,6 +194,53 @@ final class AdminAuth
 
             return $result;
         }, $finish, $beforeTransaction);
+    }
+
+    /**
+     * Verify the OWNER once and commit every item decision and audit together.
+     *
+     * @param ApprovalSelection $selection Verified form entries.
+     * @return array<string,mixed>
+     */
+    public function approvePresentationReceipt(
+        string $token,
+        string $password,
+        PresentationDecisions $decisions,
+        int $batch,
+        int $cert,
+        string $uuid,
+        string $reason,
+        array $selection,
+    ): array {
+        return $this->importOperation(
+            $token,
+            'catalog-batch-approve',
+            function (int $actor) use ($decisions, $batch, $cert, $uuid, $reason, $selection): array {
+                $result = $decisions->approveReceipt($batch, $cert, $actor, $uuid, $reason, $selection);
+                foreach ($result['decisions'] as $decision) {
+                    try {
+                        $this->audit(
+                            $actor,
+                            'catalog-draft-approve',
+                            $decision['id'],
+                            'OK',
+                            $reason,
+                            'catalog_import_items',
+                            $decision['context'] + ['bulk_decision_id' => $uuid],
+                        );
+                    } catch (PDOException $error) {
+                        throw new PresentationApprovalFailure($decision['id'], $error);
+                    }
+                }
+
+                return $result + ['context' => [
+                    'certification_id' => $cert, 'decision_id' => $uuid, 'approved_count' => $result['count'],
+                ]];
+            },
+            password: $password,
+            targetType: 'catalog_import_batches',
+            ownerOnly: true,
+        );
     }
 
     /**

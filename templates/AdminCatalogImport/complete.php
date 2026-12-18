@@ -44,13 +44,9 @@ $cert = (int)$receipt['certification_id'];
     ) ?></p>
 <?php endif; ?>
 <?php if ($receipt['draft_ids']) : ?>
-    <p>表示情報を公開するには、明細ごとに差分を確認して個別承認します。</p>
-    <p><a href="/admin/catalog/drafts?batch=<?= h($receipt['id']) ?>&amp;cert=<?= $cert ?>">この受付の下書き一覧</a></p>
-    <ul>
-        <?php foreach ($receipt['draft_ids'] as $id) : ?>
-            <li><a href="/admin/catalog/drafts/<?= h($id) ?>">下書き #<?= h($id) ?> の個別承認</a></li>
-        <?php endforeach; ?>
-    </ul>
+    <p><a class="btn btn-primary" href="/admin/catalog/drafts/batches/<?= (int)$receipt['id'] ?>/approval">
+        この受付の下書きを一括承認
+    </a></p>
 <?php else : ?>
     <p>この受付の処理は完了しました。表示情報の下書きはありません。</p>
 <?php endif; ?>

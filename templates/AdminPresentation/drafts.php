@@ -3,13 +3,13 @@ use App\Service\Admin\CatalogImportInput;
 use App\Service\Admin\PresentationCatalog;
 use App\Service\Admin\PresentationDecisions;
 
-$title = '下書き・登録履歴';
+$title = $view === 'approval' ? 'この受付の下書きを一括承認' : '下書き・登録履歴';
 $this->assign('title', $title);
 $kindLabels = array_column(PresentationCatalog::KINDS, 1, 0);
 $path = '/admin/catalog/drafts';
 $receipts = $view === 'receipts';
 $scope = $certId === 0 ? [] : ['cert' => $certId];
-$filters = $scope + ($receipts ? ['view' => 'receipts'] : ['batch' => $batch, 'status' => $status]);
+$filters = $scope + ($receipts ? ['view' => 'receipts'] : ['batch' => $batch ?? 0, 'status' => $status ?? '']);
 $url = fn(array $query): string => $path . ($query ? '?' . http_build_query($query) : '');
 ?>
 <?= $this->element('admin_certification_header', ['qualification' => $cert, 'subtitle' => $title, 'tab' => 'publication']) ?>
@@ -26,6 +26,11 @@ $url = fn(array $query): string => $path . ($query ? '?' . http_build_query($que
         </li>
     </ul>
 </nav>
+<?php if ($view === 'approval') : ?>
+    <?= $this->element('catalog_receipt_approval', compact('cert', 'certId', 'receipt', 'items', 'reviews', 'owner', 'approvalPath',
+        'result', 'decisionId', 'kindLabels')) ?>
+    <?php return; ?>
+<?php endif; ?>
 <?php if ($cert === null) : ?><p><a href="/admin/catalog/imports">表示情報の一括登録へ</a></p><?php endif; ?>
 <?php if ($this->getRequest()->getQuery('saved') === '1') : ?>
     <p class="alert alert-success" role="status">下書きの受付を確認しました。</p>
@@ -86,6 +91,9 @@ $url = fn(array $query): string => $path . ($query ? '?' . http_build_query($que
             <p class="mb-1"><?= h($this->Time->format($item['created'], 'yyyy-MM-dd HH:mm', false, 'Asia/Tokyo')) ?> JST
                 <?php if ((int)$item['item_count'] > 0) : ?>
                     · <a href="<?= h($url(['cert' => $item['cert_id'], 'batch' => $item['id']])) ?>">明細 <?= (int)$item['item_count'] ?> 件</a>
+                    <?php if (in_array($item['format'], [CatalogImportInput::FORMAT, CatalogImportInput::AUT_FORMAT], true)) : ?>
+                        · <a href="<?= h($path . '/batches/' . $item['id'] . '/approval') ?>">一括承認の対象を確認</a>
+                    <?php endif; ?>
                 <?php else : ?>
                     · 表示情報の明細なし
                 <?php endif; ?>

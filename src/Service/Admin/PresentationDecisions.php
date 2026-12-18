@@ -5,9 +5,14 @@ namespace App\Service\Admin;
 
 use Cake\Database\Connection;
 use Cake\Database\Expression\QueryExpression;
+use Cake\Utility\Text;
 use DateTimeImmutable;
 use DateTimeZone;
+use PDOException;
 
+/**
+ * @phpstan-type ApprovalSelection array<int,array{revision:int,hash:string,republish:bool,videoConfirmed:bool}>
+ */
 final class PresentationDecisions
 {
     public const STATES = ['DRAFT' => '下書き', 'APPLIED' => '承認・反映済み', 'CANCELLED' => '取消済み'];
@@ -22,8 +27,13 @@ final class PresentationDecisions
      *
      * @return list<array<string,mixed>>
      */
-    public function history(int $batch, int $before, ?string $status, int $cert = 0): array
-    {
+    public function history(
+        int $batch,
+        int $before,
+        ?string $status,
+        int $cert = 0,
+        int $limit = 51,
+    ): array {
         $sql = 'SELECT i.id,i.kind,i.status,i.revision,i.item_key,i.decided_at,b.id AS batch_id,b.request_uuid,
                 b.created,b.format,c.name,c.code,a.login_id AS created_by,d.login_id AS decided_by,
                 JSON_VALUE(i.draft_payload,\'$.fields.title\') AS title, e.name AS exam_name, e.code AS exam_code
@@ -41,7 +51,10 @@ final class PresentationDecisions
             }
         }
 
-        return array_values($this->db->execute($sql . ' ORDER BY i.id DESC LIMIT 51', $params)->fetchAll('assoc'));
+        return array_values($this->db->execute(
+            $sql . ' ORDER BY i.id DESC LIMIT ' . $limit,
+            $params,
+        )->fetchAll('assoc'));
     }
 
     /** @return list<array<string,mixed>> Registration receipts, including batches without display drafts. */
@@ -74,6 +87,77 @@ final class PresentationDecisions
         )->fetchColumn(0);
     }
 
+    /**
+     * Restrict receipt approval to the two integrated registration formats.
+     *
+     * @return array<string,mixed>
+     */
+    public function approvalReceipt(int $batch, bool $lock = false): array
+    {
+        $row = $this->db->execute(
+            'SELECT id,certification_id,request_uuid FROM catalog_import_batches WHERE id=? AND format IN (?,?)'
+                . ($lock ? ' FOR UPDATE' : ''),
+            [$batch, CatalogImportInput::FORMAT, CatalogImportInput::AUT_FORMAT],
+        )->fetch('assoc');
+        if ($row === false) {
+            throw new AdminDenied('一括承認の対象となる受付が見つかりません。', 404);
+        }
+
+        return $row;
+    }
+
+    /**
+     * Decide in item ID order under the authenticated writer transaction.
+     *
+     * @param ApprovalSelection $selection Verified form entries.
+     * @return array{id:int,count:int,reason:string,replayed:bool,decisions:list<array<string,mixed>>}
+     */
+    public function approveReceipt(
+        int $batch,
+        int $cert,
+        int $actor,
+        string $uuid,
+        string $reason,
+        array $selection,
+    ): array {
+        $receipt = $this->approvalReceipt($batch, true);
+        if ((int)$receipt['certification_id'] !== $cert) {
+            throw new AdminDenied('受付と対象資格が一致しません。', 409);
+        }
+        ksort($selection, SORT_NUMERIC);
+        $count = count($selection);
+        $decisions = [];
+        $approval = ['id' => $batch, 'hash' => PresentationCatalog::digest([$batch, $cert, $reason, $selection])];
+        $anchor = array_key_first($selection);
+        foreach ($selection as $id => $entry) {
+            try {
+                // The first decision binds the UUID to the exact set. Its replay proves the transaction committed.
+                $decision = $this->decide(
+                    $id,
+                    $actor,
+                    'approve',
+                    $id === $anchor ? $uuid : Text::uuid(),
+                    $entry['revision'],
+                    $entry['hash'],
+                    $reason,
+                    $entry['republish'],
+                    $entry['videoConfirmed'],
+                    $approval,
+                );
+            } catch (AdminDenied $error) {
+                throw new AdminDenied('明細 #' . $id . '　' . $error->getMessage(), $error->getCode(), $error);
+            } catch (PDOException $error) {
+                throw new PresentationApprovalFailure($id, $error);
+            }
+            if (($decision['replayed'] ?? false) === true) {
+                return ['id' => $batch, 'replayed' => true] + compact('count', 'reason', 'decisions');
+            }
+            $decisions[] = $decision;
+        }
+
+        return ['id' => $batch, 'replayed' => false] + compact('count', 'reason', 'decisions');
+    }
+
     /** @return array<string,mixed> Review a saved draft and current publication conditions. */
     public function review(int $id): array
     {
@@ -101,6 +185,7 @@ final class PresentationDecisions
     /**
      * Reconcile a retry or decide one item inside AdminAuth's audited writer transaction.
      *
+     * @param array{id:int,hash:string}|null $approval Receipt and binding for a batch decision.
      * @return array<string,mixed>
      */
     public function decide(
@@ -113,11 +198,17 @@ final class PresentationDecisions
         string $reason,
         bool $republish,
         bool $videoConfirmed,
+        ?array $approval = null,
     ): array {
         $item = $this->item($id, true);
-        $binding = PresentationCatalog::digest([
-            $id, $revision, $operation, $expectedHash, $reason, $republish, $videoConfirmed,
-        ]);
+        if ($approval !== null && (int)$item['batch_id'] !== $approval['id']) {
+            throw new AdminDenied('この明細は対象の受付に属していません。', 409);
+        }
+        $decision = [$id, $revision, $operation, $expectedHash, $reason, $republish, $videoConfirmed];
+        if ($approval !== null) {
+            $decision[] = $approval['hash'];
+        }
+        $binding = PresentationCatalog::digest($decision);
         if ($item['status'] !== 'DRAFT') {
             if (
                 $item['decision_uuid'] === $uuid && (int)$item['decided_by'] === $actor
