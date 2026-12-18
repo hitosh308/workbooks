@@ -28,6 +28,7 @@ use App\Test\TestCase\Service\Drive\DriveClientTest;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Utility\Text;
+use Closure;
 use DateTimeImmutable;
 use DateTimeZone;
 use Psr\Http\Message\RequestInterface;
@@ -349,7 +350,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             $catalog->confirm($token, $json, $preview['confirmation'], $password, 'correction');
         };
         $jobs = [];
-        foreach (['k017-' => 6, 'm017-' => 2, 'n017-' => 1, 'p017-' => 1, 'q017-' => 1, 'r017-' => 3] as $prefix => $n) {
+        foreach (['k017-' => 11, 'm017-' => 2, 'n017-' => 1, 'p017-' => 1, 'q017-' => 1, 'r017-' => 3] as $prefix => $n) {
             $doc = json_decode(str_replace('example-', $prefix, $template), true, flags: JSON_THROW_ON_ERROR);
             if ($prefix === 'm017-') {
                 $doc['aut_production'][0]['official_references'][0] = array_replace(
@@ -493,16 +494,19 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             self::assertSame(0, (int)$db->execute('SELECT COUNT(*) FROM aut_job_attempts')->fetchColumn(0));
             $db->interruption = 'after';
             $lostCommit = $receive()[0];
-            self::assertSame(6, $lostCommit['counts']['registered'], json_encode($lostCommit));
+            self::assertSame(11, $lostCommit['counts']['registered'], json_encode($lostCommit));
             self::assertSame($lostCommit, $receive()[0]);
             $listing = $metadata;
             $results = $receive();
-            self::assertSame([6, 1, 0, 0, 0, 0], array_column(array_column($results, 'counts'), 'registered'), json_encode($results));
+            self::assertSame([11, 1, 0, 0, 0, 0], array_column(array_column($results, 'counts'), 'registered'), json_encode($results));
             self::assertSame(
                 ['COMPLETED', 'PARTIALLY_COMPLETED', 'COMPLETED_ZERO', 'COMPLETED_ZERO', 'COMPLETED_ZERO', 'FAILED'],
                 array_column($results, 'job_state'),
                 json_encode($results),
             );
+            self::assertSame(1, $results[3]['counts']['passed']);
+            self::assertSame(0, $results[3]['counts']['held']);
+            self::assertSame(1, $results[3]['counts']['registration_held']);
             self::assertSame(['aut017_sources'], array_values($results[3]['errors']));
             self::assertSame(['aut017_current_duplicate'], array_values($results[4]['errors']));
             self::assertSame('aut017_simulated', $results[5]['error']);
@@ -510,6 +514,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             $listing['fixture-1']['version'] = '2';
             self::assertSame('aut017_original_conflict', $receive()[0]['error']);
             $listing = $metadata;
+            putenv('APP_ENV=staging');
             foreach ($results as $result) {
                 $dashboard = (new AutPublication($db))->dashboard((int)$result['result_id'], PHP_INT_MAX, 1, true);
                 self::assertNull($dashboard['issue']);
@@ -524,7 +529,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                 $clock->modify('+1 day')->format('Y-m-d'),
                 'staging',
             );
-            self::assertCount(7, $projection['registered_originals']);
+            self::assertCount(12, $projection['registered_originals']);
             self::assertCount(4, $projection['rows']);
             $dashboard = (new AutPublication($db))->dashboard((int)$results[0]['result_id'], PHP_INT_MAX, 1, true);
             self::assertEqualsCanonicalizing(
@@ -552,6 +557,16 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             } catch (AdminDenied $error) {
                 self::assertContains($error->getCode(), [401, 403]);
             }
+            putenv('APP_ENV=dev004-isolated');
+            try {
+                $approve($password);
+                self::fail('A receipt from another environment must not publish.');
+            } catch (AdminDenied $error) {
+                self::assertSame('公開先環境が一致しません。', $error->getMessage());
+                self::assertSame(409, $error->getCode());
+            }
+            self::assertSame('DRAFT', $db->execute('SELECT status FROM question_versions WHERE id=?', [$version])->fetchColumn(0));
+            putenv('APP_ENV=staging');
             $approved = $approve($password);
             self::assertNotEmpty($approved['group']);
             self::assertSame('PUBLISHED', $db->execute(
@@ -559,6 +574,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                 [$version],
             )->fetchColumn(0));
         } finally {
+            putenv('APP_ENV=dev004-isolated');
             $system(['enabled' => 0, 'skill_version' => null, 'quality_rule_version' => null]);
         }
     }
@@ -582,11 +598,69 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             $unapproved,
             $evidence['manifest']['binding'],
         ));
+        $normal = Aut017Evidence::verify($evidence, $completion, $issue, []);
+        self::assertSame(2, $normal['verified'][1]['row']['revision']);
+        self::assertArrayHasKey('initial_comparison', $normal['verified'][2]['row']);
+        self::assertArrayHasKey('initial_comparison', $normal['verified'][11]['row']);
+        self::assertNotSame(
+            $normal['verified'][2]['row']['review']['input_sha256'],
+            $normal['verified'][11]['row']['review']['input_sha256'],
+        );
+
+        $mutate = static function (array $evidence, string $path, Closure $change): array {
+            $row = json_decode($evidence['files'][$path], true, flags: JSON_THROW_ON_ERROR);
+            $change($row);
+            $evidence['files'][$path] = json_encode($row, JSON_THROW_ON_ERROR);
+
+            return $evidence;
+        };
+        $initial = json_decode($evidence['files']['slots/1/1.json'], true, flags: JSON_THROW_ON_ERROR);
+        $other = json_decode($evidence['files']['slots/3/1.json'], true, flags: JSON_THROW_ON_ERROR);
         foreach (
             [
-            'aut017_context' => static function (array &$row): void {
-                $row['author']['context_id'] = $row['answer']['response']['context_id'];
-            },
+            ['slots/1/2.json', static function (array &$row): void {
+                $row['review']['input_sha256'] = $row['comparison']['event']['input_sha256'] = str_repeat('a', 64);
+            }],
+            ['slots/1/2.json', static function (array &$row) use ($initial): void {
+                $row['author']['input_sha256'] = $initial['author']['input_sha256'];
+                $row['author']['target_sha256'] = $initial['author']['target_sha256'];
+            }],
+            ['slots/1/2.json', static function (array &$row) use ($initial): void {
+                $row['review'] = $initial['review'];
+            }],
+            ['slots/2/1.json', static function (array &$row): void {
+                $row['comparison']['event'] = $row['initial_comparison']['event'];
+            }],
+            ['slots/1/2.json', static function (array &$row): void {
+                $row['initial_comparison'] = $row['comparison'];
+                $row['comparison']['event']['input_sha256'] = str_repeat('a', 64);
+            }],
+            ['slots/2/1.json', static function (array &$row) use ($other): void {
+                $row['review'] = $other['review'];
+            }],
+            ['slots/2/1.json', static function (array &$row): void {
+                $row['answer']['response']['output']['ids'] = [$row['mapping'][1]['id']];
+                $row['answer']['sha256'] = ImportPackage::digest($row['answer']['response']);
+                $row['disclosure']['answer_sha256'] = $row['answer']['sha256'];
+            }],
+            ] as [$path, $change]
+        ) {
+            $modified = $mutate($evidence, $path, $change);
+            $this->failure('aut017_input_hash', fn() => Aut017Evidence::verify($modified, $completion, $issue, []));
+        }
+        $attempt = Text::uuid();
+        $reused = $mutate($evidence, 'result.json', static function (array &$row) use ($attempt): void {
+            $row['binding']['attempt_id'] = $attempt;
+        });
+        $reused['manifest']['binding']['attempt_id'] = $attempt;
+        $this->failure('aut017_input_hash', fn() => Aut017Evidence::verify($reused, $completion, $issue, []));
+
+        $modified = $mutate($evidence, 'slots/1/2.json', static function (array &$row): void {
+            $row['author']['context_id'] = $row['answer']['response']['context_id'];
+        });
+        $this->failure('aut017_context', fn() => Aut017Evidence::verify($modified, $completion, $issue, []));
+        foreach (
+            [
             'aut017_quality' => static function (array &$row): void {
                 $row['review']['output']['checks'][0]['evidence'] = [];
             },
@@ -596,21 +670,9 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             'aut017_sources' => static function (array &$row): void {
                 $row['review']['observations'] = [];
             },
-            'aut017_answer' => static function (array &$row): void {
-                $row['answer']['response']['output']['ids'] = [$row['mapping'][1]['id']];
-                $row['answer']['sha256'] = ImportPackage::digest($row['answer']['response']);
-                $row['disclosure']['answer_sha256'] = $row['answer']['sha256'];
-            },
             ] as $category => $change
         ) {
-            $modified = $evidence;
-            $row = json_decode($evidence['files']['slots/1/1.json'], true);
-            $change($row);
-            $modified['files']['slots/1/1.json'] = json_encode($row, JSON_THROW_ON_ERROR);
-            if ($category === 'aut017_context') {
-                $this->failure($category, fn() => Aut017Evidence::verify($modified, $completion, $issue, []));
-                continue;
-            }
+            $modified = $mutate($evidence, 'slots/1/2.json', $change);
             $checked = Aut017Evidence::verify($modified, $completion, $issue, []);
             self::assertSame($category, $checked['errors'][1] ?? null);
             self::assertArrayNotHasKey(1, $checked['verified']);

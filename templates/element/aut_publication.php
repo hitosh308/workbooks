@@ -1,4 +1,5 @@
 <?php
+use App\Service\Content\Aut017Registration;
 use App\Service\Content\AutPublication;
 
 $package = $aut['package'];
@@ -92,13 +93,21 @@ $this->Html->script('aut-publication', ['block' => true, 'defer' => true]);
     <?php endif; ?>
     <p class="mb-2 text-body-secondary"><?= h($receiptTime($request ?? $package)) ?> JST</p>
     <?php
-    $totals = $production['counts'] ?? [];
+    $totals = Aut017Registration::displayCounts($production);
     $held = isset($totals['held'], $totals['failed']) ? $totals['held'] + $totals['failed'] + $counts['held'] : null;
     $summary = [
         '制作' => $totals['produced'] ?? null, '合格' => $totals['passed'] ?? null,
         '登録' => $totals['registered'] ?? array_sum($counts), '公開済み' => $counts['published'],
         '公開承認待ち' => $counts['pending'], '保留・不合格' => $held,
     ];
+    if (($production['aut017'] ?? null) === Aut017Registration::FORMAT) {
+        $summary = [
+            '制作' => $totals['produced'] ?? null, 'AI合格' => $totals['passed'] ?? null,
+            '登録' => $totals['registered'] ?? null, '登録保留' => $totals['registration_held'] ?? null,
+            'AI保留' => $totals['held'] ?? null, '不合格' => $totals['failed'] ?? null,
+            '公開済み' => $counts['published'], '公開承認待ち' => $counts['pending'], '公開保留' => $counts['held'],
+        ];
+    }
     ?>
     <dl class="aut-summary mb-2">
     <?php foreach ($summary as $label => $total) : ?>

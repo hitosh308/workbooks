@@ -78,10 +78,6 @@ final class Aut017Registration
             }
         }
         $n = count($registrations);
-        if ($counts !== null) {
-            $counts['HELD'] += $counts['PASS'] - $n;
-            $counts['PASS'] = $n;
-        }
         $reserved = (int)$job['question_count'];
         $jobState = match (true) {
             $error !== null => 'FAILED',
@@ -104,6 +100,7 @@ final class Aut017Registration
                 'requested' => $reserved, 'produced' => $counts !== null ? $reserved - $counts['UNPRODUCED'] : null,
                 'passed' => $counts['PASS'] ?? null, 'held' => $counts['HELD'] ?? null,
                 'failed' => $counts['FAIL'] ?? null, 'unproduced' => $counts['UNPRODUCED'] ?? null, 'registered' => $n,
+                'registration_held' => $counts === null ? null : $counts['PASS'] - $n,
             ],
             'registered' => $rows, 'error' => $error, 'errors' => $errors, 'retryable' => false,
             'artifacts' => $artifacts,
@@ -147,6 +144,27 @@ final class Aut017Registration
         ]);
 
         return $result;
+    }
+
+    /**
+     * Recover the production totals for existing AUT-017 receipts without changing the stored results.
+     *
+     * @param array<string,mixed> $result
+     * @return array<string,int|null>
+     */
+    public static function displayCounts(array $result): array
+    {
+        $counts = $result['counts'] ?? [];
+        if (($result['aut017'] ?? null) === self::FORMAT && !array_key_exists('registration_held', $counts)) {
+            $held = isset($counts['passed'], $counts['held']) ? count($result['errors'] ?? []) : null;
+            $counts['registration_held'] = $held;
+            if ($held !== null) {
+                $counts['passed'] += $held;
+                $counts['held'] -= $held;
+            }
+        }
+
+        return $counts;
     }
 
     /**

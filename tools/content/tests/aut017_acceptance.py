@@ -177,6 +177,7 @@ class AI:
         self.same_body = False
         self.nominal = False
         self.work_modes = {}
+        self.correction_certification = None
 
     def __call__(self, role, delivery, group, revision):
         data = delivery["input"]
@@ -221,6 +222,8 @@ class AI:
                 if self.distinct:
                     identity = f"{row['certification']}-{number}" if self.nominal else number
                     item["body"] = c.sha(f"fixture-title-{identity}".encode())
+                    if number == 1 and row["certification"] == self.correction_certification:
+                        item["body"] += "・修正済み" if row.get("revision") else "・要修正"
                     for index, choice in enumerate(item["choices"]):
                         choice["body"] = c.sha(f"fixture-choice-{identity}-{index}".encode())
                 output[key] = item
@@ -232,7 +235,7 @@ class AI:
                 assert all(choice.keys() == {"id", "body"} for choice in row["choices"])
                 count = row["required_selection_count"] or 1
                 wrong = self.mismatch and (not self.mismatch_first_only or row["body"].endswith("問題文1"))
-                start = int(wrong and "改訂" not in row["body"])
+                start = int((wrong and "改訂" not in row["body"]) or row["body"].endswith("・要修正"))
                 output[key] = {"question_id": key, "ids": [x["id"] for x in row["choices"][start:start+count]], "concerns": []}
         else:
             for key, row in data["items"].items():
@@ -241,7 +244,7 @@ class AI:
                 if role == "review":
                     output[key]["quality"] = self.review(row["quality"], opened)
         event = {"context_id": context, "model": "mechanical-fixture", "simulated": not self.nominal, "output": output,
-                 "sent_at": sent, "received_at": c.now(), "input_sha256": c.digest(data), "observations": observations}
+                 "sent_at": sent, "received_at": c.now(), "input_sha256": aut017.input_digest(delivery), "observations": observations}
         if role == "solve":
             event["launch"] = {"reviewer_context_id": context, "inherited_context": "NONE", "launched_at": sent}
         return event
@@ -676,6 +679,7 @@ def intake_fixtures(queue_path, day_path, output, mode):
     ai.nominal = mode != "simulated"
     ai.distinct = True
     if mode == "mixed":
+        ai.correction_certification = target["certification"]
         ai.work_modes = {header["requests"][1]["certification"]: "item",
                          header["requests"][2]["certification"]: "all-held"}
     drive = DriveFixture()

@@ -6,6 +6,7 @@ namespace App\Service\Content;
 use App\Service\Admin\AdminDenied;
 use App\Service\Content\Queue\QueueDocument;
 use App\Service\Drive\DriveFailure;
+use Closure;
 use TypeError;
 use ValueError;
 
@@ -15,10 +16,10 @@ final class Aut017Evidence
      * @param array{manifest:array<string,mixed>,files:array<string,string>} $evidence
      * @param array{manifest:array<string,mixed>,files:array<string,string>}|null $completion
      * @param array<string,mixed> $issue Verified issue originals.
-     * @param array<string,array<string,mixed>> $earlier Verified same-day production rows.
+     * @param \Closure(): array<string, array<string, mixed>>|array<string, array<string, mixed>> $earlier Verified prior rows.
      * @return array<string,mixed>
      */
-    public static function verify(array $evidence, ?array $completion, array $issue, array $earlier): array
+    public static function verify(array $evidence, ?array $completion, array $issue, array|Closure $earlier): array
     {
         $manifest = $evidence['manifest'];
         $binding = $manifest['binding'];
@@ -38,6 +39,7 @@ final class Aut017Evidence
             && count($result['slots']) === $binding['question_count'],
             'aut017_inputs',
         );
+        $hasReviews = false;
         $authors = $reviewers = $history = $defects = $produced = $blind = $fixed = $opened = [];
         foreach ($files as $path => $bytes) {
             if (!preg_match('~\Aslots/([0-9]+)/([12])\.json\z~', $path, $parts)) {
@@ -51,6 +53,7 @@ final class Aut017Evidence
                 'aut017_slots',
             );
             $history[$number][$revision] = $record;
+            $hasReviews = $hasReviews || isset($record['review']) || isset($record['comparison']);
             if (isset($record['author'])) {
                 $authors[Aut017Quality::event($record['author'], $started)] = true;
             }
@@ -108,7 +111,7 @@ final class Aut017Evidence
             }
         }
         $counts = array_fill_keys(['PASS', 'HELD', 'FAIL', 'UNPRODUCED'], 0);
-        $accepted = $questions = $inclusions = $producedRevisions = [];
+        $accepted = $questions = $inclusions = $producedRevisions = $firstProduced = [];
         foreach ($result['slots'] as $i => $slot) {
             $number = $i + 1;
             $revisions = $history[$number] ?? [];
@@ -129,7 +132,8 @@ final class Aut017Evidence
                     'aut017_revision',
                 );
             }
-            foreach (array_reverse($revisions, true) as $revision => $record) {
+            foreach ([1, 2] as $revision) {
+                $record = $revisions[$revision] ?? [];
                 $draft = $record['author']['output'] ?? [];
                 try {
                     AutEvidenceVerification::duplicateKey($draft);
@@ -140,7 +144,9 @@ final class Aut017Evidence
                 $produced[$number] = $draft + [
                     'learning_goal' => $request['settings']['allocations'][$plan['allocation'] - 1]['learning_goal'],
                 ];
-                break;
+                if ($revision === 1) {
+                    $firstProduced[$number] = $produced[$number];
+                }
             }
             if (isset($final['question']) && ($final['state'] ?? null) !== 'PASS') {
                 Aut017Quality::project($final, $request, $plan);
@@ -173,7 +179,33 @@ final class Aut017Evidence
             $inputs['local_rows'] ?? null,
             array_map(ImportPackage::digest(...), $produced),
         ), 'aut017_duplicate');
-        $errors = $verified = [];
+        $stageInputs = new Aut017Inputs($binding, $request, $sources, $history);
+        $stageInputs->verifyAuthors();
+        $errors = $verified = $originals = $declarations = [];
+        if ($hasReviews || $accepted) {
+            $official = Aut017Quality::official(
+                $inputs,
+                $request['settings']['official_references'],
+                $sources,
+                $started,
+            );
+            $officialContext = Aut017Quality::event($inputs['official_observation'], $started);
+            QueueDocument::check(
+                !isset($contexts[$officialContext]) && !isset($authors[$officialContext]),
+                'aut017_context',
+            );
+            $prior = $earlier instanceof Closure ? $earlier() : $earlier;
+            [$shared, $originals] = self::population($issue, $inputs, $prior);
+            $local = array_map(Aut017Comparison::projection(...), $produced);
+            $first = array_map(Aut017Comparison::projection(...), $firstProduced);
+            $declarations = $stageInputs->verifyReviews(
+                $shared,
+                $first,
+                $local,
+                $official,
+                $result['batch_hold'] === null,
+            );
+        }
         if ($accepted) {
             QueueDocument::check($completion !== null && $result['batch_hold'] === null
                 && !isset($inputs['unconfirmed_event']), 'aut017_binding');
@@ -189,18 +221,6 @@ final class Aut017Evidence
                 && Aut017Quality::same($content['exam_questions'], $inclusions),
                 'aut017_completion',
             );
-            $official = Aut017Quality::official(
-                $inputs,
-                $request['settings']['official_references'],
-                $sources,
-                $started,
-            );
-            $officialContext = Aut017Quality::event($inputs['official_observation'], $started);
-            QueueDocument::check(
-                !isset($contexts[$officialContext]) && !isset($authors[$officialContext]),
-                'aut017_context',
-            );
-            [$features, $localHashes, $originals] = self::population($issue, $inputs, $produced, $earlier);
             foreach ($accepted as $number => $row) {
                 try {
                     Aut017Quality::sequence(
@@ -219,9 +239,14 @@ final class Aut017Evidence
                         QueueDocument::check($row['review']['received_at'] === $event['received_at']
                             && $row['review']['input_sha256'] === $event['input_sha256'], 'aut017_context');
                     }
-                    $matches = Aut017Comparison::candidates((string)$number, $features[$number], $features);
-                    $hashes = [$number => $localHashes[$number]] + array_intersect_key($localHashes, $matches);
-                    Aut017Comparison::verify($comparison, $matches, $hashes, $official);
+                    $declaration = $declarations[$number] ?? null;
+                    QueueDocument::check($declaration !== null, 'aut017_input_hash');
+                    Aut017Comparison::verify(
+                        $comparison,
+                        $declaration['matches'],
+                        $declaration['fingerprints'],
+                        $official,
+                    );
                     $verified[$number] = compact('question', 'inclusion', 'row');
                 } catch (DriveFailure | AdminDenied | TypeError | ValueError $error) {
                     $category = $error instanceof DriveFailure ? $error->category : 'aut017_quality';
@@ -233,7 +258,6 @@ final class Aut017Evidence
             }
         } else {
             QueueDocument::check($completion === null && $manifest['completion'] === null, 'aut017_completion');
-            $originals = [];
         }
 
         return compact('result', 'verified', 'counts', 'errors', 'produced', 'producedRevisions', 'originals');
@@ -283,11 +307,10 @@ final class Aut017Evidence
     /**
      * @param array<string,mixed> $issue
      * @param array<string,mixed> $inputs
-     * @param array<int,array<string,mixed>> $produced
      * @param array<string,array<string,mixed>> $earlier
-     * @return array{array<mixed>,array<int,string>,array<mixed>}
+     * @return array{array<string,array<string,mixed>>,array<string,string>}
      */
-    private static function population(array $issue, array $inputs, array $produced, array $earlier): array
+    private static function population(array $issue, array $inputs, array $earlier): array
     {
         $shared = $originals = [];
         $issuedRows = ['registered' => $issue['authoring']['questions'], 'prior' => $issue['comparison']['rows']];
@@ -312,9 +335,7 @@ final class Aut017Evidence
             'prior' => $prior,
             'earlier_same_day' => count($earlier),
         ]), 'aut017_population');
-        $local = array_map(Aut017Comparison::projection(...), $produced);
 
-        return [array_map(Aut017Comparison::features(...), $shared + $local),
-            array_map(ImportPackage::digest(...), $local), $originals];
+        return [$shared, $originals];
     }
 }

@@ -151,6 +151,20 @@ final class Aut017Quality
     }
 
     /**
+     * @param array<string,mixed> $request
+     * @param array<string,mixed> $plan
+     * @return array<string,mixed>
+     */
+    public static function slot(array $request, array $plan): array
+    {
+        return [
+            'number' => $plan['number'],
+            'format' => array_column($request['settings']['formats'], null, 'code')[$plan['format_code']],
+            'allocation' => $request['settings']['allocations'][$plan['allocation'] - 1],
+        ];
+    }
+
+    /**
      * @param array<string,mixed> $row
      * @param array<string,mixed> $request
      * @param array<string,mixed> $plan
@@ -158,9 +172,7 @@ final class Aut017Quality
      */
     public static function project(array $row, array $request, array $plan): array
     {
-        $allocation = $request['settings']['allocations'][$plan['allocation'] - 1];
-        $format = array_column($request['settings']['formats'], null, 'code')[$plan['format_code']];
-        $number = $plan['number'];
+        ['number' => $number, 'format' => $format, 'allocation' => $allocation] = self::slot($request, $plan);
         $draft = $row['author']['output'] ?? [];
         $local = sprintf('P%04d', $number);
         $question = $draft + ['local_id' => $local, 'version_no' => 1, 'certification' => $request['certification']];

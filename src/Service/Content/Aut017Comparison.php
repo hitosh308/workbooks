@@ -79,8 +79,8 @@ final class Aut017Comparison
 
     /**
      * @param array<string,mixed> $target
-     * @param array<string,array<string,mixed>> $pool
-     * @return array<string,string>
+     * @param array<int|string,array<string,mixed>> $pool
+     * @return array<int|string,string>
      */
     public static function candidates(string $id, array $target, array $pool): array
     {
@@ -100,7 +100,7 @@ final class Aut017Comparison
 
     /**
      * @param array<string,mixed> $record
-     * @param array<string,string> $expected
+     * @param array<int|string,string> $expected
      * @param array<int|string,string> $fingerprints
      * @param array<int,mixed> $official
      */

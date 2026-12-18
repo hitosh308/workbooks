@@ -179,12 +179,15 @@ final readonly class Aut017Intake
                 );
                 $completion = Aut017Archive::submission($paths['completion'], false);
             }
-            $earlier = ['rows' => [], 'registered' => []];
-            if ($completion !== null) {
-                $earlier = (new Aut017History($this->work))->earlier($this->db, $issue['earlier']);
-            }
-            $verified = Aut017Evidence::verify($evidence, $completion, $issue, $earlier['rows']);
-            $verified['originals'] += $earlier['registered'];
+            $registered = [];
+            $earlier = function () use ($issue, &$registered): array {
+                $history = (new Aut017History($this->work))->earlier($this->db, $issue['earlier']);
+                $registered = $history['registered'];
+
+                return $history['rows'];
+            };
+            $verified = Aut017Evidence::verify($evidence, $completion, $issue, $earlier);
+            $verified['originals'] += $registered;
             $error = $verified['result']['batch_hold'] !== null ? 'aut017_batch_hold' : null;
         } catch (DriveFailure | AdminDenied | TypeError | ValueError $failure) {
             $error = $failure instanceof DriveFailure ? $failure->category : 'aut017_evidence';

@@ -724,6 +724,8 @@ final class AutPublication
     private function requireRule(array $receipt): void
     {
         if ($receipt['format'] === Aut017Registration::FORMAT) {
+            AutContentPackage::require(getenv('APP_ENV') === $receipt['environment'], '公開先環境が一致しません。');
+
             return;
         }
         if ($receipt['format'] === 'aut-reviews-3') {
