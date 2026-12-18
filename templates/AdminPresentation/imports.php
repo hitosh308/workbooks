@@ -57,8 +57,12 @@ $inputError ??= null;
             <?= $this->Form->create(null, ['url' => $path, 'id' => 'catalog-batch-save', 'autocomplete' => 'off']) ?>
             <textarea name="catalog_json" hidden aria-hidden="true"><?= "\n" . h($json) ?></textarea>
             <?= $this->Form->hidden('plan_hash', ['value' => $preview['planHash']]) ?>
-            <?= $this->element('catalog_authorize', ['prefix' => 'batch']) ?>
-            <button class="btn btn-primary mt-3" name="operation" value="save-batch">下書きとして保存</button>
+            <?= $this->element('catalog_authorize') ?>
+            <?= $this->element('admin_reauth_button', [
+                'label' => '下書きとして保存',
+                'target' => $preview['cert']['name'] . ' ／ ' . count($preview['plans']) . '件',
+                'options' => ['class' => 'btn btn-primary mt-3', 'name' => 'operation', 'value' => 'save-batch'],
+            ]) ?>
             <a class="btn btn-outline-secondary mt-3" href="<?= h($path) ?>">入力に戻る</a>
             <?= $this->Form->end() ?>
         </section>

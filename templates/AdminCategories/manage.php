@@ -78,9 +78,12 @@ $this->assign('title', $title);
         </fieldset>
         <?php $this->Html->script('category-icons', ['block' => true, 'defer' => true]); ?>
     <?php endif; ?>
-    <div class="mt-4"><?= $this->element('catalog_authorize', ['prefix' => 'category']) ?></div>
-    <button class="btn <?= $deleting ? 'btn-danger' : 'btn-primary' ?> mt-3" type="submit">
-        <?= $deleting ? '削除する' : '保存する' ?>
-    </button>
+    <?= $this->element('catalog_authorize') ?>
+    <?= $this->element('admin_reauth_button', [
+        'label' => $deleting ? '削除する' : '保存する',
+        'target' => $creating ? '新規分野' : $category['code'] . ($deleting ? ' ／ ' . $category['name'] : ''),
+        'options' => ['class' => $deleting ? 'btn btn-danger mt-3' : 'btn btn-primary mt-3',
+            'data-reauth-action' => $title, 'data-reauth-target-field' => $deleting ? null : 'name'],
+    ]) ?>
     <?= $this->Form->end() ?>
 <?php endif; ?>

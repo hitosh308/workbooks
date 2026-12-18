@@ -14,7 +14,9 @@
     ?>
 <fieldset class="border rounded p-3 mb-3" id="review-<?= $id ?>">
 <legend class="float-none w-auto"><?= h($record['question_code'] . ' 第' . $record['version_no'] . '版') ?></legend>
-<label><input type="checkbox" name="selected[]" value="<?= $id ?>"> レビュー #<?= $id ?> を選択</label>
+<label><input type="checkbox" name="selected[]" value="<?= $id ?>"
+    data-reauth-item="<?= h($record['question_code'] . ' 第' . $record['version_no'] . '版（レビュー #' . $id . '）') ?>">
+    レビュー #<?= $id ?> を選択</label>
 <p><?= $this->element('admin_status', ['status' => $r['status']]) ?> · <?= h($record['certification'] . ' / ' . $record['exam'] . ' · ' . $r['result'] . ' · ' . $record['score'] . '点') ?></p>
 <p>検証日時 <?= h(gmdate('Y-m-d H:i:s', strtotime($r['reviewed_at'] . ' UTC') + 32400)) ?> JST · <?= h($r['rule_version']) ?></p>
 <?php if (!$r['configured']) : ?><p class="alert alert-warning">この資格・試験版の評価基準は未設定です。承認・公開は保留です。</p><?php endif; ?>
@@ -62,8 +64,7 @@
 </fieldset>
 <?php endforeach; ?>
 </fieldset>
-<?= $this->Ui->adminControl('reason', ['label' => '確認内容・操作理由', 'required' => true, 'maxlength' => 500]) ?>
-<?= $this->Ui->adminControl('current', ['label' => '本人のパスワード', 'type' => 'password', 'required' => true]) ?>
+<?= $this->element('admin_reauth_reason', ['options' => ['label' => '確認内容・操作理由', 'maxlength' => 500]]) ?>
 <?php foreach ([
     '警告の処理' => ['resolve' => '解消済みの警告を記録', 'accept-warn' => '理由を記録して警告を承認'],
     '検証と承認' => ['verify' => '品質を検証', 'approve' => '選択セットを承認'],
@@ -72,8 +73,12 @@
     <fieldset class="admin-quality-actions">
         <legend><?= h($groupLabel) ?></legend>
         <?php foreach ($actions as $op => $label) : ?>
-            <button class="btn <?= in_array($op, ['archive', 'draft'], true) ? 'btn-outline-danger' : 'btn-outline-primary' ?>"
-                formaction="<?= h($url('/actions/' . $op)) ?>"><?= h($label) ?></button>
+            <?= $this->element('admin_reauth_button', [
+                'label' => $label, 'options' => [
+                    'class' => in_array($op, ['archive', 'draft'], true) ? 'btn btn-outline-danger' : 'btn btn-outline-primary',
+                    'formaction' => $url('/actions/' . $op),
+                ],
+            ]) ?>
         <?php endforeach; ?>
     </fieldset>
 <?php endforeach; ?>
@@ -110,9 +115,11 @@
 <?php else : ?>
 <?= $this->Form->create(null, ['url' => $url('/actions/publish')]) ?>
 <?= $this->Form->hidden('group', ['value' => $group]) ?>
-<?= $this->Ui->adminControl('reason', ['label' => '公開理由', 'required' => true, 'maxlength' => 500]) ?>
-<?= $this->Ui->adminControl('current', ['label' => '本人のパスワード', 'type' => 'password', 'required' => true]) ?>
-<button class="btn btn-primary my-2">承認セットを公開</button>
+<?= $this->element('admin_reauth_reason', ['options' => ['label' => '公開理由', 'maxlength' => 500]]) ?>
+<?= $this->element('admin_reauth_button', [
+    'label' => '承認セットを公開', 'target' => '承認セット ' . $group . ' ／ ' . count($members) . '件',
+    'options' => ['class' => 'btn btn-primary my-2'],
+]) ?>
 <?= $this->Form->end() ?>
 <?php endif; ?>
 <?php endif; ?>

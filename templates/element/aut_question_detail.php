@@ -86,13 +86,16 @@ $maintenance = $row['maintenance'];
             <?= $this->Form->hidden('result', ['value' => $package['id']]) ?>
             <input type="hidden" name="selected[]" value="<?= $maintenance['id'] ?>">
             <input type="hidden" name="revision[<?= $maintenance['id'] ?>]" value="<?= h($maintenance['revision']) ?>">
-            <?= $this->Ui->adminControl('reason', ['label' => '停止後の操作理由', 'required' => true, 'maxlength' => 500,
-                'id' => 'aut-reason-' . $maintenance['id']]) ?>
-            <?= $this->Ui->adminControl('current', ['label' => '本人のパスワード', 'type' => 'password', 'required' => true,
-                'id' => 'aut-current-' . $maintenance['id']]) ?>
-            <button class="btn btn-outline-primary my-2">再公開</button>
+            <?= $this->element('admin_reauth_reason', ['options' => ['label' => '停止後の操作理由', 'maxlength' => 500]]) ?>
+            <?php $target = '問題版 #' . $row['question_version_id'] . ' ／ 登録結果 #' . $package['id']; ?>
+            <?= $this->element('admin_reauth_button', [
+                'label' => '再公開', 'target' => $target, 'options' => ['class' => 'btn btn-outline-primary my-2'],
+            ]) ?>
             <?php if ($row['status'] === 'SUSPENDED') : ?>
-                <button class="btn btn-outline-danger my-2" formaction="<?= h($url('/aut/archive')) ?>">アーカイブ</button>
+                <?= $this->element('admin_reauth_button', [
+                    'label' => 'アーカイブ', 'target' => $target, 'options' => ['class' => 'btn btn-outline-danger my-2',
+                        'formaction' => $url('/aut/archive')],
+                ]) ?>
             <?php endif; ?>
             <?= $this->Form->end() ?>
         </details>

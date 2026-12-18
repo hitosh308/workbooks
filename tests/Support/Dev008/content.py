@@ -406,9 +406,13 @@ def verify(origin, container, directory, manager, password, learner, second, sec
     check_badge(edit.locator('textarea[name^="choices"][name$="[explanation]"]').first, visible=False)
     edit.get_by_label("問題文", exact=True).fill(edited)
     edit.locator(f'input[name="{ref}"]').fill("修正版 第2節")
-    edit.get_by_label("操作理由").select_option("correction")
-    edit.get_by_label("本人のパスワード", exact=False).fill(password)
     edit.get_by_role("button").click()
+    dialog = manager.get_by_role("dialog")
+    dialog.get_by_label("操作理由").select_option("correction")
+    dialog.get_by_label("現在のパスワード").fill(password)
+    with manager.expect_response(lambda response: response.request.method == "POST") as saved:
+        dialog.get_by_role("button", name="下書きを保存").click()
+    assert saved.value.status == 303, saved.value.text()
     expect(manager.get_by_role("heading", name="版履歴・プレビュー")).to_be_visible()
     assert query(f"SELECT reference_location FROM question_version_sources WHERE question_version_id={new}") == "修正版 第2節"
     assert query(f"SELECT reference_location FROM question_version_sources WHERE question_version_id={old}") != "修正版 第2節"

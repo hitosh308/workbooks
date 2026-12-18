@@ -167,7 +167,10 @@ $this->Html->script('aut-publication', ['block' => true, 'defer' => true]);
 <?php if ($candidates) : ?>
     <div class="border rounded p-2 p-md-3 mb-3" data-aut-controls hidden>
         <div class="d-flex flex-wrap gap-2 align-items-center">
-            <button type="button" class="btn btn-primary" data-aut-review>承認・公開</button>
+            <?= $this->element('admin_reauth_button', [
+                'label' => '承認・公開', 'target' => '登録結果 #' . $package['id'],
+                'options' => ['form' => 'aut-approve-form', 'class' => 'btn btn-primary', 'data-reauth-confirm' => '公開する'],
+            ]) ?>
             <output class="fw-semibold" data-aut-count aria-live="polite">0件選択中</output>
         </div>
         <div class="d-flex flex-wrap gap-2 mt-2">
@@ -185,18 +188,6 @@ $this->Html->script('aut-publication', ['block' => true, 'defer' => true]);
         'aut_page' => $context['aut_page'] ?? null, 'aut_group' => null, 'panel' => null]),
         'id' => 'aut-approve-form', 'valueSources' => []]) ?>
     <?= $this->Form->hidden('result', ['value' => $package['id']]) ?>
-    <dialog class="aut-confirm rounded border p-3 p-md-4" aria-labelledby="aut-confirm-title">
-        <h2 class="h4" id="aut-confirm-title">公開内容を確認</h2>
-        <p class="fw-semibold" data-aut-confirm-count></p>
-        <div data-aut-targets></div>
-        <div class="mt-3" data-aut-replacements></div>
-        <?= $this->Ui->adminControl('current', ['label' => '本人のパスワード', 'type' => 'password',
-            'required' => true, 'autocomplete' => 'current-password', 'value' => '', 'id' => 'aut-current']) ?>
-        <div class="d-flex flex-wrap gap-2 mt-3">
-            <button type="submit" class="btn btn-primary" data-aut-submit>公開する</button>
-            <button type="button" class="btn btn-outline-secondary" data-aut-cancel>戻る</button>
-        </div>
-    </dialog>
     <div data-aut-payload></div>
     <?= $this->Form->end() ?>
     <template data-aut-candidates><?= h(json_encode([

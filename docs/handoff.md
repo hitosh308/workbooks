@@ -1,6 +1,6 @@
 # Codex引継ぎ
 ## 現在の作業状況
-
+- IMP-ADM-REAUTH-01（`feature/imp-adm-reauth-01`、基準main `096e168`）は、分野・資格・試験版、表示情報と資格情報の一括登録・個別承認、問題の編集・公開、自動作問管理、会員・誤り報告・管理者アカウントの操作時再認証を、管理レイアウトのBootstrapスタイルのダイアログに統一。既存フォームのPOST先、操作理由、CSRF、認可、監査と競合制御を使用。後続の資格情報一括承認では、既存の選択フォームで `admin_reauth_button` と `admin_reauth_reason` を使い、選択対象に `data-reauth-item` で表示名を指定する。選択内容に応じた確認項目は `admin-reauth:prepare` で構成できる。次回はPRの全回帰CI・実測時間とレビューを確認する。[対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-adm-reauth-01) · [基準main全回帰CI](https://github.com/hitosh308/workbooks/actions/runs/50241674264)
 - AUT-017-08F-FIX01（`feature/aut-017-08f`、基準HEAD `a5e10c9f`）は、終了後の発行確認、遅延提出・未検証の登録失敗からの比較原本復旧、未確認枠の引継ぎ、旧変更系CLIの排他を追加。次回は最新HEADの全回帰とPMレビューを確認し、AUT-017-10で実AI・実Drive、定期タスクとcronの切替を受け入れる。[運用と終了後再照合](aut-017.md#08f-fix01の終了後再照合) · [PR #156](https://github.com/hitosh308/workbooks/pull/156) · [基準HEADのCI](https://github.com/hitosh308/workbooks/actions/runs/50231987454)
 - IMP-AD-008（`feature/imp-ad-008`、基準main `653ce7a`）はS051の自動作問を20問ずつの一覧にし、ページをまたぐ選択、資格・試験版ごとの初公開確認、公開結果の要約を追加。手動レビューと履歴・証跡は問題管理の別タブから開く。次回はPRのCI結果とPMレビューを確認する。[操作・画面・受入](imp-ad-008.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ad-008)
 - IMP-UI-010（`feature/imp-ui-010`、基準main `ef3936b5`）はトップのH1・説明文・SEO情報を更新。隔離ChromiumでPC 1280・1407pxの1行表示、390pxと320px・文字サイズ200%の折り返し、資格検索と演習再開を確認。次回はPR最新HEADの全回帰CI・実測時間とオーナーレビューを確認する。[実装・検証・画面キャプチャ](imp-ui-010.md) · [レビュー用PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ui-010)

@@ -11,25 +11,20 @@ $showEditor = $exam === null || $draft !== null || $source !== null || $submitte
 $confirmed = $copyConfirmed ?? false;
 $codeKind = in_array($kind, ['schedule', 'materials', 'images'], true);
 $url = fn(array $params): string => $path . '?' . http_build_query($params);
-$reasons = PresentationCatalog::REASONS;
-$authIndex = 0;
-$authFields = function () use ($reasons, &$authIndex): string {
-    $authIndex++;
-
-    return $this->Ui->adminControl('reason', ['label' => '操作理由', 'options' => $reasons, 'empty' => '選択してください',
-        'required' => true, 'class' => 'form-select', 'id' => 'catalog-reason-' . $authIndex])
-        . $this->Ui->adminControl('current', ['label' => '本人のパスワード（再認証）', 'type' => 'password',
-            'required' => true, 'autocomplete' => 'current-password', 'class' => 'form-control', 'id' => 'catalog-password-' . $authIndex]);
-};
-$stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $revision, $authFields): string {
+$target = $cert['name'] . ($exam === null ? '' : ' ／ ' . $exam['name']);
+$stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $revision, $target): string {
     return '<details class="admin-action admin-caution"><summary>' . h($label) . '</summary>'
         . $this->Form->create(null, ['url' => $path, 'autocomplete' => 'off'])
         . $this->Form->hidden('code', ['value' => $code])
         . $this->Form->hidden('revision', ['value' => $revision])
         . ($offerId === null ? '' : $this->Form->hidden('offer_id', ['value' => $offerId]))
-        . $authFields()
-        . $this->Form->button($label, ['name' => 'operation', 'value' => $offerId === null ? 'stop' : 'stop-offer',
-            'class' => 'btn btn-outline-danger mt-3'])
+        . $this->element('catalog_authorize')
+        . $this->element('admin_reauth_button', [
+            'label' => $label,
+            'target' => implode(' ／ ', array_filter([$target, $code, $offerId === null ? '' : '販売先 #' . $offerId])),
+            'options' => ['name' => 'operation', 'value' => $offerId === null ? 'stop' : 'stop-offer',
+                'class' => 'btn btn-outline-danger mt-3'],
+        ])
         . $this->Form->end() . '</details>';
 };
 ?>
@@ -162,8 +157,12 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
         <label class="col-12"><input class="form-check-input" type="checkbox" name="rights_confirmed" value="1" required>
             画像を掲載する許諾を確認した<?= $this->Ui->requiredBadge() ?></label>
     </div>
-    <?= $authFields() ?>
-    <button class="btn btn-primary mt-3" name="operation" value="upload">画像を下書き登録</button>
+    <?= $this->element('catalog_authorize') ?>
+    <?= $this->element('admin_reauth_button', [
+        'label' => '画像を下書き登録', 'target' => $target,
+        'options' => ['class' => 'btn btn-primary mt-3', 'name' => 'operation', 'value' => 'upload',
+            'data-reauth-target-field' => 'code'],
+    ]) ?>
     <?= $this->Form->end() ?>
 </section>
 </details>
@@ -276,8 +275,12 @@ $stopForm = function (string $label, ?int $offerId = null) use ($path, $code, $r
                 <?php if ($plan['classification'] === 'UNCHANGED') : ?><p>変更はありません。</p><?php endif; ?>
                 <?= $this->element('catalog_plan', compact('plan')) ?>
             </section>
-            <?= $authFields() ?>
-            <button class="btn btn-primary mt-3" name="operation" value="save">下書きを保存</button>
+            <?= $this->element('catalog_authorize') ?>
+            <?= $this->element('admin_reauth_button', [
+                'label' => '下書きを保存', 'target' => $target . ' ／ ' . $title,
+                'options' => ['class' => 'btn btn-primary mt-3', 'name' => 'operation', 'value' => 'save',
+                    'data-reauth-target-field' => 'code'],
+            ]) ?>
         <?php endif; ?>
         <button class="btn <?= $submitted ? 'btn-outline-primary' : 'btn-primary' ?> mt-3"
             name="operation" value="preview" formnovalidate>変更差分を確認</button>

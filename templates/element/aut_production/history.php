@@ -118,11 +118,16 @@ $publication = '/admin/quality?panel=aut';
         <?php if ($owner && $decision !== null) : ?>
             <?= $this->Form->create(null, ['url' => $path . '/' . $decision[0], 'class' => 'mb-3']) ?>
             <?= $this->Form->hidden('job', ['value' => $detail['id']]) ?>
-            <?= $this->Form->control('reason', ['label' => '理由', 'maxlength' => 255, 'required' => true]) ?>
             <?php if ($decision[2]) : ?>
-                <?= $this->element('aut_production/password', ['id' => 'aut-decision-current']) ?>
+                <?= $this->element('admin_reauth_reason', ['options' => ['label' => '理由', 'maxlength' => 255]]) ?>
+                <?= $this->element('admin_reauth_button', [
+                    'label' => $decision[1], 'target' => '制作依頼 #' . $detail['id'] . ' ／ ' . $detail['exam_name'],
+                    'options' => ['class' => 'btn btn-outline-primary mt-2'],
+                ]) ?>
+            <?php else : ?>
+                <?= $this->Form->control('reason', ['label' => '理由', 'maxlength' => 255, 'required' => true]) ?>
+                <button class="btn btn-outline-primary mt-2" type="submit"><?= h($decision[1]) ?></button>
             <?php endif; ?>
-            <button class="btn btn-outline-primary mt-2" type="submit"><?= h($decision[1]) ?></button>
             <?= $this->Form->end() ?>
         <?php endif; ?>
         <?php if ($owner && AutProduction::retryable($detail['status'])) : ?>

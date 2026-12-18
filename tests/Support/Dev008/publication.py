@@ -186,9 +186,13 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
     selection(good)
     form = manager.locator('form[action^="/admin/quality/actions/approve"]')
     form.locator(f'input[name="selected[]"][value="{good}"]').check()
-    form.locator('input[name="current"]').fill(password)
-    form.locator('[name="reason"]').fill("警告処理と根拠を確認")
     form.get_by_role("button", name="品質を検証").click()
+    dialog = manager.get_by_role("dialog")
+    dialog.locator('[name="reason"]').fill("警告処理と根拠を確認")
+    dialog.get_by_label("現在のパスワード").fill(password)
+    with manager.expect_response(lambda response: response.request.method == "POST") as submitted:
+        dialog.get_by_role("button", name="品質を検証").click()
+    assert submitted.value.status == 303, submitted.value.text()
     assert query(f"SELECT status FROM question_versions WHERE id={version}") == "VERIFIED"
     selected = selection(good)
     parent = manager.locator(f'input[name="parents[{good}]"]')
@@ -488,16 +492,24 @@ def verify_revised_first_publication(origin, query, preview, commit, action, sel
     assert choice.is_visible()
     assert form.get_by_text(f"制作時の改訂 MINOR · 前版ID {v1}", exact=False).is_visible()
     choice.check()
-    form.locator('[name="reason"]').fill("改訂した隔離問題の初公開")
-    form.locator('[name="current"]').fill(password)
     form.get_by_role("button", name="選択セットを承認").click()
+    dialog = manager.get_by_role("dialog")
+    dialog.locator('[name="reason"]').fill("改訂した隔離問題の初公開")
+    dialog.get_by_label("現在のパスワード").fill(password)
+    with manager.expect_response(lambda response: response.request.method == "POST") as submitted:
+        dialog.get_by_role("button", name="選択セットを承認").click()
+    assert submitted.value.status == 303, submitted.value.text()
     group, decision = approval(v2)
     assert manager.goto(origin + "/admin/quality?group=" + group).ok
     assert manager.get_by_text(f"レビュー #{review_id} · 初公開 · 履歴継承なし", exact=False).is_visible()
     publish = manager.locator('form[action^="/admin/quality/actions/publish?"]')
-    publish.locator('[name="reason"]').fill("隔離問題の公開")
-    publish.locator('[name="current"]').fill(password)
     publish.get_by_role("button", name="承認セットを公開").click()
+    dialog = manager.get_by_role("dialog")
+    dialog.locator('[name="reason"]').fill("隔離問題の公開")
+    dialog.get_by_label("現在のパスワード").fill(password)
+    with manager.expect_response(lambda response: response.request.method == "POST") as submitted:
+        dialog.get_by_role("button", name="承認セットを公開").click()
+    assert submitted.value.status == 303, submitted.value.text()
     assert query(f"SELECT status FROM question_versions WHERE id={v2}") == "PUBLISHED"
     print("PASS REV01-AC02 independent S051 review, verification, approval and publication")
 
@@ -763,11 +775,11 @@ def verify_aut(origin, container, executable, directory, pin):
         owner.locator("[data-aut-detail]").first.click()
         open_confirmation.click()
         expect(dialog.get_by_role("checkbox", name="この資格と試験版を初公開する（必須）")).to_have_count(1)
-        dialog.get_by_label("本人のパスワード").fill(password)
+        dialog.get_by_label("現在のパスワード").fill(password)
         dialog.get_by_role("button", name="公開する", exact=True).click()
         expect(dialog).to_be_visible()
-        dialog.get_by_role("button", name="戻る", exact=True).click()
-        expect(form.get_by_label("本人のパスワード")).to_have_value("")
+        dialog.get_by_role("button", name="キャンセル", exact=True).click()
+        expect(owner.locator("#admin-reauth-current")).to_have_value("")
 
         missing = post(owner, endpoint, single | {"parents": {}})
         assert missing.status == 409 and "下書きの資格・試験版を初公開するか確認してください。" in missing.text()
@@ -989,7 +1001,7 @@ def verify_aut(origin, container, executable, directory, pin):
         expect(dialog.get_by_text("採点影響修正", exact=False)).to_be_visible()
         dialog.get_by_role("checkbox", name="表示の有効収録を置換する（必須）").check()
         dialog.screenshot(path=shot_dir / "replacement-desktop.png")
-        dialog.get_by_label("本人のパスワード").fill(password)
+        dialog.get_by_label("現在のパスワード").fill(password)
         dialog.get_by_role("button", name="公開する", exact=True).click()
         expect(owner.locator("#aut-publication").get_by_role("status").filter(has_text="1件を公開しました")).to_be_visible()
         assert read_item(start_version())["item"]["question_version"] == 2
@@ -1098,14 +1110,14 @@ def verify_aut(origin, container, executable, directory, pin):
         other.get_by_role("button", name="承認・公開", exact=True).click()
         expect(other.get_by_role("dialog").get_by_role("checkbox")).to_have_count(2)
         expect(other.get_by_role("dialog").get_by_text("別の資格 / 別の試験版", exact=False)).to_be_visible()
-        other.get_by_role("dialog").get_by_role("button", name="戻る", exact=True).click()
+        other.get_by_role("dialog").get_by_role("button", name="キャンセル", exact=True).click()
 
         open_confirmation.click()
         expect(dialog).to_contain_text("公開対象 47件")
         confirm = dialog.get_by_role("checkbox", name="この資格と試験版を初公開する（必須）")
         expect(confirm).to_have_count(1)
         confirm.check()
-        blank = dialog.get_by_label("本人のパスワード")
+        blank = dialog.get_by_label("現在のパスワード")
         blank.fill(password)
         # Send the actual browser form once without a confirmation to exercise SSR error recovery.
         with owner.expect_navigation() as rejected:
@@ -1153,7 +1165,7 @@ def verify_aut(origin, container, executable, directory, pin):
         open_confirmation.click()
         expect(dialog.get_by_text("資格・試験版の初公開なし")).to_be_visible()
         expect(dialog.get_by_role("checkbox")).to_have_count(0)
-        dialog.get_by_label("本人のパスワード").fill(password)
+        dialog.get_by_label("現在のパスワード").fill(password)
         dialog.get_by_role("button", name="公開する", exact=True).click()
         expect(batch.get_by_role("status").filter(has_text="1件を公開しました")).to_contain_text("初公開なし")
 

@@ -58,22 +58,12 @@ $reviewed = isset($preview['confirmation']);
             <?= $this->Form->hidden('catalog_payload', ['value' => $payload]) ?>
             <?= $this->Form->hidden('confirmation', ['value' => $preview['confirmation']]) ?>
             <?= $this->Form->hidden('proof', ['value' => $proof]) ?>
-            <?= $this->element('catalog_authorize', ['prefix' => 'integrated']) ?>
-            <button class="btn btn-primary mt-3" type="submit">確認した内容で確定登録</button>
+            <?= $this->element('catalog_authorize') ?>
+            <?= $this->element('admin_reauth_button', [
+                'label' => '確認した内容で確定登録', 'target' => $preview['certification_code'],
+                'options' => ['class' => 'btn btn-primary mt-3'],
+            ]) ?>
             <?= $this->Form->end() ?>
-            <?= $this->Html->scriptBlock(<<<'JS'
-                (() => {
-                    const form = document.querySelector('#integrated-import-confirm');
-                    const button = form.querySelector('button[type="submit"]');
-                    form.addEventListener('submit', (event) => {
-                        if (button.disabled) {
-                            event.preventDefault();
-                        }
-                        button.disabled = true;
-                    });
-                    window.addEventListener('pageshow', () => { button.disabled = false; });
-                })();
-                JS, ['block' => true]) ?>
         <?php else : ?>
             <p class="mb-0">確定登録はOWNERが行います。</p>
         <?php endif; ?>
