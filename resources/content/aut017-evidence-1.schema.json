@@ -1,0 +1,260 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.workbooks.invalid/content/aut017-evidence-1.schema.json",
+  "title": "aut017-evidence-1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "binding",
+    "method",
+    "completion",
+    "files"
+  ],
+  "properties": {
+    "format": {
+      "const": "aut017-evidence-1"
+    },
+    "binding": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-completion-1.schema.json#/$defs/binding"
+    },
+    "method": {
+      "const": "WORK_PROCESS"
+    },
+    "completion": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "size",
+            "sha256",
+            "readback"
+          ],
+          "properties": {
+            "size": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 8388608
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "readback": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "file_id",
+                "folder_id",
+                "version",
+                "name"
+              ],
+              "properties": {
+                "file_id": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,128}$"
+                },
+                "folder_id": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,128}$"
+                },
+                "version": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "pattern": "^[1-9][0-9]{0,19}$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "name": {
+                  "type": "string",
+                  "pattern": "^aut017-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}-completion\\.zip$"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "files": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^(?:result\\.json|inputs\\.json|slots/[1-9][0-9]{0,2}/[12]\\.json)$"
+      },
+      "additionalProperties": {
+        "$ref": "https://schemas.workbooks.invalid/content/aut017-completion-1.schema.json#/$defs/file"
+      },
+      "maxProperties": 1002,
+      "properties": {
+        "result.json": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-completion-1.schema.json#/$defs/file"
+        }
+      },
+      "required": [
+        "result.json"
+      ]
+    }
+  },
+  "$defs": {
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "binding",
+        "slots",
+        "counts",
+        "batch_hold",
+        "quality_summary"
+      ],
+      "properties": {
+        "format": {
+          "const": "aut017-result-1"
+        },
+        "binding": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-completion-1.schema.json#/$defs/binding"
+        },
+        "slots": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "number",
+              "state",
+              "reason"
+            ],
+            "properties": {
+              "number": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 500
+              },
+              "state": {
+                "enum": [
+                  "PASS",
+                  "HELD",
+                  "FAIL",
+                  "UNPRODUCED"
+                ]
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "\\S"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          },
+          "minItems": 1,
+          "maxItems": 500
+        },
+        "counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "PASS",
+            "HELD",
+            "FAIL",
+            "UNPRODUCED"
+          ],
+          "properties": {
+            "PASS": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 500
+            },
+            "HELD": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 500
+            },
+            "FAIL": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 500
+            },
+            "UNPRODUCED": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 500
+            }
+          }
+        },
+        "batch_hold": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "\\S"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "quality_summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "detected_major_defects",
+            "residual_major_defects"
+          ],
+          "properties": {
+            "detected_major_defects": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 101000
+            },
+            "residual_major_defects": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "passed",
+                "registration",
+                "publication"
+              ],
+              "properties": {
+                "passed": {
+                  "enum": [
+                    0,
+                    null
+                  ]
+                },
+                "registration": {
+                  "type": "null"
+                },
+                "publication": {
+                  "type": "null"
+                }
+              }
+            }
+          }
+        },
+        "local_only": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^(?:inputs\\.json|slots/[1-9][0-9]{0,2}/[12]\\.json)$"
+          },
+          "additionalProperties": {
+            "$ref": "https://schemas.workbooks.invalid/content/aut017-completion-1.schema.json#/$defs/file"
+          },
+          "maxProperties": 1001
+        }
+      }
+    }
+  }
+}

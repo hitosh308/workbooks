@@ -1,7 +1,7 @@
 # Codex引継ぎ
 ## 現在の作業状況
 
-- AUT-017-08C-FIX01（`feature/aut-017-08c`）は発行対応版を `AUT012-PRE-1.0` に限定し、過去日の `ISSUING` が残る間は固定Driveファイルの更新を保留する。理由と制作日は管理画面とバッチ結果で確認できる。次回はPR最新HEADの全回帰とレビューを確認し、固定ファイル契約を08D・08Eへ、発行確認待ちの復旧・再予約を08Fへ引き継ぐ。実ID・共有設定と定期起動は切替工程。[発行仕様](aut-017.md#08cの夜間発行とdrive契約) · [PR #153](https://github.com/hitosh308/workbooks/pull/153) · [FIX01着手前の全回帰](https://github.com/hitosh308/workbooks/actions/runs/50203487402)
+- AUT-017-08D-FIX01（`feature/aut-017-08d`、[PR #154](https://github.com/hitosh308/workbooks/pull/154)）はChatGPT標準AI・独立レビュー・Driveコネクタによる工程別実行へ変更。10問単位、50問の模擬AIは計16回。公式のALL／関連候補を分け、資料の実閲覧と支援の既存部分提出・未確認枠を証跡に記録する。次回はPRの全回帰とレビューを確認し、08Eの受信照合・登録へ進む。実AIの全工程と実Drive疎通は切替前に受け入れる。[08D・受渡し契約](aut-017.md#08dの共通作問と品質検証) · [修正前CI](https://github.com/hitosh308/workbooks/actions/runs/50210687503)
 - IMP-AD-008（`feature/imp-ad-008`、基準main `653ce7a`）はS051の自動作問を20問ずつの一覧にし、ページをまたぐ選択、資格・試験版ごとの初公開確認、公開結果の要約を追加。手動レビューと履歴・証跡は問題管理の別タブから開く。次回はPRのCI結果とPMレビューを確認する。[操作・画面・受入](imp-ad-008.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ad-008)
 - IMP-UI-010（`feature/imp-ui-010`、基準main `ef3936b5`）はトップのH1・説明文・SEO情報を更新。隔離ChromiumでPC 1280・1407pxの1行表示、390pxと320px・文字サイズ200%の折り返し、資格検索と演習再開を確認。次回はPR最新HEADの全回帰CI・実測時間とオーナーレビューを確認する。[実装・検証・画面キャプチャ](imp-ui-010.md) · [レビュー用PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ui-010)
 - DEV-021-STG-OPEN01（`feature/dev-021-stg-open01`、基準main `b18a5399`）は検証専用の一般閲覧・動的サイトマップ・Basicへの切戻しを実装。次回はPR最新HEADの全回帰・実測時間、PMレビューとオーナー承認を確認する。実機での認証解除と再開はそれぞれ個別承認後の工程。[切替・切戻し手順](deployment.md#dev-021-stg-open01-検証環境の一般閲覧切替) · [設計と残存リスク](dev-021.md#dev-021-stg-open01-一般閲覧の設計)

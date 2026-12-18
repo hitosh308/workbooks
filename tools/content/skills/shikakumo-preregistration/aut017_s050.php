@@ -1,0 +1,29 @@
+<?php
+declare(strict_types=1);
+
+use App\Service\Content\ImportPackage;
+use App\Service\Question\QuestionMarkdown;
+
+require dirname(__DIR__, 4) . '/vendor/autoload.php';
+
+$input = stream_get_contents(STDIN, ImportPackage::MAX_JSON + 1);
+if ($input === false || strlen($input) > ImportPackage::MAX_JSON) {
+    exit(2);
+}
+if (($argv[1] ?? '') === 'content') {
+    ImportPackage::readJson($input);
+    exit(0);
+}
+$question = json_decode($input, true, 64, JSON_THROW_ON_ERROR);
+$markdown = new QuestionMarkdown();
+$fields = [
+    $question['body'],
+    $question['explanation'],
+    ...array_column($question['choices'], 'body'),
+    ...array_column($question['choices'], 'explanation'),
+];
+foreach ($fields as $field) {
+    if ($markdown->render($field)['violations']) {
+        exit(3);
+    }
+}

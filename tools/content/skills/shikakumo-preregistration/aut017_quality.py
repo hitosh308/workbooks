@@ -1,0 +1,300 @@
+"""08D authoring, blind answer, evidence, and final duplicate checks."""
+
+import uuid
+
+import batch
+import contract as c
+from aut017_input import Capacity, schema, validate_markdown
+
+STATUSES = {"PASS", "FAIL", "NOT_CHECKED"}
+
+
+class UntrustedReview(ValueError):
+    pass
+
+
+def check_shape(value, keys, error):
+    c.require(isinstance(value, dict) and value.keys() == set(keys), error)
+
+
+def project(request, slot, draft):
+    fmt, allocation = slot["format"], slot["allocation"]
+    check_shape(draft, c.CONTENT_FIELDS, "S050 draft shape")
+    number = slot["number"]
+    question = draft | {"local_id": f"P{number:04}", "version_no": 1, "certification": request["certification"]}
+    schema("content/import.schema.json#/$defs/question", question)
+    c.require(draft["question_type"] == fmt["question_type"] and draft["media"] == []
+              and draft["knowledge"] == allocation["knowledge_code"] and draft["difficulty"] == allocation["difficulty"]
+              and draft["required_selection_count"] == fmt["required_selection_count"], "question outside fixed plan")
+    choices = draft["choices"]
+    correct = sum(row["is_correct"] is True for row in choices)
+    c.require(len(choices) == fmt["choice_count"] == len({row["code"] for row in choices})
+              and fmt["correct_count"]["min"] <= correct <= fmt["correct_count"]["max"], "choice count or answer count")
+    expected = {(row["source_code"], row["reference_location"]) for row in allocation["evidence"]}
+    refs = draft["sources"]
+    c.require(any(row["purpose"] in ("ANSWER", "EXPLANATION") for row in refs)
+              and all((row["code"], row["reference_location"]) in expected for row in refs), "source outside fixed allocation")
+    c.require(all("\0" not in value for value in (draft["body"], draft["explanation"], *(
+        row[key] for row in choices for key in ("body", "explanation")
+    ))), "invalid question text")
+    validate_markdown(question)
+    return question, {"question": question["local_id"], "version_no": 1, "certification": request["certification"],
+                      "exam": request["exam"], "domains": allocation["domain_codes"], "sort_order": number}
+
+
+def blind_input(question):
+    mapping = [{"id": "C-" + uuid.uuid4().hex, "code": row["code"]} for row in question["choices"]]
+    blind = c.fields(question, ("body", "question_type", "required_selection_count")) | {
+        "question_id": "Q-" + uuid.uuid4().hex,
+        "choices": [{"id": ident["id"], "body": row["body"]} for ident, row in zip(mapping, question["choices"])],
+    }
+    return blind, mapping
+
+
+def seal(blind, envelope):
+    answer = envelope["output"]
+    check_shape(answer, ("question_id", "ids", "concerns"), "independent answer fields")
+    ids = answer["ids"]
+    c.require(answer["question_id"] == blind["question_id"] and isinstance(ids, list)
+              and all(isinstance(ident, str) for ident in ids) and len(ids) == len(set(ids))
+              and set(ids) <= {row["id"] for row in blind["choices"]}
+              and isinstance(answer["concerns"], list) and all(map(c.text, answer["concerns"])),
+              "independent answer binding")
+    return {"input": blind, "response": envelope, "sha256": c.digest(envelope), "fixed_at": c.now()}
+
+
+def valid_review(review):
+    check_shape(review, (*batch.REVIEW_FIELDS, "rights"), "quality response fields")
+    rows = review["checks"]
+    c.require(isinstance(rows, list) and len(rows) == len(batch.CHECKS), "eight required quality checks")
+    for row in rows:
+        check_shape(row, ("check_code", "result", "findings", "evidence"), "quality check fields")
+        c.require(row["result"] in STATUSES, "unknown quality check status")
+    c.require({row["check_code"] for row in rows} == batch.CHECKS and batch.review_text_valid(review), "quality evidence")
+    c.require(isinstance(review["major_defects"], list) and len(review["major_defects"]) <= 100,
+              "major defects shape")
+    for issue in review["major_defects"]:
+        check_shape(issue, ("id", "scope", "reason"), "major defect fields")
+        c.code(issue["id"])
+        c.require(issue["scope"] in ("ITEM", "BATCH") and c.text(issue["reason"])
+                  and len(issue["reason"]) <= 12000, "major defect evidence")
+
+
+def observed_accesses(event):
+    """Use observations recorded by the tool caller, never timestamps supplied by a model."""
+    accesses = event.get("observations", [])
+    c.require(isinstance(accesses, list), "source observations must be a list")
+    seen = set()
+    for row in accesses:
+        check_shape(row, ("id", "url", "location", "opened_at"), "source access fields")
+        c.require(c.text(row["id"]) and row["id"] not in seen and batch.allowed_source_url(row["url"])
+                  and c.text(row["location"])
+                  and c.instant(event["sent_at"]) <= c.instant(row["opened_at"]) <= c.instant(event["received_at"]),
+                  "source access identity or time")
+        seen.add(row["id"])
+    return accesses
+
+
+def official_inputs(references, catalog):
+    return {str(index): {"fixed": ref,
+                         "source": c.fields(catalog.get(ref.get("source_code"), {}), ("code", "title", "publisher", "url"))}
+            for index, ref in enumerate(references, 1)}
+
+
+def official_scope(requested, event):
+    c.require(event["output"].keys() == requested.keys(), "official reference coverage")
+    accesses = observed_accesses(event)
+    opened = {row["url"] for row in accesses}
+    result = {}
+    for ident, ref in requested.items():
+        fixed = ref["fixed"]
+        row = event["output"][ident]
+        check_shape(row, ("status", "complete", "range", "method", "basis", "items"), "official scope response")
+        c.require(row["status"] in ("PUBLISHED", "NOT_PUBLISHED", "UNVERIFIED", "UNAVAILABLE")
+                  and all(c.text(row[k]) for k in ("range", "method", "basis"))
+                  and isinstance(row["items"], dict), "official scope evidence")
+        all_items = fixed.get("verification_mode") == "ALL"
+        for item_id, item in row["items"].items():
+            c.code(item_id)
+            check_shape(item, ("url", "location"), "official item identity")
+            c.require((item["url"], item["location"]) in {(obs["url"], obs["location"]) for obs in accesses},
+                      "official item location not observed")
+        confirmed = (row["status"] == fixed["status"] and row["status"] in ("PUBLISHED", "NOT_PUBLISHED")
+                     and row["complete"] is True and ref["source"].get("url") in opened
+                     and bool(row["items"]) == all_items)
+        result[ident] = ref | {"scope": row, "confirmed": confirmed}
+    return result
+
+
+def author_input(request, slot, catalog, previous):
+    data = c.fields(request, ("certification", "exam")) | {
+        "slot": slot, "sources": [catalog[code] for code in dict.fromkeys(
+            row["source_code"] for row in slot["allocation"]["evidence"]
+        )],
+    }
+    if previous:
+        # Keep comparison originals and official materials outside the author's context.
+        data["revision"] = {"draft": previous["author"]["output"], "reason": previous["reason"],
+                            "findings": previous.get("revision_findings", [])}
+    return data
+
+
+def freeze(request, slot, revision, event, previous):
+    record = {"revision": revision, "author": event}
+    try:
+        question, inclusion = project(request, slot, event["output"])
+    except Capacity as error:
+        return record | {"state": "HELD", "reason": str(error)}
+    except (KeyError, TypeError, ValueError) as error:
+        return record | {"state": "FAIL", "reason": str(error)}
+    record.update(question=question, inclusion=inclusion, question_sha256=c.digest(question), fixed_at=c.now())
+    if previous and previous.get("question_sha256") == record["question_sha256"]:
+        return record | {"state": "FAIL", "reason": "revision did not change the question"}
+    record["blind"], record["mapping"] = blind_input(question)
+    return record
+
+
+def disclose(record):
+    question, sealed = record["question"], record["answer"]
+    return {
+        "answer_sha256": sealed["sha256"], "disclosed_at": c.now(), "explanation": question["explanation"],
+        "choices": [{"id": ident["id"]} | c.fields(row, ("is_correct", "explanation"))
+                    for ident, row in zip(record["mapping"], question["choices"])],
+    }
+
+
+def review_input(record, request, slot, catalog):
+    question = record["question"]
+    return c.fields(request, ("certification", "exam")) | {
+        "blind": record["blind"], "answer": record["answer"]["response"]["output"],
+        "disclosure": record["disclosure"], "slot": slot, "sources": question["sources"],
+        "source_catalog": [catalog[key] for key in dict.fromkeys(row["code"] for row in question["sources"])],
+        "checks": sorted(batch.CHECKS),
+    }
+
+
+def evaluate_review(record, event, catalog):
+    record["review"] = event
+    review = event["output"]
+    valid_review(review)
+    rights = batch.source_issues(record["question"], review["rights"], record["fixed_at"], event["received_at"],
+                                 {key: row["url"] for key, row in catalog.items()})
+    observed = {(row["url"], row["location"], row["opened_at"]) for row in observed_accesses(event)}
+    sources = review["rights"].get("sources", []) if isinstance(review["rights"], dict) else []
+    if isinstance(sources, list) and any(
+        not isinstance(row, dict) or (row.get("url"), row.get("reference_location"), row.get("checked_at")) not in observed
+        for row in sources
+    ):
+        rights.append("source_access_unobserved")
+    expected = {row["id"] for row in record["disclosure"]["choices"] if row["is_correct"]}
+    answer = record["answer"]["response"]["output"]
+    mismatch = set(answer["ids"]) != expected
+    defects = review["major_defects"].copy()
+    if mismatch:
+        defects.append({"id": "AUT017-answer-mismatch", "scope": "ITEM", "reason": "independent answer mismatch"})
+    record.update(defects=defects, answer_agrees=not mismatch, source_issues=rights)
+    failed = [row for row in review["checks"] if row["result"] == "FAIL"]
+    unchecked = [row["check_code"] for row in review["checks"] if row["result"] == "NOT_CHECKED"]
+    if mismatch or failed or defects:
+        return record | {"state": "FAIL", "reason": "independent answer mismatch" if mismatch else "mandatory defect",
+                         "revision_findings": [row["findings"] for row in failed]}
+    if unchecked or rights or answer["concerns"]:
+        return record | {"state": "HELD", "reason": "quality unconfirmed: " + ", ".join(
+            [*unchecked, *rights, *(["independent concerns"] if answer["concerns"] else [])])}
+    return record | {"state": "PASS", "reason": None}
+
+
+class Population:
+    def __init__(self, rows):
+        self.rows = {
+            key: c.fields(row, ("body", "knowledge", "learning_goal")) | {
+                "choices": [c.fields(choice, ("body",)) for choice in row["choices"]]
+            } for key, row in rows.items()
+        }
+        self.keys = {key: c.normalized(row["body"], row["choices"]) for key, row in self.rows.items()}
+        self.features = {key: (batch.grams(body), batch.grams(" ".join(choices)))
+                         for key, (body, choices) in self.keys.items()}
+        self.hashes = {key: c.digest(row) for key, row in self.rows.items()}
+
+    def extend(self, rows):
+        added = Population(rows)
+        self.rows.update(added.rows)
+        self.keys.update(added.keys)
+        self.features.update(added.features)
+        self.hashes.update(added.hashes)
+
+    def candidates(self, key, local):
+        body, choices = local.features[key]
+        row = local.rows[key]
+        matches = {}
+        for population in (self, local):
+            for ident, (other_body, other_choices) in population.features.items():
+                if key == ident:
+                    continue
+                exact = local.keys[key] == population.keys[ident]
+                if exact or batch.similar(body, other_body) or batch.similar(choices, other_choices) or any(
+                    row.get(field) is not None and row[field] == population.rows[ident].get(field)
+                    for field in ("knowledge", "learning_goal")
+                ):
+                    matches[ident] = "EXACT" if exact else "SIMILAR"
+        return matches
+
+
+def evaluate_comparison(matches, published, event):
+    record = {"matches": matches, "event": event}
+    if "EXACT" in matches.values():
+        return record | {"state": "FAIL", "reason": "mechanical duplicate"}
+    try:
+        output = event["output"]
+        check_shape(output, ("semantic", "official"), "comparison fields")
+        c.require(output["semantic"].keys() == matches.keys(), "semantic candidate coverage")
+        verdicts = []
+        for item in output["semantic"].values():
+            check_shape(item, ("result", "goal", "conditions", "basis", "distractors"), "semantic verdict fields")
+            c.require(all(c.text(item[key]) for key in ("goal", "conditions", "basis", "distractors")),
+                      "semantic comparison rationale")
+            verdicts.append(item["result"])
+        c.require(output["official"].keys() == published.keys(), "official reference coverage")
+        for ident, ref in published.items():
+            official_check(ref, output["official"][ident], event, verdicts)
+        c.require(all(result in {"CLEAR", "FOUND", "NOT_CHECKED"} for result in verdicts), "comparison status")
+    except (KeyError, TypeError, AttributeError, ValueError) as error:
+        return record | {"state": "HELD", "reason": f"comparison unconfirmed: {error}"}
+    if "FOUND" in verdicts:
+        return record | {"state": "FAIL", "reason": "semantic or official duplicate"}
+    if "NOT_CHECKED" in verdicts:
+        return record | {"state": "HELD", "reason": "comparison unconfirmed"}
+    return record | {"state": "PASS", "reason": None}
+
+
+def official_check(ref, entry, event, verdicts):
+    check_shape(entry, ("method", "range", "complete", "selected", "outstanding", "searched"), "official comparison fields")
+    c.require(c.text(entry["method"]) and c.text(entry["range"])
+              and isinstance(entry["selected"], dict) and isinstance(entry["outstanding"], list)
+              and all(map(c.text, entry["outstanding"])) and isinstance(entry["searched"], list)
+              and all(map(c.text, entry["searched"])), "official coverage evidence")
+    if entry["complete"] is not True or entry["outstanding"]:
+        verdicts.append("NOT_CHECKED")
+    selected = entry["selected"]
+    expected = ref["scope"]["items"]
+    exhaustive = ref["fixed"]["verification_mode"] == "ALL"
+    if exhaustive:
+        c.require(selected.keys() == expected.keys(), "ALL official item coverage")
+    observed = {(row["url"], row["location"]): row for row in observed_accesses(event)}
+    searched = set(entry["searched"])
+    observed_by_id = {row["id"]: row["url"] for row in observed_accesses(event)}
+    c.require(searched <= observed_by_id.keys(), "unobserved official search")
+    if not exhaustive:
+        # Require the actual search entry point, without an inventory of excluded items.
+        c.require(ref["source"]["url"] in {observed_by_id[ident] for ident in searched},
+                  "candidate search source not observed")
+    locations = set()
+    for ident, item in selected.items():
+        c.code(ident)
+        check_shape(item, ("url", "location", "result", "basis"), "official comparison result fields")
+        position = c.fields(item, ("url", "location"))
+        pair = (item["url"], item["location"])
+        c.require(pair in observed and pair not in locations and c.text(item["basis"])
+                  and (not exhaustive or expected[ident] == position), "official item identity or unobserved location")
+        locations.add(pair)
+        verdicts.append(item["result"])

@@ -1,0 +1,677 @@
+"""Run the AUT-017 production path in a private, single-task workspace."""
+
+import argparse
+import collections
+import io
+import subprocess
+import uuid
+import zipfile
+from pathlib import Path
+
+import batch
+import contract as c
+import produce as p
+from aut017_input import Capacity, Day, IDENTITY, JSON_LIMIT, JST, LIMIT, RESOURCES, connector_file, schema, within
+import aut017_quality as quality
+
+COMPLETION = "aut017-completion-1"
+EVIDENCE = "aut017-evidence-1"
+ZIP_MIME = "application/zip"
+ARCHIVE_LIMIT = 32 * c.MIB
+OUTCOMES = ("PASS", "HELD", "FAIL", "UNPRODUCED")
+
+
+class Pending(ValueError):
+    pass
+
+
+def zip_bytes(payloads, limit):
+    within(sum(map(len, payloads.values())) <= limit, "evidence expansion exceeds capacity")
+    within(len(payloads) <= 20000, "evidence members exceed capacity")
+    with io.BytesIO() as output:
+        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            for name, raw in payloads.items():
+                bounded_json(raw)
+                archive.writestr(zipfile.ZipInfo(name), raw, compress_type=zipfile.ZIP_DEFLATED)
+        result = output.getvalue()
+    within(len(result) <= limit, "evidence transfer exceeds capacity")
+    return result
+
+
+def names(binding):
+    request = binding["request_uuid"]
+    return {kind: f"aut017-{request}-{kind}.zip" for kind in ("completion", "evidence")}
+
+
+def outcome(slot, history):
+    if not history:
+        return {"number": slot, "state": "UNPRODUCED", "reason": "production did not start"}
+    latest = history[-1]
+    if latest["state"] == "UNPRODUCED" and any("author" in row for row in history[:-1]):
+        return {"number": slot, "state": "HELD", "reason": latest["reason"]}
+    return {"number": slot, "state": latest["state"], "reason": latest["reason"]}
+
+
+def completion(binding, slots, history):
+    accepted = [history[row["number"]][-1] for row in slots if row["state"] == "PASS"]
+    if not accepted:
+        return None
+    count = len(accepted)
+    within(count * 2 <= 1000, "S050 row limit")
+    document = {"manifest": {"package_id": binding["attempt_id"], "schema_version": "1.0",
+                            "created_at": binding["started_at"], "created_by": "shikakumo-preregistration",
+                            "files": ["content.json"], "expected_counts": {"questions": count, "exam_questions": count}},
+                "questions": [row["question"] for row in accepted], "exam_questions": [row["inclusion"] for row in accepted]}
+    schema("content/import.schema.json", document)
+    raw = c.json_bytes(document)
+    within(len(raw) <= 2 * c.MIB, "S050 JSON exceeds 2 MiB")
+    bounded_json(raw)
+    manifest = {"format": COMPLETION, "binding": binding, "files": {"content.json": c.file_record(raw)},
+                "passed_slots": [row["number"] for row in slots if row["state"] == "PASS"]}
+    schema("content/aut017-completion-1.schema.json", manifest)
+    return p.completion_zip({"manifest.json": manifest, "content.json": document})
+
+
+def bounded_json(raw):
+    try:
+        c.parse(raw)
+    except ValueError as error:
+        if "contract limits" in str(error):
+            raise Capacity(str(error)) from error
+        raise
+
+
+def produced_rows(history, slots):
+    rows = {}
+    for number, revisions in history.items():
+        for record in reversed(revisions):
+            draft = record.get("author", {}).get("output")
+            if not isinstance(draft, dict):
+                continue
+            try:
+                c.normalized(draft.get("body"), draft.get("choices"))
+            except ValueError:
+                continue
+            rows[number] = draft | {"learning_goal": slots[number]["allocation"]["learning_goal"]}
+            break
+    return rows
+
+
+def quality_summary(slots, history, batch_reason):
+    detected = {(number if issue["scope"] == "ITEM" else None, issue["id"])
+                for number, revisions in history.items() for row in revisions for issue in row.get("defects", [])}
+    counts = collections.Counter(row["state"] for row in slots)
+    return {
+        "slots": slots, "counts": {state: counts[state] for state in OUTCOMES},
+        "batch_hold": batch_reason,
+        "quality_summary": {"detected_major_defects": len(detected), "residual_major_defects": {
+            "passed": 0 if counts["PASS"] else None, "registration": None, "publication": None
+        }},
+    }
+
+
+def common_defect(history):
+    untrusted = next((row["reason"] for revisions in history.values() for row in revisions if row.get("untrusted")), None)
+    if untrusted:
+        return untrusted
+    return next((issue["reason"] for revisions in history.values() for row in revisions
+                 for issue in row.get("defects", []) if issue["scope"] == "BATCH"), None)
+
+
+def hold_slots(slots, history):
+    for row in slots:
+        row["state"] = "HELD" if any("author" in rev for rev in history[row["number"]]) else "UNPRODUCED"
+        row["reason"] = "batch_hold"
+
+
+def evidence(binding, result, documents, completed, receipt):
+    summary = {"format": "aut017-result-1", "binding": binding} | result
+    summary_raw = c.json_bytes(summary)
+    bounded_json(summary_raw)
+    schema("content/aut017-evidence-1.schema.json#/$defs/result", summary)
+    payloads = {"result.json": summary_raw} | documents
+    manifest = {"format": EVIDENCE, "binding": binding, "method": c.WORK_PROCESS,
+                "completion": None if completed is None else c.file_record(completed) | {"readback": receipt},
+                "files": {name: c.file_record(raw) for name, raw in payloads.items()}}
+    schema("content/aut017-evidence-1.schema.json", manifest)
+    raw = c.json_bytes(manifest)
+    within(len(raw) <= 4 * c.MIB, "evidence index exceeds capacity")
+    return zip_bytes({"manifest.json": raw} | payloads, ARCHIVE_LIMIT)
+
+
+GROUP_SIZE = 10
+
+
+def read(path, limit=LIMIT):
+    with path.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    within(0 < len(raw) <= limit, "local input exceeds capacity")
+    return raw
+
+
+def write(path, data):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    p.save(path, data)
+
+
+def publication(root, day, simulated=False):
+    """Cache only verified inputs for the duration of this single scheduled invocation."""
+    c.require(c.freshness(day.proof["acquired_at"], day.proof["generated_at"], day.started, day.started),
+              "shared support is stale or future-dated")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    p.atomic(root / "population.json", c.json_bytes(day.rows))
+    write(root / "day.json", {"support": day.proof, "comparison_incomplete": day.incomplete,
+                              "drive_observation": day.observation, "originals": day.originals,
+                              "started_at": day.started, "simulated": simulated,
+                              "requests": [request["request_uuid"] for request, _, _ in day.requests]})
+    for request, original, catalog in day.requests:
+        codes = {ref["source_code"] for row in request["settings"]["allocations"] for ref in row["evidence"]}
+        codes.update(ref["source_code"] for ref in request["settings"]["official_references"] if "source_code" in ref)
+        write(root / "requests" / f"{request['request_uuid']}.json", {
+            "request": request, "original": original, "catalog": {code: catalog[code] for code in sorted(codes)},
+        })
+
+
+def next_request(root):
+    day = p.load(root / "day.json")
+    for ident in day["requests"]:
+        home = root / ident
+        if not (home / "confirmed.json").exists():
+            return Work(root, day, ident)
+    return None
+
+
+def grouped(rows):
+    groups = {}
+    for number, value in rows.items():
+        groups.setdefault(str((int(number) - 1) // GROUP_SIZE + 1), {})[str(number)] = value
+    return groups
+
+
+def inventory(data, folder, prefix):
+    c.require(data["folder_id"] == folder and data["complete"] is True and isinstance(data["files"], list),
+              "submission inventory unconfirmed")
+    found = {}
+    for row in data["files"]:
+        if row["name"].startswith(prefix):
+            c.require(c.text(row["id"]) and row["name"] not in found, "ambiguous existing submission")
+            found[row["name"]] = row
+    return found
+
+
+def group_event(delivery, event, simulated, *, reviewer=None, contexts=None, blind=False):
+    within(len(c.json_bytes(event)) <= JSON_LIMIT, "group response exceeds capacity")
+    context = event["context_id"]
+    c.require(c.text(context) and len(context) <= 255
+              and (event["model"] is None or c.text(event["model"]))
+              and event["simulated"] is simulated and event["input_sha256"] == c.digest(delivery["input"])
+              and c.instant(delivery["prepared_at"]) <= c.instant(event["sent_at"]) <= c.instant(event["received_at"])
+              <= c.instant(c.now()), "group response identity or timeline")
+    if reviewer is not None:
+        c.require(context == reviewer["context_id"]
+                  and c.instant(reviewer["received_at"]) <= c.instant(event["sent_at"]),
+                  "reviewer context or sequence mismatch")
+    if blind:
+        launch = event["launch"]
+        c.require(launch["inherited_context"] == "NONE" and launch["reviewer_context_id"] == context
+                  and c.instant(launch["launched_at"]) <= c.instant(event["sent_at"])
+                  and context.casefold() not in contexts
+                  and not event.get("observations", []), "independent reviewer boundary")
+        contexts.add(context.casefold())
+    return quality.observed_accesses(event)
+
+
+def event_item(event, output, observations=()):
+    # A group's per-slot records retain the deliveries, response, and the observations used by that slot.
+    return c.fields(event, ("context_id", "model", "launch", "simulated", "sent_at", "received_at", "input_sha256")) | {
+        "output": output, "observations": list(observations),
+    }
+
+
+class Work:
+    def __init__(self, root, day, ident):
+        self.root, self.day, self.home = root, day, root / ident
+        spec = p.load(root / "requests" / f"{ident}.json")
+        self.request, self.catalog = spec["request"], spec["catalog"]
+        self.folder = self.request["submission"]["folder_id"]
+        self.prefix = f"aut017-{ident}-"
+        self.binding = c.fields(self.request, ("environment", "production_date", *IDENTITY)) | {
+            "request_zip_sha256": spec["original"], "originals": day["originals"], "started_at": day["started_at"],
+            "verification": "SIMULATED" if day["simulated"] else "AI_WORK_PROCESS",
+        }
+        self.files = names(self.binding)
+        settings = self.request["settings"]
+        formats = {row["code"]: row for row in settings["formats"]}
+        self.slots = {str(row["number"]): {"number": row["number"], "format": formats[row["format_code"]],
+                                          "allocation": settings["allocations"][row["allocation"] - 1]}
+                      for row in self.request["plan"]}
+
+    def state_file(self, name):
+        return self.home / (name + ".json")
+
+    def start(self, data):
+        c.require(not self.home.exists(), "existing local attempt")
+        c.require(not inventory(data["inventory"], self.folder, self.prefix), "existing or partial submission")
+        raw = read(Path(data["queue_readback"]), JSON_LIMIT)
+        queue = self.day["originals"]["queue"]
+        observed = data["queue_observation"]
+        initial = self.day["drive_observation"]["queue"][0]
+        connector_file(observed, raw, queue["file_id"], initial["parents"][0], initial["name"], initial["mimeType"])
+        c.require(c.file_record(raw) == c.fields(queue, ("size", "sha256"))
+                  and (queue["version"] is None or observed.get("version") in (None, queue["version"])),
+                  "queue changed before production")
+        self.home.mkdir(mode=0o700)
+        write(self.state_file("attempt"), self.binding | {"attempt_id": str(uuid.uuid4())})
+        requested = quality.official_inputs(self.request["settings"]["official_references"], self.catalog)
+        return self.deliver("official", 0, {"1": requested})
+
+    def deliver(self, stage, revision, groups):
+        folder = self.home / str(revision) / stage
+        deliveries = {}
+        for group, data in groups.items():
+            within(len(c.json_bytes(data)) <= JSON_LIMIT, f"{stage}: group input exceeds capacity")
+            write(folder / f"{group}.json", {"prepared_at": c.now(), "input": data})
+            deliveries[group] = str(folder / f"{group}.json")
+        write(self.state_file(f"{revision}-{stage}-groups"), list(deliveries))
+        return {"phase": stage, "revision": revision, "groups": deliveries}
+
+    def deliveries(self, phase, revision, events):
+        groups = p.load(self.state_file(f"{revision}-{phase}-groups"))
+        c.require(set(events) <= set(groups), "unexpected response group")
+        for group in groups:
+            yield group, p.load(self.home / str(revision) / phase / f"{group}.json"), events.get(group)
+
+    def official(self, events):
+        _, delivery, event = next(self.deliveries("official", 0, events))
+        if event is None:
+            return self.hold("official scope unconfirmed")
+        group_event(delivery, event, self.day["simulated"])
+        scope = quality.official_scope(delivery["input"], event)
+        write(self.state_file("official"), {"scope": scope, "event": event_item(event, None, event.get("observations", []))})
+        if any(not row["confirmed"] for row in scope.values()):
+            return self.hold("official scope unconfirmed")
+        return self.authoring(1, self.slots)
+
+    def authoring(self, revision, targets, initial=None):
+        return self.deliver("author", revision, grouped({
+            number: quality.author_input(self.request, self.slots[number], self.catalog,
+                                         initial.get(number) if initial else None)
+            for number in targets
+        }))
+
+    def freeze(self, revision, events):
+        drafts = {}
+        authors = {}
+        previous = self.records(1, "reviewed") if revision == 2 else {}
+        preceding = p.load(self.state_file("author-contexts-1")) if revision == 2 else []
+        for group, delivery, event in self.deliveries("author", revision, events):
+            response = {} if event is None else event["output"]
+            if event is not None:
+                group_event(delivery, event, self.day["simulated"])
+                authors[group] = event["context_id"].casefold()
+                c.require(response.keys() <= delivery["input"].keys(), "unexpected authored slot")
+            for number, item in delivery["input"].items():
+                if number not in response:
+                    drafts[number] = {"revision": revision, "state": "UNPRODUCED", "reason": "author output missing"}
+                    continue
+                drafts[number] = quality.freeze(self.request, self.slots[number], revision,
+                                                 event_item(event, response[number]), previous.get(number))
+        review_contexts = p.load(self.state_file("review-contexts-1")) if revision == 2 else []
+        c.require(not set(authors.values()) & set(review_contexts), "author reused an independent review context")
+        write(self.state_file(f"author-contexts-{revision}"), sorted(set(authors.values()) | set(preceding)))
+        self.save_records(revision, "frozen", drafts)
+        return self.deliver("solve", revision, {
+            group: {row["question_id"]: row for row in entries.values()}
+            for group, entries in grouped({number: row["blind"] for number, row in drafts.items() if "blind" in row}).items()
+        })
+
+    def seal(self, revision, events):
+        frozen = self.records(revision, "frozen")
+        contexts = set(p.load(self.state_file(f"author-contexts-{revision}")))
+        if revision == 2:
+            contexts.update(p.load(self.state_file("review-contexts-1")))
+        isolated = set()
+        reviewers = {}
+        identities = {row["blind"]["question_id"]: number for number, row in frozen.items() if "blind" in row}
+        for group, delivery, event in self.deliveries("solve", revision, events):
+            by_id = {ident: identities[ident] for ident in delivery["input"]}
+            responses = {} if event is None else event["output"]
+            if event is not None:
+                group_event(delivery, event, self.day["simulated"], contexts=contexts, blind=True)
+                c.require(responses.keys() <= by_id.keys(), "unexpected independent response")
+                reviewers[group] = event_item(event, None)
+                isolated.add(event["context_id"].casefold())
+            for ident, number in by_id.items():
+                row = frozen[number]
+                if ident not in responses:
+                    row.update(state="HELD", reason="independent answer missing")
+                    continue
+                row["answer"] = quality.seal(row["blind"], event_item(event, responses[ident]))
+        # The whole round's blind answers are immutable before any disclosure file is created.
+        self.save_records(revision, "sealed", frozen)
+        write(self.state_file(f"review-contexts-{revision}"), sorted(isolated))
+        write(self.state_file(f"reviewers-{revision}"), reviewers)
+        for row in frozen.values():
+            if "answer" in row:
+                row["disclosure"] = quality.disclose(row)
+        self.save_records(revision, "disclosed", frozen)
+        history = self.history(revision, "disclosed")
+        return self.comparisons("review", revision, history, [n for n, row in frozen.items() if "answer" in row])
+
+    def shared(self):
+        base = c.parse(read(self.root / "population.json", 100 * c.MIB), bounded=False)
+        shared = quality.Population(base)
+        for ident in self.day["requests"][:self.request["order"] - 1]:
+            home = self.root / ident
+            confirmed = p.load(home / "confirmed.json")
+            raw = read(home / "produced.json", 100 * c.MIB)
+            c.require(c.file_record(raw) == confirmed["produced"], "earlier comparison original changed")
+            earlier = c.parse(raw, bounded=False)
+            shared.extend({f"same-day/{ident}/{number}": row for number, row in earlier.items()})
+        return shared
+
+    def comparisons(self, phase, revision, history, targets):
+        slots = {int(k): v for k, v in self.slots.items()}
+        existing = produced_rows({int(k): v for k, v in history.items()}, slots)
+        shared = self.shared()
+        local = quality.Population({str(k): v for k, v in existing.items()})
+        official = p.load(self.state_file("official"))["scope"]
+        published = {key: row for key, row in official.items() if row["scope"]["status"] == "PUBLISHED"}
+        declarations, prompts = {}, {}
+        for group, selected in grouped({key: history[key][-1] for key in targets}).items():
+            items, candidates = {}, {}
+            for key, row in selected.items():
+                matches = shared.candidates(key, local)
+                hashes = {key: local.hashes[key]} | {ident: local.hashes[ident] for ident in matches if ident in local.hashes}
+                declaration = {"matches": matches, "fingerprints": hashes}
+                if phase == "recheck" and c.fields(row["comparison"], declaration) == declaration:
+                    continue
+                declarations[key] = declaration
+                item = {"candidate_ids": list(matches)}
+                if phase == "review":
+                    item["quality"] = quality.review_input(row, self.request, self.slots[key], self.catalog)
+                else:
+                    item["target"] = local.rows[key]
+                if "EXACT" not in matches.values():
+                    candidates.update({ident: local.rows[ident] if ident in local.rows else shared.rows[ident]
+                                       for ident in matches})
+                else:
+                    item["candidate_ids"] = []
+                    item["mechanical_duplicate"] = True
+                items[key] = item
+            if items:
+                prompts[group] = {"items": items, "candidate_rows": candidates, "official": published}
+        write(self.state_file(f"{revision}-{phase}-comparisons"), declarations)
+        write(self.state_file("population"), population_evidence(shared, self.day))
+        return self.deliver(phase, revision, prompts)
+
+    def review(self, revision, events, phase="review"):
+        current = self.records(revision, "disclosed") if phase == "review" else self.records(1, "reviewed")
+        if phase == "recheck":
+            for key in self.records(2, "reviewed"):
+                current.pop(key, None)
+        context_revision = revision if phase == "review" else 1
+        reviewers = p.load(self.state_file(f"reviewers-{context_revision}"))
+        declarations = p.load(self.state_file(f"{revision}-{phase}-comparisons"))
+        for group, delivery, event in self.deliveries(phase, revision, events):
+            response = {} if event is None else event["output"]
+            if event is not None:
+                group_event(delivery, event, self.day["simulated"], reviewer=reviewers[group])
+                c.require(response.keys() <= delivery["input"]["items"].keys(), "unexpected reviewed slot")
+            for key in delivery["input"]["items"]:
+                row = current[key]
+                if key not in response:
+                    row.update(state="HELD", reason="quality or comparison evidence missing")
+                    continue
+                output = response[key]
+                if phase == "review":
+                    claims = output["quality"].get("rights", {})
+                    refs = claims.get("sources", []) if isinstance(claims, dict) else []
+                    refs = {(x.get("url"), x.get("reference_location")) for x in refs if isinstance(x, dict)}
+                    access = [obs for obs in event.get("observations", []) if (obs["url"], obs["location"]) in refs]
+                    current[key] = row = quality.evaluate_review(row, event_item(event, output["quality"], access), self.catalog)
+                declaration = declarations[key]
+                if row["state"] == "PASS":
+                    official = delivery["input"]["official"]
+                    assessment = quality.evaluate_comparison(declaration["matches"], official,
+                        event_item(event, output["comparison"], comparison_access(official, output["comparison"], event)))
+                    if phase == "recheck":
+                        row["initial_comparison"] = row["comparison"]
+                    row["comparison"] = assessment | declaration
+                    row.update(c.fields(assessment, ("state", "reason")))
+        self.save_records(revision, "rechecked" if phase == "recheck" else "reviewed", current)
+        if phase == "recheck":
+            return self.finish()
+        history = self.history(revision, "reviewed")
+        common = common_defect(history)
+        if common:
+            return self.hold(common)
+        if revision == 1:
+            failed = {key: row for key, row in current.items() if row["state"] == "FAIL"}
+            return self.authoring(2, failed, current) if failed else self.finish()
+        initial = self.records(1, "reviewed")
+        checks = [key for key in initial.keys() - current.keys() if initial[key]["state"] == "PASS"]
+        pending = self.comparisons("recheck", 2, history, sorted(checks, key=int))
+        return pending if pending["groups"] else self.finish()
+
+    def save_records(self, revision, phase, rows):
+        for group, records in grouped(rows).items():
+            write(self.home / str(revision) / phase / f"{group}.json", records)
+        write(self.state_file(f"{revision}-{phase}-index"), list(rows))
+
+    def records(self, revision, phase):
+        index = self.state_file(f"{revision}-{phase}-index")
+        if not index.exists():
+            return {}
+        result = {}
+        for group in grouped(dict.fromkeys(p.load(index))):
+            result.update(p.load(self.home / str(revision) / phase / f"{group}.json"))
+        return result
+
+    def history(self, revision=2, phase="reviewed"):
+        rows = {key: [] for key in self.slots}
+        for number in range(1, revision + 1):
+            final = self.records(number, phase if number == revision else "reviewed")
+            if number == 1 and phase == "reviewed":
+                final.update(self.records(2, "rechecked"))
+            if not final and self.state_file("batch-hold").exists():
+                for stage in ("disclosed", "sealed", "frozen"):
+                    final = self.records(number, stage)
+                    if final:
+                        break
+            for key, row in final.items():
+                rows[key].append(row)
+        return rows
+
+    def hold(self, reason):
+        write(self.state_file("batch-hold"), {"reason": reason})
+        return self.finish()
+
+    def finish(self):
+        binding = p.load(self.state_file("attempt"))
+        history = self.history()
+        rows = {int(k): v for k, v in history.items()}
+        hold = self.state_file("batch-hold")
+        reason = p.load(hold)["reason"] if hold.exists() else None
+        statuses = [outcome(key, revision) if "state" in (revision[-1] if revision else {}) else
+                    {"number": key, "state": "UNPRODUCED", "reason": "production did not complete"}
+                    for key, revision in rows.items()]
+        if reason:
+            hold_slots(statuses, rows)
+        try:
+            completed = completion(binding, statuses, rows)
+        except (Capacity, RuntimeError) as error:
+            reason = str(error)
+            hold_slots(statuses, rows)
+            completed = None
+        produced = produced_rows(rows, {int(k): v for k, v in self.slots.items()})
+        p.atomic(self.home / "produced.json", c.json_bytes({str(key): row for key, row in produced.items()}))
+        population = self.state_file("population")
+        official = self.state_file("official")
+        official_report = p.load(official) if official.exists() else {"scope": {}, "event": None}
+        report = {
+            "official": [{"reference": int(key), "observed": row["scope"]["status"]} | row
+                         for key, row in official_report["scope"].items()],
+            "official_observation": official_report["event"],
+            "population": p.load(population) if population.exists() else population_evidence(self.shared(), self.day),
+            "support": self.day["support"], "comparison_incomplete": self.day["comparison_incomplete"],
+            "drive_observation": self.day["drive_observation"],
+            "local_rows": {str(k): c.digest(row) for k, row in produced.items()},
+        }
+        unconfirmed = self.state_file("unconfirmed-event")
+        if unconfirmed.exists():
+            report["unconfirmed_event"] = p.load(unconfirmed)
+        documents = {"inputs.json": c.json_bytes(report)}
+        for number, revisions in rows.items():
+            for row in revisions:
+                documents[f"slots/{number}/{row['revision']}.json"] = c.json_bytes(row)
+        result = quality_summary(statuses, rows, reason)
+        try:
+            receipt = {"file_id": "x" * 128, "version": "9" * 20, "name": self.files["completion"], "folder_id": self.folder}
+            evidence(binding, result, documents, completed, receipt if completed else None)
+        except Capacity as error:
+            hold_slots(statuses, rows)
+            result = quality_summary(statuses, rows, str(error))
+            result["local_only"] = {name: c.file_record(raw) for name, raw in documents.items()}
+            completed = None
+        for name, raw in documents.items():
+            path = self.home / name
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            p.atomic(path, raw)
+        write(self.state_file("prepared"), {"result": result, "has_completion": completed is not None,
+                                            "files": {name: c.file_record(raw) for name, raw in documents.items()}})
+        if completed is not None:
+            p.atomic(self.home / self.files["completion"], completed)
+            return {"phase": "send-completion", "path": str(self.home / self.files["completion"])}
+        return self.make_evidence(binding, result, documents, None, None)
+
+    def make_evidence(self, binding, result, documents, completed, receipt):
+        if result.get("local_only"):
+            documents = {}
+        raw = evidence(binding, result, documents, completed, receipt)
+        path = self.home / self.files["evidence"]
+        p.atomic(path, raw)
+        return {"phase": "send-evidence", "path": str(path)}
+
+    def send(self, kind, data):
+        path = self.home / self.files[kind]
+        raw = read(path)
+        found = inventory(data, self.folder, self.prefix)
+        receipt = self.state_file("completion-receipt")
+        expected = {self.files["completion"]: p.load(receipt)["file_id"]} if receipt.exists() else {}
+        if found.keys() != expected.keys() or any(found[name]["id"] != ident for name, ident in expected.items()):
+            raise Pending("existing or partial submission")
+        journal = self.state_file(f"send-{kind}")
+        c.require(not journal.exists(), "prior upload outcome unconfirmed")
+        write(journal, c.file_record(raw))
+        return {"phase": "upload-and-readback", "folder_id": self.folder, "path": str(path)}
+
+    def confirm(self, kind, data):
+        path = self.home / self.files[kind]
+        original = read(path)
+        raw = read(Path(data["path"]))
+        pin = p.load(self.state_file(f"send-{kind}"))
+        c.require(c.file_record(raw) == c.file_record(original) == pin, "submission readback differs")
+        found = inventory(data["inventory"], self.folder, self.prefix)
+        ident = found[path.name]["id"]
+        before, after = data["observation"]
+        for obs in (before, after):
+            connector_file(obs, raw, ident, self.folder, path.name, ZIP_MIME)
+        versions = {obs["version"] for obs in (before, after) if obs.get("version") is not None}
+        c.require(len(versions) <= 1, "submission version changed")
+        receipt = {"file_id": ident, "version": next(iter(versions), None), "folder_id": self.folder, "name": path.name}
+        prepared = p.load(self.state_file("prepared"))
+        if kind == "completion":
+            c.require(found.keys() == {path.name}, "unexpected concurrent submission")
+            write(self.state_file("completion-receipt"), receipt)
+            documents = {name: read(self.home / name) for name in prepared["files"]}
+            c.require(all(c.file_record(raw) == prepared["files"][name] for name, raw in documents.items()),
+                      "evidence originals changed")
+            return self.make_evidence(p.load(self.state_file("attempt")), prepared["result"], documents, original, receipt)
+        expected = {path.name}
+        completion_receipt = self.state_file("completion-receipt")
+        if prepared["has_completion"]:
+            completion_id = p.load(completion_receipt)["file_id"]
+            expected.add(self.files["completion"])
+            c.require(found[self.files["completion"]]["id"] == completion_id, "completion changed before confirmation")
+        c.require(found.keys() == expected, "unexpected concurrent submission")
+        outcome = {"phase": "submitted", "receipt": receipt, "counts": prepared["result"]["counts"],
+                   "produced": c.file_record(read(self.home / "produced.json", 100 * c.MIB))}
+        write(self.state_file("confirmed"), outcome)
+        return outcome
+
+
+def population_evidence(shared, day):
+    return {"method": batch.METHOD, "count": len(shared.rows), "sha256": c.digest(shared.hashes),
+            "registered": day["support"]["counts"]["questions"],
+            "prior": sum(key.startswith("prior/") for key in shared.rows),
+            "earlier_same_day": sum(key.startswith("same-day/") for key in shared.rows)}
+
+
+def comparison_access(official, output, event):
+    selected = {(row["url"], row["location"]) for item in output.get("official", {}).values()
+                for row in item.get("selected", {}).values()}
+    if not official:
+        return []
+    searched = {ident for item in output.get("official", {}).values() for ident in item.get("searched", [])}
+    return [row for row in event.get("observations", []) if row["id"] in searched
+            or (row["url"], row["location"]) in selected]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("root", type=Path)
+    parser.add_argument("action", choices=("start", "begin", "official", "freeze", "seal", "review", "recheck", "hold",
+                                             "send-completion", "send-evidence", "confirm-completion", "confirm-evidence"))
+    parser.add_argument("input", type=Path)
+    parser.add_argument("--revision", type=int, choices=(1, 2), default=1)
+    args = parser.parse_args()
+    if args.action == "start":
+        data = p.load(args.input)
+        trust = data["trust"]
+        c.require(batch.checked_commit(require_clean=True) == trust["skill_sha"], "fixed skill checkout changed")
+        changes = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all", "--",
+                                           "content", "catalog"], cwd=RESOURCES)
+        c.require(not changes, "fixed input and output schemas changed")
+        started, now = c.instant(data["started_at"]), c.instant(c.now())
+        c.require(started <= now and started.astimezone(JST).date() == now.astimezone(JST).date(),
+                  "production start is not on the current JST day")
+        day = Day(read(Path(data["queue_path"]), JSON_LIMIT), read(Path(data["day_path"])),
+                  data["observation"], trust, data["started_at"])
+        publication(args.root, day)
+        print(c.json_bytes({"phase": "begin", "requests": [r["request_uuid"] for r, _, _ in day.requests]}).decode())
+        return
+    work = next_request(args.root)
+    c.require(work is not None, "no pending request")
+    actions = {"official": work.official, "freeze": work.freeze, "seal": work.seal,
+               "review": work.review, "recheck": work.review}
+    if args.action in actions:
+        events = {}
+        for path in args.input.iterdir():
+            c.require(path.suffix == ".json" and path.stem.isascii() and path.stem.isdigit(), "unexpected event file")
+            events[path.stem] = p.load(path, limit=JSON_LIMIT)
+        try:
+            if args.action == "official":
+                value = work.official(events)
+            elif args.action == "recheck":
+                value = work.review(2, events, phase="recheck")
+            else:
+                value = actions[args.action](args.revision, events)
+        except (ValueError, KeyError, TypeError, AttributeError, RuntimeError) as error:
+            write(work.state_file("unconfirmed-event"), {"phase": args.action, "revision": args.revision,
+                "responses": {group: c.file_record(c.json_bytes(event)) for group, event in events.items()}})
+            value = work.hold(str(error))
+    else:
+        data = p.load(args.input)
+        if args.action == "begin":
+            value = work.start(data)
+        elif args.action == "hold":
+            value = work.hold(data["reason"])
+        else:
+            method, kind = args.action.split("-", 1)
+            value = {"send": work.send, "confirm": work.confirm}[method](kind, data)
+    print(c.json_bytes(value).decode())
+
+
+if __name__ == "__main__":
+    main()
