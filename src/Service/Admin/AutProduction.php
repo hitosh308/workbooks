@@ -3,6 +3,9 @@ declare(strict_types=1);
 
 namespace App\Service\Admin;
 
+use App\Service\Content\Aut017Skill;
+use App\Service\Content\AutQualityRule;
+use App\Service\Drive\Aut017Jobs;
 use Cake\Database\Connection;
 use Cake\Utility\Text;
 use DateTimeImmutable;
@@ -192,9 +195,9 @@ final class AutProduction
      * Write under the existing OWNER transaction and a singleton lock shared by scheduling and configuration writers.
      *
      * @param array<string,mixed> $input Submitted form.
-     * @return array{id:int,context:array<string,mixed>}
+     * @return array{id:int,context:array<string,mixed>,reason?:string}
      */
-    public function apply(string $operation, array $input): array
+    public function apply(string $operation, array $input, int $actor = 0): array
     {
         $system = $this->system(lock: true);
 
@@ -203,8 +206,121 @@ final class AutProduction
             'change', 'cancel' => $this->change($system, $input, $operation === 'cancel'),
             'enable', 'disable' => $this->toggleEdition($input, $operation === 'enable'),
             'stop', 'resume', 'limit' => $this->changeSystem($system, $input, $operation),
+            'skill' => $this->changeSkill($system, $input),
+            'hold', 'release', 'close' => $this->changeExecution($operation, $input, $actor),
             default => throw new AdminDenied('対象の操作が見つかりません。', 404),
         };
+    }
+
+    /**
+     * @param array<string,mixed> $system Locked settings.
+     * @param array<string,mixed> $input Submitted form.
+     * @return array{id:int,context:array<string,mixed>}
+     */
+    private function changeSkill(array $system, array $input): array
+    {
+        $sha = Aut017Skill::deployed();
+        if ($sha === null || ($input['deployment'] ?? null) !== $sha) {
+            throw new AdminDenied('画面を再読み込みし、現在の配備済みコミットを確認してください。', 409);
+        }
+        self::expect($input['expected'] ?? null, (string)$system['skill_version']);
+        $values = ['skill_version' => $sha, 'quality_rule_version' => AutQualityRule::BATCH];
+        $this->db->update('aut_system_settings', $values, ['id' => 1]);
+
+        return ['id' => 1, 'context' => $values + [
+            'previous_skill' => $system['skill_version'], 'previous_rule' => $system['quality_rule_version'],
+        ]];
+    }
+
+    /**
+     * @param array<string,mixed> $input Submitted form.
+     * @return array{id:int,context:array<string,mixed>,reason:string}
+     */
+    private function changeExecution(string $operation, array $input, int $actor): array
+    {
+        $id = self::positive($input['job'] ?? null);
+        $job = $this->job($id);
+        $conditions = Aut017Jobs::conditions($job);
+        $reason = $input['reason'] ?? null;
+        if (
+            !is_string($reason) || trim($reason) === '' || mb_strlen($reason) > 255
+            || preg_match('/[\x00-\x1F\x7F]/', $reason)
+        ) {
+            throw new AdminDenied('理由を1〜255文字で入力してください。', 422);
+        }
+        $reason = trim($reason);
+        $event = ['actor' => $actor, 'at' => gmdate('Y-m-d\TH:i:s\Z'), 'reason' => $reason];
+        if ($operation === 'close') {
+            $ids = $this->closeExecution($job, $conditions, $event);
+        } else {
+            $held = self::publicationHeld($conditions);
+            if (
+                $job['registration_result_id'] === null
+                || !in_array($job['status'], ['COMPLETED', 'PARTIALLY_COMPLETED'], true)
+                || $held === ($operation === 'hold')
+            ) {
+                throw new AdminDenied('依頼の登録結果と現在の公開保留状態を確認してください。', 409);
+            }
+            $conditions['publication_hold'] = $event + ['active' => $operation === 'hold'];
+            (new Aut017Jobs($this->db))->save($id, $conditions);
+            $ids = [$id];
+        }
+
+        return ['id' => $id, 'reason' => $reason, 'context' => ['jobs' => $ids, 'at' => $event['at']]];
+    }
+
+    /**
+     * @param array<string,mixed> $job Locked execution.
+     * @param array<string,mixed> $conditions Issue and recovery record.
+     * @param array<string,mixed> $event OWNER disposition.
+     * @return list<int>
+     */
+    private function closeExecution(array $job, array $conditions, array $event): array
+    {
+        if (
+            $job['scheduled_on'] >= self::today()->format('Y-m-d')
+            || !in_array($job['status'], ['ISSUING', 'ISSUED', 'RECEIPT_PENDING'], true)
+            || $job['registration_result_id'] !== null || $job['adopted_attempt_id'] !== null
+        ) {
+            throw new AdminDenied('過去日の未確定依頼を確認してください。', 409);
+        }
+        $jobs = new Aut017Jobs($this->db);
+        $members = [$job];
+        if ($job['status'] === 'ISSUING') {
+            $day = $conditions['day_sha256'] ?? null;
+            if (!is_string($day)) {
+                throw new AdminDenied('日別の発行原本を確認してください。', 409);
+            }
+            $members = array_values(array_filter(
+                $jobs->day($job['scheduled_on']),
+                static fn(array $row): bool => (Aut017Jobs::conditions($row)['day_sha256'] ?? null) === $day,
+            ));
+        }
+        $ids = [];
+        foreach ($members as $member) {
+            $fixed = Aut017Jobs::conditions($member);
+            if (
+                $member['status'] !== $job['status'] || !in_array(
+                    $fixed['recovery_check']['state'] ?? null,
+                    ['ABSENT', 'UNCONFIRMED'],
+                    true,
+                )
+            ) {
+                throw new AdminDenied('受信バッチによる原本とDriveの照合結果を確認してください。', 409);
+            }
+            $id = (int)$member['id'];
+            $fixed['closed'] = $event + ['check' => $fixed['recovery_check']];
+            $jobs->save($id, $fixed, ['status' => 'ABANDONED']);
+            $ids[] = $id;
+        }
+
+        return $ids;
+    }
+
+    /** @param array<string,mixed> $conditions Issue and operation record. */
+    public static function publicationHeld(array $conditions): bool
+    {
+        return ($conditions['publication_hold']['active'] ?? false) === true;
     }
 
     /**
@@ -449,7 +565,7 @@ final class AutProduction
     /** The original execution state remains unchanged when a new reservation is created. */
     public static function retryable(string $status): bool
     {
-        return in_array($status, ['FAILED', 'PARTIAL', 'PARTIALLY_COMPLETED', 'COMPLETED_ZERO'], true);
+        return in_array($status, ['FAILED', 'PARTIAL', 'PARTIALLY_COMPLETED', 'COMPLETED_ZERO', 'ABANDONED'], true);
     }
 
     /** @return array{\DateTimeImmutable,\DateTimeImmutable} */

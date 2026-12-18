@@ -6,6 +6,7 @@ namespace App\Service\Drive;
 use App\Poc07\AtomicFile;
 use App\Service\Content\Aut017Archive;
 use App\Service\Content\Aut017Comparison;
+use App\Service\Content\Aut017Quality;
 use App\Service\Content\Aut017Registration;
 use App\Service\Content\ImportPackage;
 use App\Service\Content\ImportPlan;
@@ -16,6 +17,8 @@ use Throwable;
 
 final readonly class Aut017History
 {
+    public const COMMIT_FILE = '/\Aaut017-commit-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.json\z/';
+
     /** Use the environment private area. */
     public function __construct(private string $work)
     {
@@ -35,6 +38,53 @@ final readonly class Aut017History
         QueueDocument::check($actual === Aut017Package::descriptor($file), 'aut017_original');
 
         return $path;
+    }
+
+    /**
+     * Keep a durable witness independent of the SQL snapshot.
+     *
+     * @param array<string,mixed> $result Read-back of the committed registration result.
+     */
+    public function rememberCommit(array $result): void
+    {
+        $uuid = $result['request_id'];
+        $path = $this->work . '/aut017-commit-' . $uuid . '.json';
+        QueueDocument::check(preg_match(self::COMMIT_FILE, basename($path)) === 1, 'aut017_original');
+        $record = ['request_id' => $uuid, 'environment' => $result['environment'],
+            'result_sha256' => ImportPackage::digest($result)];
+        if (DriveSettings::exists($path)) {
+            QueueDocument::check(
+                Aut017Quality::same(QueueDocument::read($path, 4096), $record),
+                'aut017_restore_mismatch',
+            );
+
+            return;
+        }
+        try {
+            AtomicFile::replace($path, json_encode($record, JSON_THROW_ON_ERROR));
+        } catch (Throwable) {
+            throw new DriveFailure('local_io', retryable: true);
+        }
+    }
+
+    /** Refuse a replay when the local commit witness is newer than the DB. */
+    public function requireCommit(Connection $db, string $uuid, string $environment): void
+    {
+        $path = $this->work . '/aut017-commit-' . $uuid . '.json';
+        if (!DriveSettings::exists($path)) {
+            return;
+        }
+        $row = $db->execute('SELECT r.id,r.result FROM aut_jobs j JOIN aut_registration_results r
+            ON r.id=j.registration_result_id WHERE j.request_uuid=?', [$uuid])->fetch('assoc');
+        $witness = QueueDocument::read($path, 4096);
+        QueueDocument::check(
+            $row !== false && ($witness['request_id'] ?? null) === $uuid
+            && ($witness['environment'] ?? null) === $environment
+            && ($witness['result_sha256'] ?? null) === ImportPackage::digest(
+                ['result_id' => (string)$row['id']] + QueueDocument::decode($row['result']),
+            ),
+            'aut017_restore_mismatch',
+        );
     }
 
     /**
@@ -68,6 +118,9 @@ final readonly class Aut017History
         $artifacts = $result['artifacts'];
         $file = $artifacts['evidence'];
         $this->requireBytes($file);
+        if (isset($artifacts['completion'])) {
+            $this->requireBytes($artifacts['completion']);
+        }
         $original = Aut017Package::descriptor($artifacts['production']);
         $path = $this->work . '/production-' . Aut017Package::name($original, 'json');
         $bytes = QueueDocument::readBytes($path, 32 * Aut017Archive::MIB);
@@ -84,15 +137,32 @@ final readonly class Aut017History
     {
         $rows = $registered = [];
         foreach ($requests as $request) {
-            $receipt = $db->execute('SELECT r.result FROM aut_jobs j JOIN aut_registration_results r
-                ON r.id=j.registration_result_id WHERE j.request_uuid=?', [$request])->fetchColumn(0);
-            if (!is_string($receipt)) {
+            $row = $db->execute(
+                'SELECT j.status,r.result FROM aut_jobs j
+                LEFT JOIN aut_registration_results r ON r.id=j.registration_result_id WHERE j.request_uuid=?',
+                [$request],
+            )->fetch('assoc');
+            if ($row === false) {
                 throw new DriveFailure('aut017_prior_pending', retryable: true);
             }
-            $result = QueueDocument::decode($receipt);
-            QueueDocument::check(($result['aut017'] ?? null) === Aut017Registration::FORMAT
-                && ($result['artifacts']['verified'] ?? false), 'aut017_prior_unverified');
-            $originals = $this->originals($result);
+            if ($row['status'] === 'ABANDONED') {
+                throw new DriveFailure('aut017_prior_unverified', retryable: true);
+            }
+            if (!is_string($row['result'])) {
+                throw new DriveFailure('aut017_prior_pending', retryable: true);
+            }
+            $result = QueueDocument::decode($row['result']);
+            if (
+                ($result['aut017'] ?? null) !== Aut017Registration::FORMAT
+                || !($result['artifacts']['verified'] ?? false)
+            ) {
+                throw new DriveFailure('aut017_prior_unverified', retryable: true);
+            }
+            try {
+                $originals = $this->originals($result);
+            } catch (DriveFailure) {
+                throw new DriveFailure('aut017_prior_unverified', retryable: true);
+            }
             foreach ($originals['rows'] as $number => $row) {
                 $rows["same-day/$request/$number"] = $row;
                 $local = sprintf('P%04d', $number);
@@ -116,17 +186,34 @@ final readonly class Aut017History
      */
     public function append(Connection $db, array $projection, string $date, string $environment): array
     {
+        $closed = $db->execute("SELECT request_uuid,question_count,issued_conditions FROM aut_jobs
+            WHERE scheduled_on<? AND status='ABANDONED' AND issued_revision_id IS NOT NULL
+            ORDER BY scheduled_on,id", [$date]);
+        while ($row = $closed->fetch('assoc')) {
+            $conditions = Aut017Jobs::conditions($row);
+            QueueDocument::check(($conditions['closed']['check']['state'] ?? null) === 'ABSENT'
+                && ($conditions['environment'] ?? null) === $environment, 'aut017_prior_unverified');
+            if (isset($conditions['confirmed_at'])) {
+                $scope = 'aut017-' . $row['request_uuid'];
+                $count = (int)$row['question_count'];
+                QueueDocument::check($count >= 1 && $count <= 500, 'aut017_original');
+                $projection['incomplete'][] = [
+                    'request_id' => $scope, 'run_id' => $scope, 'attempt_id' => 'NO-SUBMISSION',
+                    'missing' => 'evidence', 'recovered' => [],
+                    'unconfirmed' => array_map(static fn(int $n): string => sprintf('P%04d', $n), range(1, $count)),
+                ];
+            }
+        }
         $receipts = $db->execute('SELECT r.id,r.result FROM aut_jobs j JOIN aut_registration_results r
             ON r.id=j.registration_result_id WHERE j.scheduled_on<?
             ORDER BY j.scheduled_on,j.id', [$date])->fetchAll('assoc');
         foreach ($receipts as $receipt) {
             $result = QueueDocument::decode($receipt['result']);
-            if (
-                ($result['aut017'] ?? null) !== Aut017Registration::FORMAT
-                || !($result['artifacts']['verified'] ?? false)
-            ) {
+            if (($result['error'] ?? null) === 'aut017_simulated') {
                 continue;
             }
+            QueueDocument::check(($result['aut017'] ?? null) === Aut017Registration::FORMAT
+                && ($result['artifacts']['verified'] ?? false), 'aut017_prior_unverified');
             QueueDocument::check($result['environment'] === $environment, 'environment');
             $registered = $db->execute('SELECT a.production_id,q.code,v.version_no,v.id
                 FROM aut_preregistration_reviews a

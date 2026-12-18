@@ -44,17 +44,27 @@ final readonly class Aut017Intake
             'aut017_transaction',
         );
         $this->settings->requireAut017();
-        $this->settings->requireRegistrationEnabled();
         SupportSnapshot::requireInnoDb($this->db);
-        $this->guard();
+        $this->run->admitQueue();
         $inventory = [];
         foreach ($this->drive->listAut017() as $file) {
             $inventory[$file['request_uuid']][$file['role']][] = $file;
         }
+        $this->confirmAbsent($inventory);
+        if (!(bool)(new AutProduction($this->db))->system()['enabled']) {
+            return ['state' => 'STOPPED', 'results' => []];
+        }
+        $this->settings->requireRegistrationEnabled();
         $ordered = [];
         $results = [];
+        $history = new Aut017History($this->work);
         foreach ($inventory as $uuid => $files) {
+            $history->requireCommit($this->db, $uuid, $this->settings->environment);
             $job = $this->job($uuid);
+            if ($job !== null && $job['status'] === 'ABANDONED') {
+                $results[] = ['request_id' => $uuid, 'state' => 'REJECTED', 'error' => 'aut017_closed_submission'];
+                continue;
+            }
             if (
                 $job === null || !in_array($job['status'], [
                 'ISSUED', 'RECEIPT_PENDING', 'COMPLETED', 'COMPLETED_ZERO', 'PARTIALLY_COMPLETED', 'FAILED',
@@ -74,18 +84,62 @@ final readonly class Aut017Intake
         foreach ($ordered as [$job, $files]) {
             $this->guard();
             try {
-                $results[] = $this->intake($job, $files);
+                $result = $this->intake($job, $files);
+                if (isset($result['result_id'])) {
+                    $history->rememberCommit($result);
+                }
+                $results[] = $result;
             } catch (DriveFailure $error) {
                 if (in_array($error->category, ['maintenance', 'aut017_stopped'], true)) {
                     throw $error;
                 }
-                $results[] = ['request_id' => $job['request_uuid'],
-                    'state' => $error->retryable ? 'RECEIPT_PENDING' : 'REJECTED',
-                    'error' => $error->category, 'retryable' => $error->retryable];
+                if (
+                    in_array($job['status'], ['ISSUED', 'RECEIPT_PENDING'], true)
+                    && !str_starts_with($error->category, 'database_')
+                ) {
+                    $results[] = $this->waiting($job['request_uuid'], [], $error->category);
+                } else {
+                    $results[] = ['request_id' => $job['request_uuid'],
+                        'state' => $error->retryable ? 'RECEIPT_PENDING' : 'REJECTED',
+                        'error' => $error->category, 'retryable' => $error->retryable];
+                }
             }
         }
 
         return ['state' => $results ? 'PROCESSED' : 'IDLE', 'results' => $results];
+    }
+
+    /**
+     * Record absence only after a complete Drive listing. A missing previously observed file remains unconfirmed.
+     *
+     * @param array<string,array<string,list<array<string,mixed>>>> $inventory Complete Drive listing.
+     */
+    private function confirmAbsent(array $inventory): void
+    {
+        $today = AutProduction::today()->format('Y-m-d');
+        $sql = "SELECT id,request_uuid,issued_conditions FROM aut_jobs WHERE scheduled_on<?
+                AND status IN ('ISSUED','RECEIPT_PENDING') AND issued_revision_id IS NOT NULL";
+        $pending = $this->db->execute($sql, [$today])->fetchAll('assoc');
+        if ($pending === []) {
+            return;
+        }
+        $this->db->transactional(function () use ($sql, $today, $inventory): void {
+            $this->run->admitQueue();
+            $this->jobs->system();
+            foreach ($this->db->execute($sql . ' FOR UPDATE', [$today])->fetchAll('assoc') as $row) {
+                $conditions = Aut017Jobs::conditions($row);
+                $observed = isset($inventory[$row['request_uuid']]);
+                $previous = isset($conditions['receipt_error']) || !empty($conditions['receipt_waiting']);
+                $check = [
+                    'state' => $observed || $previous ? 'UNCONFIRMED' : 'ABSENT',
+                    'reason' => $observed ? 'aut017_receipt_present' : ($previous ? 'aut017_receipt_missing' : null),
+                ];
+                if (!Aut017Quality::same($check, array_intersect_key($conditions['recovery_check'] ?? [], $check))) {
+                    $conditions['recovery_check'] = $check + ['at' => gmdate('Y-m-d\TH:i:s\Z')];
+                    $this->jobs->save((int)$row['id'], $conditions);
+                }
+            }
+        });
     }
 
     /**
@@ -98,14 +152,17 @@ final readonly class Aut017Intake
         $started = hrtime(true);
         $uuid = $job['request_uuid'];
         $artifacts = $paths = [];
+        $receiptError = null;
         foreach ($files as $kind => $members) {
             if (count($members) !== 1 || isset($members[0]['error'])) {
-                return $this->waiting($uuid, [], $members[0]['error'] ?? 'aut017_duplicate_submission');
+                $receiptError ??= $members[0]['error'] ?? 'aut017_duplicate_submission';
+                continue;
             }
             $file = $members[0];
             $max = ($kind === 'evidence' ? 32 : 8) * Aut017Archive::MIB;
             if ($file['size'] <= 0 || $file['size'] > $max) {
-                return $this->waiting($uuid, [], 'capacity');
+                $receiptError ??= 'capacity';
+                continue;
             }
             $artifacts[$kind] = $this->identity($file);
             $paths[$kind] = Aut017History::path($this->work, $file);
@@ -132,6 +189,9 @@ final readonly class Aut017Intake
                     throw new DriveFailure('local_io', retryable: true);
                 }
             });
+        }
+        if ($receiptError !== null) {
+            return $this->waiting($uuid, $artifacts, $receiptError);
         }
         $inventory = [];
         foreach ($this->drive->listAut017($uuid) as $observed) {
@@ -227,7 +287,7 @@ final readonly class Aut017Intake
                 self::requirePartial($locked, $artifacts);
                 $issued = Aut017Jobs::conditions($job);
                 $current = Aut017Jobs::conditions($locked);
-                $mutable = ['receipt_error' => true, 'receipt_waiting' => true];
+                $mutable = ['receipt_error' => true, 'receipt_waiting' => true, 'recovery_check' => true];
                 QueueDocument::check(
                     in_array($locked['status'], ['ISSUED', 'RECEIPT_PENDING'], true)
                     && $locked['issued_revision_id'] === $job['issued_revision_id']
@@ -347,6 +407,7 @@ final readonly class Aut017Intake
             if ($prior !== null) {
                 return $prior;
             }
+            QueueDocument::check(in_array($job['status'], ['ISSUED', 'RECEIPT_PENDING'], true), 'aut017_unissued');
             self::requirePartial($job, $artifacts);
             $conditions = Aut017Jobs::conditions($job);
             $conditions['receipt_waiting'] = ($conditions['receipt_waiting'] ?? []) + $artifacts;
@@ -360,7 +421,7 @@ final readonly class Aut017Intake
     /** Check the existing runtime and production stops before reads and before committing. */
     private function guard(bool $lock = false): void
     {
-        $this->run->admit();
+        $this->run->admitQueue();
         $system = $lock ? $this->jobs->system() : (new AutProduction($this->db))->system();
         QueueDocument::check((bool)$system['enabled'], 'aut017_stopped');
     }

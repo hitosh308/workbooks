@@ -563,6 +563,36 @@ backup("manual", expected="media-inventory")
 image.unlink()
 backup("manual", expected="media-inventory")
 image.write_bytes(image_bytes)
+drive_work = private / "drive-work"
+drive_work.mkdir(mode=0o700, exist_ok=True)
+issue_bytes = b"retained AUT-017 day original"
+issue_digest = hashlib.sha256(issue_bytes).hexdigest()
+issue_path = drive_work / f"aut017-{issue_digest}.zip"
+issue_path.write_bytes(issue_bytes)
+issue_path.chmod(0o600)
+temporary = drive_work / ".aut017-build-fixture"
+temporary.mkdir(mode=0o700)
+(temporary / "evidence.json").write_text("unfinished private worksheet")
+job_id = "5a6a5cf8-6930-49d3-90d9-dfc957f28e23"
+sql(f"""
+    INSERT INTO certifications(code,name,status,created,modified)
+        VALUES ('backup-aut017','AUT-017 fixture','DRAFT',UTC_TIMESTAMP(),UTC_TIMESTAMP());
+    INSERT INTO exam_versions(certification_id,code,name,status,created,modified)
+        VALUES (LAST_INSERT_ID(),'fixture','fixture','DRAFT',UTC_TIMESTAMP(),UTC_TIMESTAMP());
+    INSERT INTO aut_profiles(exam_version_id) VALUES (LAST_INSERT_ID());
+    SET @profile=LAST_INSERT_ID();
+    INSERT INTO admins(login_id,password_hash,role,status,password_changed_at,created,modified)
+        VALUES ('backup-fixture',REPEAT('a',60),'OWNER','ACTIVE',UTC_TIMESTAMP(),UTC_TIMESTAMP(),UTC_TIMESTAMP());
+    INSERT INTO aut_profile_revisions(profile_id,revision_no,settings,settings_hash,approval_status,approved_by,
+        approved_at,created) VALUES (@profile,1,JSON_OBJECT(),UNHEX(SHA2('{{}}',256)),
+        'APPROVED',LAST_INSERT_ID(),UTC_TIMESTAMP(),UTC_TIMESTAMP());
+    INSERT INTO aut_jobs(request_uuid,reservation_group_uuid,profile_id,scheduled_on,question_count,
+        issued_revision_id,issued_conditions,status)
+    VALUES ('{job_id}','{job_id}',@profile,'2025-10-01',1,LAST_INSERT_ID(),
+        JSON_OBJECT('environment','staging','production_date','2025-10-01','day_sha256','{issue_digest}',
+            'publication',JSON_OBJECT('zip_original',JSON_OBJECT('size',{len(issue_bytes)},'sha256Checksum','{issue_digest}'))),
+        'ISSUING');
+""".encode())
 catalog_record = backup("manual")
 catalog_id = catalog_record["backup_id"]
 backup("restore", catalog_id)
@@ -571,12 +601,38 @@ assert (restored_catalog / image.relative_to(sandbox)).read_bytes() == image_byt
 catalog_manifest = json.loads((restored_catalog / private.name / "backup-archive-work/manifest.json").read_text())
 assert catalog_manifest["migration"].split(",")[-1] == "20261217000001"
 assert len(catalog_manifest["migration"].split(",")) == 22
+aut_manifest = restored_catalog / private.name / "backup-archive-work/aut017-preservation.json"
+aut_record = json.loads(aut_manifest.read_text())
+assert aut_record["unconfirmed"][job_id] == ["ISSUING"] and aut_record["temporary_work"] is True
+assert aut_record["files"][issue_path.name] == issue_digest
+assert (restored_catalog / issue_path.relative_to(sandbox)).read_bytes() == issue_bytes
+assert not (restored_catalog / temporary.relative_to(sandbox)).exists()
 sql((restored_catalog / private.name / "backup-archive-work/database.sql").read_bytes(),
     name=restore_db, client="restore")
 assert sql(b"SELECT COUNT(*) FROM cake_migrations;"
            b"SELECT m.code,i.status FROM materials m JOIN material_images i ON i.id=m.material_image_id;"
            b"SELECT enabled,daily_question_limit FROM aut_system_settings;",
            name=restore_db, client="restore") == b"22\narchive-book\tDRAFT\n0\t50\n"
+isolated_aut_readback = r"""
+    require 'config/environment.php';
+    require 'vendor/autoload.php';
+    $db = new Cake\Database\Connection([
+        'driver' => Cake\Database\Driver\Mysql::class,
+        'database' => 'heibon-salaryman_workbooks_rst', 'username' => 'archive_restore',
+        'password' => getenv('AUT017_FIXTURE_RESTORE_PASSWORD'), 'encoding' => 'utf8mb4',
+        'unix_socket' => getenv('DEV004_MYSQL_SOCKET'), 'timezone' => 'UTC',
+    ]);
+    $record = App\Service\Drive\Aut017Preservation::verifyRestored($db, $argv[1], $argv[2], 'staging');
+    echo json_encode($record['unconfirmed'], JSON_THROW_ON_ERROR);
+"""
+isolated_aut_command = ["php", "-r", isolated_aut_readback, str(restored_catalog / private.name), str(aut_manifest)]
+isolated_aut_env = os.environ | {"AUT017_FIXTURE_RESTORE_PASSWORD": restore_pass}
+checked = subprocess.run(isolated_aut_command, cwd=root, env=isolated_aut_env, capture_output=True)
+assert checked.returncode == 0, checked.stderr.decode().replace(restore_pass, "[redacted]")[-1200:]
+assert json.loads(checked.stdout) == {job_id: ["ISSUING"]}
+sql(f"UPDATE aut_jobs SET question_count=2 WHERE request_uuid='{job_id}'".encode(), name=restore_db, client="restore")
+changed = subprocess.run(isolated_aut_command, cwd=root, env=isolated_aut_env, capture_output=True)
+assert changed.returncode != 0 and b"aut017_backup_mismatch" in changed.stdout + changed.stderr
 print("PASS staging generation 22 archive: AUT settings, draft and image, missing and altered image rejection")
 
 # An orphan from an interrupted registration must stop both backup and the coordinator.

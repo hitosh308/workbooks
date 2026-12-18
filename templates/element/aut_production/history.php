@@ -16,6 +16,9 @@ $publication = '/admin/quality?panel=aut';
         : json_decode($detail['issued_conditions'], true, 64, JSON_THROW_ON_ERROR);
     $totals = Aut017Registration::displayCounts($result);
     $registered = $totals['registered'] ?? null;
+    $hold = $issuance['publication_hold'] ?? null;
+    $recovery = $issuance['recovery_check'] ?? null;
+    $closed = $issuance['closed'] ?? null;
     ?>
     <section class="border rounded p-3 mb-3 text-break" aria-labelledby="aut-job-heading">
         <h2 class="h5" id="aut-job-heading">依頼 #<?= h($detail['id']) ?> の実行結果</h2>
@@ -54,6 +57,25 @@ $publication = '/admin/quality?panel=aut';
             <?php endif; ?>
             <dt class="col-sm-4">登録エラー</dt>
             <dd class="col-sm-8"><?= h($result['error'] ?? $issuance['receipt_error'] ?? '—') ?></dd>
+            <?php if ($recovery !== null) : ?>
+                <dt class="col-sm-4">復旧照合</dt>
+                <dd class="col-sm-8"><?= h(match ($recovery['state']) {
+                    'ABSENT' => '未配布または提出なしを確認',
+                    'CONFIRMED' => '発行原本とDriveの一致を確認',
+                    default => '原本・成果物に未確認あり',
+                }) ?>（<?= h($jst($recovery['at'])) ?> JST）
+                    <?= h($recovery['reason'] ?? '') ?></dd>
+            <?php endif; ?>
+            <?php if ($closed !== null) : ?>
+                <dt class="col-sm-4">終了理由</dt>
+                <dd class="col-sm-8"><?= h($closed['reason']) ?>（管理者 #<?= h($closed['actor']) ?>、
+                    <?= h($jst($closed['at'])) ?> JST）</dd>
+            <?php endif; ?>
+            <?php if ($hold !== null) : ?>
+                <dt class="col-sm-4"><?= $hold['active'] ? '公開保留中' : '公開保留を解除済み' ?></dt>
+                <dd class="col-sm-8"><?= h($hold['reason']) ?>（管理者 #<?= h($hold['actor']) ?>、
+                    <?= h($jst($hold['at'])) ?> JST）</dd>
+            <?php endif; ?>
         </dl>
         <h3 class="h6">試行履歴（JST）</h3>
         <?php if ($detail['attempts'] === []) : ?>
@@ -74,6 +96,26 @@ $publication = '/admin/quality?panel=aut';
                 </li>
             <?php endforeach; ?>
         </ul>
+        <?php
+        $decision = match (true) {
+            $closed === null && in_array($recovery['state'] ?? '', ['ABSENT', 'UNCONFIRMED'], true)
+                && $detail['registration_result_id'] === null
+                => ['close', $detail['status'] === 'ISSUING' ? 'この日の発行確認待ちを終了' : 'この依頼を終了', true],
+            $detail['result_status'] === 'REGISTERED' && isset($result['aut017']) => ($hold['active'] ?? false)
+                ? ['release', '公開保留を解除', true] : ['hold', '依頼の未公開問題を一括保留', false],
+            default => null,
+        };
+        ?>
+        <?php if ($owner && $decision !== null) : ?>
+            <?= $this->Form->create(null, ['url' => $path . '/' . $decision[0], 'class' => 'mb-3']) ?>
+            <?= $this->Form->hidden('job', ['value' => $detail['id']]) ?>
+            <?= $this->Form->control('reason', ['label' => '理由', 'maxlength' => 255, 'required' => true]) ?>
+            <?php if ($decision[2]) : ?>
+                <?= $this->element('aut_production/password', ['id' => 'aut-decision-current']) ?>
+            <?php endif; ?>
+            <button class="btn btn-outline-primary mt-2" type="submit"><?= h($decision[1]) ?></button>
+            <?= $this->Form->end() ?>
+        <?php endif; ?>
         <?php if ($owner && AutProduction::retryable($detail['status'])) : ?>
             <?= $this->Html->link('この依頼から再予約', $path . '?retry=' . $detail['id'], ['class' => 'btn btn-primary']) ?>
         <?php endif; ?>

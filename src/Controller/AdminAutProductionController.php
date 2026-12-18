@@ -5,6 +5,8 @@ namespace App\Controller;
 
 use App\Service\Admin\AdminDenied;
 use App\Service\Admin\AutProduction;
+use App\Service\Content\Aut017Skill;
+use App\Service\Content\AutQualityRule;
 use Cake\Database\Connection;
 use Cake\Datasource\ConnectionManager;
 use Cake\Http\Response;
@@ -26,6 +28,10 @@ final class AdminAutProductionController extends AdminController
         'disable' => ['aut_profiles', false, '試験版の自動作問を無効にしました。'],
         'enable' => ['aut_profiles', true, '試験版の自動作問を有効にしました。'],
         'limit' => ['aut_system_settings', true, '日次制作上限を変更しました。'],
+        'skill' => ['aut_system_settings', true, '共通制作設定を更新しました。'],
+        'hold' => ['aut_jobs', false, '依頼の未公開問題を公開保留にしました。'],
+        'release' => ['aut_jobs', true, '依頼の公開保留を解除しました。'],
+        'close' => ['aut_jobs', true, '依頼を終了しました。'],
     ];
 
     /** Display the booking, execution or settings tab after the shared administrator check. */
@@ -60,12 +66,19 @@ final class AdminAutProductionController extends AdminController
         [$target, $reauthenticate] = self::MUTATIONS[$operation];
         $input = $this->request->getData();
         $password = $input['current'] ?? '';
-        $tab = $target === 'aut_jobs' ? 'reservations' : 'settings';
+        $tab = match ($operation) {
+            'hold', 'release', 'close' => 'history',
+            default => $target === 'aut_jobs' ? 'reservations' : 'settings',
+        };
+        $location = ['tab' => $tab];
+        if ($tab === 'history' && is_string($input['job'] ?? null)) {
+            $location['job'] = $input['job'];
+        }
         try {
             $this->auth->importOperation(
                 $this->token,
                 'aut-production-' . $operation,
-                fn() => $this->production()->apply($operation, $input),
+                fn(int $actor) => $this->production()->apply($operation, $input, $actor),
                 password: $reauthenticate ? (is_string($password) ? $password : '') : null,
                 targetType: $target,
                 ownerOnly: true,
@@ -75,7 +88,7 @@ final class AdminAutProductionController extends AdminController
             if (in_array($error->getCode(), [401, 403, 404], true)) {
                 return $this->rejected($error);
             }
-            $query = ['tab' => $tab];
+            $query = $location;
             if (in_array($operation, ['reserve', 'retry'], true)) {
                 $query += array_intersect_key($input, array_flip(['from', 'to', 'profile', 'count']));
                 if ($operation === 'retry' && isset($input['job'])) {
@@ -93,7 +106,7 @@ final class AdminAutProductionController extends AdminController
             return $this->render('index');
         }
 
-        $query = http_build_query(['tab' => $tab, 'saved' => $operation, 'proof' => $this->noticeProof($operation)]);
+        $query = http_build_query($location + ['saved' => $operation, 'proof' => $this->noticeProof($operation)]);
 
         return $this->response->withStatus(303)->withLocation(self::PATH . '?' . $query);
     }
@@ -131,7 +144,9 @@ final class AdminAutProductionController extends AdminController
                     $pending[$candidate['profile_id']][] = $candidate;
                 }
 
-                return $data + compact('pending');
+                return $data + compact('pending') + [
+                    'deployedSkill' => Aut017Skill::deployed(), 'deployedRule' => AutQualityRule::BATCH,
+                ];
             }
 
             return $data + $this->reservations($aut, $query, $owner, $page, (int)$system['daily_question_limit']);

@@ -135,23 +135,30 @@ final class ProductionGuest
     /** Latest completed deployment and the fixed runtime checkout. */
     public static function deployedSha(): string
     {
+        return self::deployedCheckoutSha(WORKBOOKS_PRODUCTION_ROOT, self::PRIVATE_ROOT);
+    }
+
+    /** Verify a successful deployment against the fixed main checkout. */
+    public static function deployedCheckoutSha(string $root, string $private): string
+    {
+        WorkbooksPrivateJson::directory($private, writable: false);
         clearstatcache(true);
-        if (file_exists(self::PRIVATE_ROOT . '/deployment.json') || is_link(self::PRIVATE_ROOT . '/deployment.json')) {
-            throw new RuntimeException('Production deployment is unfinished.');
+        if (file_exists($private . '/deployment.json') || is_link($private . '/deployment.json')) {
+            throw new RuntimeException('Deployment is unfinished.');
         }
-        [$record] = WorkbooksPrivateJson::read(self::PRIVATE_ROOT . '/success.json');
+        [$record] = WorkbooksPrivateJson::read($private . '/success.json');
         $sha = $record['commit'] ?? '';
-        if (!preg_match('/\A[0-9a-f]{40}\z/', $sha) || $sha !== self::checkoutSha()) {
-            throw new RuntimeException('Production deployed SHA is unavailable.');
+        if (!preg_match('/\A[0-9a-f]{40}\z/', $sha) || $sha !== self::checkoutSha($root)) {
+            throw new RuntimeException('Deployed SHA is unavailable.');
         }
 
         return $sha;
     }
 
     /** Read the fixed main branch without launching Git in a web worker. */
-    private static function checkoutSha(): string
+    private static function checkoutSha(string $root): string
     {
-        $git = WORKBOOKS_PRODUCTION_ROOT . '/.git';
+        $git = $root . '/.git';
         if (realpath($git) !== $git || @file_get_contents($git . '/HEAD', length: 128) !== "ref: refs/heads/main\n") {
             throw new RuntimeException('Production checkout is unavailable.');
         }

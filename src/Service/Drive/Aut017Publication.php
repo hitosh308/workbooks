@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace App\Service\Drive;
 
 use App\Service\Admin\AutProduction;
+use App\Service\Content\Aut017Quality;
+use App\Service\Content\Aut017Skill;
 use App\Service\Content\Queue\Aut017Plan;
 use App\Service\Content\Queue\BatchQueue;
 use App\Service\Content\Queue\QueueDocument;
@@ -28,6 +30,7 @@ final class Aut017Publication
     /**
      * @param \Closure():\App\Service\Drive\DriveClient $drive Lazily start the Drive HTTP budget.
      * @param (\Closure():\DateTimeImmutable)|null $clock Clock override for isolated tests.
+     * @param (\Closure():?string)|null $deployed Deployment receipt reader for isolated tests.
      */
     public function __construct(
         private readonly string $private,
@@ -36,6 +39,7 @@ final class Aut017Publication
         private readonly Connection $db,
         private readonly Closure $drive,
         private readonly ?Closure $clock = null,
+        private readonly ?Closure $deployed = null,
     ) {
         $this->work = $private . '/drive-work';
         $this->jobs = new Aut017Jobs($db);
@@ -49,32 +53,27 @@ final class Aut017Publication
      *
      * @return array<string,mixed>
      */
-    public function publish(): array
+    public function publish(bool $retryOnly = false): array
     {
         $this->settings->requireAut017();
+        $this->run->admitQueue();
         QueueDocument::check(!$this->db->inTransaction(), 'aut017_transaction');
-        $selection = $this->db->transactional(function (): array {
+        $selection = $this->db->transactional(function () use ($retryOnly): array {
             $system = $this->jobs->system();
             $blockedDate = $this->production->priorIssuingDay($this->date);
             if ($blockedDate !== null) {
                 return ['blocked_date' => $blockedDate];
             }
             $rows = $this->jobs->day($this->date);
-            $fixed = [];
-            foreach ($rows as $row) {
-                $conditions = Aut017Jobs::conditions($row);
-                if (($conditions['format'] ?? null) === Aut017Package::DAY) {
-                    QueueDocument::check($conditions['environment'] === $this->settings->environment, 'environment');
-                    $fixed[(int)$row['id']] = $conditions + ['job_status' => $row['status']];
-                }
-            }
+            $fixed = $this->fixed($rows);
             if ($fixed !== []) {
-                uasort($fixed, static fn(array $a, array $b): int => $a['entry']['order'] <=> $b['entry']['order']);
-
                 return ['fixed' => $fixed, 'enabled' => (bool)$system['enabled']];
             }
+            if ($retryOnly) {
+                return ['eligible' => [], 'rejected' => 0];
+            }
 
-            return $this->jobs->candidates($rows, $system);
+            return $this->jobs->candidates($rows, $system, $this->deployedSkill());
         });
         if (isset($selection['blocked_date'])) {
             return $this->blocked($selection['blocked_date']);
@@ -100,6 +99,23 @@ final class Aut017Publication
             $client = ($this->drive)();
             $input = $this->prepare($directory, $client);
             $ready = $this->db->transactional(fn(): array => $this->freeze($directory, $input));
+        } catch (DriveFailure $failure) {
+            if (
+                in_array($failure->category, [
+                    'aut017_prior_pending', 'aut017_prior_unverified', 'aut017_distribution_unconfirmed',
+                    'comparison_missing', 'aut017_original',
+                ], true)
+            ) {
+                $this->db->transactional(function () use ($failure): void {
+                    $this->jobs->system();
+                    foreach ($this->jobs->day($this->date) as $row) {
+                        if (Aut017Jobs::unissued($row)) {
+                            $this->jobs->reject((int)$row['id'], $failure->category);
+                        }
+                    }
+                });
+            }
+            throw $failure;
         } finally {
             foreach (glob($directory . '/*') ?: [] as $file) {
                 @unlink($file);
@@ -116,12 +132,137 @@ final class Aut017Publication
         return $this->deliver($ready['fixed'], $client, $ready['rejected']);
     }
 
+    /**
+     * Inspect a past issue while holding the shared batch lock. There are no Drive writes in this path.
+     *
+     * @return array<string,mixed>
+     */
+    public function reconcilePast(): array
+    {
+        $this->settings->requireAut017();
+        $this->run->admitQueue();
+        $date = $this->production->priorIssuingDay($this->date);
+        if ($date === null) {
+            return $this->result('IDLE');
+        }
+        $fixed = $this->db->transactional(function () use ($date): array {
+            $this->jobs->system();
+
+            return $this->fixed($this->jobs->day($date));
+        });
+        $leader = reset($fixed);
+        if ($leader === false || !in_array('ISSUING', array_column($fixed, 'job_status'), true)) {
+            return $this->result('IDLE');
+        }
+        $remote = [];
+        $reason = null;
+        try {
+            $client = ($this->drive)();
+            $publication = $leader['publication'] ?? [];
+            $zip = Aut017Package::descriptor($publication['zip_original'] ?? null);
+            $this->packages->requireOriginal($zip, 'zip');
+            $queue = isset($publication['queue_original'])
+                ? Aut017Package::descriptor($publication['queue_original']) : null;
+            if ($queue !== null) {
+                $this->packages->requireOriginal($queue, 'json');
+            }
+            foreach ($fixed as $row) {
+                QueueDocument::check($row['job_status'] === 'ISSUING'
+                    && $row['day_sha256'] === $zip['sha256Checksum'], 'aut017_original');
+            }
+            $zipFile = $client->inspectFixed('aut017-requests', static function (): void {
+            });
+            $queueFile = $client->inspectFixed('aut017-queue', static function (): void {
+            });
+            $verifiedZip = $client->inspectFixed('aut017-requests', static function (): void {
+            }, $zipFile);
+            QueueDocument::check(Aut017Quality::same($zipFile, $verifiedZip), 'changed');
+            $remote = ['zip' => $zipFile, 'queue' => $queueFile];
+            $zipMatches = self::transferred($zip, $publication['zip_base'], $zipFile);
+            if ($queue !== null && self::transferred($queue, $publication['queue_base'], $queueFile)) {
+                QueueDocument::check($zipMatches && Aut017Quality::same($zipFile, $publication['zip_file']), 'changed');
+                $state = 'CONFIRMED';
+            } else {
+                QueueDocument::check(
+                    Aut017Quality::same($queueFile, $publication['queue_base'])
+                        && ($zipMatches || Aut017Quality::same($zipFile, $publication['zip_base'])),
+                    'changed',
+                );
+                $state = 'ABSENT';
+            }
+        } catch (DriveFailure $failure) {
+            $state = 'UNCONFIRMED';
+            $reason = $failure->category;
+        }
+        $check = ['state' => $state, 'at' => gmdate('Y-m-d\TH:i:s\Z'), 'reason' => $reason, 'remote' => $remote];
+        $source = $leader['publication'] ?? [];
+        $readyAt = $source['queue_prepared_at'] ?? $source['frozen_at'] ?? null;
+        $saved = $this->db->transactional(function () use ($date, $fixed, $check, $state, $remote, $readyAt): bool {
+            $this->run->admitQueue();
+            $this->jobs->system();
+            if (!Aut017Quality::same($this->fixed($this->jobs->day($date)), $fixed)) {
+                return false;
+            }
+            foreach ($fixed as $id => $row) {
+                unset($row['job_status']);
+                $row['recovery_check'] = $check;
+                $fields = [];
+                if ($state === 'CONFIRMED') {
+                    QueueDocument::check(is_string($readyAt), 'aut017_original');
+                    $row['queue_file'] = $remote['queue'];
+                    $row['confirmed_at'] = $check['at'];
+                    $row['issuance_not_before'] = $readyAt;
+                    $fields['status'] = 'ISSUED';
+                }
+                $this->jobs->save($id, $row, $fields);
+            }
+
+            return true;
+        });
+
+        return ['state' => $saved ? $state : 'CHANGED', 'production_date' => $date, 'reason' => $reason];
+    }
+
+    /**
+     * @param list<array<string,mixed>> $rows Day's executions.
+     * @return array<int,array<string,mixed>>
+     */
+    private function fixed(array $rows): array
+    {
+        $fixed = [];
+        foreach ($rows as $row) {
+            $conditions = Aut017Jobs::conditions($row);
+            if (($conditions['format'] ?? null) === Aut017Package::DAY) {
+                QueueDocument::check($conditions['environment'] === $this->settings->environment, 'environment');
+                $fixed[(int)$row['id']] = $conditions + ['job_status' => $row['status']];
+            }
+        }
+        uasort($fixed, static fn(array $a, array $b): int => $a['entry']['order'] <=> $b['entry']['order']);
+
+        return $fixed;
+    }
+
+    /**
+     * @param array{size:int,sha256Checksum:string} $original Durable payload.
+     * @param DriveRecord $base Before publication.
+     * @param DriveRecord $current Read-back.
+     */
+    private static function transferred(array $original, array $base, array $current): bool
+    {
+        return $current['id'] === $base['id'] && $current['mimeType'] === $base['mimeType']
+            && $current['size'] === $original['size'] && $current['sha256Checksum'] === $original['sha256Checksum']
+            && QueuePublication::newer($current['version'], $base['version']);
+    }
+
     /** @return array<string,mixed> */
     private function prepare(string $directory, DriveClient $client): array
     {
+        $this->requireComparisonScope($client);
         $legacy = $batch = null;
         if (DriveSettings::exists($this->private . '/aut-batch-state.json')) {
             $batch = new BatchQueue($this->private, QueueProfile::load($this->private, $this->settings));
+            QueueDocument::check($batch->state()['active'] === null
+                && ($batch->legacy()['active'] ?? null) === null, 'comparison_missing');
         } elseif (DriveSettings::exists($this->private . '/aut-queue-state.json')) {
             $journal = QueueDocument::read($this->private . '/aut-queue-state.json', 8388608);
             QueueDocument::check(
@@ -164,12 +305,69 @@ final class Aut017Publication
         });
         $zip = $client->inspectFixed('aut017-requests', static function (): void {
         });
+        $this->requirePreviousDistribution($queue, $zip);
 
         return $planning + [
             'zip_base' => $zip, 'queue_base' => $queue, 'support' => [
                 'path' => Aut017Package::SUPPORT, 'size' => $support['size'], 'sha256' => $support['sha256Checksum'],
             ],
         ];
+    }
+
+    /** Fail closed on missing comparison scope or newly visible submissions from a closed request. */
+    private function requireComparisonScope(DriveClient $client): void
+    {
+        $prior = $this->db->execute(
+            "SELECT request_uuid,status,issued_conditions FROM aut_jobs
+             WHERE scheduled_on<? AND issued_revision_id IS NOT NULL
+               AND status IN ('ISSUING','ISSUED','RECEIPT_PENDING','ABANDONED')",
+            [$this->date],
+        )->fetchAll('assoc');
+        $closed = [];
+        foreach ($prior as $job) {
+            QueueDocument::check($job['status'] === 'ABANDONED', 'aut017_prior_pending');
+            QueueDocument::check(
+                (Aut017Jobs::conditions($job)['closed']['check']['state'] ?? null) === 'ABSENT',
+                'aut017_prior_unverified',
+            );
+            $closed[$job['request_uuid']] = true;
+        }
+        foreach ($closed === [] ? [] : $client->listAut017() as $file) {
+            QueueDocument::check(!isset($closed[$file['request_uuid']]), 'aut017_prior_unverified');
+        }
+    }
+
+    /**
+     * A restored DB may be older than Drive. Admit only the fixed pair known to this DB.
+     *
+     * @param DriveRecord $queue Read-back of the fixed queue.
+     * @param DriveRecord $zip Read-back of the fixed day archive.
+     */
+    private function requirePreviousDistribution(array $queue, array $zip): void
+    {
+        $leader = $this->db->execute(
+            "SELECT status,issued_conditions FROM aut_jobs WHERE scheduled_on<?
+             AND JSON_CONTAINS_PATH(issued_conditions,'one','$.publication')=1
+             ORDER BY scheduled_on DESC,id LIMIT 1",
+            [$this->date],
+        )->fetch('assoc');
+        if ($leader === false) {
+            QueueDocument::check($queue['size'] === 0 && $zip['size'] === 0, 'aut017_distribution_unconfirmed');
+
+            return;
+        }
+        $conditions = Aut017Jobs::conditions($leader);
+        $originals = $conditions['publication'];
+        $this->packages->requireOriginal(Aut017Package::descriptor($originals['zip_original']), 'zip');
+        if (isset($originals['queue_original'])) {
+            $this->packages->requireOriginal(Aut017Package::descriptor($originals['queue_original']), 'json');
+        }
+        $expected = $leader['status'] === 'ABANDONED' && !isset($conditions['confirmed_at'])
+            ? $conditions['closed']['check']['remote'] ?? []
+            : ['queue' => $conditions['queue_file'] ?? null, 'zip' => $conditions['publication']['zip_file'] ?? null];
+        QueueDocument::check($conditions['environment'] === $this->settings->environment
+            && Aut017Quality::same($queue, $expected['queue'] ?? [])
+            && Aut017Quality::same($zip, $expected['zip'] ?? []), 'aut017_distribution_unconfirmed');
     }
 
     /**
@@ -180,7 +378,7 @@ final class Aut017Publication
      */
     private function freeze(string $directory, array $input): array
     {
-        $this->run->admit();
+        $this->run->admitQueue();
         $system = $this->jobs->system();
         QueueDocument::check($this->today() === $this->date, 'aut017_date');
         $blockedDate = $this->production->priorIssuingDay($this->date);
@@ -191,7 +389,7 @@ final class Aut017Publication
         foreach ($rows as $row) {
             QueueDocument::check((Aut017Jobs::conditions($row)['format'] ?? null) !== Aut017Package::DAY, 'busy');
         }
-        $selection = $this->jobs->candidates($rows, $system);
+        $selection = $this->jobs->candidates($rows, $system, $this->deployedSkill());
         $rejected = $selection['rejected'];
         $context = $this->context();
         $entries = $fixed = [];
@@ -304,6 +502,7 @@ final class Aut017Publication
                         'size' => $file['size'], 'sha256' => $file['sha256Checksum'],
                     ],
                 ] + $this->context());
+                $publication['queue_prepared_at'] = gmdate('Y-m-d\TH:i:s\Z');
                 $issue['publication'] = $publication;
                 $this->db->transactional(function () use ($leader, $issue): void {
                     $this->jobs->system();
@@ -336,13 +535,15 @@ final class Aut017Publication
             });
             throw $failure;
         }
-        $this->db->transactional(function () use ($fixed, $leader, $issue, $queue): void {
+        $readyAt = $publication['queue_prepared_at'] ?? $publication['frozen_at'];
+        $this->db->transactional(function () use ($fixed, $leader, $issue, $queue, $readyAt): void {
             $this->jobs->system();
             foreach ($fixed as $id => $conditions) {
                 $conditions = $id === $leader ? $issue : $conditions;
-                unset($conditions['job_status'], $conditions['delivery_error']);
+                unset($conditions['job_status'], $conditions['delivery_error'], $conditions['recovery_check']);
                 $conditions['queue_file'] = $queue;
                 $conditions['confirmed_at'] = gmdate('Y-m-d\TH:i:s\Z');
+                $conditions['issuance_not_before'] = $readyAt;
                 $this->jobs->save($id, $conditions, ['status' => 'ISSUED']);
             }
         });
@@ -392,7 +593,7 @@ final class Aut017Publication
     /** Recheck operational gates with no DB transaction open when Drive is called. */
     private function guard(): void
     {
-        $this->run->admit();
+        $this->run->admitQueue();
         QueueDocument::check($this->today() === $this->date, 'aut017_date');
         QueueDocument::check((bool)$this->production->system()['enabled'], 'aut017_stopped');
     }
@@ -408,6 +609,12 @@ final class Aut017Publication
     {
         return ($this->clock === null ? new DateTimeImmutable() : ($this->clock)())
             ->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d');
+    }
+
+    /** Resolve the current verified deployment independently of system settings. */
+    private function deployedSkill(): ?string
+    {
+        return $this->deployed === null ? Aut017Skill::deployed() : ($this->deployed)();
     }
 
     /** @return array<string,mixed> */

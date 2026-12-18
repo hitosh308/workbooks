@@ -13,6 +13,18 @@ $limit = (int)$system['daily_question_limit'];
     <dt class="col-sm-4">共通品質ルール</dt><dd class="col-sm-8"><?= h($system['quality_rule_version'] ?? '未設定') ?></dd>
 </dl>
 <?php if ($owner) : ?>
+    <?php if ($deployedSkill !== null && ($system['skill_version'] !== $deployedSkill
+        || $system['quality_rule_version'] !== $deployedRule)) : ?>
+        <?= $this->Form->create(null, ['url' => $path . '/skill', 'class' => 'mb-4']) ?>
+        <?= $this->Form->hidden('deployment', ['value' => $deployedSkill]) ?>
+        <?= $this->Form->hidden('expected', ['value' => $system['skill_version'] ?? '']) ?>
+        <p class="mb-2">配備済みコミット <code><?= h($deployedSkill) ?></code> ／ 品質ルール <?= h($deployedRule) ?></p>
+        <?= $this->element('aut_production/password', ['id' => 'aut-skill-current']) ?>
+        <button class="btn btn-outline-primary mt-2" type="submit">配備済みの共通制作設定を適用</button>
+        <?= $this->Form->end() ?>
+    <?php elseif ($deployedSkill === null) : ?>
+        <p>配備済みの共通制作スキルを確認できません。</p>
+    <?php endif; ?>
     <?= $this->element('aut_production/toggle', [
         'operation' => $running ? 'stop' : 'resume', 'enabled' => $running,
         'button' => $running ? 'システム全体を停止' : 'システム全体を再開',

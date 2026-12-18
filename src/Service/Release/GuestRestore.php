@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace App\Service\Release;
 
 use App\Poc07\AtomicFile;
+use App\Service\Content\Queue\QueueDocument;
+use App\Service\Drive\Aut017Preservation;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Datasource\ConnectionManager;
@@ -88,7 +90,9 @@ final class GuestRestore
             if (!is_array($media)) {
                 throw new RuntimeException('Production restore media catalogue is invalid.');
             }
-            self::verifyFiles($archive, $media);
+            $aut017Manifest = $work . '/' . Aut017Preservation::FILE;
+            $aut017 = is_file($aut017Manifest) ? QueueDocument::read($aut017Manifest, 16777216) : [];
+            self::verifyFiles($archive, $media, $aut017);
             $history = explode(',', $record['migration']);
             $generation = count($history);
             GuestRestoreSql::import($writer, $sql, $generation);
@@ -99,6 +103,15 @@ final class GuestRestore
                 || $writer->execute('SELECT 1 FROM admin_sessions LIMIT 1')->fetchColumn(0) !== false
             ) {
                 throw new RuntimeException('Production restore database does not match its catalogue.');
+            }
+            $verifiedAut017 = Aut017Preservation::verifyRestored(
+                $db,
+                "$archive/.workbooks-private",
+                $aut017Manifest,
+                'production',
+            );
+            if (!empty($verifiedAut017['unconfirmed']) || ($verifiedAut017['temporary_work'] ?? false)) {
+                throw new RuntimeException('Production restored AUT-017 references require reconciliation.');
             }
             GuestDataInventory::check($writer, history: false);
             $roots = self::roots($archive);
@@ -183,8 +196,9 @@ final class GuestRestore
      * Verify hashes and the exact set of restored files.
      *
      * @param array<string,string> $media Expected media paths and hashes.
+     * @param array<string,mixed> $aut017 AUT preservation inventory.
      */
-    private static function verifyFiles(string $archive, array $media): void
+    private static function verifyFiles(string $archive, array $media, array $aut017): void
     {
         $roots = self::roots($archive);
         $expected = [
@@ -192,6 +206,19 @@ final class GuestRestore
             "$archive/.workbooks-private/backup-work/manifest.json",
             "$archive/.workbooks-private/backup-work/media.json",
         ];
+        if ($aut017 !== []) {
+            $expected[] = "$archive/.workbooks-private/backup-work/" . Aut017Preservation::FILE;
+            foreach ($aut017['files'] as $name => $hash) {
+                if (basename($name) !== $name) {
+                    throw new RuntimeException('Production AUT-017 archive path is unapproved.');
+                }
+                $path = "$archive/.workbooks-private/drive-work/$name";
+                if (realpath($path) !== $path || hash_file('sha256', $path) !== $hash) {
+                    throw new RuntimeException('Production restored AUT-017 original mismatch.');
+                }
+                $expected[] = $path;
+            }
+        }
         foreach ($media as $name => $hash) {
             if (!preg_match('~\A(public|media|policies)/([a-zA-Z0-9_/-]+\.[a-z0-9]+)\z~', $name, $match)) {
                 throw new RuntimeException('Production restore path is unapproved.');

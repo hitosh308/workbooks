@@ -75,6 +75,9 @@ final class StagingAutPreservation
             'drive-work/in-*-evidence.zip', 'drive-work/in-*-completion.zip',
             'drive-work/aut017-' . str_repeat('[0-9a-f]', 64) . '.zip',
             'drive-work/aut017-' . str_repeat('[0-9a-f]', 64) . '.json',
+            'drive-work/in-aut017-' . str_repeat('[0-9a-f]', 64) . '.zip',
+            'drive-work/production-aut017-' . str_repeat('[0-9a-f]', 64) . '.json',
+            'drive-work/aut017-commit-*.json',
             'logs/*.log', 'logs/*.log.*'] as $pattern) {
             $base = str_starts_with($pattern, 'logs/') ? $this->root : $this->private;
             foreach (glob($base . '/' . $pattern) as $path) {
@@ -244,9 +247,13 @@ final class StagingAutPreservation
         }
         $this->phase = 'drive_configuration';
         $this->settings = DriveSettings::load($this->private, 'staging', dirname($this->root) . '/.workbooks-private');
-        $this->settings->requireQueue();
-        $this->phase = 'external_results_sheet_unavailable';
-        self::need($this->settings->id('results_sheet_id') !== '' && DriveSettings::validId($this->settings->id('legacy_results_sheet_id')));
+        $legacy = $this->settings->id('queue_file_id') !== '';
+        if ($legacy) {
+            $this->settings->requireQueue();
+            $this->phase = 'external_results_sheet_unavailable';
+            self::need($this->settings->id('results_sheet_id') !== ''
+                && DriveSettings::validId($this->settings->id('legacy_results_sheet_id')));
+        }
         $this->phase = 'drive_readback';
         $work = $this->output . '/http';
         if (!is_dir($work)) {
@@ -255,10 +262,17 @@ final class StagingAutPreservation
         $this->http = new DriveHttp($this->settings, new DriveFiles($work), $this->admit, $this->send);
         $this->tokens = new DriveTokens($this->settings->credentials($this->private), $this->http);
         $ids = [];
-        foreach (['queue_file_id', 'support_file_id', 'results_file_id', 'queue_sheet_id', 'results_sheet_id', 'legacy_results_sheet_id'] as $key) {
+        $keys = ['support_file_id', 'results_file_id', 'aut017_queue_file_id', 'aut017_requests_file_id'];
+        if ($legacy) {
+            array_push($keys, 'queue_file_id', 'queue_sheet_id', 'results_sheet_id', 'legacy_results_sheet_id');
+        }
+        foreach ($keys as $key) {
+            if ($this->settings->id($key) === '') {
+                continue;
+            }
             $ids[$this->settings->id($key)] = $this->settings->id(match ($key) {
                 'queue_file_id', 'queue_sheet_id', 'results_sheet_id', 'legacy_results_sheet_id' => 'request_folder_id',
-                'support_file_id' => 'support_folder_id',
+                'support_file_id', 'aut017_queue_file_id', 'aut017_requests_file_id' => 'support_folder_id',
                 default => 'results_folder_id',
             });
         }
@@ -268,6 +282,9 @@ final class StagingAutPreservation
         $folders = [];
         foreach (['pending_folder_id', 'processed_folder_id', 'evidence_folder_id'] as $key) {
             $parent = $this->settings->id($key);
+            if ($parent === '') {
+                continue;
+            }
             $folder = $this->metadata($parent);
             self::need($folder['mimeType'] === 'application/vnd.google-apps.folder'
                 && $folder['parents'] === [$this->settings->id('exchange_folder_id')]);
@@ -296,6 +313,12 @@ final class StagingAutPreservation
                 $bytes = self::encode($sheets);
             } else {
                 self::need(!str_starts_with($meta['mimeType'], 'application/vnd.google-apps.'));
+                if (str_starts_with($meta['name'] ?? '', 'aut017-')
+                    && ctype_digit($meta['size'] ?? '') && (float)$meta['size'] > $this->settings->maxBytes()
+                ) {
+                    $result['files'][$id] = ['metadata' => $meta, 'state' => 'UNCONFIRMED', 'reason' => 'capacity'];
+                    continue;
+                }
                 $response = $this->http->request(new Request('GET', DriveHttp::API . '/' . $id . '?alt=media', [
                     'Authorization' => $this->tokens->authorization(false),
                 ]), $this->settings->maxBytes());
@@ -354,6 +377,9 @@ final class StagingAutPreservation
             self::need($record['rules'] === array_intersect_key($environment, array_flip(['AUT_QUALITY_APPROVED_RULE', 'AUT_QUALITY_APPROVED_RULE_V2'])));
             self::need($record['sources'] === $this->sources() && $record['remote'] === $this->remote(false));
             foreach ($record['remote']['files'] ?? [] as $file) {
+                if (($file['state'] ?? '') === 'UNCONFIRMED') {
+                    continue;
+                }
                 self::need(hash_file('sha256', $this->output . '/' . $file['payload']) === $file['sha256']);
             }
             foreach ($record['local'] as $name => $file) {

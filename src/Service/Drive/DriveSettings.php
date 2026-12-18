@@ -201,9 +201,15 @@ final class DriveSettings
     /** Require a separate opt-in for the DB-driven route. */
     public function requireAut017(): void
     {
-        if ($this->id('aut017_enabled') !== '1') {
+        if (!$this->aut017Enabled()) {
             throw new DriveFailure('aut017_disabled');
         }
+    }
+
+    /** Select the operating route without discarding the legacy preservation configuration. */
+    public function aut017Enabled(): bool
+    {
+        return $this->id('aut017_enabled') === '1';
     }
 
     /** @return array{id:string,parent:string,name:string,mime:string} */

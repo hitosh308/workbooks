@@ -144,7 +144,7 @@ return function (RouteBuilder $routes): void {
 
         $builder->get('/admin/aut-production', 'AdminAutProduction::index');
         $builder->post('/admin/aut-production/{operation}', 'AdminAutProduction::change')
-            ->setPatterns(['operation' => 'reserve|change|cancel|retry|stop|resume|disable|enable|limit'])
+            ->setPatterns(['operation' => 'reserve|change|cancel|retry|stop|resume|disable|enable|limit|skill|hold|release|close'])
             ->setPass(['operation']);
 
         $builder->get('/admin/imports', 'AdminImports::index');
