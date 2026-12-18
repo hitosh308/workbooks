@@ -66,7 +66,10 @@ final class UiPreviewControllerTest extends TestCase
             }
             $this->assertCount(4, array_unique($paths));
         }
-        $this->assertCount(8, $xpath->query('//svg[@class="ui-nav-icon"]'));
+        $this->assertCount(8, $xpath->query('//nav[@aria-label="メインナビゲーション"]//svg'));
+        $this->assertCount(1, $xpath->query(
+            '//header//a[@href="/announcements" and @aria-label="お知らせ" and not(@target)]/svg[@aria-hidden="true"]',
+        ));
         $this->assertResponseNotContains('管理コンソール');
     }
 
@@ -79,6 +82,7 @@ final class UiPreviewControllerTest extends TestCase
         $this->assertResponseContains('data-dialog="finish"');
         $this->assertResponseNotContains('ui-bottom-nav');
         $this->assertResponseNotContains('ui-nav-icon');
+        $this->assertResponseNotContains('href="/announcements"');
         $this->assertResponseNotContains('購入は任意');
         $this->assertResponseNotContains('正解');
         $this->assertResponseNotContains('根拠資料');

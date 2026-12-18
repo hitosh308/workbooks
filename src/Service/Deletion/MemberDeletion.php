@@ -651,7 +651,7 @@ final class MemberDeletion
             GuestSchema::verify(
                 $driver,
                 GuestSchema::mysqlVersion($driver),
-                expectedGeneration: GuestDataInventory::autProductionInstalled($driver) ? 22 : 21,
+                baseline: true,
                 allowSeedLedger: true,
             );
         }

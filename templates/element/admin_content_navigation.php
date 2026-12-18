@@ -4,6 +4,7 @@ use App\Service\Admin\ContentCatalog;
 $links = ['' => 'ダッシュボード'] + ContentCatalog::SCREENS + [
     'aut-production' => '自動作問管理',
     'categories' => '分野管理',
+    'announcements' => 'お知らせ管理',
     'question-reports' => '誤り報告管理',
     'members' => '会員管理', 'accounts' => '管理者アカウント管理',
 ];

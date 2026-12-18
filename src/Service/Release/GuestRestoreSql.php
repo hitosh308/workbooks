@@ -15,7 +15,8 @@ final class GuestRestoreSql
         19 => '4ee9ad20fe9084beac8a3eef28a6d3c1c42bdca729f27d6cfdea09b05df2e61e',
         20 => '2a0a53ec0b467c8a31fab70fb8f1aa48ea43384508a830d06362ec66683b7458',
         21 => 'a6156e914354cf018446e80e321b9bf59e9b96054f4a21c7a5e2bbe6ddd80f3e',
-        22 => 'c6efa96829e46959c48729dad60df68769ce9ecf35469e320e1306453f6a2978'];
+        22 => 'c6efa96829e46959c48729dad60df68769ce9ecf35469e320e1306453f6a2978',
+        23 => 'ad0187e87e6fbcc95f0dfe500aea4e65ff68983f73922ad5dbaecdbf71902bb5'];
 
     // mysqldump emits an explicit list of writable columns for tables with generated columns.
     private const INSERT_COLUMNS = [
@@ -35,7 +36,7 @@ final class GuestRestoreSql
     }
 
     /** Hash the exact CREATE statements with only AUTO_INCREMENT counters normalized. */
-    public static function fingerprint(string $file, int $generation = GuestDataInventory::CATALOG_GENERATION): string
+    public static function fingerprint(string $file, int $generation = GuestDataInventory::LATEST_GENERATION): string
     {
         $tables = [];
         foreach (self::statements($file, $generation) as [$table, $sql, $create]) {

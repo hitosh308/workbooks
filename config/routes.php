@@ -110,6 +110,10 @@ return function (RouteBuilder $routes): void {
             $builder->connect('/' . $page, ['controller' => 'Information', 'action' => 'show', 'page' => $page])
                 ->setMethods($page === 'contact' && !$guest ? ['GET', 'HEAD', 'POST'] : ['GET', 'HEAD'])->setPass(['page']);
         }
+        $builder->connect('/announcements', 'Announcements::index')->setMethods(['GET', 'HEAD']);
+        $builder->connect('/announcements/{id}', 'Announcements::detail')->setMethods(['GET', 'HEAD'])
+            ->setPatterns(['id' => '[1-9][0-9]{0,17}'])->setPass(['id']);
+
         $builder->get('/analytics/frame', 'AnalyticsConsent::frame');
         $builder->get('/robots.txt', 'Catalog::robots');
         $builder->get('/sitemap.xml', 'Catalog::sitemap');
@@ -127,6 +131,16 @@ return function (RouteBuilder $routes): void {
         $builder->post('/admin/login', 'AdminAuth::signIn');
         $builder->post('/admin/logout', 'AdminAuth::logout');
         $builder->post('/admin/password/change', 'AdminAuth::change');
+        $builder->get('/admin/announcements', 'AdminAnnouncements::index');
+        $builder->get('/admin/announcements/new', 'AdminAnnouncements::edit');
+        $builder->get('/admin/announcements/{id}', 'AdminAnnouncements::edit')
+            ->setPatterns(['id' => '[1-9][0-9]{0,17}'])->setPass(['id']);
+        $builder->post('/admin/announcements/new/{operation}', 'AdminAnnouncements::change')
+            ->setPatterns(['operation' => 'draft|publish'])->setPass(['operation']);
+        $builder->post('/admin/announcements/{id}/{operation}', 'AdminAnnouncements::change')
+            ->setPatterns(['id' => '[1-9][0-9]{0,17}', 'operation' => 'draft|publish|stop'])
+            ->setPass(['operation', 'id']);
+
         $builder->get('/admin/accounts', 'AdminAuth::accounts');
         $builder->post('/admin/accounts/actions/{operation}', 'AdminAuth::manage')
             ->setPatterns(['operation' => 'add|reset|disable'])->setPass(['operation']);

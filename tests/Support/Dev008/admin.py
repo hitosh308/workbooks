@@ -1,6 +1,6 @@
 """Exercise the administrator boundary over loopback TLS against the runner-owned MySQL."""
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import io
 import json
@@ -12,6 +12,7 @@ import ssl
 import subprocess
 import sys
 import threading
+from time import monotonic, sleep
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -112,7 +113,7 @@ def verify(origin, container, executable, directory, pin):
 
         def check_menu(p):
             paths = ["/admin" + suffix for suffix in ("", "/certifications", "/exam-versions", "/questions",
-                     "/aut-production", "/categories", "/question-reports", "/members", "/accounts")]
+                     "/aut-production", "/categories", "/announcements", "/question-reports", "/members", "/accounts")]
             catalog = ["/admin/catalog/" + suffix for suffix in ("integrated-imports", "imports", "drafts")]
             questions = ["/admin/imports", "/admin/quality"]
             for path in paths + catalog + questions:
@@ -251,6 +252,7 @@ def verify(origin, container, executable, directory, pin):
         check_dashboard_link(worker, 390, 844)
         check_menu(owner)
         check_menu(worker)
+        verify_announcements(origin, container, owner, root_pw, worker, page(), member)
         verify_required_badges(origin, container, owner, root_pw, page())
         verify_categories(origin, container, owner, root_pw, worker, page())
         assert show(owner, "/admin/accounts") == 200
@@ -371,6 +373,190 @@ def verify(origin, container, executable, directory, pin):
         print("PASS DEV-015 TLS/Chromium, CLI, role isolation, deadlines, concurrent OWNER protection and audit")
 
 
+def verify_announcement_header(origin, page, width, height, member=False):
+    page.set_viewport_size({"width": width, "height": height})
+    assert page.goto(origin + "/").ok
+    bell = page.get_by_role("link", name="お知らせ", exact=True)
+    expect(bell).to_be_visible()
+    expect(bell).to_have_attribute("href", "/announcements")
+    assert bell.get_attribute("target") is None and bell.inner_text().strip() == ""
+    header_actions = page.locator(".ui-header-actions")
+    assert abs(bell.bounding_box()["x"] + bell.bounding_box()["width"]
+               - header_actions.bounding_box()["x"] - header_actions.bounding_box()["width"]) <= 1
+    assert page.locator("html").evaluate("el => el.scrollWidth <= innerWidth")
+    main_nav = page.get_by_role("navigation", name="メインナビゲーション")
+    expect(main_nav.get_by_role("link")).to_have_count(4)
+    nav = page.locator(".ui-bottom-nav") if width < 768 else page.locator("header .ui-main-nav")
+    expect(nav).to_be_visible()
+    if member:
+        expect(page.get_by_role("link", name="会員設定")).to_be_visible()
+    bell.focus()
+    page.keyboard.press("Enter")
+    expect(page).to_have_url(origin + "/announcements")
+    if member:
+        expect(page.get_by_role("button", name="ログアウト")).to_be_visible()
+    if screenshots := os.environ.get("DEV008_SCREENSHOTS"):
+        name = "member" if member else "guest"
+        page.screenshot(path=Path(screenshots) / f"announcements-{name}-{width}.png")
+
+
+def confirm_announcement(page, label, password):
+    expect(page.locator('main input[type="password"]')).to_have_count(0)
+    page.get_by_role("button", name=label, exact=True).click()
+    dialog = page.get_by_role("dialog", name="操作の再認証")
+    expect(dialog).to_be_visible()
+    expect(dialog.get_by_label("現在のパスワード")).to_have_value("")
+    dialog.get_by_label("現在のパスワード").fill(password)
+    dialog.get_by_role("button", name=label, exact=True).click()
+
+
+def verify_announcements(origin, container, owner, password, admin, guest, member):
+    management = "/admin/announcements"
+    public = "/announcements"
+    title = "資格情報 & 更新"
+    body = "1 < 2 & 3\n二行目"
+
+    def checked_get(page, path, status=200):
+        response = page.goto(origin + path)
+        assert response.status == status, (path, response.status)
+        assert "no-store" in response.headers["cache-control"]
+        return response
+
+    def post(page, path, fields, csrf=True):
+        if csrf:
+            fields = fields | {"_csrfToken": page.locator('input[name="_csrfToken"]').first.input_value()}
+        return page.request.post(origin + path, form=fields, max_redirects=0)
+
+    checked_get(guest, management, 401)
+    checked_get(guest, management + "/new", 401)
+    checked_get(guest, "/admin/login", 200)
+    assert post(guest, management + "/new/draft", {}).status == 401
+    checked_get(guest, public)
+    expect(guest.get_by_text("お知らせはありません。")).to_be_visible()
+    checked_get(admin, management + "/new")
+    admin.get_by_label("カテゴリ").select_option("catalog")
+    admin.get_by_label("タイトル").fill(title)
+    admin.get_by_label("本文").fill(body)
+    admin.get_by_label("関連リンクURL").fill("/certifications")
+    admin.get_by_role("button", name="下書き保存").click()
+    expect(admin).to_have_url(origin + management)
+    admin.get_by_role("link", name=title).click()
+    edit_path = admin.url.removeprefix(origin)
+    detail = public + "/" + edit_path.split("/")[-1]
+    revision = admin.locator('input[name="revision"]').input_value()
+    fields = {"category": "catalog", "title": title, "body": body,
+              "related_url": "/certifications", "revision": revision}
+    expect(admin.get_by_role("button", name="公開・予約公開")).to_have_count(0)
+    assert post(admin, edit_path + "/publish", fields).status == 403
+    assert post(admin, edit_path + "/stop", fields).status == 403
+    assert post(admin, edit_path + "/draft", fields, csrf=False).status == 403
+    for invalid in ({"body": "<b>見出し</b>"}, {"title": "<h1>見出し</h1>"}, {"related_url": "//example.invalid"},
+                    {"related_url": "/%2fexample.invalid"}, {"related_url": "http://example.invalid"},
+                    {"starts_at": "2030-02-30T12:00"},
+                    {"starts_at": "2030-04-01T12:00", "ends_at": "2030-04-01T12:00"}):
+        result = post(admin, edit_path + "/draft", fields | invalid)
+        assert result.status == 422, (invalid, result.status)
+        assert "<b>見出し</b>" not in result.text()
+
+    admin.get_by_label("タイトル").fill(title + "のお知らせ")
+    admin.get_by_role("button", name="下書き保存").click()
+    expect(admin).to_have_url(origin + management)
+    checked_get(admin, edit_path)
+    assert post(admin, edit_path + "/draft", fields).status == 409
+    checked_get(guest, detail, 404)
+    checked_get(owner, edit_path)
+    current = owner.locator('input[name="revision"]').first.input_value()
+    assert post(owner, edit_path + "/publish", fields | {"revision": current}).status == 401
+    confirm_announcement(owner, "公開・予約公開", password)
+    expect(owner).to_have_url(origin + management)
+    expect(owner.get_by_text("公開中", exact=True)).to_be_visible()
+    checked_get(guest, detail)
+    expect(guest.locator(".announcement-body")).to_have_text(body, use_inner_text=True)
+    expect(guest.locator(".announcement-body")).to_have_css("white-space", "pre-wrap")
+    expect(guest.get_by_role("link", name="関連リンク")).to_have_attribute("href", "/certifications")
+    expect(guest.get_by_role("link", name="お知らせ一覧へ戻る")).to_have_attribute("href", public)
+    checked_get(admin, edit_path)
+    expect(admin.get_by_label("本文")).to_be_disabled()
+    expect(admin.get_by_role("button", name="公開内容を更新")).to_have_count(0)
+    assert post(admin, edit_path + "/draft", fields | {
+        "revision": admin.locator('input[name="revision"]').input_value(),
+    }).status == 409
+    checked_get(owner, edit_path)
+    owner.get_by_label("関連リンクURL").fill("https://example.invalid/news")
+    confirm_announcement(owner, "公開内容を更新", password)
+    expect(owner).to_have_url(origin + management)
+    checked_get(guest, detail)
+    expect(guest.get_by_role("link", name="関連リンク")).to_have_attribute("href", "https://example.invalid/news")
+
+    verify_announcement_header(origin, guest, 1280, 800)
+    verify_announcement_header(origin, guest, 320, 740)
+    verify_announcement_header(origin, member, 390, 844, member=True)
+    checked_get(member, detail)
+    expect(member.get_by_role("button", name="ログアウト")).to_be_visible()
+    checked_get(owner, edit_path)
+    confirm_announcement(owner, "公開停止", password)
+    expect(owner).to_have_url(origin + management)
+    expect(owner.get_by_text("公開停止", exact=True)).to_be_visible()
+    checked_get(guest, detail, 404)
+    checked_get(guest, public)
+    expect(guest.get_by_role("link", name=title + "のお知らせ")).to_have_count(0)
+
+    checked_get(owner, management + "/new")
+    jst = timezone(timedelta(hours=9))
+    started = datetime.now(jst).replace(microsecond=0) + timedelta(seconds=8)
+    ended = started + timedelta(seconds=5)
+    payload = {"title": "予約したメンテナンス", "category": "maintenance", "body": "予定",
+               "starts_at": started.isoformat()[:19], "ends_at": ended.isoformat()[:19]}
+    result = post(owner, management + "/new/publish", payload | {"current": password})
+    assert result.status == 303
+    checked_get(owner, management)
+    expect(owner.get_by_text("予約公開", exact=True)).to_be_visible()
+    scheduled_id = sql(container, "SELECT MAX(id) FROM announcements").strip()
+    scheduled = public + "/" + scheduled_id
+    checked_get(guest, scheduled, 404)
+    checked_get(guest, public + "?category=maintenance")
+    expect(guest.get_by_text(payload["title"], exact=True)).to_have_count(0)
+    deadline = monotonic() + 18
+    while monotonic() < deadline and guest.request.get(origin + scheduled).status == 404:
+        sleep(0.2)
+    checked_get(guest, scheduled)
+    expect(guest.locator("time")).to_have_attribute("datetime", started.isoformat())
+    checked_get(guest, public + "?category=maintenance")
+    expect(guest.get_by_role("link", name=payload["title"])).to_be_visible()
+    while monotonic() < deadline and guest.request.get(origin + scheduled).status == 200:
+        sleep(0.2)
+    checked_get(guest, scheduled, 404)
+    checked_get(owner, management)
+    expect(owner.get_by_text("公開終了", exact=True)).to_be_visible()
+    assert sql(container, f"SELECT status FROM announcements WHERE id={scheduled_id}").strip() == "PUBLISHED"
+
+    sql(container, """
+        INSERT INTO announcements (category,title,body,starts_at,status,modified)
+        WITH RECURSIVE nums AS (SELECT 1 AS n UNION ALL SELECT n+1 FROM nums WHERE n<21)
+        SELECT 'features',CONCAT('機能改善 ',n),'fixture','2025-01-01 00:00:00' + INTERVAL n MINUTE,
+            'PUBLISHED',UTC_TIMESTAMP(6) FROM nums;
+        INSERT INTO announcements (category,title,body,starts_at,status,modified)
+        VALUES ('other','その他の掲載情報','fixture','2025-01-01 00:00:00','PUBLISHED',UTC_TIMESTAMP(6));
+    """)
+    checked_get(guest, public + "?category=features")
+    rows = guest.locator("main .list-group-item a")
+    expect(rows).to_have_text([f"機能改善 {n}" for n in range(21, 1, -1)])
+    expect(guest.get_by_role("navigation", name="お知らせのカテゴリ").get_by_role("link", name="機能改善")).to_have_attribute(
+        "aria-current", "page")
+    guest.get_by_role("link", name="次へ").click()
+    expect(guest).to_have_url(origin + public + "?category=features&page=2")
+    expect(rows).to_have_text(["機能改善 1"])
+    expect(guest.get_by_role("link", name="前へ")).to_have_attribute("href", public + "?category=features&page=1")
+    checked_get(guest, public + "?category=features&page=3", 404)
+    checked_get(guest, public + "?category=other")
+    expect(rows).to_have_text(["その他の掲載情報"])
+    audit = sql(container, "SELECT CONCAT(action,' ',result) FROM admin_audit_logs WHERE action LIKE 'announcement-%'")
+    for result in ("announcement-draft OK", "announcement-draft DENIED", "announcement-publish DENIED",
+                   "announcement-publish OK", "announcement-stop OK", "announcement-stop DENIED"):
+        assert result in audit
+    print("PASS announcements: header, roles, reauthentication, text, links, CSRF, revision, timing, stop, pagination and audit")
+
+
 def verify_guest(origin, container, executable, directory, pin):
     temporary = (directory / "release-admin").read_text().strip()
     password = token_hex(24)
@@ -483,6 +669,16 @@ def verify_guest(origin, container, executable, directory, pin):
         learner = browser.new_context(ignore_https_errors=True).new_page()
         verify_publication(origin, container, owner, password, learner, directory, guest_release=True)
         verify_guest_bulk(origin, container, owner, password)
+        verify_announcement_header(origin, learner, 390, 844)
+        assert owner.goto(origin + "/admin/announcements/new").ok
+        owner.get_by_label("カテゴリ").select_option("other")
+        owner.get_by_label("タイトル").fill("ゲスト公開のお知らせ")
+        owner.get_by_label("本文").fill("一行目\n二行目")
+        confirm_announcement(owner, "公開・予約公開", password)
+        expect(owner).to_have_url(origin + "/admin/announcements")
+        assert learner.goto(origin + "/announcements").ok
+        learner.get_by_role("link", name="ゲスト公開のお知らせ").click()
+        expect(learner.locator(".announcement-body")).to_have_text("一行目\n二行目")
         learner.context.add_cookies([{"name": "cw_member", "value": "f" * 64, "url": origin}])
         assert learner.goto(origin + "/privacy").ok
         for choice in ("同意しない", "同意する", "同意しない"):

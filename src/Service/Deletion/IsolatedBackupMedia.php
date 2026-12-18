@@ -153,6 +153,10 @@ final class IsolatedBackupMedia
             if ($autMigrated) {
                 $expected = [60, 562];
             }
+            $driver = $db->getWriteDriver();
+            if ($driver instanceof Mysql && GuestDataInventory::announcementsInstalled($driver)) {
+                $expected = [61, 571];
+            }
         }
         $oldGeneration = match ($expected) {
             [47, 411] => 16,
