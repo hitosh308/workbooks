@@ -7,6 +7,7 @@ description: 承認済みのシカクモ制作依頼を固定コミットから�
 
 最初に信頼済みの固定IDから読んだキューの形式・環境・世代と、指定された40桁のコミットを照合する。処理開始の実時刻を取得しておく。
 
+- `aut017-queue-1` は [AUT-017制作手順](references/aut017.md) と [aut017.py](aut017.py) を使う。08Cの固定ファイルから共有支援と当日の依頼を読み取り、依頼順に作問・独立検証・提出する。
 - `aut-drive-queue-3` と `aut-production-request-3` は、検証用の隔離制作経路で [汎用依頼の固定](references/batch.md#aut-016-c1の汎用依頼) を確認してから、同じ50問の制作・独立解答・品質レビューを実行する。成果物は私有作業領域に保持する。
 - `aut-drive-queue-2` と `aut-production-request-2` は [50問一括制作・提出](references/batch.md) と [batch.py](batch.py) を使う。この分岐では以下の旧手順・配点・改訂上限・Drive運用を適用しない。
 - `aut-drive-queue-1` または旧固定依頼の排出だけに以下を使用する。未知・混在・改変・固定SHA不一致は保留する。

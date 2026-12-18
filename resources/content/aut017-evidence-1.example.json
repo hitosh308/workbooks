@@ -1,0 +1,83 @@
+{
+  "format": "aut017-evidence-1",
+  "binding": {
+    "environment": "staging",
+    "production_date": "2031-01-06",
+    "order": 1,
+    "request_uuid": "00000000-0000-0000-0000-000000000001",
+    "certification": "example-sky-observation",
+    "exam": "example-2026",
+    "question_count": 5,
+    "profile_revision": 1,
+    "profile_sha256": "868a1eedd1bdfbb53c74801f256f14463fed8e095507c3f0468633230cff4a94",
+    "quality_rule": "AUT012-PRE-1.0",
+    "skill_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "submission": {
+      "folder_id": "staging-submissions-fixture"
+    },
+    "request_zip_sha256": "f15f9347f5b6bec52e8ed8537e594449813363b5f58bdff13f66f67875b8058f",
+    "originals": {
+      "queue": {
+        "size": 911,
+        "sha256": "f9ffce485d0435910fe9401bf3f5f3f2886595b004ab6707e9d96843aade6fb2",
+        "file_id": "queue-fixture",
+        "version": "1"
+      },
+      "day_zip": {
+        "size": 3304,
+        "sha256": "707bf970861b46f302be3455d9cb94d2905f31b119d1487f2061fd2105a252a4",
+        "version": "1",
+        "file_id": "day-fixture"
+      },
+      "support": {
+        "size": 1569,
+        "sha256": "256c7f04bfb1d3e85cf033958abb1b335a8a9ec11affc500ddf4b83776954f28",
+        "path": "support.zip"
+      }
+    },
+    "verification": "SIMULATED",
+    "attempt_id": "23412f8b-28d7-423b-85cf-ef71c96db9a1",
+    "started_at": "2031-01-06T00:00:00.000000Z"
+  },
+  "method": "WORK_PROCESS",
+  "completion": {
+    "size": 1649,
+    "sha256": "7da4df0167c09f6c590b768b515ca5e2ad5695776bab7b5c5f70a4337b5a6e21",
+    "readback": {
+      "file_id": "fixture-1",
+      "version": "1",
+      "folder_id": "staging-submissions-fixture",
+      "name": "aut017-00000000-0000-0000-0000-000000000001-completion.zip"
+    }
+  },
+  "files": {
+    "result.json": {
+      "size": 1526,
+      "sha256": "be21e29670edf960e6ef632a97a6c2edb5b643ebe66210c8711a477a6bbd3eff"
+    },
+    "inputs.json": {
+      "size": 3539,
+      "sha256": "111b8f10cbb13413c3f19c7c0dbb82b3cfea9c6b5391e41467990be8de764840"
+    },
+    "slots/1/1.json": {
+      "size": 6841,
+      "sha256": "8ab7317d01e9b578912eec88896e6cd9df4709a1680b80bddd87c88893d6670a"
+    },
+    "slots/2/1.json": {
+      "size": 7314,
+      "sha256": "79cfd7215ebb92f19977722ad93f16b10b854e448ce26cf583806a1cfbfd9397"
+    },
+    "slots/3/1.json": {
+      "size": 7788,
+      "sha256": "23834ee5aa1ae0454c9a0d8995a46d86b28c97c5eba7a214245932c9206a0bdf"
+    },
+    "slots/4/1.json": {
+      "size": 8263,
+      "sha256": "0748631402c6274f9c87f22ec7d464191a25c51f5b776bba1e4216a815aa23fe"
+    },
+    "slots/5/1.json": {
+      "size": 8293,
+      "sha256": "a7e5f94b19b0784cc518a0431e49090595876b224fb58170d80e41e89457ddbe"
+    }
+  }
+}

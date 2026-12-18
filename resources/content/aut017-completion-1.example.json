@@ -1,0 +1,55 @@
+{
+  "format": "aut017-completion-1",
+  "binding": {
+    "environment": "staging",
+    "production_date": "2031-01-06",
+    "order": 1,
+    "request_uuid": "00000000-0000-0000-0000-000000000001",
+    "certification": "example-sky-observation",
+    "exam": "example-2026",
+    "question_count": 5,
+    "profile_revision": 1,
+    "profile_sha256": "868a1eedd1bdfbb53c74801f256f14463fed8e095507c3f0468633230cff4a94",
+    "quality_rule": "AUT012-PRE-1.0",
+    "skill_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "submission": {
+      "folder_id": "staging-submissions-fixture"
+    },
+    "request_zip_sha256": "f15f9347f5b6bec52e8ed8537e594449813363b5f58bdff13f66f67875b8058f",
+    "originals": {
+      "queue": {
+        "size": 911,
+        "sha256": "f9ffce485d0435910fe9401bf3f5f3f2886595b004ab6707e9d96843aade6fb2",
+        "file_id": "queue-fixture",
+        "version": "1"
+      },
+      "day_zip": {
+        "size": 3304,
+        "sha256": "707bf970861b46f302be3455d9cb94d2905f31b119d1487f2061fd2105a252a4",
+        "version": "1",
+        "file_id": "day-fixture"
+      },
+      "support": {
+        "size": 1569,
+        "sha256": "256c7f04bfb1d3e85cf033958abb1b335a8a9ec11affc500ddf4b83776954f28",
+        "path": "support.zip"
+      }
+    },
+    "verification": "SIMULATED",
+    "attempt_id": "23412f8b-28d7-423b-85cf-ef71c96db9a1",
+    "started_at": "2031-01-06T00:00:00.000000Z"
+  },
+  "files": {
+    "content.json": {
+      "size": 4949,
+      "sha256": "48f8994684a4567af38a8ba1908ece78f89cbe901d8eb120211ba40d0032843c"
+    }
+  },
+  "passed_slots": [
+    1,
+    2,
+    3,
+    4,
+    5
+  ]
+}

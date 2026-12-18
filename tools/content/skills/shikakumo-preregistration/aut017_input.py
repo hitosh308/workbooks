@@ -1,0 +1,235 @@
+"""Read the fixed 08C publication without extracting any archive to disk."""
+
+import io
+import os
+import re
+import stat
+import subprocess
+import zipfile
+from datetime import timedelta, timezone
+from functools import lru_cache
+from pathlib import Path
+
+from jsonschema import Draft202012Validator
+from referencing import Registry, Resource
+
+import batch
+import contract as c
+
+RESOURCES = Path(__file__).resolve().parents[4] / "resources"
+LIMIT = 32 * c.MIB
+JSON_LIMIT = 8 * c.MIB
+JST = timezone(timedelta(hours=9))
+RULE = "AUT012-PRE-1.0"
+CONTEXT = ("environment", "production_date")
+IDENTITY = ("order", "request_uuid", "certification", "exam", "question_count", "profile_revision",
+            "profile_sha256", "quality_rule", "skill_sha", "submission")
+ACTIVE = {"DRAFT", "PUBLISHED"}
+DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+VERSION = re.compile(r"[1-9][0-9]{0,19}\Z")
+
+
+class Capacity(ValueError):
+    pass
+
+
+def within(condition, detail):
+    if not condition:
+        raise Capacity(detail)
+
+
+@lru_cache
+def validator_for(name):
+    path, _, fragment = name.partition("#")
+    document = c.parse((RESOURCES / path).read_bytes())
+    origin = "https://schemas.workbooks.invalid/" + path
+    registry = Registry().with_resources(
+        (entry.get("$id", "https://schemas.workbooks.invalid/" + location + "/" + file.name),
+         Resource.from_contents(entry))
+        for location in ("content", "catalog")
+        for file in (RESOURCES / location).glob("*.schema.json")
+        for entry in [c.parse(file.read_bytes())]
+    )
+    ref = document.get("$id", origin) + ("#" + fragment if fragment else "")
+    return Draft202012Validator({"$ref": ref}, registry=registry,
+                                format_checker=Draft202012Validator.FORMAT_CHECKER)
+
+
+
+def schema(name, value):
+    error = next(validator_for(name).iter_errors(value), None)
+    c.require(error is None, f"{name}: invalid at {error.json_path}" if error else "")
+
+
+def s050(mode, raw):
+    within(len(raw) <= 2 * c.MIB, "S050 JSON exceeds 2 MiB")
+    helper = Path(__file__).with_name("aut017_s050.php")
+    try:
+        result = subprocess.run([os.environ.get("PHP_CLI", "php"), str(helper), mode], input=raw,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("S050 validator unavailable") from error
+    if result.returncode == 3:
+        raise ValueError("S050 Markdown or media violation")
+    if result.returncode != 0:
+        raise RuntimeError("S050 validator did not confirm the document")
+
+
+def members(raw, names, limit, member_limits=None):
+    within(0 < len(raw) <= limit, "ZIP transfer size exceeds capacity")
+    c.require(raw.startswith(b"PK\x03\x04"), "ZIP signature")
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        entries = archive.infolist()
+        c.require(len(entries) == len(names) and {row.orig_filename for row in entries} == set(names),
+                  "unexpected or duplicate ZIP member")
+        within(sum(row.file_size for row in entries) <= limit, "ZIP expansion exceeds capacity")
+        data = {}
+        for row in entries:
+            c.require(row.filename == row.orig_filename and not row.flag_bits & 1
+                      and stat.S_IFMT(row.external_attr >> 16) in (0, stat.S_IFREG)
+                      and row.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED), "unsafe ZIP member")
+            ceiling = (member_limits or {}).get(row.filename, limit)
+            within(0 < row.file_size <= ceiling, f"{row.filename}: ZIP member size exceeds capacity")
+            data[row.filename] = archive.read(row)
+            c.require(len(data[row.filename]) == row.file_size, "ZIP member size mismatch")
+    return data
+
+
+def fixed_file(observed, after, raw, expected_id, parent, environment, name, mime):
+    c.require(observed == after and expected_id == observed["id"] and DRIVE_ID.fullmatch(expected_id)
+              and observed["parents"] == [parent] and observed["name"] == name and observed["mimeType"] == mime
+              and observed["trashed"] is False and observed["properties"]["workbooks_environment"] == environment
+              and VERSION.fullmatch(observed["version"]) and type(observed["size"]) is int
+              and c.file_record(raw) == {"size": observed["size"], "sha256": observed["sha256Checksum"]},
+              f"{name}: Drive observation mismatch")
+
+
+def scopes(request, authoring, coverage):
+    target = (request["certification"], request["exam"])
+
+    def pair(row):
+        return (row["certification"], row["exam"]) == target
+
+    def active(row):
+        return row["status"] in ACTIVE
+
+    c.require(any(row["certification"] == target[0] and active(row) for row in coverage["certifications"])
+              and any(pair(row) and active(row) for row in coverage["exam_versions"]), "inactive certification/exam")
+    domains = {row["domain"] for row in coverage["exam_domains"] if pair(row) and active(row)}
+    knowledge = {row["knowledge"] for row in coverage["knowledge_items"] if active(row)}
+    counts = {row["knowledge"] for row in coverage["exam_knowledge"] if pair(row)}
+    relations = {(row["knowledge"], row["domain"]) for row in coverage["domain_knowledge"] if pair(row)}
+    links = {(row["source"], row["domain"], row["reference_location"]) for row in authoring["exam_sources"]
+             if pair(row)}
+    # authoring-1 exposes source identity and content. The issuer checks source status in its planning read.
+    sources = {row["code"]: row for row in authoring["sources"]}
+    settings = request["settings"]
+    formats = {row["code"]: row for row in settings["formats"]}
+    allocations = settings["allocations"]
+    c.require(formats and len(formats) == len(settings["formats"]) and allocations
+              and settings["official_references"], "empty or duplicate production settings")
+    for fmt in formats.values():
+        low, high = (fmt["correct_count"][key] for key in ("min", "max"))
+        required = fmt["required_selection_count"]
+        c.require(1 <= low <= high <= fmt["choice_count"] and (required is None or low == high == required)
+                  and (fmt["question_type"] != "SINGLE" or low == high == 1), "format selection contract")
+    covered = set()
+    for allocation in allocations:
+        item = allocation["knowledge_code"]
+        assigned = set(allocation.get("format_codes", formats))
+        scope = set(allocation["domain_codes"])
+        c.require(assigned and assigned <= formats.keys() and scope <= domains and item in knowledge and item in counts
+                  and {(item, domain) for domain in scope} <= relations
+                  and c.text(allocation.get("learning_goal")), "allocation scope")
+        evidence_domains = set()
+        for ref in allocation.get("evidence", []):
+            source, domain, location = (ref[k] for k in ("source_code", "domain_code", "reference_location"))
+            c.require(source in sources and batch.allowed_source_url(sources[source]["url"])
+                      and (source, domain, location) in links and (domain is None or domain in scope),
+                      "allocation source outside fixed masters")
+            evidence_domains.add(domain)
+        c.require(None in evidence_domains or scope <= evidence_domains, "allocation source coverage")
+        covered.update(assigned)
+    c.require(covered == formats.keys(), "format without a compatible allocation")
+    for ref in settings["official_references"]:
+        if ref["status"] in ("UNVERIFIED", "UNAVAILABLE") and "source_code" not in ref:
+            continue
+        if ref["status"] in ("PUBLISHED", "NOT_PUBLISHED"):
+            c.require(all(c.text(ref.get(key)) for key in ("scope", "checked_at", "verification_evidence"))
+                      and (ref["status"] != "PUBLISHED" or "verification_mode" in ref and c.text(ref.get("usage_terms"))),
+                      "fixed official reference incomplete")
+        source = sources.get(ref.get("source_code"))
+        c.require(source and source["source_type"] == "OFFICIAL" and batch.allowed_source_url(source["url"])
+                  and any(row[0] == ref["source_code"] for row in links), "official source outside fixed masters")
+    c.require(len(request["plan"]) == request["question_count"], "plan quantity")
+    for number, slot in enumerate(request["plan"], 1):
+        index, fmt = slot["allocation"], slot["format_code"]
+        c.require(slot["number"] == number and index <= len(allocations) and fmt in formats
+                  and fmt in allocations[index - 1].get("format_codes", formats), "plan format or allocation")
+    return sources
+
+
+class Day:
+    def __init__(self, queue_raw, day_raw, observation, trust, started, limit=LIMIT):
+        c.require(trust["environment"] in ("staging", "production") and 0 < limit <= 100 * c.MIB
+                  and all(DRIVE_ID.fullmatch(trust[key]) for key in ("queue_id", "day_id", "parent_id", "folder_id"))
+                  and trust["day_id"] != trust["queue_id"], "invalid trusted fixed files")
+        within(len(queue_raw) <= JSON_LIMIT and len(day_raw) <= limit, "publication exceeds transfer capacity")
+        env = trust["environment"]
+        for kind, raw, name, mime in (
+            ("queue", queue_raw, "aut017-queue.json", "application/json"),
+            ("day", day_raw, "aut017-requests.zip", "application/zip"),
+        ):
+            fixed_file(*observation[kind], raw, trust[kind + "_id"], trust["parent_id"], env, name, mime)
+        queue = c.parse(queue_raw)
+        schema("content/aut017-queue-1.schema.json", queue)
+        date = c.instant(started).astimezone(JST).date().isoformat()
+        c.require(c.fields(queue, CONTEXT) == {"environment": env, "production_date": date}, "wrong environment/JST day")
+        day_ref = queue["day_zip"]
+        c.require(day_ref == c.file_record(day_raw) | {"file_id": trust["day_id"], "version": observation["day"][0]["version"]},
+                  "day ZIP reference mismatch")
+        entries = queue["requests"]
+        c.require(sum(row["question_count"] for row in entries) <= 500
+                  and len({row["request_uuid"] for row in entries}) == len(entries), "day reservation bounds")
+        for order, row in enumerate(entries, 1):
+            c.require(row["order"] == order and row["skill_sha"] == trust["skill_sha"] and row["quality_rule"] == RULE
+                      and row["submission"]["folder_id"] == trust["folder_id"]
+                      and row["request"]["path"] == f"requests/{row['request_uuid']}.zip", "queue request identity")
+        day_names = {"manifest.json", "support.zip"} | {row["request"]["path"] for row in entries}
+        archives = members(day_raw, day_names, limit, {"manifest.json": JSON_LIMIT})
+        day_manifest = archives.pop("manifest.json")
+        day = c.parse(day_manifest)
+        c.require(day == c.fields(queue, (*CONTEXT, "support", "requests")) | {"format": "aut017-day-1"},
+                  "day manifest mismatch")
+        support = archives.pop("support.zip")
+        c.require(c.file_record(support) == c.fields(day["support"], ("sha256", "size")), "shared support mismatch")
+        self.support = c.read_support(support, env, limit, batch=True)
+        manifest, authoring, coverage, projection = self.support
+        self.proof = c.fields(manifest, ("snapshot_id", "acquired_at", "generated_at", "files", "counts", "projection"))
+        self.rows = {f"{kind}/{i}": row for kind, rows in (
+            ("registered", authoring["questions"]), ("prior", projection["rows"])
+        ) for i, row in enumerate(rows, 1)}
+        # Nested members count against the same expansion budget used when issuing the day.
+        expanded = len(day_manifest)
+        with zipfile.ZipFile(io.BytesIO(support)) as archive:
+            c.require(all(row.filename == row.orig_filename for row in archive.infolist()), "unsafe support member")
+            expanded += sum(row.file_size for row in archive.infolist())
+        self.requests = []
+        for entry in entries:
+            ref = entry["request"]
+            raw = archives[ref["path"]]
+            c.require(c.file_record(raw) == c.fields(ref, ("sha256", "size")), "request ZIP reference mismatch")
+            request_raw = members(raw, {"request.json"}, limit, {"request.json": JSON_LIMIT})["request.json"]
+            expanded += len(request_raw)
+            within(expanded <= limit, "nested day expansion exceeds capacity")
+            request = c.parse(request_raw)
+            schema("content/aut017-request-1.schema.json", request)
+            c.require(c.fields(request, (*CONTEXT, "support", *IDENTITY)) ==
+                      c.fields(queue, (*CONTEXT, "support")) | c.fields(entry, IDENTITY)
+                      and request["settings"]["exam_version_code"] == request["exam"]
+                      and c.digest(request["settings"]) == request["profile_sha256"], "request/settings binding mismatch")
+            self.requests.append((request, ref["sha256"], scopes(request, authoring, coverage)))
+        queue_ref = c.file_record(queue_raw) | {"file_id": trust["queue_id"], "version": observation["queue"][0]["version"]}
+        self.originals = {"queue": queue_ref, "day_zip": day_ref, "support": queue["support"]}
+        self.observation = observation
+        self.started = started

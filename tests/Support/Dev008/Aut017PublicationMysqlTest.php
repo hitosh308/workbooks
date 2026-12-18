@@ -334,5 +334,25 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             $request->close();
         }
         $archive->close();
+
+        $queuePath = $this->work . '/test-queue.json';
+        $this->write($queuePath, $remote['aut017-queue-file']);
+        $this->runProducer(['publication', $queuePath, $this->work . '/test-day.zip', $date . 'T00:00:00Z']);
+    }
+
+    public function testAut017WorkWithSimulatedAi(): void
+    {
+        $this->runProducer([]);
+    }
+
+    /** @param list<string> $arguments Python acceptance entry point arguments. */
+    private function runProducer(array $arguments): void
+    {
+        $output = [];
+        $command = 'PHP_CLI=' . escapeshellarg(PHP_BINARY) . ' python3 -B '
+            . escapeshellarg(ROOT . '/tools/content/tests/aut017_acceptance.py') . ' '
+            . implode(' ', array_map('escapeshellarg', $arguments)) . ' 2>&1';
+        exec($command, $output, $status);
+        self::assertSame(0, $status, implode("\n", $output));
     }
 }
