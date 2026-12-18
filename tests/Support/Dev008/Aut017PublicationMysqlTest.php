@@ -8,6 +8,7 @@ use App\Service\Admin\AdminDenied;
 use App\Service\Admin\AdminPassword;
 use App\Service\Admin\AutProduction;
 use App\Service\Admin\CatalogImport;
+use App\Service\Content\AutQualityRule;
 use App\Service\Deletion\MemberAdmission;
 use App\Service\Drive\Aut017Publication;
 use App\Service\Drive\DriveFailure;
@@ -101,6 +102,8 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         $job = static fn(int $id): array => $db->execute('SELECT * FROM aut_jobs WHERE id=?', [$id])->fetch('assoc');
         $dayA = $reserve('a017-2026', $date, 11);
         $dayZ = $reserve('z017-2026', $date, 6);
+        $nextDate = '2031-01-07';
+        $nextJob = $reserve('a017-2026', $nextDate, 2);
         $pending = $reserve('p017-2027', $date, 2, false);
         $db->execute("UPDATE aut_profiles p JOIN aut_jobs j ON j.profile_id=p.id
             JOIN aut_profile_revisions r ON r.profile_id=p.id SET p.active_revision_id=r.id,p.enabled=1
@@ -122,7 +125,11 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             $system(['skill_version' => str_repeat('a', 40)]);
             self::assertSame('BLOCKED', $publish()['state']);
             self::assertStringContainsString('aut017_quality', $job($dayA)['issued_conditions']);
-            $system(['quality_rule_version' => 'CNT-TEST-1.0']);
+            $system(['quality_rule_version' => AutQualityRule::VERSION]);
+            self::assertSame('BLOCKED', $publish()['state']);
+            self::assertStringContainsString('aut017_quality', $job($dayA)['issued_conditions']);
+            self::assertSame([], $this->history);
+            $system(['quality_rule_version' => AutQualityRule::BATCH]);
             $updated = $docs['a017-']['aut_production'][0];
             $updated['formats'][0]['weight'] = 3;
             $save(['format' => 'certification-catalog-2', 'certification_code' => 'a017-sky-observation',
@@ -218,7 +225,34 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             } catch (AdminDenied $error) {
                 self::assertSame(409, $error->getCode());
             }
+
             $mode = 'readback';
+            $priorIssuing = $job($dayA);
+            $priorPublication = json_decode($priorIssuing['issued_conditions'], true)['publication'];
+            $files = $remote;
+            $remoteVersions = $versions;
+            $requests = $this->history;
+            $sameDay = $clock;
+            $clock = $clock->modify('+1 day');
+            $blocked = $publish();
+            self::assertSame('BLOCKED', $blocked['state']);
+            self::assertSame('aut017_prior_issuing', $blocked['reason']);
+            self::assertSame($nextDate, $blocked['production_date']);
+            self::assertSame($date, $blocked['blocked_production_date']);
+            self::assertSame($date, (new AutProduction($db))->priorIssuingDay($nextDate));
+            self::assertSame($requests, $this->history);
+            self::assertSame($files, $remote);
+            self::assertSame($remoteVersions, $versions);
+            self::assertSame($priorIssuing, $job($dayA));
+            self::assertSame('RESERVED', $job($nextJob)['status']);
+            self::assertNull($job($nextJob)['issued_conditions']);
+            foreach (['zip' => 'zip_original', 'json' => 'queue_original'] as $extension => $key) {
+                $sha = $priorPublication[$key]['sha256Checksum'];
+                self::assertSame($sha, hash_file('sha256', $this->work . '/aut017-' . $sha . '.' . $extension));
+            }
+
+            // Replay the same failure on its original production date to exercise the allowed recovery path.
+            $clock = $sameDay;
             self::assertSame('ISSUED', $publish()['state']);
             self::assertSame('ALREADY_ISSUED', $publish()['state']);
             self::assertSame(['aut017-requests-file', 'aut017-requests-file', 'aut017-queue-file'], $patches);
@@ -238,10 +272,17 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                 'aut_production' => [$updated]]);
             self::assertSame('ALREADY_ISSUED', $publish()['state']);
             self::assertSame($prior, $job($dayA));
+            $priorZip = hash('sha256', $remote['aut017-requests-file']);
+            $clock = $clock->modify('+1 day');
+            self::assertNull((new AutProduction($db))->priorIssuingDay($nextDate));
+            self::assertSame('ISSUED', $publish()['state']);
+            self::assertSame('ISSUED', $job($nextJob)['status']);
+            self::assertSame(['aut017-requests-file', 'aut017-queue-file'], array_slice($patches, 3));
+            self::assertSame($nextDate, json_decode($remote['aut017-queue-file'], true)['production_date']);
+            self::assertSame($priorZip, hash_file('sha256', $this->work . '/aut017-' . $priorZip . '.zip'));
             $clock = $clock->modify('+1 day');
             self::assertSame('IDLE', $publish()['state']);
-            self::assertSame($date, json_decode($remote['aut017-queue-file'], true)['production_date']);
-            self::assertFileExists($this->work . '/aut017-' . hash('sha256', $remote['aut017-requests-file']) . '.zip');
+            self::assertSame($nextDate, json_decode($remote['aut017-queue-file'], true)['production_date']);
         } finally {
             $system(['enabled' => 0, 'skill_version' => null, 'quality_rule_version' => null]);
         }
@@ -261,6 +302,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         self::assertSame(['a017-sky-observation', 'z017-sky-observation'], array_column($queue['requests'], 'certification'));
         self::assertSame([11, 6], array_column($queue['requests'], 'question_count'));
         self::assertSame([2, 1], array_column($queue['requests'], 'profile_revision'));
+        self::assertSame([AutQualityRule::BATCH, AutQualityRule::BATCH], array_column($queue['requests'], 'quality_rule'));
         $archive = new ZipArchive();
         $this->write($this->work . '/test-day.zip', $bytes);
         self::assertTrue($archive->open($this->work . '/test-day.zip', ZipArchive::CHECKCONS));

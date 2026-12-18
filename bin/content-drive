@@ -360,7 +360,7 @@ if (in_array($command, ['queue-tick', 'queue-register', 'queue-recover-aut-req-0
             + ['change' => $result['operation'] ?? null, 'approval_ref' => $result['approval']['approval_ref'] ?? null]);
     }
 } elseif ($command === 'aut017-issue') {
-    $audit('succeeded', details: $result);
+    $audit(isset($result['reason']) ? 'blocked' : 'succeeded', $result['reason'] ?? null, details: $result);
 } else {
     $audit('succeeded');
 }

@@ -9,7 +9,7 @@
   "question_count": 1,
   "profile_revision": 1,
   "profile_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "quality_rule": "FIXTURE-1.0",
+  "quality_rule": "AUT012-PRE-1.0",
   "skill_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   "submission": {
     "folder_id": "staging-submissions-fixture"

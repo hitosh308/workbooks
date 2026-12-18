@@ -109,9 +109,11 @@ final class AdminAutProductionController extends AdminController
             $owner = $role === 'OWNER';
             $tab = $this->tab($query['tab'] ?? null);
             $page = AutProduction::positive($query['page'] ?? '1', intdiv(PHP_INT_MAX, AutProduction::PAGE_SIZE));
-            $tomorrow = AutProduction::today()->modify('+1 day');
+            $today = AutProduction::today();
+            $tomorrow = $today->modify('+1 day');
+            $blockedDate = $aut->priorIssuingDay($today->format('Y-m-d'));
             $path = self::PATH;
-            $data = compact('owner', 'path', 'tab', 'page', 'tomorrow');
+            $data = compact('owner', 'path', 'tab', 'page', 'tomorrow', 'blockedDate');
             if ($tab === 'history') {
                 $jobs = $aut->history($page);
                 $detail = isset($query['job']) ? $aut->historyDetail(AutProduction::positive($query['job'])) : null;

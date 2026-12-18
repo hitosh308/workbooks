@@ -58,7 +58,6 @@ final readonly class Aut017Jobs
         $eligible = [];
         $rejected = 0;
         $remaining = (int)$system['daily_question_limit'];
-        $quality = $system['quality_rule_version'];
         $edition = [];
         foreach ($rows as $row) {
             if (!self::unissued($row)) {
@@ -76,8 +75,7 @@ final readonly class Aut017Jobs
             $reason = match (true) {
                 !(bool)$system['enabled'] => 'aut017_stopped',
                 !AutQualityRule::validSkillCommit($system['skill_version']) => 'aut017_skill',
-                !is_string($quality) || preg_match('/\A[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}\z/', $quality) !== 1
-                    => 'aut017_quality',
+                $system['quality_rule_version'] !== AutQualityRule::BATCH => 'aut017_quality',
                 !(bool)$row['enabled'] => 'aut017_edition_disabled',
                 AutProduction::preparationIssues($row) !== [] => 'aut017_settings',
                 isset($edition[$profile]) => 'aut017_duplicate',

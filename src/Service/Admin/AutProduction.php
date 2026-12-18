@@ -51,6 +51,18 @@ final class AutProduction
         return $row;
     }
 
+    /** Identify the earliest unresolved issuance before the given JST production date. */
+    public function priorIssuingDay(string $date): ?string
+    {
+        $day = $this->db->execute(
+            "SELECT scheduled_on FROM aut_jobs WHERE scheduled_on<? AND status='ISSUING'
+             ORDER BY scheduled_on LIMIT 1",
+            [$date],
+        )->fetchColumn(0);
+
+        return is_string($day) ? $day : null;
+    }
+
     /** @return list<array<string,mixed>> */
     public function editions(?int $cert): array
     {

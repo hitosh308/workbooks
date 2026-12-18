@@ -21,6 +21,7 @@ final class Aut017Publication
 {
     private readonly Aut017Jobs $jobs;
     private readonly Aut017Package $packages;
+    private readonly AutProduction $production;
     private readonly string $work;
     private readonly string $date;
 
@@ -39,6 +40,7 @@ final class Aut017Publication
         $this->work = $private . '/drive-work';
         $this->jobs = new Aut017Jobs($db);
         $this->packages = new Aut017Package($this->work, $settings->maxBytes());
+        $this->production = new AutProduction($db);
         $this->date = $this->today();
     }
 
@@ -53,6 +55,10 @@ final class Aut017Publication
         QueueDocument::check(!$this->db->inTransaction(), 'aut017_transaction');
         $selection = $this->db->transactional(function (): array {
             $system = $this->jobs->system();
+            $blockedDate = $this->production->priorIssuingDay($this->date);
+            if ($blockedDate !== null) {
+                return ['blocked_date' => $blockedDate];
+            }
             $rows = $this->jobs->day($this->date);
             $fixed = [];
             foreach ($rows as $row) {
@@ -70,6 +76,9 @@ final class Aut017Publication
 
             return $this->jobs->candidates($rows, $system);
         });
+        if (isset($selection['blocked_date'])) {
+            return $this->blocked($selection['blocked_date']);
+        }
         if (isset($selection['fixed'])) {
             $fixed = $selection['fixed'];
             if (!in_array('ISSUING', array_column($fixed, 'job_status'), true)) {
@@ -96,6 +105,9 @@ final class Aut017Publication
                 @unlink($file);
             }
             @rmdir($directory);
+        }
+        if (isset($ready['blocked_date'])) {
+            return $this->blocked($ready['blocked_date']);
         }
         if ($ready['fixed'] === []) {
             return $this->result('BLOCKED', rejected: $ready['rejected']);
@@ -158,13 +170,17 @@ final class Aut017Publication
      * Fix every eligible edition and the day archive in one DB commit.
      *
      * @param array<string,mixed> $input Verified support and Drive bases.
-     * @return array{fixed:array<int,array<string,mixed>>,rejected:int}
+     * @return array{fixed:array<int,array<string,mixed>>,rejected:int,blocked_date?:string}
      */
     private function freeze(string $directory, array $input): array
     {
         $this->run->admit();
         $system = $this->jobs->system();
         QueueDocument::check($this->today() === $this->date, 'aut017_date');
+        $blockedDate = $this->production->priorIssuingDay($this->date);
+        if ($blockedDate !== null) {
+            return ['fixed' => [], 'rejected' => 0, 'blocked_date' => $blockedDate];
+        }
         $rows = $this->jobs->day($this->date);
         foreach ($rows as $row) {
             QueueDocument::check((Aut017Jobs::conditions($row)['format'] ?? null) !== Aut017Package::DAY, 'busy');
@@ -372,7 +388,7 @@ final class Aut017Publication
     {
         $this->run->admit();
         QueueDocument::check($this->today() === $this->date, 'aut017_date');
-        QueueDocument::check((bool)(new AutProduction($this->db))->system()['enabled'], 'aut017_stopped');
+        QueueDocument::check((bool)$this->production->system()['enabled'], 'aut017_stopped');
     }
 
     /** @return array{environment:string,production_date:string} */
@@ -392,5 +408,11 @@ final class Aut017Publication
     private function result(string $state, int $issued = 0, int $rejected = 0): array
     {
         return ['state' => $state, 'issued' => $issued, 'rejected' => $rejected] + $this->context();
+    }
+
+    /** @return array<string,mixed> */
+    private function blocked(string $date): array
+    {
+        return $this->result('BLOCKED') + ['reason' => 'aut017_prior_issuing', 'blocked_production_date' => $date];
     }
 }
