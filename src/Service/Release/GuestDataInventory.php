@@ -205,6 +205,18 @@ final class GuestDataInventory
                         'catalog-draft-approve','catalog-draft-cancel',
                         'catalog-certification-create','catalog-certification-edit',
                         'catalog-category-create','catalog-category-edit','catalog-category-delete'))
+                OR (target_type IS NULL AND target_id IS NULL AND BINARY result='DENIED'
+                    AND BINARY action IN ('aut-production-reserve','aut-production-change','aut-production-cancel',
+                        'aut-production-retry','aut-production-stop','aut-production-resume',
+                        'aut-production-disable','aut-production-enable','aut-production-limit'))
+                OR (target_id IS NOT NULL AND BINARY result='OK' AND (
+                    BINARY target_type='aut_jobs' AND BINARY action IN ('aut-production-reserve',
+                        'aut-production-change','aut-production-cancel','aut-production-retry')
+                    OR BINARY target_type='aut_profiles' AND BINARY action IN ('aut-production-disable',
+                        'aut-production-enable')
+                    OR BINARY target_type='aut_system_settings' AND target_id=1
+                        AND BINARY action IN ('aut-production-stop','aut-production-resume','aut-production-limit')
+                ))
                 OR (target_id IS NOT NULL AND BINARY result='OK' AND (
                     BINARY action IN ('catalog-draft-save','catalog-draft-approve','catalog-draft-cancel')
                         AND BINARY target_type='catalog_import_items'

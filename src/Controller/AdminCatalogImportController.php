@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Controller;
 
 use App\Service\Admin\AdminDenied;
+use App\Service\Admin\AutProduction;
 use App\Service\Admin\CatalogImport;
 use App\Service\Admin\CatalogImportInput;
 use Cake\Datasource\ConnectionManager;
@@ -79,7 +80,7 @@ final class AdminCatalogImportController extends AdminController
             $db = ConnectionManager::get('default');
             $imports = new CatalogImport($db);
             if ($operation === 'confirm') {
-                return $this->confirm($imports, $json);
+                return $this->confirm($imports, new AutProduction($db), $json);
             }
             $preview = $imports->dryRun($this->token, $json);
             $confirmation = $preview['confirmation'];
@@ -102,7 +103,7 @@ final class AdminCatalogImportController extends AdminController
     }
 
     /** Verify the successful review before invoking the service, including on a receipt replay. */
-    private function confirm(CatalogImport $imports, string $json): Response
+    private function confirm(CatalogImport $imports, AutProduction $aut, string $json): Response
     {
         $confirmation = $this->request->getData('confirmation');
         $proof = $this->request->getData('proof');
@@ -123,7 +124,16 @@ final class AdminCatalogImportController extends AdminController
         );
         // The service has verified this document against the new or replayed receipt.
         $code = json_decode($json, true, 64, JSON_THROW_ON_ERROR)['certification_code'];
-        $this->set(compact('receipt', 'code'));
+        $reservable = [];
+        if (isset($receipt['aut_production'])) {
+            $system = $aut->system();
+            foreach ($aut->editions((int)$receipt['certification_id']) as $edition) {
+                if (AutProduction::reservable($system, $edition)) {
+                    $reservable[$edition['exam_code']] = $edition['profile_id'];
+                }
+            }
+        }
+        $this->set(compact('receipt', 'code', 'reservable'));
 
         return $this->render('complete');
     }

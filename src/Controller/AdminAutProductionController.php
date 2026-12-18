@@ -1,0 +1,210 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Controller;
+
+use App\Service\Admin\AdminDenied;
+use App\Service\Admin\AutProduction;
+use Cake\Database\Connection;
+use Cake\Datasource\ConnectionManager;
+use Cake\Http\Response;
+use Cake\Utility\Security;
+use Cake\Utility\Text;
+use RuntimeException;
+
+final class AdminAutProductionController extends AdminController
+{
+    public const PATH = '/admin/aut-production';
+    private const CAPACITY_DAYS = 14;
+    private const MUTATIONS = [
+        'reserve' => ['aut_jobs', false, '作問を予約しました。'],
+        'retry' => ['aut_jobs', false, '新しい作問予約を登録しました。'],
+        'change' => ['aut_jobs', false, '作問予約を変更しました。'],
+        'cancel' => ['aut_jobs', false, '作問予約を取り消しました。'],
+        'stop' => ['aut_system_settings', false, 'システム全体の自動作問を停止しました。'],
+        'resume' => ['aut_system_settings', true, 'システム全体の自動作問を再開しました。'],
+        'disable' => ['aut_profiles', false, '試験版の自動作問を無効にしました。'],
+        'enable' => ['aut_profiles', true, '試験版の自動作問を有効にしました。'],
+        'limit' => ['aut_system_settings', true, '日次制作上限を変更しました。'],
+    ];
+
+    /** Display the booking, execution or settings tab after the shared administrator check. */
+    public function index(): Response
+    {
+        try {
+            $query = $this->request->getQueryParams();
+            $data = $this->page($query);
+            $saved = $query['saved'] ?? null;
+            $proof = $query['proof'] ?? null;
+            if (
+                is_string($saved) && isset(self::MUTATIONS[$saved]) && is_string($proof)
+                && hash_equals($this->noticeProof($saved), $proof)
+            ) {
+                $data['notice'] = self::MUTATIONS[$saved][2];
+            }
+            $this->set($data);
+
+            return $this->render('index');
+        } catch (AdminDenied $error) {
+            return $this->rejected($error);
+        }
+    }
+
+    /** Apply the route's action with the required OWNER authentication and audit. */
+    public function change(string $operation): Response
+    {
+        [$target, $reauthenticate] = self::MUTATIONS[$operation];
+        $input = $this->request->getData();
+        $password = $input['current'] ?? '';
+        $tab = $target === 'aut_jobs' ? 'reservations' : 'settings';
+        try {
+            $this->auth->importOperation(
+                $this->token,
+                'aut-production-' . $operation,
+                fn() => $this->production()->apply($operation, $input),
+                password: $reauthenticate ? (is_string($password) ? $password : '') : null,
+                targetType: $target,
+                ownerOnly: true,
+                reauthenticateOwner: $reauthenticate,
+            );
+        } catch (AdminDenied $error) {
+            if (in_array($error->getCode(), [401, 403, 404], true)) {
+                return $this->rejected($error);
+            }
+            $query = ['tab' => $tab];
+            if (in_array($operation, ['reserve', 'retry'], true)) {
+                try {
+                    AutProduction::range($input['from'] ?? null, $input['to'] ?? null);
+                    $query += array_intersect_key($input, array_flip(['from', 'to', 'profile', 'count']));
+                    if ($operation === 'retry') {
+                        $query['retry'] = $input['job'];
+                    }
+                } catch (AdminDenied) {
+                    // Render the unfiltered page and its validation error.
+                }
+            }
+            try {
+                $data = $this->page($query);
+            } catch (AdminDenied $viewError) {
+                return $this->rejected($viewError);
+            }
+            $this->set($data + ['message' => $error->getMessage()]);
+            $this->setResponse($this->response->withStatus($error->getCode()));
+
+            return $this->render('index');
+        }
+
+        $query = http_build_query(['tab' => $tab, 'saved' => $operation, 'proof' => $this->noticeProof($operation)]);
+
+        return $this->response->withStatus(303)->withLocation(self::PATH . '?' . $query);
+    }
+
+    /**
+     * @param array<string,mixed> $query Submitted page filters.
+     * @return array<string,mixed>
+     */
+    private function page(array $query): array
+    {
+        return $this->auth->contentScreen($this->token, function (string $role) use ($query): array {
+            $aut = $this->production();
+            $owner = $role === 'OWNER';
+            $tab = $this->tab($query['tab'] ?? null);
+            $page = AutProduction::positive($query['page'] ?? '1', intdiv(PHP_INT_MAX, AutProduction::PAGE_SIZE));
+            $tomorrow = AutProduction::today()->modify('+1 day');
+            $path = self::PATH;
+            $data = compact('owner', 'path', 'tab', 'page', 'tomorrow');
+            if ($tab === 'history') {
+                $jobs = $aut->history($page);
+                $detail = isset($query['job']) ? $aut->historyDetail(AutProduction::positive($query['job'])) : null;
+
+                return $data + compact('jobs', 'detail');
+            }
+            $cert = isset($query['cert']) ? AutProduction::positive($query['cert']) : null;
+            $system = $aut->system();
+            $editions = $aut->editions($cert);
+            $data += compact('system', 'editions', 'cert');
+            if ($tab === 'settings') {
+                $profiles = array_values(array_map('intval', array_filter(array_column($editions, 'profile_id'))));
+                $pending = [];
+                foreach ($aut->pending($profiles) as $candidate) {
+                    $pending[$candidate['profile_id']][] = $candidate;
+                }
+
+                return $data + compact('pending');
+            }
+
+            return $data + $this->reservations($aut, $query, $owner, $page);
+        });
+    }
+
+    /**
+     * @param array<string,mixed> $query Submitted scheduling filters.
+     * @return array<string,mixed>
+     */
+    private function reservations(AutProduction $aut, array $query, bool $owner, int $page): array
+    {
+        $retry = null;
+        if ($owner && isset($query['retry'])) {
+            $retry = $aut->historyDetail(AutProduction::positive($query['retry']));
+            if (!AutProduction::retryable($retry['status'])) {
+                throw new AdminDenied('失敗・一部完了した依頼のみ再予約できます。', 409);
+            }
+        }
+
+        $tomorrow = AutProduction::today()->modify('+1 day')->format('Y-m-d');
+        $from = $query['from'] ?? $tomorrow;
+        $to = $query['to'] ?? $from;
+        [$start, $end] = AutProduction::range($from, $to);
+        $days = (int)$start->diff($end)->days + 1;
+        $capacityPage = min(
+            AutProduction::positive($query['capacity_page'] ?? '1'),
+            (int)ceil($days / self::CAPACITY_DAYS),
+        );
+        $first = $start->modify('+' . (($capacityPage - 1) * self::CAPACITY_DAYS) . ' days');
+        $last = min($end, $first->modify('+' . (self::CAPACITY_DAYS - 1) . ' days'));
+        $dates = iterator_to_array(AutProduction::dates($first, $last));
+        $usage = array_column($aut->capacity($dates[0], $last->format('Y-m-d')), 'occupied', 'scheduled_on');
+        $moreDays = $last < $end;
+        $selected = $retry['profile_id'] ?? ($query['profile'] ?? null);
+        $count = $query['count'] ?? $retry['question_count'] ?? 1;
+        $groups = $aut->reservations($page);
+        $uuid = Text::uuid();
+
+        return compact(
+            'retry',
+            'from',
+            'to',
+            'dates',
+            'usage',
+            'capacityPage',
+            'moreDays',
+            'selected',
+            'count',
+            'groups',
+            'uuid',
+        );
+    }
+
+    /** Confirm the redirect originated in this administrator session without opening a PHP session. */
+    private function noticeProof(string $operation): string
+    {
+        return hash_hmac('sha256', 'aut-production:' . $operation . ':' . $this->token, Security::getSalt());
+    }
+
+    /** Resolve a permitted tab after authenticating the request. */
+    private function tab(mixed $tab): string
+    {
+        return in_array($tab, ['history', 'settings'], true) ? $tab : 'reservations';
+    }
+
+    /** Use the writer shared by the existing authorization transaction. */
+    private function production(): AutProduction
+    {
+        $db = ConnectionManager::get('default');
+        if (!$db instanceof Connection) {
+            throw new RuntimeException('AUT production database unavailable.');
+        }
+
+        return new AutProduction($db);
+    }
+}

@@ -142,8 +142,17 @@ final class AdminAuth
         string $targetType = 'import_batch',
         ?Closure $beforeTransaction = null,
         bool $ownerOnly = false,
+        bool $reauthenticateOwner = true,
     ): mixed {
-        return $this->operation(function () use ($token, $action, $work, $password, $targetType, $ownerOnly) {
+        return $this->operation(function () use (
+            $token,
+            $action,
+            $work,
+            $password,
+            $targetType,
+            $ownerOnly,
+            $reauthenticateOwner,
+        ) {
             if ($ownerOnly || str_starts_with($action, 'catalog-')) {
                 // Take the directory lock before account and catalog locks, including global receipt UUIDs.
                 $this->lockDirectory();
@@ -152,7 +161,7 @@ final class AdminAuth
             if ($ownerOnly && $session['role'] !== 'OWNER') {
                 $this->deny((int)$session['id'], $action, 403);
             }
-            if ($password !== null || $ownerOnly) {
+            if ($password !== null || ($ownerOnly && $reauthenticateOwner)) {
                 $this->verify($session, $password ?? '', $action);
             }
             $actor = (int)$session['id'];
@@ -169,15 +178,16 @@ final class AdminAuth
             if (is_array($result) && ($result['replayed'] ?? false) === true) {
                 return $result;
             }
+            $auditContext = str_starts_with($action, 'catalog-') || str_starts_with($action, 'aut-production-');
             $this->audit(
                 $actor,
                 $action,
                 $target,
                 in_array($outcome, ['INVALID', 'FAILED'], true) ? 'DENIED' : 'OK',
-                reason: $targetType === 'member' || str_starts_with($action, 'catalog-')
+                reason: $targetType === 'member' || $auditContext
                     ? ($result['reason'] ?? null) : null,
                 targetType: $targetType,
-                context: str_starts_with($action, 'catalog-') ? ($result['context'] ?? []) : [],
+                context: $auditContext ? ($result['context'] ?? []) : [],
             );
 
             return $result;
@@ -494,7 +504,8 @@ final class AdminAuth
             'INSERT INTO admin_audit_logs (admin_id,action,target_type,target_id,result,details,created)
             VALUES (?,?,?,?,?,?,UTC_TIMESTAMP(6))',
             [$actor, $action, $target === null ? null : $targetType, $target, $result,
-                $reason === null ? null : json_encode(['reason' => $reason] + $context, JSON_THROW_ON_ERROR)],
+                $reason === null && $context === [] ? null
+                    : json_encode(($reason === null ? [] : ['reason' => $reason]) + $context, JSON_THROW_ON_ERROR)],
         );
     }
 

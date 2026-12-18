@@ -112,7 +112,7 @@ def verify(origin, container, executable, directory, pin):
 
         def check_menu(p):
             paths = ["/admin" + suffix for suffix in ("", "/certifications", "/exam-versions", "/questions",
-                     "/categories", "/question-reports", "/members", "/accounts")]
+                     "/aut-production", "/categories", "/question-reports", "/members", "/accounts")]
             catalog = ["/admin/catalog/" + suffix for suffix in ("integrated-imports", "imports", "drafts")]
             questions = ["/admin/imports", "/admin/quality"]
             for path in paths + catalog + questions:
@@ -322,10 +322,14 @@ def verify(origin, container, executable, directory, pin):
                    "WHERE l.action='init' AND l.result='OK' AND a.login_id='root'").strip() == "1"
         assert "assignment" in audit
         assert "DENIED" in audit and all(value not in audit for value in (recovery, root_pw, root_temp, reset, new_pw))
+        assert show(old, "/admin/accounts") == 200
+        scheduler, scheduler_pw = page(), token_hex(24)
+        scheduler_temp = issued(action(old, "add", recovered_pw, "scheduler", "OWNER"))
+        activate(scheduler, "scheduler", scheduler_temp, scheduler_pw)
         verify_bulk(origin, container, catalog_manager, catalog_pw, old, recovered_pw, page())
-        verify_integrated(origin, container, old, recovered_pw, catalog_manager, page())
+        verify_integrated(origin, container, scheduler, scheduler_pw, catalog_manager, page(), directory / "cert.pem")
         verify_workspace(origin, container, old, catalog_manager, page())
-        secrets = [recovery, root_pw, root_temp, reset, new_pw, temp, superseded,
+        secrets = [recovery, root_pw, root_temp, reset, new_pw, temp, superseded, scheduler_temp, scheduler_pw,
                    next(c["value"] for c in cookies if c["name"] == "__Host-workbooks-admin")]
         for log in [directory / "server.log", *Path("logs").glob("*.log")]:
             contents = log.read_bytes()
@@ -359,6 +363,13 @@ def verify_guest(origin, container, executable, directory, pin):
             response = owner.goto(origin + path)
             assert response.ok, (path, response.status, response.text()[:250])
             assert owner.locator('aside a[href="/admin/members"], aside a[href="/admin/question-reports"]').count() == 0
+        assert owner.goto(origin + "/admin/aut-production?tab=settings").ok
+        submit("/admin/aut-production/resume", 303, expected="0", current=password)
+        assert owner.goto(origin + "/admin/aut-production?tab=settings").ok
+        submit("/admin/aut-production/stop", 303, expected="1")
+        assert owner.goto(origin + "/admin/aut-production").ok
+        assert sql(container, "SELECT COUNT(*) FROM admin_audit_logs "
+                   "WHERE target_type='aut_system_settings' AND result='OK'").strip() == "2"
         for path in ("/admin/members", "/admin/question-reports", "/admin/members/1"):
             assert owner.request.get(origin + path).status == 404
             assert owner.request.post(origin + path, form={"current": password}).status == 404

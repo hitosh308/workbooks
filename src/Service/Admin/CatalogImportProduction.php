@@ -35,7 +35,7 @@ final class CatalogImportProduction
                 continue;
             }
             $examId = (int)$exam['id'];
-            $warnings = $this->preparation($settings, $examId, $path, $code);
+            $warnings = self::preparation($settings, $examId, $path, $code, $this);
             $this->revision($settings, $exam, $path, $warnings);
         }
     }
@@ -44,8 +44,13 @@ final class CatalogImportProduction
      * @param array<string,mixed> $settings
      * @return list<string>
      */
-    private function preparation(array $settings, int $exam, string $path, string $code): array
-    {
+    public static function preparation(
+        array $settings,
+        int $exam = 0,
+        string $path = '',
+        string $code = '',
+        ?self $validation = null,
+    ): array {
         $formats = array_column($settings['formats'] ?? [], 'code');
         $allocations = $settings['allocations'] ?? [];
         $official = $settings['official_references'] ?? [];
@@ -65,8 +70,8 @@ final class CatalogImportProduction
             $domains = $row['domain_codes'];
             $formatCodes = $row['format_codes'] ?? $formats;
             foreach ($formatCodes as $formatCode) {
-                if (!in_array($formatCode, $formats, true)) {
-                    $this->plan->error(
+                if ($validation !== null && !in_array($formatCode, $formats, true)) {
+                    $validation->plan->error(
                         "$allocationPath/format_codes",
                         'aut_production',
                         $code,
@@ -76,10 +81,10 @@ final class CatalogImportProduction
                 $coveredFormats[$formatCode] = true;
             }
             foreach ($domains as $j => $domain) {
-                $this->reference(
+                $validation?->reference(
                     "$allocationPath/domain_codes/$j",
                     $code,
-                    fn() => $this->master->productionKnowledge($exam, $domain, $row['knowledge_code']),
+                    fn() => $validation->master->productionKnowledge($exam, $domain, $row['knowledge_code']),
                 );
             }
             $covered = [];
@@ -87,7 +92,7 @@ final class CatalogImportProduction
                 $domain = $source['domain_code'];
                 $evidencePath = "$allocationPath/evidence/$j";
                 if ($domain !== null && !in_array($domain, $domains, true)) {
-                    $this->plan->error(
+                    $validation?->plan->error(
                         $evidencePath,
                         'aut_production',
                         $code,
@@ -95,10 +100,10 @@ final class CatalogImportProduction
                     );
                     continue;
                 }
-                $this->reference(
+                $validation?->reference(
                     $evidencePath,
                     $code,
-                    fn() => $this->master->productionSource(
+                    fn() => $validation->master->productionSource(
                         $exam,
                         $source['source_code'],
                         $domain,
@@ -120,10 +125,10 @@ final class CatalogImportProduction
         }
         foreach ($official as $i => $row) {
             if (isset($row['source_code'])) {
-                $this->reference(
+                $validation?->reference(
                     "$path/official_references/$i/source_code",
                     $code,
-                    fn() => $this->master->productionSource($exam, $row['source_code']),
+                    fn() => $validation->master->productionSource($exam, $row['source_code']),
                 );
             }
             $verified = match ($row['status']) {
