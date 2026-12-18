@@ -6,7 +6,12 @@ $operations = [
     'ERROR' => ['エラー', 'text-bg-danger'],
 ];
 [$operation, $badge] = $operations[$detail['operation']];
-$destinations = ['MASTER' => 'マスターへ直接反映', 'DRAFT' => '表示情報の下書き'];
+$destinations = [
+    'MASTER' => 'マスターへ直接反映',
+    'DRAFT' => '表示情報の下書き',
+    'AUT_APPROVED' => '承認済みの作問設定',
+    'AUT_PENDING' => '未承認の作問設定候補・予約不可',
+];
 $destination = $destinations[$detail['destination']] ?? '未確定';
 $format = static fn(mixed $value): string => json_encode(
     $value,
@@ -14,7 +19,7 @@ $format = static fn(mixed $value): string => json_encode(
 );
 ?>
 <details class="admin-action text-break mb-2" data-path="<?= h($detail['path']) ?>"
-    <?= $detail['operation'] === 'ERROR' ? 'open' : '' ?>>
+    <?= $detail['operation'] === 'ERROR' || $detail['destination'] === 'AUT_PENDING' ? 'open' : '' ?>>
     <summary class="text-break">
         <span class="badge <?= h($badge) ?>"><?= h($operation) ?></span>
         <?php if ($detail['warnings']) : ?>

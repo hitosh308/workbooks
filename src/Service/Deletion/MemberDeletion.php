@@ -648,7 +648,12 @@ final class MemberDeletion
         if ($catalogInstalled) {
             $expectedMaterials += GuestDataInventory::CATALOG_COLUMNS;
             ksort($expectedMaterials, SORT_STRING);
-            GuestSchema::verify($driver, GuestSchema::mysqlVersion($driver), allowSeedLedger: true);
+            GuestSchema::verify(
+                $driver,
+                GuestSchema::mysqlVersion($driver),
+                expectedGeneration: GuestDataInventory::autProductionInstalled($driver) ? 22 : 21,
+                allowSeedLedger: true,
+            );
         }
         if (
             array_map('intval', array_column($materialColumns, 'n', 'TABLE_NAME')) !== $expectedMaterials

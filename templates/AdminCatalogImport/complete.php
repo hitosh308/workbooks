@@ -15,6 +15,22 @@ $cert = (int)$receipt['certification_id'];
     <dt class="col-sm-4">表示情報の下書き</dt>
     <dd class="col-sm-8"><?= count($receipt['draft_ids']) ?>件</dd>
 </dl>
+<?php if (!empty($receipt['aut_production'])) : ?>
+    <h2 class="h5">作問設定の登録結果</h2>
+    <ul>
+        <?php foreach ($receipt['aut_production'] as $production) : ?>
+            <li><code><?= h($production['exam_version_code']) ?></code> 作問設定 第<?= h($production['revision_no']) ?>版
+                <?= $production['approval_status'] === 'APPROVED' ? '承認済み' : '未承認（この候補は予約不可）' ?>
+                <?php if ($production['preserved_active']) : ?>
+                    （有効な設定 第<?= h($production['active_revision_no']) ?>版を維持）
+                <?php endif; ?>
+                <?php if (!$production['changed']) : ?>
+                    （変更なし）
+                <?php endif; ?>
+            </li>
+        <?php endforeach; ?>
+    </ul>
+<?php endif; ?>
 <?php if ($receipt['draft_ids']) : ?>
     <p>表示情報を公開するには、明細ごとに差分を確認して個別承認します。</p>
     <p><a href="/admin/catalog/drafts?batch=<?= h($receipt['id']) ?>&amp;cert=<?= $cert ?>">この受付の下書き一覧</a></p>

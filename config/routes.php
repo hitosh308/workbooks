@@ -155,7 +155,7 @@ return function (RouteBuilder $routes): void {
         $builder->connect('/admin/catalog/integrated-imports', 'AdminCatalogImport::index')
             ->setMethods(['GET', 'HEAD', 'POST']);
         $builder->get('/admin/catalog/integrated-imports/examples/{kind}', 'AdminCatalogImport::example')
-            ->setPatterns(['kind' => 'create|patch'])->setPass(['kind']);
+            ->setPatterns(['kind' => '(?:create|patch)(?:-v2)?'])->setPass(['kind']);
         $builder->connect('/admin/catalog/imports', 'AdminPresentation::imports')->setMethods(['GET', 'HEAD', 'POST']);
         $builder->get('/admin/catalog/drafts', 'AdminPresentation::drafts');
         $builder->connect('/admin/catalog/drafts/{item}', 'AdminPresentation::draft')

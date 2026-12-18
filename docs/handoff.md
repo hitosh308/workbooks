@@ -1,8 +1,8 @@
 # Codex引継ぎ
 ## 現在の作業状況
 
+- AUT-017-08A（`feature/aut-017-08a`、基準main `f51ccbf34`）は作問DB 5テーブルと統合JSON版2、OWNERの作問設定承認を実装。新基盤は無効で初期化。次回はPR最新HEADの全回帰CI・実測時間とPM・オーナーレビューを確認する。[仕様・試験](aut-017.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Faut-017-08a) · [基準CI](https://github.com/hitosh308/workbooks/actions/runs/50016284110)
 - IMP-AD-008（`feature/imp-ad-008`、基準main `653ce7a`）はS051の自動作問を20問ずつの一覧にし、ページをまたぐ選択、資格・試験版ごとの初公開確認、公開結果の要約を追加。手動レビューと履歴・証跡は問題管理の別タブから開く。次回はPRのCI結果とPMレビューを確認する。[操作・画面・受入](imp-ad-008.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ad-008)
-
 - IMP-UI-010（`feature/imp-ui-010`、基準main `ef3936b5`）はトップのH1・説明文・SEO情報を更新。隔離ChromiumでPC 1280・1407pxの1行表示、390pxと320px・文字サイズ200%の折り返し、資格検索と演習再開を確認。次回はPR最新HEADの全回帰CI・実測時間とオーナーレビューを確認する。[実装・検証・画面キャプチャ](imp-ui-010.md) · [レビュー用PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ui-010)
 - DEV-021-STG-OPEN01（`feature/dev-021-stg-open01`、基準main `b18a5399`）は検証専用の一般閲覧・動的サイトマップ・Basicへの切戻しを実装。次回はPR最新HEADの全回帰・実測時間、PMレビューとオーナー承認を確認する。実機での認証解除と再開はそれぞれ個別承認後の工程。[切替・切戻し手順](deployment.md#dev-021-stg-open01-検証環境の一般閲覧切替) · [設計と残存リスク](dev-021.md#dev-021-stg-open01-一般閲覧の設計)
 - IMP-UI-009は [PR #146](https://github.com/hitosh308/workbooks/pull/146) でmainに統合済み（`b18a5399`）。復習を本人の資格ごとのダッシュボードに変更。[実装・検証・画面キャプチャ](imp-ui-009.md)

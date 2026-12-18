@@ -45,6 +45,55 @@ final class CatalogImportInputTest extends TestCase
         self::assertSame($book['offers'][0]['affiliate_url'], PresentationInput::offer($book['offers'][0])['affiliate_url']);
     }
 
+    public function testProductionExamplesUseV2AndDescribeDifferentPublicationStates(): void
+    {
+        $document = CatalogImportInput::parse(self::example(CatalogImportInput::AUT_FORMAT . '.create'));
+        self::assertCount(2, $document->exam_versions);
+        self::assertCount(2, $document->aut_production);
+        self::assertSame([2, 3, 4, 5, 5], array_column($document->aut_production[0]->formats, 'choice_count'));
+        self::assertSame('NOT_PUBLISHED', $document->aut_production[0]->official_references[0]->status);
+        self::assertSame('UNVERIFIED', $document->aut_production[1]->official_references[0]->status);
+        $patch = CatalogImportInput::parse(self::example(CatalogImportInput::AUT_FORMAT . '.patch'));
+        self::assertFalse(property_exists($patch, 'exam_versions'));
+        self::assertSame(3, $patch->aut_production[0]->formats[2]->weight);
+    }
+
+    public function testProductionRejectsInvalidFormatsAndServerOwnedFields(): void
+    {
+        $format = [
+            'code' => 'selection', 'question_type' => 'MULTIPLE', 'choice_count' => 5,
+            'correct_count' => ['min' => 2, 'max' => 4], 'required_selection_count' => null, 'weight' => 1,
+        ];
+        $production = ['exam_version_code' => 'V1', 'formats' => [$format]];
+        $doc = ['format' => CatalogImportInput::AUT_FORMAT, 'aut_production' => [$production]];
+        self::assertSame(4, CatalogImportInput::parse(self::json($doc))->aut_production[0]->formats[0]->correct_count->max);
+        $invalidFormats = [
+            ['correct_count' => ['min' => 4, 'max' => 2]],
+            ['correct_count' => ['min' => 2, 'max' => 6]],
+            ['required_selection_count' => 2],
+            ['question_type' => 'SINGLE'],
+        ];
+        foreach ($invalidFormats as $invalid) {
+            $doc['aut_production'][0]['formats'] = [$invalid + $format];
+            self::reject(self::json($doc), '/aut_production/0/formats/0', 'selection');
+        }
+        $doc['aut_production'][0]['formats'] = [['choice_count' => 21] + $format];
+        self::reject(self::json($doc), '/aut_production/0/formats/0/choice_count', 'maximum');
+        $doc['aut_production'][0]['formats'] = [$format, $format];
+        self::reject(self::json($doc), '/aut_production/0/formats/1', 'duplicate_identity');
+        $doc['aut_production'] = [$production, $production];
+        self::reject(self::json($doc), '/aut_production/1', 'duplicate_identity');
+        foreach (['approved_by', 'approved', 'skill_commit', 'active_revision_id', 'enabled'] as $key) {
+            $doc['aut_production'] = [$production + [$key => 1]];
+            self::reject(self::json($doc), "/aut_production/0/$key", 'additionalProperties');
+        }
+        foreach (['body', 'choices', 'original'] as $key) {
+            $doc['aut_production'] = [$production + ['official_references' => [['status' => 'PUBLISHED', $key => 'x']]]];
+            self::reject(self::json($doc), "/aut_production/0/official_references/0/$key", 'additionalProperties');
+        }
+        self::reject(self::json(['aut_production' => []]), '/aut_production', 'additionalProperties');
+    }
+
     public function testPatchPreservesPropertyPresenceAndTypedValues(): void
     {
         $document = CatalogImportInput::parse(self::example(CatalogImportInput::FORMAT . '.patch'));

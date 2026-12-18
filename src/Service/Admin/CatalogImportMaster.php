@@ -48,6 +48,16 @@ final class CatalogImportMaster
      */
     private array $references = [];
 
+    /**
+     * @var array<string,true>
+     */
+    private array $newKnowledgeLinks = [];
+
+    /**
+     * @var array<int,array<int,list<array<string,mixed>>>>
+     */
+    private array $newSourceLinks = [];
+
     private int $nextId = 0;
     private int $cert = 0;
 
@@ -112,6 +122,63 @@ final class CatalogImportMaster
     public function certification(): array
     {
         return $this->required('certifications', ['code' => $this->input['certification_code']]);
+    }
+
+    /** Resolve an allocation against both persisted and staged domain/knowledge links. */
+    public function productionKnowledge(int $exam, string $domainCode, string $knowledgeCode): void
+    {
+        $domain = $this->required('exam_domains', ['exam_version_id' => $exam, 'code' => $domainCode]);
+        $knowledge = $this->required('knowledge_items', ['code' => $knowledgeCode]);
+        $this->checkProductionMaster($domain, $domainCode);
+        $this->checkProductionMaster($knowledge, $knowledgeCode);
+        $key = ['exam_domain_id' => (int)$domain['id'], 'knowledge_item_id' => (int)$knowledge['id']];
+        if (
+            !isset($this->newKnowledgeLinks[serialize($key)])
+            && $this->find('exam_domain_knowledge_items', $key) === null
+        ) {
+            throw new AdminDenied('対象分野に知識項目が関連付けられていません。', 422);
+        }
+    }
+
+    /** Check evidence by exact scope and location. An official source can be linked anywhere in the edition. */
+    public function productionSource(
+        int $exam,
+        string $code,
+        ?string $domainCode = null,
+        ?string $location = null,
+    ): void {
+        $source = $this->required('sources', ['code' => $code]);
+        $this->checkProductionMaster($source, $code);
+        $domain = $domainCode === null ? null :
+            (int)$this->required('exam_domains', ['exam_version_id' => $exam, 'code' => $domainCode])['id'];
+        $sourceId = (int)$source['id'];
+        $sql = 'SELECT * FROM exam_version_sources WHERE exam_version_id=? AND source_id=?';
+        $params = [$exam, $sourceId];
+        if ($location !== null) {
+            $sql .= ' AND exam_domain_id <=> ? AND BINARY reference_location=?';
+            array_push($params, $domain, $location);
+        } elseif ($source['source_type'] !== 'OFFICIAL') {
+            throw new AdminDenied('公式問題の根拠には公式資料を指定してください。', 422);
+        }
+        foreach ($this->newSourceLinks[$exam][$sourceId] ?? [] as $link) {
+            if (
+                $location === null
+                || ($link['exam_domain_id'] === $domain && $link['reference_location'] === $location)
+            ) {
+                return;
+            }
+        }
+        if (!$this->plan->rows($sql . ' ORDER BY id LIMIT 1', $params)) {
+            throw new AdminDenied('対象試験版・分野に根拠資料または参照箇所が登録されていません。', 422);
+        }
+    }
+
+    /** @param array<string,mixed> $row Resolved input or existing master. */
+    public function checkProductionMaster(array $row, string $code): void
+    {
+        if ($row['code'] !== $code || !in_array($row['status'], ['DRAFT', 'PUBLISHED'], true)) {
+            throw new AdminDenied('参照先の正式コード・状態を確認してください。', 422);
+        }
     }
 
     /**
@@ -472,6 +539,11 @@ final class CatalogImportMaster
             if (is_array($item)) {
                 $this->reserveReference($key, $item['reference_location']);
                 $display += ['verification_notes' => null, 'verified_at' => null];
+            } elseif ($group === 'knowledge') {
+                $this->newKnowledgeLinks[serialize($key)] = true;
+            }
+            if (isset($key['exam_version_id'], $key['source_id'])) {
+                $this->newSourceLinks[$key['exam_version_id']][$key['source_id']][] = $key;
             }
             $this->writes[] = [$table, 0, $key + $values, true];
         } elseif ($updatedAlias) {

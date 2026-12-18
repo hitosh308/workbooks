@@ -479,7 +479,7 @@ final class AdminAuth
     /**
      * Record controlled actions, internal IDs and the accepted form revision.
      *
-     * @param array<string,int|string> $context Verified content scope.
+     * @param array<string,mixed> $context Verified content scope and persisted outcome.
      */
     private function audit(
         ?int $actor,

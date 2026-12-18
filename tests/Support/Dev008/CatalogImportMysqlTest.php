@@ -8,6 +8,7 @@ use App\Service\Admin\AdminAuth;
 use App\Service\Admin\AdminDenied;
 use App\Service\Admin\AdminPassword;
 use App\Service\Admin\CatalogImport;
+use App\Service\Admin\CatalogImportInput;
 use App\Service\Admin\PresentationCatalog;
 use App\Service\Admin\PresentationDecisions;
 use App\Service\Deletion\MemberAdmission;
@@ -24,6 +25,7 @@ final class CatalogImportMysqlTest extends TestCase
     private Connection $db;
     private CatalogImport $service;
     private string $token;
+    private int $ownerId;
     private string $prefix;
 
     protected function setUp(): void
@@ -33,7 +35,7 @@ final class CatalogImportMysqlTest extends TestCase
         self::assertTrue(MemberAdmission::isolatedDatabase($this->db));
         self::assertEquals(1, $this->db->execute('SELECT @@skip_networking')->fetchColumn(0));
         $this->prefix = 'ci-' . bin2hex(random_bytes(5)) . '-';
-        [$this->token] = $this->admin('OWNER');
+        [$this->token, $this->ownerId] = $this->admin('OWNER');
         $this->service = new CatalogImport($this->db);
         $root = $this->prefix . 'natural-sciences';
         $this->db->execute("INSERT INTO categories (code,name,status,created,modified)
@@ -136,6 +138,195 @@ final class CatalogImportMysqlTest extends TestCase
             self::PASSWORD,
             'correction',
         ));
+    }
+
+    public function testProductionCreatesMultipleEditionsAndOwnerApprovalRequiresReauthentication(): void
+    {
+        $document = $this->example(format: CatalogImportInput::AUT_FORMAT);
+        $document['profile'] = $this->example()['profile'];
+        [$admin] = $this->admin('ADMIN');
+        $before = $this->snapshot();
+        $preview = $this->service->dryRun($admin, $this->json($document));
+        self::assertSame(200, $preview['status'], $this->json($preview));
+        self::assertSame($before, $this->snapshot());
+        $details = array_column($preview['details'], null, 'path');
+        self::assertSame('AUT_APPROVED', $details['/aut_production/0']['destination']);
+        self::assertSame('AUT_PENDING', $details['/aut_production/1']['destination']);
+        $this->denied(403, fn() => $this->service->confirm(
+            $admin,
+            $this->json($document),
+            $preview['confirmation'],
+            self::PASSWORD,
+            'correction',
+        ));
+        $this->denied(401, fn() => $this->service->confirm(
+            $this->token,
+            $this->json($document),
+            $preview['confirmation'],
+            'Incorrect fixture password',
+            'correction',
+        ));
+        $receipt = $this->confirm($document, $preview['confirmation']);
+        self::assertSame(['APPROVED', 'PENDING'], array_column($receipt['aut_production'], 'approval_status'));
+        self::assertSame([1, null], array_column($receipt['aut_production'], 'active_revision_no'));
+        $rows = $this->db->execute(
+            'SELECT p.enabled,p.active_revision_id,r.id,r.approved_by,r.approved_at,
+                (s.enabled AND p.enabled AND p.active_revision_id=r.id AND r.approval_status=\'APPROVED\') AS reservable
+             FROM aut_profiles p JOIN exam_versions e ON e.id=p.exam_version_id
+             JOIN aut_profile_revisions r ON r.profile_id=p.id CROSS JOIN aut_system_settings s
+             WHERE e.certification_id=? ORDER BY e.code',
+            [$receipt['certification_id']],
+        )->fetchAll('assoc');
+        self::assertEquals($this->ownerId, $rows[0]['approved_by']);
+        self::assertNotNull($rows[0]['approved_at']);
+        self::assertSame($rows[0]['id'], $rows[0]['active_revision_id']);
+        self::assertNull($rows[1]['approved_by']);
+        self::assertNull($rows[1]['approved_at']);
+        self::assertSame([0, 0], array_map('intval', array_column($rows, 'reservable')));
+        $review = $this->decisions()->review($receipt['draft_ids'][0]);
+        self::assertSame(CatalogImportInput::AUT_FORMAT, $review['item']['format']);
+        $this->approve($receipt['draft_ids'][0]);
+        $replay = $this->confirm($document, '');
+        self::assertTrue($replay['replayed']);
+        self::assertEquals($receipt['aut_production'], $replay['aut_production']);
+    }
+
+    public function testProductionUpdatesWholeRevisionAndPreservesActiveOnIncompleteInput(): void
+    {
+        $cert = $this->save($this->example())['certification_id'];
+        $create = $this->example(format: CatalogImportInput::AUT_FORMAT);
+        $first = ['format' => CatalogImportInput::AUT_FORMAT] + $this->patch([
+            'aut_production' => [$create['aut_production'][0]],
+        ]);
+        $initial = $this->save($first)['aut_production'][0];
+        self::assertSame(1, $initial['active_revision_no']);
+        $patch = $this->example('patch', CatalogImportInput::AUT_FORMAT);
+        self::assertSame(2, $this->save($patch)['aut_production'][0]['active_revision_no']);
+        $patch['request_id'] = Text::uuid();
+        $patch['aut_production'][0] = array_reverse($patch['aut_production'][0], true);
+        $same = $this->save($patch)['aut_production'][0];
+        self::assertSame(2, $same['revision_no']);
+        self::assertFalse($same['changed']);
+
+        $pending = $patch;
+        $pending['request_id'] = Text::uuid();
+        $pending['certification']['description'] = '資格情報は同時に反映される';
+        $pending['aut_production'][0]['official_references'] = [['status' => 'UNAVAILABLE']];
+        $preview = $this->service->dryRun($this->token, $this->json($pending));
+        $warning = array_column($preview['details'], null, 'path')['/aut_production/0'];
+        self::assertSame(200, $preview['status']);
+        self::assertContains('有効な設定版を維持し、この候補は未承認として保存します。', $warning['warnings']);
+        $receipt = $this->confirm($pending, $preview['confirmation']);
+        self::assertSame(3, $receipt['aut_production'][0]['revision_no']);
+        self::assertSame('PENDING', $receipt['aut_production'][0]['approval_status']);
+        self::assertSame(2, $receipt['aut_production'][0]['active_revision_no']);
+        self::assertTrue($receipt['aut_production'][0]['preserved_active']);
+        self::assertSame('資格情報は同時に反映される', $this->scalar('SELECT description FROM certifications WHERE id=?', [$cert]));
+
+        $before = $this->productionSnapshot($cert);
+        $omitted = array_diff_key($patch, ['aut_production' => true, 'certification' => true]);
+        $omitted['request_id'] = Text::uuid();
+        self::assertSame([], $this->save($omitted)['aut_production']);
+        $omitted['request_id'] = Text::uuid();
+        self::assertSame([], $this->save($omitted + ['aut_production' => []])['aut_production']);
+        self::assertSame($before, $this->productionSnapshot($cert));
+        self::assertSame([1, 2, 3], array_map('intval', array_column($before, 'revision_no')));
+        self::assertSame(['APPROVED', 'APPROVED', 'PENDING'], array_column($before, 'approval_status'));
+        self::assertSame([1, 3, 3], array_map(
+            static fn(array $row): int => json_decode($row['settings'], true, flags: JSON_THROW_ON_ERROR)['formats'][2]['weight'],
+            $before,
+        ));
+        self::assertEquals($receipt['aut_production'], $this->confirm($pending, '')['aut_production']);
+    }
+
+    public function testProductionRejectsInvalidReferencesAndDetectsChangesToTheReviewedPlan(): void
+    {
+        $this->save($this->example());
+        $foreign = $this->example(format: CatalogImportInput::AUT_FORMAT);
+        $foreign = json_decode(
+            str_replace($this->prefix, $this->prefix . 'other-', $this->json($foreign)),
+            true,
+            flags: JSON_THROW_ON_ERROR,
+        );
+        $this->save($foreign);
+        $patch = $this->example('patch', CatalogImportInput::AUT_FORMAT);
+        $bad = $patch;
+        $bad['aut_production'][0]['allocations'][0]['knowledge_code'] = $this->prefix . 'other-cloud-types';
+        $bad['aut_production'][0]['allocations'][0]['evidence'][0]['reference_location'] = 'unregistered location';
+        $bad['aut_production'][0]['allocations'][0]['format_codes'] = ['unknown-format'];
+        $bad['aut_production'][0]['official_references'][0]['source_code'] = $this->prefix . 'other-sky-syllabus';
+        $bad['aut_production'][] = ['exam_version_code' => $this->prefix . 'other-2026'];
+        $preview = $this->service->dryRun($this->token, $this->json($bad));
+        self::assertSame(422, $preview['status']);
+        self::assertNull($preview['confirmation']);
+        self::assertSame([
+            '/aut_production/0/allocations/0/format_codes', '/aut_production/0/allocations/0/domain_codes/0',
+            '/aut_production/0/allocations/0/evidence/0', '/aut_production/0/official_references/0/source_code',
+            '/aut_production/1/exam_version_code',
+        ], array_column(array_filter($preview['details'], static fn(array $r): bool => $r['operation'] === 'ERROR'), 'path'));
+        $this->denied(409, fn() => $this->confirm($bad, 'not a proof'));
+
+        $preview = $this->service->dryRun($this->token, $this->json($patch));
+        self::assertSame(200, $preview['status']);
+        $concurrent = $patch;
+        unset($concurrent['certification']);
+        $concurrent['request_id'] = Text::uuid();
+        $concurrent['aut_production'][0]['formats'][2]['weight'] = 2;
+        $this->save($concurrent);
+        $before = $this->snapshot(false);
+        $this->denied(409, fn() => $this->confirm($patch, $preview['confirmation']));
+        self::assertSame($before, $this->snapshot(false));
+    }
+
+    public function testProductionCanApprovePublishedReferenceMetadataWithoutAnItemIndex(): void
+    {
+        $document = $this->example(format: CatalogImportInput::AUT_FORMAT);
+        $official = $document['aut_production'][0]['official_references'][0];
+        $official['status'] = 'PUBLISHED';
+        $official['usage_terms'] = '公開元への参照による比較が可能。';
+        $official['verification_mode'] = 'RELATED_CANDIDATES';
+        $official['verification_evidence'] = '試験要項から試験版の公開案内と利用条件を確認。';
+        $document['aut_production'][0]['official_references'] = [$official];
+        $document['aut_production'][0]['allocations'][0]['format_codes'] =
+            array_column($document['aut_production'][0]['formats'], 'code');
+        $receipt = $this->save($document);
+        self::assertSame('APPROVED', $receipt['aut_production'][0]['approval_status']);
+        $stored = $this->scalar(
+            "SELECT JSON_UNQUOTE(JSON_EXTRACT(r.settings,'$.official_references[0].verification_mode'))
+             FROM aut_profile_revisions r JOIN aut_profiles p ON r.id=p.active_revision_id
+             JOIN exam_versions e ON e.id=p.exam_version_id WHERE e.certification_id=?",
+            [$receipt['certification_id']],
+        );
+        self::assertSame('RELATED_CANDIDATES', $stored);
+    }
+
+    public function testProductionFailureRollsBackMasterReceiptAndPreviouslySavedRevision(): void
+    {
+        $document = $this->example(format: CatalogImportInput::AUT_FORMAT);
+        $preview = $this->service->dryRun($this->token, $this->json($document));
+        self::assertSame(200, $preview['status'], $this->json($preview));
+        $before = $this->snapshot(false);
+        $this->db->execute("CREATE TRIGGER catalog_aut_fixture_failure BEFORE INSERT ON aut_profile_revisions FOR EACH ROW
+            BEGIN IF NEW.approval_status='PENDING' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='aut fixture'; END IF; END");
+        try {
+            $this->confirm($document, $preview['confirmation']);
+            self::fail('Expected the second revision write to fail.');
+        } catch (PDOException $error) {
+            self::assertStringContainsString('aut fixture', $error->getMessage());
+        } finally {
+            $this->db->execute('DROP TRIGGER catalog_aut_fixture_failure');
+        }
+        self::assertSame($before, $this->snapshot(false));
+        self::assertCount(2, $this->confirm($document, $preview['confirmation'])['aut_production']);
+    }
+
+    private function productionSnapshot(int $cert): array
+    {
+        return $this->db->execute(
+            'SELECT p.*,r.* FROM aut_profiles p JOIN exam_versions e ON e.id=p.exam_version_id
+             JOIN aut_profile_revisions r ON r.profile_id=p.id WHERE e.certification_id=? ORDER BY r.revision_no',
+            [$cert],
+        )->fetchAll('assoc');
     }
 
     public function testRelationPreviewReportsOwningMastersAndTheirActualUse(): void
@@ -533,9 +724,9 @@ final class CatalogImportMysqlTest extends TestCase
         }
     }
 
-    private function example(string $kind = 'create'): array
+    private function example(string $kind = 'create', string $format = CatalogImportInput::FORMAT): array
     {
-        $json = (string)file_get_contents(ROOT . "/resources/catalog/certification-catalog-1.$kind.example.json");
+        $json = (string)file_get_contents(ROOT . "/resources/catalog/$format.$kind.example.json");
         $input = json_decode(str_replace('example-', $this->prefix, $json), true, flags: JSON_THROW_ON_ERROR);
         $input['request_id'] = Text::uuid();
 
@@ -566,7 +757,8 @@ final class CatalogImportMysqlTest extends TestCase
         $tables = ['certifications', 'categories', 'certification_categories', 'certification_aliases', 'exam_versions',
             'exam_domains', 'knowledge_items', 'sources', 'exam_version_sources', 'exam_domain_knowledge_items', 'materials',
             'material_exam_versions', 'material_links', 'certification_profiles', 'exam_version_profiles', 'exam_occurrences',
-            'catalog_import_batches', 'catalog_import_items'];
+            'catalog_import_batches', 'catalog_import_items', 'aut_system_settings', 'aut_profiles',
+            'aut_profile_revisions', 'aut_jobs', 'aut_job_attempts'];
         if ($includeAuth) {
             array_push($tables, 'admins', 'admin_sessions', 'admin_audit_logs');
         }

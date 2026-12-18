@@ -274,7 +274,10 @@ final class FoundationTest extends TestCase
         $relations = $db->execute('SELECT * FROM certification_categories ORDER BY certification_id,category_id')
             ->fetchAll('assoc');
         self::assertTrue($migrations->migrate($options));
-        self::assertSame(array_fill(0, 21, 'up'), array_column($migrations->status($options), 'status'));
+        self::assertSame(array_fill(0, 22, 'up'), array_column($migrations->status($options), 'status'));
+        self::assertSame([1, 0, 50, null, null], $db->execute(
+            'SELECT id, enabled, daily_question_limit, skill_version, quality_rule_version FROM aut_system_settings',
+        )->fetch('num'));
         self::assertSame(
             array_map(static fn(array $row): array => $row + ['icon_key' => null], $before),
             $db->execute('SELECT * FROM categories ORDER BY id')->fetchAll('assoc'),
@@ -562,15 +565,16 @@ final class FoundationTest extends TestCase
         self::assertSame([], $db->getSchemaCollection()->listTables());
 
         self::assertTrue($migrations->migrate($options + ['target' => 20261130000003]));
-        self::assertSame([...array_fill(0, 3, 'up'), ...array_fill(0, 18, 'down')], array_column($migrations->status($options), 'status'));
+        $early = [...array_fill(0, 3, 'up'), ...array_fill(0, 19, 'down')];
+        self::assertSame($early, array_column($migrations->status($options), 'status'));
         self::assertTrue($migrations->rollback($options + ['target' => 0]));
-        self::assertSame(array_fill(0, 21, 'down'), array_column($migrations->status($options), 'status'));
+        self::assertSame(array_fill(0, 22, 'down'), array_column($migrations->status($options), 'status'));
         self::assertSame([], array_intersect(self::TABLES, $db->getSchemaCollection()->listTables()));
 
         $db->execute('CREATE TABLE existing_data (id INT PRIMARY KEY, label VARCHAR(32)) ENGINE=InnoDB');
         $db->execute("INSERT INTO existing_data VALUES (1, 'preserve me')");
         self::assertTrue($migrations->migrate($options + ['target' => 20261130000003]));
-        self::assertSame([...array_fill(0, 3, 'up'), ...array_fill(0, 18, 'down')], array_column($migrations->status($options), 'status'));
+        self::assertSame($early, array_column($migrations->status($options), 'status'));
         self::assertSame('preserve me', $db->execute('SELECT label FROM existing_data')->fetchColumn(0));
         $db->execute('DROP TABLE existing_data');
 

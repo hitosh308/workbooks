@@ -58,7 +58,7 @@ final class CatalogImport
                 'status' => $valid ? 200 : 422,
                 'request_id' => $input['request_id'],
                 'certification_code' => $input['certification_code'],
-                'confirmation' => $valid ? $this->sign($plan->digest($hash)) : null,
+                'confirmation' => $valid ? $this->sign($input['format'], $plan->digest($hash)) : null,
             ];
         });
     }
@@ -118,6 +118,7 @@ final class CatalogImport
     private function save(array $input, string $hash, string $confirmation, int $actor, string $reason): array
     {
         $uuid = $input['request_id'];
+        $format = $input['format'];
         $existing = $this->db->execute(
             'SELECT id,format,created_by,certification_id,LOWER(HEX(payload_hash)) AS payload_hash
              FROM catalog_import_batches WHERE request_uuid=? FOR UPDATE',
@@ -125,7 +126,7 @@ final class CatalogImport
         )->fetch('assoc');
         if ($existing !== false) {
             if (
-                $existing['format'] !== CatalogImportInput::FORMAT || (int)$existing['created_by'] !== $actor
+                $existing['format'] !== $format || (int)$existing['created_by'] !== $actor
                 || !hash_equals($existing['payload_hash'], $hash)
             ) {
                 throw new AdminDenied(
@@ -142,26 +143,44 @@ final class CatalogImport
 
             $draftIds = array_map('intval', array_column($drafts, 'id'));
 
-            return self::receipt($id, (int)$existing['certification_id'], $uuid, $draftIds) + ['replayed' => true];
+            $receipt = self::receipt($id, (int)$existing['certification_id'], $uuid, $draftIds);
+            if ($format === CatalogImportInput::AUT_FORMAT) {
+                $record = $this->db->execute(
+                    "SELECT details FROM admin_audit_logs WHERE target_type='catalog_import_batches' AND target_id=?
+                     AND admin_id=? AND action='catalog-batch-save' AND result='OK' ORDER BY id LIMIT 1",
+                    [$id, $actor],
+                )->fetchColumn(0);
+                if ($record === false) {
+                    throw new AdminDenied('登録済みの受付結果を確認できません。', 409);
+                }
+                $receipt['aut_production'] = json_decode($record, true, 64, JSON_THROW_ON_ERROR)['aut_production'];
+            }
+
+            return $receipt + ['replayed' => true];
         }
         $plan = new CatalogImportPlan($this->db, true);
-        [$master, $presentation] = $this->plan($plan, $input);
+        [$master, $presentation, $production] = $this->plan($plan, $input);
         $digest = $plan->digest($hash);
         $counts = $plan->result()['counts'];
-        if ($counts['errors'] || !hash_equals($this->sign($digest), $confirmation)) {
+        if ($counts['errors'] || !hash_equals($this->sign($format, $digest), $confirmation)) {
             throw new AdminDenied(self::CONFLICT, 409);
         }
 
         $cert = (int)$master->certification()['id'];
         $ids = $master->apply($this->db);
         $cert = $ids[$cert] ?? $cert;
-        $id = $this->catalog->createBatch($cert, $actor, $uuid, CatalogImportInput::FORMAT, $hash, $digest);
+        $id = $this->catalog->createBatch($cert, $actor, $uuid, $format, $hash, $digest);
         $draftIds = $presentation->apply($id, $cert, $ids);
+        $aut = $format === CatalogImportInput::AUT_FORMAT
+            ? ['aut_production' => $production->apply($this->db, $ids, $actor)] : [];
 
-        return self::receipt($id, $cert, $uuid, $draftIds) + ['replayed' => false, 'reason' => $reason, 'context' => [
+        $context = [
             'certification_id' => $cert, 'request_id' => $uuid, 'payload_hash' => $hash, 'plan_hash' => $digest,
             'new_count' => $counts['new'], 'update_count' => $counts['update'], 'draft_count' => count($draftIds),
-        ]];
+        ] + $aut;
+
+        return self::receipt($id, $cert, $uuid, $draftIds) + $aut
+            + ['replayed' => false, 'reason' => $reason, 'context' => $context];
     }
 
     /**
@@ -175,7 +194,8 @@ final class CatalogImport
 
     /**
      * @param array<string,mixed> $input Validated document.
-     * @return array{\App\Service\Admin\CatalogImportMaster,\App\Service\Admin\CatalogImportPresentation}
+     * @return array{\App\Service\Admin\CatalogImportMaster,\App\Service\Admin\CatalogImportPresentation,
+     *     \App\Service\Admin\CatalogImportProduction}
      */
     private function plan(CatalogImportPlan $plan, array $input): array
     {
@@ -183,8 +203,10 @@ final class CatalogImport
         $master->build();
         $presentation = new CatalogImportPresentation($this->catalog, $plan, $master);
         $presentation->build($input);
+        $production = new CatalogImportProduction($plan, $master);
+        $production->build($input);
 
-        return [$master, $presentation];
+        return [$master, $presentation, $production];
     }
 
     /** @return array{array<string,mixed>,string} */
@@ -211,8 +233,8 @@ final class CatalogImport
     }
 
     /** Issue an opaque confirmation that can only be minted by the server. */
-    private function sign(string $digest): string
+    private function sign(string $format, string $digest): string
     {
-        return hash_hmac('sha256', CatalogImportInput::FORMAT . ':' . $digest, Security::getSalt());
+        return hash_hmac('sha256', $format . ':' . $digest, Security::getSalt());
     }
 }

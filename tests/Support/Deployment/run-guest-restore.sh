@@ -69,7 +69,7 @@ dump_guest() {
   dump --ignore-table=dev004_sandbox.admin_sessions --ignore-table=dev004_sandbox.member_sessions dev004_sandbox
 '
 }
-for generation in 16 17 18 19 20; do
+for generation in 16 17 18 19 20 21; do
   if [[ "$generation" == 18 ]]; then
     php tests/Support/Deployment/guest-restore.php capture
   else

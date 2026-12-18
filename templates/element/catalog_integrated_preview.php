@@ -21,6 +21,7 @@ $types = [
     'exam_domain_knowledge_items' => '分野・知識項目関連',
     'knowledge' => '分野・知識項目関連',
     'exam_version_sources' => '試験版・分野の根拠資料関連',
+    'aut_production' => '作問設定',
 ];
 $sections = ['errors' => 'エラーのある明細', 'warnings' => '警告のある明細', 'changes' => '変更明細', 'unchanged' => '変更なしの明細'];
 $groups = [];
