@@ -47,7 +47,7 @@ final class Poc02AccessMiddleware implements MiddlewareInterface
             }
         }
         $adminControllers = [
-            'AdminAuth', 'AdminCatalogImport', 'AdminCategories',
+            'AdminAuth', 'AdminAutProduction', 'AdminCatalogImport', 'AdminCategories',
             'AdminContent', 'AdminImports', 'AdminOperations',
         ];
         if (in_array($controller, $adminControllers, true)) {

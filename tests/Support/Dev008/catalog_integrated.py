@@ -1,9 +1,17 @@
 """Exercise the integrated catalog editor with fictional data in the admin browser suite."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
+import ssl
 import subprocess
+from threading import Barrier
+from urllib.error import HTTPError
+from urllib.parse import unquote, urlencode
+from urllib.request import build_opener, HTTPRedirectHandler, HTTPSHandler, Request
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from playwright.sync_api import expect
 
@@ -11,7 +19,7 @@ from browser import mysql, sql
 from catalog_presentation import catalog_post, decision_form
 
 
-def verify(origin, container, owner, password, admin, anonymous):
+def verify(origin, container, owner, password, admin, anonymous, certificate):
     url = origin + "/admin/catalog/integrated-imports"
     max_bytes = 2 * 1024 * 1024
     code = "integrated-browser-fixture"
@@ -228,3 +236,313 @@ def verify(origin, container, owner, password, admin, anonymous):
     submit(owner, "確認した内容で確定登録", 200)
     expect(owner.locator("main")).to_contain_text("有効な設定 第1版を維持")
     print("PASS AUT-017-08A integrated catalog preview, owner confirmation and preservation of the active revision")
+
+
+    settings = owner.get_by_role("link", name="この資格の作問準備状況と設定を確認")
+    settings.click()
+    expect(owner.get_by_text("作問準備不足")).to_be_visible()
+    expect(owner.get_by_text("出題配分を指定してください。", exact=True)).to_be_visible()
+    expect(owner.get_by_text("有効な作問設定 第1版（承認済み）")).to_be_visible()
+
+    def approve_next_revision():
+        updated = json.loads(source(v2["aut_production"][0]))
+        updated["formats"][0]["weight"] += 1
+        patch = {key: v2[key] for key in ("format", "certification_code")}
+        paste(owner, source(patch | dict(request_id=str(uuid4()), aut_production=[updated])))
+        owner.locator("#integrated-reason").select_option("correction")
+        owner.locator("#integrated-current").fill(password)
+        submit(owner, "確認した内容で確定登録", 200)
+        expect(owner.get_by_role("link", name="この試験版の作問を予約")).to_have_count(1)
+
+    verify_aut_reservations(origin, container, owner, password, admin, anonymous, approve_next_revision, certificate)
+
+
+def verify_aut_reservations(origin, container, owner, password, admin, anonymous, approve_next_revision, certificate):
+    """Verify the booking transaction and the three admin tabs against runner-owned MySQL."""
+    path = "/admin/aut-production"
+    url = origin + path
+    settings = url + "?tab=settings"
+    jst = datetime.now(ZoneInfo("Asia/Tokyo")).date()
+    days = [(jst + timedelta(days=i)).isoformat() for i in range(1, 11)]
+
+    def scalar(statement):
+        return sql(container, statement).strip()
+
+    def token(page):
+        return unquote(next(c["value"] for c in page.context.cookies() if c["name"] == "__Host-workbooks-admin-csrf"))
+
+    def post(page, action, status, fields):
+        response = page.request.post(url + "/" + action, form=fields | {"_csrfToken": token(page)}, max_redirects=0)
+        assert response.status == status, (action, response.status, response.text()[:2500])
+        return response.text()
+
+    def booking(profile, start, count, end=""):
+        return dict(profile=profile, reservation=str(uuid4()), **{"from": start, "to": end, "count": count})
+
+    def audit(action, result):
+        return int(scalar("SELECT COUNT(*) FROM admin_audit_logs WHERE "
+                          f"action='aut-production-{action}' AND result='{result}'"))
+
+    def job(profile, date):
+        return int(scalar(f"SELECT id FROM aut_jobs WHERE profile_id={profile} AND scheduled_on='{date}' "
+                          "AND status='RESERVED'"))
+
+    assert anonymous.goto(url).status == 401
+    assert owner.goto(settings).ok and admin.goto(settings).ok
+    expect(owner.get_by_text("未設定", exact=True)).to_have_count(2)
+    expect(admin.locator("main form")).to_have_count(0)
+    expect(admin.get_by_role("link", name="資格情報の一括登録へ")).to_have_attribute(
+        "href", "/admin/catalog/integrated-imports")
+    for width in (320, 390, 1280):
+        admin.set_viewport_size({"width": width, "height": 800})
+        for tab in ("reservations", "history", "settings"):
+            assert admin.goto(url + "?tab=" + tab).ok
+            assert admin.locator("html").evaluate("el => el.scrollWidth <= innerWidth"), (width, tab)
+    a, pending = [int(value) for value in scalar(
+        "SELECT p.id FROM aut_profiles p JOIN exam_versions e ON e.id=p.exam_version_id "
+        "JOIN certifications c ON c.id=e.certification_id WHERE c.code='example-sky-observation' ORDER BY e.code").split()]
+    assert scalar(f"SELECT status FROM exam_versions WHERE id=(SELECT exam_version_id FROM aut_profiles WHERE id={a})") == "DRAFT"
+    sql(container, f"""
+        INSERT INTO certifications (code,name,status,created,modified)
+        VALUES ('aut-booking-other','予約試験用の別資格','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+        INSERT INTO exam_versions (certification_id,code,name,status,created,modified)
+        VALUES (LAST_INSERT_ID(),'other','予約試験用の別試験版','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+        INSERT INTO aut_profiles (exam_version_id) VALUES (LAST_INSERT_ID());
+        SET @other=LAST_INSERT_ID();
+        INSERT INTO aut_profile_revisions (profile_id,revision_no,settings,settings_hash,approval_status,
+            approved_by,approved_at,created)
+        SELECT @other,1,r.settings,r.settings_hash,r.approval_status,r.approved_by,r.approved_at,UTC_TIMESTAMP(6)
+        FROM aut_profiles p JOIN aut_profile_revisions r ON r.id=p.active_revision_id WHERE p.id={a};
+        UPDATE aut_profiles SET active_revision_id=LAST_INSERT_ID() WHERE id=@other;
+    """)
+    b = int(scalar("SELECT p.id FROM aut_profiles p JOIN exam_versions e ON e.id=p.exam_version_id WHERE e.code='other'"))
+
+    assert owner.request.post(url + "/stop", form={"expected": "1"}).status == 403
+    post(admin, "resume", 403, dict(expected=0, current=password))
+    for action, fields in (("reserve", booking(a, days[0], 1)), ("stop", dict(expected=0)),
+                           ("limit", dict(expected=50, limit=40, current=password))):
+        post(admin, action, 403, fields)
+    assert "停止中" in post(owner, "reserve", 409, booking(a, days[0], 10))
+    post(owner, "enable", 401, dict(profile=a, expected=0))
+    post(owner, "resume", 401, dict(expected=0))
+    post(owner, "resume", 303, dict(expected=0, current=password))
+    assert "承認済み" in post(owner, "reserve", 409, booking(pending, days[0], 1))
+    post(owner, "enable", 409, dict(profile=pending, expected=0, current=password))
+    assert "無効" in post(owner, "reserve", 409, booking(a, days[0], 1))
+    for profile in (a, b):
+        post(owner, "enable", 303, dict(profile=profile, expected=0, current=password))
+    # The daily limit is an integer from 1 to 500. A fresh reservation uses the smaller of 50 and that limit.
+    assert owner.goto(settings).ok
+    limit_input = owner.locator("#aut-limit")
+    expect(limit_input).to_have_value("50")
+    expect(limit_input).to_have_attribute("min", "1")
+    expect(limit_input).to_have_attribute("max", "500")
+    for limit, validity in ((0, "rangeUnderflow"), (501, "rangeOverflow"), (1.5, "stepMismatch")):
+        limit_input.fill(str(limit))
+        assert limit_input.evaluate(f"el => el.validity.{validity}")
+        assert "日次制作上限は1〜500問" in post(owner, "limit", 422, dict(expected=50, limit=limit, current=password))
+    assert scalar("SELECT daily_question_limit FROM aut_system_settings WHERE id=1") == "50"
+    post(owner, "limit", 303, dict(expected=50, limit=1, current=password))
+    assert owner.goto(url).ok
+    expect(owner.locator("#aut-count")).to_have_value("1")
+    expect(owner.locator("#aut-count")).to_have_attribute("max", "1")
+    post(owner, "limit", 303, dict(expected=1, limit=500, current=password))
+    assert owner.goto(url).ok
+    expect(owner.locator("#aut-count")).to_have_value("50")
+    expect(owner.locator("#aut-count")).to_have_attribute("max", "500")
+    post(owner, "limit", 303, dict(expected=500, limit=50, current=password))
+    excess = booking(a, days[0], 51)
+    assert "日次上限（50問）" in post(owner, "reserve", 409, excess)
+    assert scalar(f"SELECT COUNT(*) FROM aut_jobs WHERE reservation_group_uuid='{excess['reservation']}'") == "0"
+    assert owner.goto(url + f"?profile={a}&count=51").status == 422
+    expect(owner.get_by_role("alert").filter(has_text="1日当たりの問題数")).to_be_visible()
+    expect(owner.locator("#aut-count")).to_have_value("51")
+    expect(owner.locator("#aut-reserve")).to_have_count(0)
+    post(owner, "reserve", 422, booking(a, jst.isoformat(), 1))
+    post(owner, "reserve", 422, booking(a, "2030-02-30", 1))
+    post(owner, "reserve", 422, booking(a, days[1], 1, days[0]))
+
+    # Exercise the actual preview and confirmation form on mobile, then replay its exact submission.
+    owner.set_viewport_size({"width": 390, "height": 844})
+    assert owner.goto(url).ok
+    expect(owner.locator("#aut-count")).to_have_value("50")
+    owner.locator("#aut-edition").select_option(str(a))
+    owner.locator("#aut-from").fill(days[0])
+    owner.locator("#aut-count").fill("18")
+    owner.get_by_role("button", name="日別の予約枠を確認").click()
+    reserve = owner.locator("#aut-reserve")
+    expect(reserve).to_contain_text("1日18問")
+    fields = reserve.evaluate("f => Object.fromEntries(new FormData(f))")
+    owner.get_by_role("button", name="予約を確定").click()
+    expect(owner.get_by_text("作問を予約しました。")).to_be_visible()
+    assert owner.locator("html").evaluate("el => el.scrollWidth <= innerWidth")
+    assert "送信済み" in post(owner, "reserve", 409, fields)
+    assert "同じ試験版" in post(owner, "reserve", 409, booking(a, days[0], 1))
+    post(owner, "reserve", 303, booking(b, days[0], 30))
+    assert owner.goto(url).ok
+    expect(owner.get_by_role("row").filter(has_text=days[0])).to_contain_text("48問")
+    expect(owner.get_by_role("row").filter(has_text=days[0])).to_contain_text("2問")
+
+    # A conflict on a later day must leave every row in the proposed period uncommitted.
+    post(owner, "reserve", 303, booking(a, days[2], 45))
+    rejected = booking(b, days[1], 10, days[2])
+    body = post(owner, "reserve", 409, rejected)
+    assert days[2] in body and "残り5問" in body
+    assert scalar(f"SELECT COUNT(*) FROM aut_jobs WHERE reservation_group_uuid='{rejected['reservation']}'") == "0"
+    period = booking(a, days[3], 8, days[4])
+    post(owner, "reserve", 303, period)
+    assert scalar(f"SELECT COUNT(*) FROM aut_jobs WHERE reservation_group_uuid='{period['reservation']}'") == "2"
+    assert owner.goto(url).ok
+    group = owner.locator("summary").filter(has_text=days[3]).filter(has_text=days[4])
+    group.click()
+    row = owner.get_by_role("listitem").filter(has_text=days[3]).filter(has_text="依頼 #")
+    row.get_by_text("変更・取消", exact=True).click()
+    update = row.locator('form[action$="/change"]').evaluate("f => Object.fromEntries(new FormData(f))")
+    cancel = row.locator('form[action$="/cancel"]').evaluate("f => Object.fromEntries(new FormData(f))")
+    post(admin, "change", 403, update | {"date": days[5], "count": 9})
+    post(admin, "cancel", 403, cancel)
+    assert owner.locator("html").evaluate("el => el.scrollWidth <= innerWidth")
+    row.get_by_label("変更後の制作日").fill(days[5])
+    row.get_by_label("変更後の問題数").fill("9")
+    row.get_by_role("button", name="変更する").click()
+    expect(owner.get_by_text("作問予約を変更しました。")).to_be_visible()
+    post(owner, "change", 409, update | {"date": days[5], "count": 9})
+    post(owner, "cancel", 409, cancel)
+    assert scalar(f"SELECT CONCAT(scheduled_on,':',question_count) FROM aut_jobs WHERE id={int(update['job'])}") == days[5] + ":9"
+    post(owner, "reserve", 303, booking(a, days[3], 8))
+
+    # Simultaneous requests use independent HTTP connections to the existing runner.
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    cookies = "; ".join(c["name"] + "=" + c["value"] for c in owner.context.cookies())
+    csrf = token(owner)
+
+    def race(action_forms):
+        barrier = Barrier(len(action_forms))
+
+        def send(item):
+            action, data = item
+            opener = build_opener(NoRedirect(), HTTPSHandler(context=ssl.create_default_context(cafile=certificate)))
+            request = Request(url + "/" + action, data=urlencode(data | {"_csrfToken": csrf}).encode(),
+                              headers={"Cookie": cookies})
+            barrier.wait(timeout=10)
+            try:
+                with opener.open(request, timeout=30) as response:
+                    return response.status
+            except HTTPError as error:
+                return error.code
+
+        with ThreadPoolExecutor(len(action_forms)) as executor:
+            return sorted(executor.map(send, action_forms))
+
+    assert race([("reserve", booking(a, days[6], 35)), ("reserve", booking(b, days[6], 30))]) == [303, 409]
+    repeated = booking(a, days[7], 3)
+    assert race([("reserve", repeated), ("reserve", repeated)]) == [303, 409]
+    assert scalar(f"SELECT COUNT(*) FROM aut_jobs WHERE scheduled_on='{days[6]}'") == "1"
+    assert scalar(f"SELECT COUNT(*) FROM aut_jobs WHERE request_uuid='{repeated['reservation']}'") == "1"
+
+    # Registration and execution details reflect recorded state, including after a separate retry.
+    issued = job(b, days[0])
+    assert owner.goto(url).ok
+    expect(owner.get_by_text("この日別予約を取り消す").first).to_have_count(1)
+    expected = scalar(f"SELECT SHA2(CONCAT(request_uuid,':',scheduled_on,':',question_count),256) "
+                      f"FROM aut_jobs WHERE id={issued}")
+    sql(container, f"""
+        INSERT INTO aut_registration_results (request_id,zip_sha256,status,actor,processed_at,duration_ms,result)
+        VALUES ('isolated-booking-result',UNHEX(SHA2(UUID(),256)),'HELD','content-drive',UTC_TIMESTAMP(6),1,
+                JSON_OBJECT('counts',JSON_OBJECT('registered',0),'error','synthetic_result_error'));
+        UPDATE aut_jobs j JOIN aut_profiles p ON p.id=j.profile_id
+           SET j.status='FAILED',j.issued_revision_id=p.active_revision_id,j.issued_conditions=JSON_OBJECT(),
+               j.registration_result_id=LAST_INSERT_ID() WHERE j.id={issued};
+        INSERT INTO aut_job_attempts (job_id,attempt_uuid,attempt_no,status,started_at,finished_at,error_details)
+        VALUES ({issued},UUID(),1,'FAILED',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),JSON_OBJECT('code','synthetic_attempt_error'));
+    """)
+    snapshot = (f"SELECT * FROM aut_jobs WHERE id={issued}; SELECT * FROM aut_job_attempts WHERE job_id={issued}; "
+                f"SELECT r.* FROM aut_registration_results r JOIN aut_jobs j ON j.registration_result_id=r.id WHERE j.id={issued};")
+    before = subprocess.check_output(mysql(container), input=snapshot.encode())
+    post(owner, "cancel", 409, dict(job=issued, expected=expected))
+    post(owner, "change", 409, dict(job=issued, expected=expected, date=days[8], count=8))
+    post(owner, "cancel", 404, dict(job=999999999, expected=expected))
+    post(owner, "reserve", 409, booking(b, days[0], 1))
+    assert owner.goto(url + f"?tab=history&job={issued}").ok
+    expect(owner.locator("main")).to_contain_text("synthetic_result_error")
+    expect(owner.get_by_text("0問", exact=True)).to_be_visible()
+    owner.get_by_text("試行エラーの詳細").click()
+    expect(owner.get_by_text("synthetic_attempt_error", exact=False)).to_be_visible()
+    expect(owner.get_by_role("link", name="問題公開管理（S051）へ")).to_have_attribute("href", "/admin/quality?panel=aut")
+    assert owner.request.get(origin + "/admin/quality?panel=aut").ok
+    retry = owner.get_by_role("link", name="この依頼から再予約")
+    retry.click()
+    expect(owner.get_by_text(f"元の依頼 #{issued}", exact=False)).to_be_visible()
+    expect(owner.locator("#aut-count")).to_have_value("30")
+    assert owner.goto(url + f"?retry={issued}&count=4").ok
+    expect(owner.locator("#aut-count")).to_have_value("4")
+    post(admin, "retry", 403, booking(a, days[8], 4) | {"job": issued})
+    post(owner, "retry", 303, booking(a, days[8], 4) | {"job": issued})
+    assert job(b, days[8])
+    assert before == subprocess.check_output(mysql(container), input=snapshot.encode())
+    sql(container, f"UPDATE aut_jobs SET status='PARTIALLY_COMPLETED' WHERE id={issued}")
+    post(owner, "retry", 303, booking(b, days[9], 2) | {"job": issued})
+    assert scalar(f"SELECT status FROM aut_jobs WHERE id={issued}") == "PARTIALLY_COMPLETED"
+
+    approval_target = job(a, days[0])
+    approve_next_revision()
+    assert scalar(f"SELECT r.revision_no FROM aut_profiles p JOIN aut_profile_revisions r ON r.id=p.active_revision_id "
+                  f"WHERE p.id={a}") == "3"
+    assert scalar(f"SELECT issued_revision_id IS NULL FROM aut_jobs WHERE id={approval_target}") == "1"
+
+    post(owner, "limit", 401, dict(expected=50, limit=49))
+    assert days[0] in post(owner, "limit", 409, dict(expected=50, limit=47, current=password))
+    post(owner, "limit", 303, dict(expected=50, limit=48, current=password))
+    post(owner, "stop", 303, dict(expected=1))
+    assert scalar(f"SELECT COUNT(*) FROM aut_jobs WHERE id={approval_target} AND status='RESERVED'") == "1"
+    assert "停止中" in post(owner, "reserve", 409, booking(a, days[8], 1))
+    assert owner.goto(url).ok
+    body = post(owner, "cancel", 303, dict(job=approval_target, expected=scalar(
+        f"SELECT SHA2(CONCAT(request_uuid,':',scheduled_on,':',question_count),256) FROM aut_jobs WHERE id={approval_target}")))
+    assert body == ""
+    post(owner, "resume", 303, dict(expected=0, current=password))
+    assert owner.goto(url).ok
+    expect(owner.get_by_role("row").filter(has_text=days[0])).to_contain_text("18問")
+    post(owner, "disable", 303, dict(profile=b, expected=1))
+    assert "無効" in post(owner, "reserve", 409, booking(b, days[1], 1))
+    assert scalar(f"SELECT COUNT(*) FROM aut_jobs WHERE id={issued} AND issued_revision_id IS NOT NULL") == "1"
+    for action in ("reserve", "change", "cancel", "retry", "stop", "resume", "enable", "disable", "limit"):
+        assert audit(action, "OK") > 0
+    assert audit("reserve", "OK") == 7
+    assert audit("reserve", "DENIED") >= 8
+    assert scalar(f"SELECT JSON_EXTRACT(details,'$.source_job_id') FROM admin_audit_logs WHERE "
+                  f"action='aut-production-retry' AND result='OK' AND target_id={job(b, days[9])}") == str(issued)
+    print("PASS AUT-017-08B JST scheduling, contention, atomic booking, result readback, roles, reauthentication and links")
+
+    start = jst + timedelta(days=40)
+    last = (start + timedelta(days=30)).isoformat()
+    overflow = (start + timedelta(days=31)).isoformat()
+    assert owner.goto(url + f"?profile={a}&count=2").ok
+    from_input, to_input = owner.locator("#aut-from"), owner.locator("#aut-to")
+    from_input.fill(start.isoformat())
+    expect(to_input).to_have_attribute("min", start.isoformat())
+    expect(to_input).to_have_attribute("max", last)
+    to_input.fill(overflow)
+    assert to_input.evaluate("el => el.validity.rangeOverflow")
+    to_input.fill(last)
+    assert to_input.evaluate("el => el.checkValidity()")
+    owner.get_by_role("button", name="日別の予約枠を確認").click()
+    expect(owner.locator("#aut-count")).to_have_value("2")
+    expect(owner.locator("#aut-reserve")).to_be_visible()
+
+    overlong = booking(a, start.isoformat(), 2, overflow)
+    assert "最大31日間" in post(owner, "reserve", 422, overlong)
+    assert scalar(f"SELECT COUNT(*) FROM aut_jobs WHERE reservation_group_uuid='{overlong['reservation']}'") == "0"
+    assert owner.goto(url + "?" + urlencode(dict(overlong))).status == 422
+    expect(owner.get_by_role("alert").filter(has_text="最大31日間")).to_be_visible()
+    expect(owner.locator("#aut-to")).to_have_value(overflow)
+    expect(owner.locator("#aut-count")).to_have_value("2")
+    expect(owner.locator("#aut-reserve")).to_have_count(0)
+    longest = booking(a, start.isoformat(), 2, last)
+    post(owner, "reserve", 303, longest)
+    assert scalar("SELECT CONCAT_WS(':',COUNT(*),MIN(scheduled_on),MAX(scheduled_on)) FROM aut_jobs "
+                  f"WHERE reservation_group_uuid='{longest['reservation']}'") == f"31:{start}:{last}"
+    print("PASS AUT-017-08B-FIX01 reservation date boundaries, daily limit boundaries and count defaults")

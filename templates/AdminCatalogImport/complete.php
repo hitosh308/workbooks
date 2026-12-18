@@ -24,12 +24,24 @@ $cert = (int)$receipt['certification_id'];
                 <?php if ($production['preserved_active']) : ?>
                     （有効な設定 第<?= h($production['active_revision_no']) ?>版を維持）
                 <?php endif; ?>
+                <?php if (isset($reservable[$production['exam_version_code']])) : ?>
+                    <?= $this->Html->link(
+                        'この試験版の作問を予約',
+                        '/admin/aut-production?profile=' . $reservable[$production['exam_version_code']],
+                    ) ?>
+                <?php endif; ?>
                 <?php if (!$production['changed']) : ?>
                     （変更なし）
                 <?php endif; ?>
             </li>
         <?php endforeach; ?>
     </ul>
+<?php endif; ?>
+<?php if (isset($receipt['aut_production'])) : ?>
+    <p><?= $this->Html->link(
+        'この資格の作問準備状況と設定を確認',
+        '/admin/aut-production?tab=settings&cert=' . $cert,
+    ) ?></p>
 <?php endif; ?>
 <?php if ($receipt['draft_ids']) : ?>
     <p>表示情報を公開するには、明細ごとに差分を確認して個別承認します。</p>
