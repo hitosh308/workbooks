@@ -356,7 +356,7 @@ final class StagingAutPreservation
         return $result;
     }
 
-    public function run(bool $capture): void
+    public function run(bool $capture, bool $deployed = false): void
     {
         $this->admitted();
         if ($capture) {
@@ -375,7 +375,17 @@ final class StagingAutPreservation
             $environment = json_decode(file_get_contents($this->private . '/environment.json'), true, flags: JSON_THROW_ON_ERROR);
             self::need(file_get_contents($this->output . '/quality-rules.json') === self::encode($record['rules']));
             self::need($record['rules'] === array_intersect_key($environment, array_flip(['AUT_QUALITY_APPROVED_RULE', 'AUT_QUALITY_APPROVED_RULE_V2'])));
-            self::need($record['sources'] === $this->sources() && $record['remote'] === $this->remote(false));
+            $current = $this->sources();
+            $saved = $record['sources'];
+            if ($deployed) {
+                // The deploy engine advances success.json and smoke can write application logs.
+                // Verify their archived bytes below. The new receipt is checked by deploy status.
+                $original = fn (string $path): bool => $path !== $this->private . '/success.json'
+                    && !str_starts_with($path, $this->root . '/logs/');
+                $saved = array_filter($saved, $original, ARRAY_FILTER_USE_KEY);
+                $current = array_filter($current, $original, ARRAY_FILTER_USE_KEY);
+            }
+            self::need($saved === $current && $record['remote'] === $this->remote(false));
             foreach ($record['remote']['files'] ?? [] as $file) {
                 if (($file['state'] ?? '') === 'UNCONFIRMED') {
                     continue;
@@ -402,7 +412,7 @@ ob_start(static fn () => '');
 try {
     $root = getcwd();
     if ($root !== '/home/heibon-salaryman/staging.workbooks' || getenv('WORKBOOKS_DEPLOY_LOCK_FD') !== '3'
-        || !in_array($argv[1] ?? '', ['capture', 'verify'], true)) {
+        || !in_array($argv[1] ?? '', ['capture', 'verify', 'verify-deployed'], true)) {
         throw new RuntimeException();
     }
     require_once $root . '/vendor/autoload.php';
@@ -410,7 +420,7 @@ try {
     require_once __DIR__ . '/DriveHttp.php';
     require_once $root . '/config/environment.php';
     $preservation = new StagingAutPreservation($root);
-    $preservation->run($argv[1] === 'capture');
+    $preservation->run($argv[1] === 'capture', deployed: $argv[1] === 'verify-deployed');
     ob_end_clean();
     echo "OK AUT originals preserved and generation matched\n";
 } catch (Throwable) {

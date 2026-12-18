@@ -24,8 +24,12 @@ final class Aut017Preservation
      *
      * @return array<string,mixed>
      */
-    public static function inspect(Connection $db, string $work, string $environment): array
-    {
+    public static function inspect(
+        Connection $db,
+        string $work,
+        string $environment,
+        bool $forDeployment = false,
+    ): array {
         $placeholders = implode(',', array_fill(0, count(self::TABLES), '?'));
         $present = $db->execute(
             "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()
@@ -50,7 +54,8 @@ final class Aut017Preservation
             $db,
             "SELECT * FROM admin_audit_logs WHERE action LIKE 'aut-production-%' ORDER BY id",
         );
-        $originals = $unconfirmed = $leaders = [];
+        $originals = $unconfirmed = $leaders = $submissions = [];
+        $history = new Aut017History($work);
         $sql = 'SELECT j.*,r.result,r.request_id AS result_request,r.package_id AS result_attempt,
                 LOWER(HEX(r.zip_sha256)) AS result_sha256,a.attempt_uuid,a.artifacts AS adopted_artifacts
             FROM aut_jobs j LEFT JOIN aut_registration_results r ON r.id=j.registration_result_id
@@ -100,24 +105,44 @@ final class Aut017Preservation
                     $unconfirmed[$id][] = 'queue_binding';
                 }
             }
+            $comparison = $conditions['comparison_recovery'] ?? [];
+            $result = $job['result'] === null ? [] : QueueDocument::decode($job['result']);
+            $recovered = null;
+            $comparisonUnconfirmed = false;
+            if ($forDeployment && $comparison !== []) {
+                try {
+                    QueueDocument::check(is_array($comparison), 'aut017_prior_unverified');
+                    $recovered = self::reconciledComparison($db, $history, $job, $result, $comparison);
+                } catch (DriveFailure) {
+                    $comparisonUnconfirmed = true;
+                }
+            }
+            $closureCheck = $conditions['recovery_check'] ?? $conditions['closed']['check'] ?? [];
+            // The closure records what was known at the time. A complete 08F comparison can
+            // resolve a receipt concern, while unknown issuance and other closure reasons still block.
+            $receiptReconciled = $recovered !== null && isset($conditions['confirmed_at'])
+                && ($closureCheck['state'] ?? null) === 'UNCONFIRMED'
+                && in_array(
+                    $closureCheck['reason'] ?? null,
+                    ['aut017_receipt_present', 'aut017_receipt_missing'],
+                    true,
+                );
             if (
                 in_array($job['status'], ['ISSUING', 'ISSUED', 'RECEIPT_PENDING'], true)
-                || ($job['status'] === 'ABANDONED' && !in_array(
-                    $conditions['recovery_check']['state'] ?? $conditions['closed']['check']['state'] ?? null,
-                    ['ABSENT', 'CONFIRMED'],
-                    true,
-                ))
+                || ($job['status'] === 'ABANDONED' && !$receiptReconciled
+                    && !in_array($closureCheck['state'] ?? null, ['ABSENT', 'CONFIRMED'], true))
             ) {
                 $unconfirmed[$id][] = $conditions['receipt_error'] ?? $conditions['delivery_error'] ?? $job['status'];
             }
             self::artifacts($conditions['receipt_waiting'] ?? [], $id, $originals, $unconfirmed);
-            $comparison = $conditions['comparison_recovery'] ?? [];
             self::artifacts($comparison['artifacts'] ?? [], $id, $originals, $unconfirmed);
             if (isset($comparison['reason']) || isset($comparison['missing'])) {
                 $unconfirmed[$id][] = $comparison['reason'] ?? 'comparison_' . $comparison['missing'];
             }
+            if ($comparisonUnconfirmed) {
+                $unconfirmed[$id][] = 'comparison_unconfirmed';
+            }
             if ($job['result'] !== null) {
-                $result = QueueDocument::decode($job['result']);
                 if (
                     $job['result_request'] !== $id || ($result['aut017'] ?? null) !== Aut017Registration::FORMAT
                     || ($result['environment'] ?? null) !== $environment || ($result['request_id'] ?? null) !== $id
@@ -132,10 +157,20 @@ final class Aut017Preservation
                 ) {
                     $unconfirmed[$id][] = 'receipt_binding';
                 }
-                if (!($result['artifacts']['verified'] ?? false)) {
+                if (!($result['artifacts']['verified'] ?? false) && $recovered === null) {
                     $unconfirmed[$id][] = $result['error'] ?? 'receipt_unverified';
                 }
                 self::artifacts($result['artifacts'] ?? [], $id, $originals, $unconfirmed);
+            }
+            if ($forDeployment) {
+                $observed = ($result['artifacts']['verified'] ?? false) === true ? $result['artifacts'] : $recovered;
+                foreach (['completion', 'evidence'] as $role) {
+                    if (isset($observed[$role]['id'])) {
+                        $file = $observed[$role];
+                        QueueDocument::check(!isset($submissions[$file['id']]), 'aut017_original_conflict');
+                        $submissions[$file['id']] = $file;
+                    }
+                }
             }
         }
         $attempts = $db->execute('SELECT j.request_uuid,a.artifacts FROM aut_job_attempts a
@@ -151,7 +186,6 @@ final class Aut017Preservation
             }
         }
         $files = self::files($work, $originals, $unconfirmed);
-        $history = new Aut017History($work);
         foreach (glob($work . '/aut017-commit-*.json') ?: [] as $path) {
             $name = basename($path);
             if (preg_match(Aut017History::COMMIT_FILE, $name, $match) === 1) {
@@ -168,9 +202,53 @@ final class Aut017Preservation
             }
         }
         ksort($files);
+        ksort($submissions);
 
         return ['format' => 'aut017-preservation-1', 'environment' => $environment, 'tables' => $tables,
-            'files' => $files, 'unconfirmed' => $unconfirmed];
+            'files' => $files, 'unconfirmed' => $unconfirmed] + ($forDeployment ? ['submissions' => $submissions] : []);
+    }
+
+    /**
+     * Verify the same full comparison original used for later requests. A failed receipt remains immutable.
+     *
+     * @param array<string,mixed> $job Issued execution.
+     * @param array<string,mixed> $result Immutable receipt, if present.
+     * @param array<string,mixed> $comparison Saved 08F reconciliation.
+     * @return array<string,mixed>
+     */
+    private static function reconciledComparison(
+        Connection $db,
+        Aut017History $history,
+        array $job,
+        array $result,
+        array $comparison,
+    ): array {
+        $failed = $job['status'] === 'FAILED' && ($result['aut017'] ?? null) === Aut017Registration::FORMAT
+            && ($result['artifacts']['verified'] ?? null) === false
+            && ($result['error'] ?? null) !== 'aut017_simulated';
+        QueueDocument::check(
+            ($failed || ($job['status'] === 'ABANDONED' && $job['registration_result_id'] === null))
+            && $job['adopted_attempt_id'] === null && is_string($comparison['checked_at'] ?? null)
+            && is_string($comparison['attempt'] ?? null)
+            && (($result['package_id'] ?? null) === null || $result['package_id'] === $comparison['attempt'])
+            && array_key_exists('missing', $comparison) && $comparison['missing'] === null
+            && array_key_exists('reason', $comparison) && $comparison['reason'] === null
+            && isset($comparison['artifacts']['evidence']['id'], $comparison['artifacts']['production']),
+            'aut017_prior_unverified',
+        );
+        $artifacts = $comparison['artifacts'];
+        $waiting = Aut017Jobs::conditions($job)['receipt_waiting'] ?? [];
+        foreach (['completion', 'evidence'] as $role) {
+            foreach ([$result['artifacts'][$role] ?? null, $waiting[$role] ?? null] as $original) {
+                QueueDocument::check(
+                    $original === null || Aut017Quality::same($original, $artifacts[$role] ?? null),
+                    'aut017_original_conflict',
+                );
+            }
+        }
+        $history->earlier($db, [$job['request_uuid']]);
+
+        return $artifacts;
     }
 
     /**

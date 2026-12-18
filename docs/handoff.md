@@ -1,5 +1,6 @@
 # Codex引継ぎ
 ## 現在の作業状況
+- DEV-021-DEPLOY-AUTO02-FIX01は `feature/dev-021-deploy-auto02` のPR #160を継続。AUTO01の対象SHA承認と `deploy-stg` の包括承認を両立し、08Fで全枠照合済みの比較原本を配備前照合に使用する。夜間稼働時間帯は配備しない。既存HTTP全体試験の `data-load` 失敗は基準main `6b8acdc` でも再現。次回は最新PR CI・実測時間、PMレビュー・マージ後に初回設置と現地受入を確認する。[設置・運用手順](deployment.md#dev-021-deploy-auto02-検証のワンコマンド配備) · [修正前HEAD全回帰CI #452](https://github.com/hitosh308/workbooks/actions/runs/50276945099) · [PR #160](https://github.com/hitosh308/workbooks/pull/160)
 - IMP-UI-011（`feature/imp-ui-011`、基準main `4666b18`）はヘッダーのお知らせ一覧・詳細と、共通再認証付きの管理画面を追加。第23世代の追加マイグレーションを隔離環境で検証。次回はPR最新HEADの全回帰CI・実測時間とオーナーレビューを確認する。[操作・検証](imp-ui-011.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ui-011)
 - IMP-ADM-BULK-APPROVAL-01（`feature/imp-adm-bulk-approval-01`、基準main `5415f40`）は、資格情報一括登録の同一受付にある最大100明細を表示し、OWNERが選択した下書きを1回の再認証で承認する。個別承認と同じ差分・改訂・公開条件を再検証し、明細ごとの決定履歴と監査を承認と同じトランザクションで記録する。次回はPRの全回帰CI・実測時間とオーナーレビューを確認する。[操作手順](catalog-import.md#受付の一括承認) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-adm-bulk-approval-01) · [共通再認証の統合PR #157](https://github.com/hitosh308/workbooks/pull/157) · [基準main全回帰CI](https://github.com/hitosh308/workbooks/actions/runs/50257966692)
 - AUT-017-08F-FIX01（`feature/aut-017-08f`、基準HEAD `a5e10c9f`）は、終了後の発行確認、遅延提出・未検証の登録失敗からの比較原本復旧、未確認枠の引継ぎ、旧変更系CLIの排他を追加。次回は最新HEADの全回帰とPMレビューを確認し、AUT-017-10で実AI・実Drive、定期タスクとcronの切替を受け入れる。[運用と終了後再照合](aut-017.md#08f-fix01の終了後再照合) · [PR #156](https://github.com/hitosh308/workbooks/pull/156) · [基準HEADのCI](https://github.com/hitosh308/workbooks/actions/runs/50231987454)
@@ -90,7 +91,6 @@ GUEST03-REV01は専用復元DBの厳密な共有MySQL例外、復元CI、bootstr
 DEV-021-BKP01で、D21-02Aに基づく同一サーバー内の日次バックアップCLIを実装。検証実機のスモーク `2c816de3` は取得・ファイル読戻し成功。検証の日次cron登録と専用DBへのSQL復元はオーナー報告で成功。cron初回実行と詳細証跡の照合が残る。本番は運用条件達成まで保留。[日次バックアップ運用](deployment.md#日次バックアップ)
 
 認証ログは一部確認済み・最終判定保留。12月8日の検査で診断用アクセスに対応する記録が取れなかった。同日にオーナーがホスト名の記録とエラーログ保存を有効化した。12月9日以降に使い捨て認証情報・診断用Cookie等で診断アクセスと対応ログを照合する。[認証ログの確認記録](deployment.md#認証ログの確認記録)
-
 DEV-021-OAUTH01（PR #72）はmainに統合済み。検証のGoogle OAuth実機受入と第2段階の本番公開は別工程。基点 `4c95750f` の [main CI #219](https://github.com/hitosh308/workbooks/actions/runs/47961150304) は全13ジョブ成功。実Googleを有効にする前に、12月8日の診断 `shikakumo-logcheck-20261208T104406`（Basic成功204、失敗401、架空callback 303）に対応する事業者ログを照合し、オーナーが規約文案を承認・登録する。資格情報はオーナー管理。実Google認証とさくら側のログ秘匿は未確認。[有効化・登録と実機試験手順](deployment.md#検証環境のgoogle会員ログイン)
 D21-07AによりMVPの外部監視・アラート設定は延期。障害やバックアップ失敗の発見が遅れるリスクを残し、当面はオーナーがバックアップログ等を手動確認する。サービス成長後に再評価する。[オーナー決定](dev-021.md#d21-07a-mvpの外部監視アラート延期)
 規約・プライバシーポリシー登録、GA4 ID発行、Search ConsoleのDNS所有権確認、楽天公式HTMLの下書きと未承認拒否、SMTP送受信はオーナー報告。実機でのHTML原本保持・不正HTML拒否・実GA4・実広告表示は未確認。ISSUE-MAIL-001とBUG-003候補を引き継ぐ。[検証実機記録](dev-021.md#dev-021-guest02-検証実機記録の更新)

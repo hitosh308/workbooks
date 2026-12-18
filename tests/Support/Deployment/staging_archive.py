@@ -10,6 +10,7 @@ import secrets
 import shutil
 import struct
 import subprocess
+import time
 import sys
 from urllib.parse import urlsplit
 
@@ -285,12 +286,14 @@ import time
 started_auto = time.monotonic()
 remote = sandbox / 'auto-origin.git'
 runner = private / 'bootstrap-staging.php'
-for name in ('deploy-staging', 'deploy-staging-aut.php', 'deploy-lock.php'):
+for name in ('deploy-staging', 'deploy-staging-aut.php', 'deploy-staging-settings.php', 'deploy-lock.php'):
     content = (source / 'bin' / name).read_text().replace('/home/heibon-salaryman/staging.workbooks', str(root))
     content = content.replace('https://github.com/hitosh308/workbooks.git', str(remote))
+    content = content.replace('CI_TIMEOUT_SECONDS = 900', 'CI_TIMEOUT_SECONDS = 4')
+    content = content.replace('CI_POLL_SECONDS = 20', 'CI_POLL_SECONDS = 1')
     (root / 'bin' / name).write_text(content)
 (root / 'src/Service/Drive').mkdir(parents=True, exist_ok=True)
-for name in ('DriveSettings.php', 'DriveHttp.php'):
+for name in ('DriveSettings.php', 'DriveHttp.php', 'Aut017Preservation.php'):
     shutil.copyfile(source / 'src/Service/Drive' / name, root / 'src/Service/Drive' / name)
 shutil.copyfile(source / 'bin/backup', root / 'bin/backup')
 # The private archive CLI uses the fixture's fixed HOME and staging paths.
@@ -302,17 +305,38 @@ require __DIR__ . '/deploy-lock.php';
 $action = $argv[1]; $target = $argv[2] ?? '';
 $private = dirname(getcwd()) . '/.staging.workbooks-private';
 $case = getenv('AUTO_FIXTURE_CASE');
-if ($action === 'ci' && $case === 'ci') { exit(1); }
+if (getenv('SHIKAKUMO_OWNER_STOP_CONFIRMED') !== false) { exit(2); }
+if (in_array($action, ['ci', 'ci-probe']) && $case === 'ci') { exit(1); }
+if ($action === 'ci-probe' && $case === 'timeout') { exit(75); }
+if ($action === 'ci-probe' && $case === 'wait' && !file_exists("$private/fixture-ci-waited")) {
+    touch("$private/fixture-ci-waited"); exit(75);
+}
+if ($action === 'ci-probe' && $case === 'main-moved' && !file_exists("$private/fixture-main-moved")) {
+    touch("$private/fixture-ci-pending"); exit(75);
+}
 if ($action === 'dry-run' && $case === 'controls') { echo "Control .htaccess: +1 -1 lines\n"; }
 if ($action === 'apply') {
     $lock = workbooksDeployLock($private . '/deploy.lock');
     if (!is_file($argv[6] ?? '') || !is_file($private . '/write-window')) { exit(2); }
     file_put_contents($private . '/deployment.json', '{"step":"git"}');
     if ($case === 'apply') { exit(1); }
+    if ($case === 'interrupt') {
+        touch("$private/fixture-in-apply");
+        for ($i = 0; $i < 100 && !file_exists("$private/fixture-end-apply"); $i++) { usleep(50000); }
+        if (!file_exists("$private/fixture-end-apply")) { exit(1); }
+    }
+    if (in_array($case, ['migrations', 'smoke'])) {
+        file_put_contents("$private/deployment.json", json_encode(['step' => $case]));
+        exit(1);
+    }
     passthru('git -c core.hooksPath=/dev/null merge --ff-only ' . escapeshellarg($target), $status);
     if ($status !== 0) { exit(1); }
     file_put_contents($private . '/success.json', json_encode(['commit' => $target]));
     unlink($private . '/deployment.json');
+    if ($case === 'settings') {
+        // Simulate a candidate missing a required production skill artifact.
+        unlink('tools/content/skills/shikakumo-preregistration/references/aut017.md');
+    }
 }
 echo "OK fixture engine\n";
 '''.replace("$argv[6]", "$argv[5]"))
@@ -320,6 +344,15 @@ controller = private / 'deploy-staging-jobs.php'
 controller.write_text(r'''<?php
 $input = json_decode(stream_get_contents(STDIN), true);
 $action = $argv[1];
+$confirmed = getenv('SHIKAKUMO_OWNER_STOP_CONFIRMED');
+if (($input['approval'] ?? null) === 'deploy-stg') {
+    if ($action === 'preflight' ? $confirmed !== false : $confirmed !== '1') { exit(2); }
+} elseif (array_key_exists('approval', $input) || $confirmed !== $input['target']) {
+    exit(2);
+}
+if ($action === 'preflight' && getenv('AUTO_FIXTURE_CASE') === 'night') {
+    fwrite(STDERR, 'SECRET_DO_NOT_PRINT'); echo '{"ok":false}'; exit;
+}
 if ($action === 'drained' && getenv('AUTO_FIXTURE_CASE') === 'drain') {
     echo '{"ok":false}'; exit;
 }
@@ -333,7 +366,7 @@ echo json_encode(['ok' => true, 'snapshot' => ['aut_running' => false, 'cron_run
 ''')
 (private / 'deploy-staging-jobs.sha256').write_text(hashlib.sha256(controller.read_bytes()).hexdigest())
 (root / 'bin/deploy-staging').chmod(0o700)
-git('add', 'bin', 'src/Service/Drive/DriveSettings.php', 'src/Service/Drive/DriveHttp.php')
+git('add', 'bin', 'src/Service/Drive')
 git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Coordinator fixture')
 git('switch', '-q', '-C', 'main')
 previous = git('rev-parse', 'HEAD')
@@ -354,7 +387,7 @@ def next_target():
 
 
 def automatic(target, case='', resume=True, ok=False):
-    env = os.environ | {'AUTO_FIXTURE_CASE': case}
+    env = os.environ | {'AUTO_FIXTURE_CASE': case, 'SHIKAKUMO_OWNER_STOP_CONFIRMED': target}
     p = subprocess.run(['php', runner, 'run', target] + (['--resume-previous'] if resume else []),
                        cwd=root, env=env, capture_output=True)
     assert (p.returncode == 0) == ok, (case, p.returncode)
@@ -383,6 +416,14 @@ assert json.loads(stdin_probe) == json.loads(probe)
 assert all(p.read_bytes() == content for p, content in inspected_before.items())
 target = next_target()
 clear_test_stops()
+for approval in (None, previous, '1', target.upper()):
+    env = os.environ.copy()
+    env.pop('SHIKAKUMO_OWNER_STOP_CONFIRMED', None)
+    if approval is not None:
+        env['SHIKAKUMO_OWNER_STOP_CONFIRMED'] = approval
+    denied = subprocess.run(['php', runner, 'run', target], cwd=root, env=env, capture_output=True)
+    assert denied.returncode != 0 and b'manual_stop_approval_mismatch' in denied.stderr
+    assert not (private / 'write-window').exists() and not (private / 'aut-queue.stop').exists()
 assert automatic(target, 'ci')['failed_step'] == 'target-main-ci'
 assert not (private / 'write-window').exists()
 clear_test_stops()
@@ -651,3 +692,204 @@ assert git("rev-parse", "HEAD") == catalog_head and not (private / "deployment.j
 assert (private / "write-window").exists() and (private / "aut-queue.stop").exists()
 assert orphan.read_bytes() == image_bytes and image.read_bytes() == image_bytes
 print("PASS orphaned material image stops daily and automatic predeploy without deleting media")
+
+# Run the same coordinator with real AUT settings, issued originals and reserved jobs in MySQL.
+orphan.unlink()
+shutil.rmtree(private / "deploy-aut")
+git("merge", "--ff-only", "origin/main")
+shutil.copytree(source / "tools/content/skills/shikakumo-preregistration",
+                root / "tools/content/skills/shikakumo-preregistration", dirs_exist_ok=True)
+git("add", "tools/content/skills/shikakumo-preregistration")
+catalog_head = fixture_commit()
+write_json(private / "success.json", {"commit": catalog_head, "at": "2026-12-18T00:00:00+00:00"})
+target = next_target()
+pending = private / "deploy-auto.pending.json"
+
+
+def auto_command(case="", extra_env=None):
+    return ["php", runner, "auto"], os.environ | {"AUTO_FIXTURE_CASE": case} | (extra_env or {})
+
+
+def auto(case="", reason=None, extra_env=None):
+    argv, env = auto_command(case, extra_env)
+    p = subprocess.run(argv, cwd=root, env=env, capture_output=True)
+    assert all(secret not in p.stdout + p.stderr for secret in (key, password.encode(), b"SECRET_DO_NOT_PRINT"))
+    assert ("START select-target" in p.stderr.decode())
+    if not p.stdout:
+        assert p.returncode != 0 and reason in p.stderr.decode(), (case, p.returncode, p.stderr)
+        return None
+    record = json.loads(p.stdout)
+    assert (p.returncode == 0) == (reason is None), (case, record, p.stderr)
+    if reason is not None:
+        assert reason in (record.get("reason"), record.get("child_phase")), (case, record)
+    assert record["duration_ms"] >= 0 and record["target"] == target
+    if case == "wait":
+        assert b"WAIT target-main-ci" in p.stderr
+        assert b"START sync-aut-settings" in p.stderr and b"OK resume" in p.stderr
+    return record
+
+
+clear_test_stops()
+for case, reason in [("ci", "ci_failed"), ("timeout", "ci_timeout"), ("", "aut_unresolved_requests")]:
+    auto(case, reason)
+    assert not pending.exists() and not (private / "write-window").exists()
+auto(reason="environment_mismatch", extra_env={"APP_ENV": "production"})
+assert git("rev-parse", "HEAD") == catalog_head
+(root / "dirty-test").touch()
+auto(reason="checkout_not_clean_main")
+(root / "dirty-test").unlink()
+shutil.rmtree(temporary)
+sql(f"UPDATE aut_jobs SET status='ABANDONED',issued_conditions=JSON_SET(issued_conditions,"
+    f"'$.recovery_check',JSON_OBJECT('state','ABSENT'),'$.entry',"
+    f"JSON_OBJECT('skill_sha','{catalog_head}','quality_rule','AUT012-PRE-1.0')) WHERE request_uuid='{job_id}'".encode())
+reserved_id = "c6c63117-a66b-4a78-8f90-d4ac20a5500d"
+sql(f"INSERT INTO aut_jobs (request_uuid,reservation_group_uuid,profile_id,scheduled_on,question_count,status)"
+    f" SELECT '{reserved_id}','{reserved_id}',profile_id,'2099-01-01',3,'RESERVED'"
+    f" FROM aut_jobs WHERE request_uuid='{job_id}';".encode())
+sql(f"UPDATE aut_system_settings SET enabled=1,daily_question_limit=43,skill_version='{catalog_head}',"
+    "quality_rule_version='UNSUPPORTED' WHERE id=1".encode())
+auto(reason="aut_settings_mismatch")
+assert not pending.exists()
+sql(b"UPDATE aut_system_settings SET quality_rule_version='AUT012-PRE-1.0' WHERE id=1")
+auto("night", "jobs_preflight_unconfirmed")
+assert not pending.exists() and not (private / "write-window").exists()
+
+# Check the actual deployment gate with a captured Drive inventory and a closed, reconciled execution.
+evidence_bytes = b"retained evidence fixture"
+evidence_sha = hashlib.sha256(evidence_bytes).hexdigest()
+evidence = {"id": "fixtureEvidence", "parent": "fixturePending", "mimeType": "application/zip", "version": "7",
+            "name": f"aut017-{job_id}-evidence.zip", "size": len(evidence_bytes), "sha256Checksum": evidence_sha}
+(drive_work / f"in-aut017-{evidence_sha}.zip").write_bytes(evidence_bytes)
+production_bytes = json.dumps({"rows": {"1": {}}, "revisions": {"1": 1}, "states": {"1": "PASS"}}).encode()
+production_sha = hashlib.sha256(production_bytes).hexdigest()
+(drive_work / f"production-aut017-{production_sha}.json").write_bytes(production_bytes)
+comparison = {"artifacts": {"evidence": evidence, "production": {
+    "size": len(production_bytes), "sha256Checksum": production_sha}},
+    "attempt": job_id, "missing": None, "reason": None, "checked_at": "2026-12-18T00:00:00Z"}
+
+
+def set_comparison(recovery):
+    sql(f"UPDATE aut_jobs SET issued_conditions=JSON_SET(issued_conditions,'$.comparison_recovery',"
+        f"CAST(CONVERT(0x{json.dumps(recovery).encode().hex()} USING utf8mb4) AS JSON)) "
+        f"WHERE request_uuid='{job_id}'".encode())
+
+
+set_comparison(comparison)
+supplement = private / "deploy-aut"
+supplement.mkdir(mode=0o700)
+profile_stop = private / "aut-queue.stop"
+profile_stop.write_text("before automatic deployment")
+(private / "write-window").touch()
+run_id = "deploy-run-20261218T000000Z-0123456789abcdef.json"
+write_json(pending, {"target": target, "run_id": run_id})
+metadata = {key: evidence[key] for key in ("name", "version", "id", "sha256Checksum", "mimeType")}
+metadata.update(parents=[evidence["parent"]], size=str(evidence["size"]))
+with (private / "deploy.lock").open("r+b") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    settings_cmd = ["bash", "-c", 'exec 3<&"$1"; shift; exec "$@"', "test", str(lock.fileno()), "php",
+                    private / f"deploy-tools-{target}/deploy-staging-settings.php", "preserved",
+                    catalog_head, target, run_id]
+
+    def check_submissions(observed, phase=None, state=None):
+        write_json(supplement / "inventory.json", {"remote": {"folders": {evidence["parent"]: [evidence["id"]]},
+            "files": {evidence["id"]: {"metadata": observed, "state": state}}}})
+        checked = subprocess.run(settings_cmd, cwd=root, pass_fds=(lock.fileno(),),
+                                 input=b"null", capture_output=True,
+                                 env=os.environ | {"WORKBOOKS_DEPLOY_LOCK_FD": "3"})
+        check = json.loads(checked.stdout)
+        assert (checked.returncode == 0) == (phase is None), check
+        if phase is not None:
+            assert check["phase"] == phase, check
+
+    check_submissions(metadata)
+    check_submissions(metadata | {"version": "8"}, "aut_external_unconfirmed")
+    check_submissions(metadata, "aut_external_unconfirmed", "UNCONFIRMED")
+    set_comparison(comparison | {"missing": "completion"})
+    check_submissions(metadata, "aut_unresolved_requests")
+    set_comparison(comparison)
+
+pending.unlink()
+(private / "write-window").unlink()
+shutil.rmtree(supplement)
+aut_rows = b"SELECT * FROM aut_jobs ORDER BY id; SELECT * FROM aut_profiles; SELECT * FROM aut_profile_revisions;"
+before_rows = sql(aut_rows)
+result = auto("wait", extra_env={"SHIKAKUMO_OWNER_STOP_CONFIRMED": "caller-value-ignored"})
+assert result["aut_settings"] == {"previous_sha": catalog_head, "target": target, "result": "success"}
+assert result["operation_state"] == "previous" and not pending.exists()
+assert profile_stop.read_text() == "before automatic deployment" and not (private / "write-window").exists()
+no_op = auto()
+assert no_op["outcome"] == "already_deployed" and no_op["operation_state"] == "unchanged"
+assert sql(aut_rows) == before_rows and issue_path.read_bytes() == issue_bytes
+assert (drive_work / f"in-aut017-{evidence_sha}.zip").read_bytes() == evidence_bytes
+assert (drive_work / f"production-aut017-{production_sha}.json").read_bytes() == production_bytes
+assert sql(b"SELECT enabled, daily_question_limit, skill_version, quality_rule_version FROM aut_system_settings;") == (
+    f"1\t43\t{target}\tAUT012-PRE-1.0\n".encode())
+audit = json.loads(sql(b"SELECT details FROM admin_audit_logs WHERE action='aut-production-deploy' AND admin_id IS NULL;"))
+assert audit["previous_skill"] == catalog_head and audit["deployment"] == target and audit["run_id"] == result["run_id"]
+
+# Each failure after fencing retains both stops and blocks unconditional retries.
+target = next_target()
+clear_test_stops()
+argv, env = auto_command("main-moved")
+moving = subprocess.Popen(argv, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+for _ in range(100):
+    if (private / "fixture-ci-pending").exists():
+        break
+    assert moving.poll() is None
+    time.sleep(0.05)
+assert (private / "fixture-ci-pending").exists()
+target = git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+             "commit-tree", target + "^{tree}", "-p", target, "-m", "Main advanced while CI was pending")
+git("push", "-q", "origin", target + ":refs/heads/main")
+(private / "fixture-main-moved").touch()
+output, _ = moving.communicate(timeout=12)
+assert moving.returncode != 0 and json.loads(output)["reason"] == "main_moved"
+assert not pending.exists() and not (private / "write-window").exists() and not profile_stop.exists()
+
+key_path.rename(private / "fixture-auto-key")
+result = auto(reason="child_failed")
+assert result["failed_step"] == "backup-readback" and git("rev-parse", "HEAD") != target
+assert pending.is_file() and (private / "write-window").is_file() and profile_stop.is_file()
+(private / "fixture-auto-key").rename(key_path)
+shutil.rmtree(private / "deploy-aut")
+pending.unlink()
+clear_test_stops()
+for case, stage in [("migrations", "migrations"), ("smoke", "smoke")]:
+    result = auto(case, "child_failed")
+    assert result["failed_step"] == "apply-smoke" and result["apply_step"] == stage
+    assert pending.is_file() and (private / "write-window").is_file() and profile_stop.is_file()
+    auto(reason="unfinished_automatic_deployment")
+    pending.unlink()  # fixture reset following an intentionally injected failure
+    clear_test_stops()
+
+interrupted_previous = git("rev-parse", "HEAD")
+argv, env = auto_command("interrupt")
+p = subprocess.Popen(argv, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+for _ in range(100):
+    if (private / "fixture-in-apply").exists():
+        break
+    assert p.poll() is None
+    time.sleep(0.05)
+assert (private / "fixture-in-apply").exists()
+auto(reason="deploy_lock_unavailable")
+p.kill()  # Simulate loss of the SSH launcher while apply is running.
+(private / "fixture-end-apply").touch()
+p.communicate(timeout=12)
+assert p.returncode < 0 and pending.exists() and profile_stop.exists() and (private / "write-window").exists()
+auto(reason="unfinished_automatic_deployment")
+interrupted_run = json.loads(pending.read_bytes())["run_id"]
+interrupted = json.loads((private / interrupted_run).read_bytes())
+assert interrupted["reason"] == "launcher_interrupted"
+assert git("rev-parse", "HEAD") == target
+assert sql(b"SELECT skill_version FROM aut_system_settings;").decode().strip() == interrupted_previous
+# Reset only this disposable fixture to run the independent settings failure scenario.
+git("reset", "--hard", interrupted_previous)
+write_json(private / "success.json", {"commit": interrupted_previous, "at": "2026-12-18T00:00:00+00:00"})
+pending.unlink()
+clear_test_stops()
+result = auto("settings", "aut_settings_deployment")
+assert result["failed_step"] == "sync-aut-settings" and result["aut_settings"]["result"] == "failure"
+assert pending.is_file() and profile_stop.is_file() and (private / "write-window").is_file()
+assert not (private / "fixture-restored").exists()
+print("PASS deploy-stg: CI wait/fail/timeout, night and pending gates, real AUT sync/audit, unchanged originals,"
+      " no-op, failed DB update/smoke, interruption, double launch and settings failure")

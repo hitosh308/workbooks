@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shlex
 import shutil
 import subprocess
 import time
@@ -40,8 +41,8 @@ google_settings = {
 os.environ["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
 
 
-def run(*cmd, ok=True):
-    p = subprocess.run(cmd, capture_output=True, text=True)
+def run(*cmd, ok=True, child_env=None):
+    p = subprocess.run(cmd, capture_output=True, text=True, env=child_env)
     if staging:
         assert probe_password not in p.stdout and probe_password not in p.stderr
     launcher = Path(cmd[0]).name in ("deploy", "approved-deploy") or (
@@ -87,10 +88,10 @@ def ci_response(conclusion="success", sha=None):
     (tools / "ci.json").write_text(json.dumps({"workflow_runs": [result]}))
 
 
-def commit(message):
+def commit(message, *options):
     global target
     run("git", "add", "-u")
-    run("git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", message)
+    run("git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", *options, "-qm", message)
     target = run("git", "rev-parse", "HEAD").strip()
     run("git", "update-ref", "refs/remotes/origin/main", target)
     ci_response()
@@ -768,6 +769,84 @@ published.write_bytes(original)
 os.utime(published, ns=(mtime, mtime))
 assert not (public / "config").exists() and not (public / "vendor/autoload.php").exists()
 
+def verify_auto_staging():
+    # Exercise the coordinator with the real deploy, archive backup, MySQL and HTTPS engine.
+    auto_started = time.monotonic()
+    previous = target
+    auto_remote = sandbox / "auto-origin.git"
+    for name in ("deploy-staging", "deploy-staging-aut.php", "deploy-staging-settings.php", "backup"):
+        script = root / "bin" / name
+        script.write_text(script.read_text().replace("/home/heibon-salaryman", str(sandbox))
+                          .replace("https://staging-shikakumo.heibon-salaryman.com", origin)
+                          .replace("https://github.com/hitosh308/workbooks.git", str(auto_remote)))
+    commit("Staging coordinator local identities")
+    run("git", "clone", "-q", "--bare", str(root), str(auto_remote))
+    run("git", "remote", "set-url", "origin", str(auto_remote))
+    bootstrap = private / "auto-bootstrap.php"
+    shutil.copyfile(root / "bin/deploy-staging", bootstrap)
+    installed = private / "deploy-staging.php"
+    shutil.copyfile(bootstrap, installed)
+    entry = sandbox / "deploy-stg"
+    entry.write_text((root / "bin/deploy-stg").read_text()
+                     .replace("/home/heibon-salaryman", str(sandbox))
+                     .replace("PATH=/usr/local/bin:/usr/bin:/bin", "PATH=" + shlex.quote(os.environ["PATH"]))
+                     .replace("/usr/local/bin/php", shlex.quote(shutil.which("php")))
+                     .replace("APP_ENV=staging GIT_TERMINAL_PROMPT=0",
+                              "APP_ENV=staging GIT_TERMINAL_PROMPT=0 COMPOSER_DISABLE_NETWORK=1 "
+                              "CURL_CA_BUNDLE=" + shlex.quote(os.environ["CURL_CA_BUNDLE"]) + " "
+                              "LD_LIBRARY_PATH=" + shlex.quote(os.environ.get("LD_LIBRARY_PATH", ""))))
+    entry.chmod(0o700)
+    run("git", "switch", "-q", "-C", "main", previous)
+    for directory in ("archive-backups", "archive-restores"):
+        (private / directory).mkdir(mode=0o700)
+    (private / "backup-archive.key").write_text(secrets.token_hex(32) + "\n")
+    controller = private / "deploy-staging-jobs.php"
+    controller.write_text(r'''<?php
+$input = json_decode(stream_get_contents(STDIN), true);
+$expected = !isset($input['approval']) ? $input['target'] : ($argv[1] === 'preflight' ? false : '1');
+if (getenv('SHIKAKUMO_OWNER_STOP_CONFIRMED') !== $expected) { exit(1); }
+echo json_encode(["ok"=>true,"snapshot"=>["external_running"=>false]]);
+''')
+    (private / "deploy-staging-jobs.sha256").write_text(hashlib.sha256(controller.read_bytes()).hexdigest())
+    fake("mysqldump", f'exec {Path(os.environ["WORKBOOKS_MYSQL_ROOT"]) / "usr/bin/mysqldump"} "$@"\n')
+    stop = private / "aut-queue.stop"
+    stop.write_text("owner existing stop")
+    window.unlink()
+    attempted = subprocess.run([entry], capture_output=True, text=True)
+    assert probe_password not in attempted.stdout + attempted.stderr
+    record = json.loads(attempted.stdout)
+    assert attempted.returncode == 0, (record, attempted.stderr)
+    assert record["result"] == "success", record
+    assert record["aut_settings"]["result"] == "success" and record["operation_state"] == "previous"
+    assert "START stop" in attempted.stderr and "OK apply/smoke" in attempted.stderr and "OK resume" in attempted.stderr
+    assert run("git", "rev-parse", "HEAD").strip() == target
+    assert stop.read_text() == "owner existing stop" and not window.exists()
+    assert not (private / "deploy-aut").exists()
+    assert not (private / "backups" / (record["backup"]["backup_id"] + ".sql")).exists()
+    assert json.loads(run(str(entry)))["outcome"] == "already_deployed"
+    run(str(entry), "production", ok=False)
+    run("env", "APP_ENV=production", str(entry), ok=False)
+    run("bin/deploy", "status")
+
+    previous = target
+    commit("Staging manual recovery candidate", "--allow-empty")
+    run("git", "push", "origin", "main")
+    run("git", "switch", "-q", "-C", "main", previous)
+    manual = json.loads(run("php", str(bootstrap), "run", target, "--resume-previous",
+                            child_env=os.environ | {"SHIKAKUMO_OWNER_STOP_CONFIRMED": target}))
+    assert manual["result"] == "success" and manual["operation_state"] == "previous"
+    assert manual["deployed_sha"] == target and stop.read_text() == "owner existing stop" and not window.exists()
+    run("bin/deploy", "status")
+    window.touch()
+    print(f"PASS AUTO01 and AUTO02: archive, SQL, inherited lock, apply and HTTPS ({time.monotonic()-auto_started:.3f}s)")
+
+
+
+if staging and os.environ.get("DEPLOY_TEST_STAGING_AUTO_ONLY") == "1":
+    verify_auto_staging()
+    raise SystemExit(0)
+
+
 # Populate the disposable DB through the same staging command documented for an operator.
 if staging:
     fixture_flags = args[:3]
@@ -907,40 +986,7 @@ if staging:
     window.touch()
 run("bin/deploy", "status")
 if staging:
-    # Exercise the coordinator with the real deploy, archive backup, MySQL and HTTPS engine.
-    auto_started = time.monotonic()
-    previous = target
-    auto_remote = sandbox / "auto-origin.git"
-    for name in ("deploy-staging", "deploy-staging-aut.php", "backup"):
-        script = root / "bin" / name
-        script.write_text(script.read_text().replace("/home/heibon-salaryman", str(sandbox))
-                          .replace("https://staging-shikakumo.heibon-salaryman.com", origin)
-                          .replace("https://github.com/hitosh308/workbooks.git", str(auto_remote)))
-    commit("Staging coordinator local identities")
-    run("git", "clone", "-q", "--bare", str(root), str(auto_remote))
-    run("git", "remote", "set-url", "origin", str(auto_remote))
-    bootstrap = private / "auto-bootstrap.php"
-    shutil.copyfile(root / "bin/deploy-staging", bootstrap)
-    run("git", "switch", "-q", "-C", "main", previous)
-    for directory in ("archive-backups", "archive-restores"):
-        (private / directory).mkdir(mode=0o700)
-    (private / "backup-archive.key").write_text(secrets.token_hex(32) + "\n")
-    controller = private / "deploy-staging-jobs.php"
-    controller.write_text('<?php echo json_encode(["ok"=>true,"snapshot"=>["external_running"=>false]]);')
-    (private / "deploy-staging-jobs.sha256").write_text(hashlib.sha256(controller.read_bytes()).hexdigest())
-    fake("mysqldump", f'exec {Path(os.environ["WORKBOOKS_MYSQL_ROOT"]) / "usr/bin/mysqldump"} "$@"\n')
-    stop = private / "aut-queue.stop"
-    stop.write_text("owner existing stop")
-    window.unlink()
-    record = json.loads(run("php", str(bootstrap), "run", target, "--resume-previous"))
-    assert record["result"] == "success", record
-    assert run("git", "rev-parse", "HEAD").strip() == target
-    assert stop.read_text() == "owner existing stop" and not window.exists()
-    assert not (private / "deploy-aut").exists()
-    assert not (private / "backups" / (record["backup"]["backup_id"] + ".sql")).exists()
-    run("bin/deploy", "status")
-    window.touch()
-    print(f"PASS real staging coordinator: archive, SQL, inherited lock, apply and HTTPS ({time.monotonic()-auto_started:.3f}s)")
+    verify_auto_staging()
 
     general = "--staging-access=general"
     basic = "--staging-access=basic"
@@ -1018,7 +1064,8 @@ if staging:
     commit("Staging access control review fixture")
     run("git", "push", "origin", "main")
     run("git", "switch", "-q", "-C", "main", previous)
-    failed = run("php", str(bootstrap), "run", target, ok=False)
+    failed = run("php", str(private / "auto-bootstrap.php"), "run", target, ok=False,
+                 child_env=os.environ | {"SHIKAKUMO_OWNER_STOP_CONFIRMED": target})
     assert "public_controls_require_individual_review" in failed, failed
     assert window.is_file() and stop.is_file()
     assert run("git", "rev-parse", "HEAD").strip() == previous
