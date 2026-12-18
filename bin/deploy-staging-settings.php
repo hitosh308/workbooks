@@ -31,7 +31,7 @@ function stagingSettingsSnapshot(Connection $db, string $private): array
     }
     requireStagingSettings(count($tables) === 5 && class_exists(Aut017Preservation::class), 'aut_settings_mismatch');
     $system = (new AutProduction($db))->system(lock: true);
-    $preservation = Aut017Preservation::inspect($db, $private . '/drive-work', 'staging');
+    $preservation = Aut017Preservation::inspect($db, $private . '/drive-work', 'staging', forDeployment: true);
     requireStagingSettings($preservation['unconfirmed'] === [], 'aut_unresolved_requests');
     $pending = $db->execute("SELECT 1 FROM aut_jobs WHERE status IN ('ISSUING','ISSUED','RECEIPT_PENDING')
         OR (status='RESERVED' AND (issued_revision_id IS NOT NULL OR adopted_attempt_id IS NOT NULL
@@ -47,25 +47,11 @@ function stagingSettingsSnapshot(Connection $db, string $private): array
     return ['skill' => $skill, 'rule' => $rule, 'system' => $system, 'preserved' => $preservation];
 }
 
-/** Every submitted AUT-017 artifact must match a verified DB receipt and the captured Drive generation. */
-function checkStagingSubmissions(Connection $db, string $private, bool $hasSchema): void
+/** Match the captured Drive generation to registered or reconciled comparison originals. */
+function checkStagingSubmissions(string $private, array $submissions): void
 {
     $inventory = QueueDocument::read($private . '/deploy-aut/inventory.json', 16777216);
     $remote = $inventory['remote'] ?? [];
-    $receipts = [];
-    if ($hasSchema && ($remote['files'] ?? []) !== []) {
-        $results = $db->execute("SELECT r.result FROM aut_registration_results r
-            JOIN aut_jobs j ON j.registration_result_id=r.id
-            WHERE JSON_UNQUOTE(JSON_EXTRACT(r.result,'$.artifacts.verified'))='true'");
-        while ($row = $results->fetch('num')) {
-            $artifacts = json_decode($row[0], true, flags: JSON_THROW_ON_ERROR)['artifacts'];
-            foreach (['completion', 'evidence'] as $role) {
-                if (isset($artifacts[$role]['id'])) {
-                    $receipts[$artifacts[$role]['id']] = $artifacts[$role];
-                }
-            }
-        }
-    }
     foreach ($remote['files'] ?? [] as $id => $file) {
         requireStagingSettings(($file['state'] ?? null) !== 'UNCONFIRMED', 'aut_external_unconfirmed');
         $metadata = $file['metadata'];
@@ -73,11 +59,13 @@ function checkStagingSubmissions(Connection $db, string $private, bool $hasSchem
             || !isset($remote['folders'][$metadata['parents'][0] ?? ''])) {
             continue;
         }
-        $receipt = $receipts[$id] ?? [];
-        requireStagingSettings(($receipt['name'] ?? null) === $metadata['name']
-            && ($receipt['version'] ?? null) === $metadata['version']
-            && ($receipt['sha256Checksum'] ?? null) === ($metadata['sha256Checksum'] ?? null)
-            && (string)($receipt['size'] ?? '') === ($metadata['size'] ?? null), 'aut_external_unconfirmed');
+        $original = $submissions[$id] ?? [];
+        requireStagingSettings(($original['name'] ?? null) === $metadata['name']
+            && [$original['parent'] ?? null] === $metadata['parents']
+            && ($original['mimeType'] ?? null) === $metadata['mimeType']
+            && ($original['version'] ?? null) === $metadata['version']
+            && ($original['sha256Checksum'] ?? null) === ($metadata['sha256Checksum'] ?? null)
+            && (string)($original['size'] ?? '') === ($metadata['size'] ?? null), 'aut_external_unconfirmed');
     }
 }
 
@@ -114,6 +102,8 @@ try {
     $afterApply = in_array($action, ['sync', 'verify'], true);
     requireStagingSettings(($deployed['commit'] ?? null) === ($afterApply ? $target : $previous), $phase);
     require $root . '/vendor/autoload.php';
+    // Apply the target's checks to the still-deployed checkout before any update.
+    require __DIR__ . '/Aut017Preservation.php';
     require $root . '/config/bootstrap.php';
     if ($afterApply) {
         requireStagingSettings(Aut017Skill::deployed() === $target, $phase);
@@ -125,7 +115,7 @@ try {
     $result = $db->transactional(function () use ($db, $private, $action, $before, $previous, $target, $run): array {
         $current = stagingSettingsSnapshot($db, $private);
         if ($action !== 'snapshot') {
-            checkStagingSubmissions($db, $private, $current['system'] !== null);
+            checkStagingSubmissions($private, $current['preserved']['submissions'] ?? []);
         }
         if (in_array($action, ['snapshot', 'preserved'], true)) {
             requireStagingSettings(($current['skill'] === null && $current['rule'] === null

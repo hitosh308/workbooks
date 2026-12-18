@@ -14,7 +14,9 @@ final class StagingDeploy
     private const CI_POLL_SECONDS = 20;
     private const PENDING = 'deploy-auto.pending.json';
     private const APPLY_STEPS = ['git', 'composer', 'migrations', 'assets', 'public-controls', 'cache', 'smoke'];
-    private const FILES = ['deploy-staging', 'deploy', 'deploy-lock.php', 'backup', 'backup-archive.php', 'deploy-staging-aut.php', 'deploy-staging-settings.php', 'DriveHttp.php', 'DriveSettings.php'];
+    private const FILES = ['deploy-staging', 'deploy', 'deploy-lock.php', 'backup', 'backup-archive.php',
+        'deploy-staging-aut.php', 'deploy-staging-settings.php', 'DriveHttp.php', 'DriveSettings.php',
+        'Aut017Preservation.php'];
     private string $private;
     private string $tools;
     private $lock = null;
@@ -98,7 +100,7 @@ final class StagingDeploy
         string $input = '',
         bool $aut = false,
         bool $allowFailure = false,
-        bool $jobApproval = false,
+        ?string $stopApproval = null,
         bool $forwardProgress = false,
         bool $applyProgress = false,
         ?int $deadline = null,
@@ -111,8 +113,8 @@ final class StagingDeploy
             $fds = [$stdin, $stdout, $forwardProgress ? STDERR : ['file', '/dev/null', 'w']];
             $env = getenv();
             unset($env['WORKBOOKS_DEPLOY_LOCK_FD'], $env['WORKBOOKS_DEPLOY_AUT'], $env['SHIKAKUMO_OWNER_STOP_CONFIRMED']);
-            if ($jobApproval) {
-                $env['SHIKAKUMO_OWNER_STOP_CONFIRMED'] = '1';
+            if ($stopApproval !== null) {
+                $env['SHIKAKUMO_OWNER_STOP_CONFIRMED'] = $stopApproval;
             }
             if ($this->lock !== null) {
                 $fds[3] = $this->lock;
@@ -304,7 +306,8 @@ final class StagingDeploy
         }
         $this->path($this->tools, true);
         foreach (self::FILES as $name) {
-            $source = in_array($name, ['DriveHttp.php', 'DriveSettings.php'], true) ? 'src/Service/Drive/' : 'bin/';
+            $source = in_array($name, ['DriveHttp.php', 'DriveSettings.php', 'Aut017Preservation.php'], true)
+                ? 'src/Service/Drive/' : 'bin/';
             $bytes = $this->git('show', $this->target . ':' . $source . $name);
             $path = $this->tools . '/' . $name;
             if (!file_exists($path) && !is_link($path)) {
@@ -388,13 +391,21 @@ final class StagingDeploy
         $this->path($this->private . '/deploy-staging-jobs.sha256');
         self::need(trim(file_get_contents($this->private . '/deploy-staging-jobs.sha256')) === hash_file('sha256', $script),
             'job_adapter_changed');
+        $approval = $this->automatic ? ($action === 'preflight' ? null : '1') : $this->manualApproval();
         $response = json_decode($this->command([PHP_BINARY, $script, $action],
             json_encode(['target' => $this->target, 'snapshot' => $this->jobs, 'previously_stopped' =>
-                array_map(static fn ($v) => $v === null, $this->markers),
-                'approval' => $this->automatic ? 'deploy-stg' : null], JSON_THROW_ON_ERROR),
-            jobApproval: $this->automatic && $action !== 'preflight'), true, flags: JSON_THROW_ON_ERROR);
+                array_map(static fn ($v) => $v === null, $this->markers)]
+                + ($this->automatic ? ['approval' => 'deploy-stg'] : []), JSON_THROW_ON_ERROR),
+            stopApproval: $approval), true, flags: JSON_THROW_ON_ERROR);
         self::need(($response['ok'] ?? false) === true, 'jobs_' . $action . '_unconfirmed');
         return $response;
+    }
+
+    private function manualApproval(): string
+    {
+        $approval = getenv('SHIKAKUMO_OWNER_STOP_CONFIRMED');
+        self::need($approval === $this->target, 'manual_stop_approval_mismatch');
+        return $approval;
     }
 
     private function fence(): void
@@ -783,6 +794,7 @@ final class StagingDeploy
         } else {
             $this->pin($this->target);
         }
+        $approval = $action === 'run' ? $this->manualApproval() : null;
         $this->stage();
         if ($action === 'install') {
             $path = $this->private . '/deploy-staging.php';
@@ -801,7 +813,8 @@ final class StagingDeploy
         }
         echo $this->command([PHP_BINARY, $this->tools . '/deploy-staging',
             $this->automatic ? 'execute-auto' : 'execute', $this->target,
-            ...($this->resume ? ['--resume-previous'] : [])], allowFailure: true, forwardProgress: $this->automatic);
+            ...($this->resume ? ['--resume-previous'] : [])], allowFailure: true,
+            stopApproval: $approval, forwardProgress: $this->automatic);
         return $this->record['child_exit_code'];
     }
 }

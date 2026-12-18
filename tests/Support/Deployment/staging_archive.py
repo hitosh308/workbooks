@@ -293,7 +293,7 @@ for name in ('deploy-staging', 'deploy-staging-aut.php', 'deploy-staging-setting
     content = content.replace('CI_POLL_SECONDS = 20', 'CI_POLL_SECONDS = 1')
     (root / 'bin' / name).write_text(content)
 (root / 'src/Service/Drive').mkdir(parents=True, exist_ok=True)
-for name in ('DriveSettings.php', 'DriveHttp.php'):
+for name in ('DriveSettings.php', 'DriveHttp.php', 'Aut017Preservation.php'):
     shutil.copyfile(source / 'src/Service/Drive' / name, root / 'src/Service/Drive' / name)
 shutil.copyfile(source / 'bin/backup', root / 'bin/backup')
 # The private archive CLI uses the fixture's fixed HOME and staging paths.
@@ -305,6 +305,7 @@ require __DIR__ . '/deploy-lock.php';
 $action = $argv[1]; $target = $argv[2] ?? '';
 $private = dirname(getcwd()) . '/.staging.workbooks-private';
 $case = getenv('AUTO_FIXTURE_CASE');
+if (getenv('SHIKAKUMO_OWNER_STOP_CONFIRMED') !== false) { exit(2); }
 if (in_array($action, ['ci', 'ci-probe']) && $case === 'ci') { exit(1); }
 if ($action === 'ci-probe' && $case === 'timeout') { exit(75); }
 if ($action === 'ci-probe' && $case === 'wait' && !file_exists("$private/fixture-ci-waited")) {
@@ -343,9 +344,11 @@ controller = private / 'deploy-staging-jobs.php'
 controller.write_text(r'''<?php
 $input = json_decode(stream_get_contents(STDIN), true);
 $action = $argv[1];
+$confirmed = getenv('SHIKAKUMO_OWNER_STOP_CONFIRMED');
 if (($input['approval'] ?? null) === 'deploy-stg') {
-    $confirmed = getenv('SHIKAKUMO_OWNER_STOP_CONFIRMED');
     if ($action === 'preflight' ? $confirmed !== false : $confirmed !== '1') { exit(2); }
+} elseif (array_key_exists('approval', $input) || $confirmed !== $input['target']) {
+    exit(2);
 }
 if ($action === 'preflight' && getenv('AUTO_FIXTURE_CASE') === 'night') {
     fwrite(STDERR, 'SECRET_DO_NOT_PRINT'); echo '{"ok":false}'; exit;
@@ -363,7 +366,7 @@ echo json_encode(['ok' => true, 'snapshot' => ['aut_running' => false, 'cron_run
 ''')
 (private / 'deploy-staging-jobs.sha256').write_text(hashlib.sha256(controller.read_bytes()).hexdigest())
 (root / 'bin/deploy-staging').chmod(0o700)
-git('add', 'bin', 'src/Service/Drive/DriveSettings.php', 'src/Service/Drive/DriveHttp.php')
+git('add', 'bin', 'src/Service/Drive')
 git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Coordinator fixture')
 git('switch', '-q', '-C', 'main')
 previous = git('rev-parse', 'HEAD')
@@ -384,7 +387,7 @@ def next_target():
 
 
 def automatic(target, case='', resume=True, ok=False):
-    env = os.environ | {'AUTO_FIXTURE_CASE': case}
+    env = os.environ | {'AUTO_FIXTURE_CASE': case, 'SHIKAKUMO_OWNER_STOP_CONFIRMED': target}
     p = subprocess.run(['php', runner, 'run', target] + (['--resume-previous'] if resume else []),
                        cwd=root, env=env, capture_output=True)
     assert (p.returncode == 0) == ok, (case, p.returncode)
@@ -413,6 +416,14 @@ assert json.loads(stdin_probe) == json.loads(probe)
 assert all(p.read_bytes() == content for p, content in inspected_before.items())
 target = next_target()
 clear_test_stops()
+for approval in (None, previous, '1', target.upper()):
+    env = os.environ.copy()
+    env.pop('SHIKAKUMO_OWNER_STOP_CONFIRMED', None)
+    if approval is not None:
+        env['SHIKAKUMO_OWNER_STOP_CONFIRMED'] = approval
+    denied = subprocess.run(['php', runner, 'run', target], cwd=root, env=env, capture_output=True)
+    assert denied.returncode != 0 and b'manual_stop_approval_mismatch' in denied.stderr
+    assert not (private / 'write-window').exists() and not (private / 'aut-queue.stop').exists()
 assert automatic(target, 'ci')['failed_step'] == 'target-main-ci'
 assert not (private / 'write-window').exists()
 clear_test_stops()
@@ -742,10 +753,66 @@ assert not pending.exists()
 sql(b"UPDATE aut_system_settings SET quality_rule_version='AUT012-PRE-1.0' WHERE id=1")
 auto("night", "jobs_preflight_unconfirmed")
 assert not pending.exists() and not (private / "write-window").exists()
-aut_rows = b"SELECT * FROM aut_jobs ORDER BY id; SELECT * FROM aut_profiles; SELECT * FROM aut_profile_revisions;"
-before_rows = sql(aut_rows)
+
+# Check the actual deployment gate with a captured Drive inventory and a closed, reconciled execution.
+evidence_bytes = b"retained evidence fixture"
+evidence_sha = hashlib.sha256(evidence_bytes).hexdigest()
+evidence = {"id": "fixtureEvidence", "parent": "fixturePending", "mimeType": "application/zip", "version": "7",
+            "name": f"aut017-{job_id}-evidence.zip", "size": len(evidence_bytes), "sha256Checksum": evidence_sha}
+(drive_work / f"in-aut017-{evidence_sha}.zip").write_bytes(evidence_bytes)
+production_bytes = json.dumps({"rows": {"1": {}}, "revisions": {"1": 1}, "states": {"1": "PASS"}}).encode()
+production_sha = hashlib.sha256(production_bytes).hexdigest()
+(drive_work / f"production-aut017-{production_sha}.json").write_bytes(production_bytes)
+comparison = {"artifacts": {"evidence": evidence, "production": {
+    "size": len(production_bytes), "sha256Checksum": production_sha}},
+    "attempt": job_id, "missing": None, "reason": None, "checked_at": "2026-12-18T00:00:00Z"}
+
+
+def set_comparison(recovery):
+    sql(f"UPDATE aut_jobs SET issued_conditions=JSON_SET(issued_conditions,'$.comparison_recovery',"
+        f"CAST(CONVERT(0x{json.dumps(recovery).encode().hex()} USING utf8mb4) AS JSON)) "
+        f"WHERE request_uuid='{job_id}'".encode())
+
+
+set_comparison(comparison)
+supplement = private / "deploy-aut"
+supplement.mkdir(mode=0o700)
 profile_stop = private / "aut-queue.stop"
 profile_stop.write_text("before automatic deployment")
+(private / "write-window").touch()
+run_id = "deploy-run-20261218T000000Z-0123456789abcdef.json"
+write_json(pending, {"target": target, "run_id": run_id})
+metadata = {key: evidence[key] for key in ("name", "version", "id", "sha256Checksum", "mimeType")}
+metadata.update(parents=[evidence["parent"]], size=str(evidence["size"]))
+with (private / "deploy.lock").open("r+b") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    settings_cmd = ["bash", "-c", 'exec 3<&"$1"; shift; exec "$@"', "test", str(lock.fileno()), "php",
+                    private / f"deploy-tools-{target}/deploy-staging-settings.php", "preserved",
+                    catalog_head, target, run_id]
+
+    def check_submissions(observed, phase=None, state=None):
+        write_json(supplement / "inventory.json", {"remote": {"folders": {evidence["parent"]: [evidence["id"]]},
+            "files": {evidence["id"]: {"metadata": observed, "state": state}}}})
+        checked = subprocess.run(settings_cmd, cwd=root, pass_fds=(lock.fileno(),),
+                                 input=b"null", capture_output=True,
+                                 env=os.environ | {"WORKBOOKS_DEPLOY_LOCK_FD": "3"})
+        check = json.loads(checked.stdout)
+        assert (checked.returncode == 0) == (phase is None), check
+        if phase is not None:
+            assert check["phase"] == phase, check
+
+    check_submissions(metadata)
+    check_submissions(metadata | {"version": "8"}, "aut_external_unconfirmed")
+    check_submissions(metadata, "aut_external_unconfirmed", "UNCONFIRMED")
+    set_comparison(comparison | {"missing": "completion"})
+    check_submissions(metadata, "aut_unresolved_requests")
+    set_comparison(comparison)
+
+pending.unlink()
+(private / "write-window").unlink()
+shutil.rmtree(supplement)
+aut_rows = b"SELECT * FROM aut_jobs ORDER BY id; SELECT * FROM aut_profiles; SELECT * FROM aut_profile_revisions;"
+before_rows = sql(aut_rows)
 result = auto("wait", extra_env={"SHIKAKUMO_OWNER_STOP_CONFIRMED": "caller-value-ignored"})
 assert result["aut_settings"] == {"previous_sha": catalog_head, "target": target, "result": "success"}
 assert result["operation_state"] == "previous" and not pending.exists()
@@ -753,6 +820,8 @@ assert profile_stop.read_text() == "before automatic deployment" and not (privat
 no_op = auto()
 assert no_op["outcome"] == "already_deployed" and no_op["operation_state"] == "unchanged"
 assert sql(aut_rows) == before_rows and issue_path.read_bytes() == issue_bytes
+assert (drive_work / f"in-aut017-{evidence_sha}.zip").read_bytes() == evidence_bytes
+assert (drive_work / f"production-aut017-{production_sha}.json").read_bytes() == production_bytes
 assert sql(b"SELECT enabled, daily_question_limit, skill_version, quality_rule_version FROM aut_system_settings;") == (
     f"1\t43\t{target}\tAUT012-PRE-1.0\n".encode())
 audit = json.loads(sql(b"SELECT details FROM admin_audit_logs WHERE action='aut-production-deploy' AND admin_id IS NULL;"))

@@ -19,6 +19,7 @@ use App\Service\Deletion\MemberAdmission;
 use App\Service\Drive\Aut017History;
 use App\Service\Drive\Aut017Intake;
 use App\Service\Drive\Aut017IssueOriginal;
+use App\Service\Drive\Aut017Preservation;
 use App\Service\Drive\Aut017Publication;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveRun;
@@ -730,6 +731,14 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
     ): void {
         $closed = $closedFixture['request_id'];
         $failed = $failedFixture['request_id'];
+        $evidence = $closedFixture['artifacts']['evidence'];
+        $deploymentInventory = fn(): array => Aut017Preservation::inspect(
+            $db,
+            $this->work,
+            'staging',
+            forDeployment: true,
+        );
+        self::assertEquals($evidence, $deploymentInventory()['submissions'][$evidence['id']]);
         // Recreate the two terminal dispositions against the real issued and submitted originals in this sandbox.
         foreach ([$closed, $failed] as $uuid) {
             $path = "$this->work/aut017-commit-$uuid.json";
@@ -737,7 +746,8 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         }
         $db->execute("UPDATE aut_jobs SET status='ABANDONED',registration_result_id=NULL,adopted_attempt_id=NULL,
              issued_conditions=JSON_SET(issued_conditions,'$.closed',
-                 JSON_OBJECT('reason','test closure','check',JSON_OBJECT('state','UNCONFIRMED')))
+                 JSON_OBJECT('reason','test closure','check',JSON_OBJECT(
+                     'state','UNCONFIRMED','reason','aut017_receipt_present')))
              WHERE request_uuid=?", [$closed]);
         $db->update('aut_jobs', ['status' => 'FAILED', 'adopted_attempt_id' => null], ['request_uuid' => $failed]);
         $failedFixture['job_state'] = 'FAILED';
@@ -770,6 +780,9 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         $partial = array_column($receive(), null, 'request_id');
         self::assertSame('COMPARISON_INCOMPLETE', $partial[$closed]['state']);
         self::assertSame('COMPARISON_READY', $partial[$failed]['state']);
+        $incompleteDeployment = $deploymentInventory();
+        self::assertArrayNotHasKey($evidence['id'], $incompleteDeployment['submissions']);
+        self::assertContains('comparison_unconfirmed', $incompleteDeployment['unconfirmed'][$closed]);
         $incomplete = array_column($projection()['incomplete'], null, 'request_id');
         self::assertSame(['P0001'], $incomplete['aut017-' . $closed]['unconfirmed']);
         self::assertArrayNotHasKey('aut017-' . $failed, $incomplete);
@@ -790,6 +803,28 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             $closed,
         ])->fetch('assoc');
         self::assertNull($closedRow['registration_result_id']);
+        $reconciled = $deploymentInventory();
+        self::assertArrayNotHasKey($closed, $reconciled['unconfirmed']);
+        self::assertArrayNotHasKey($failed, $reconciled['unconfirmed']);
+        self::assertEquals($evidence, $reconciled['submissions'][$evidence['id']]);
+        $backupInventory = Aut017Preservation::inspect($db, $this->work, 'staging');
+        self::assertArrayHasKey($closed, $backupInventory['unconfirmed']);
+        self::assertContains('aut017_inputs', $backupInventory['unconfirmed'][$failed]);
+        $path = Aut017History::path($this->work, $evidence);
+        $original = file_get_contents($path);
+        self::assertIsString($original);
+        try {
+            file_put_contents($path, 'altered original');
+            $altered = $deploymentInventory();
+            self::assertArrayNotHasKey($evidence['id'], $altered['submissions']);
+            self::assertContains('comparison_unconfirmed', $altered['unconfirmed'][$closed]);
+        } finally {
+            file_put_contents($path, $original);
+        }
+        $db->execute("UPDATE aut_jobs SET issued_conditions=JSON_SET(issued_conditions,
+            '$.recovery_check', JSON_OBJECT('state','UNCONFIRMED','reason','aut017_distribution_unconfirmed'))
+            WHERE request_uuid=?", [$closed]);
+        self::assertArrayHasKey($closed, $deploymentInventory()['unconfirmed']);
     }
 
     private function rejectAlteredOriginals(Connection $db, DriveSettings $settings, string $output, string $uuid): void

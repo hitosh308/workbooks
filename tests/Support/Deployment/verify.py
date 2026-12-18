@@ -41,8 +41,8 @@ google_settings = {
 os.environ["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
 
 
-def run(*cmd, ok=True):
-    p = subprocess.run(cmd, capture_output=True, text=True)
+def run(*cmd, ok=True, child_env=None):
+    p = subprocess.run(cmd, capture_output=True, text=True, env=child_env)
     if staging:
         assert probe_password not in p.stdout and probe_password not in p.stderr
     launcher = Path(cmd[0]).name in ("deploy", "approved-deploy") or (
@@ -88,10 +88,10 @@ def ci_response(conclusion="success", sha=None):
     (tools / "ci.json").write_text(json.dumps({"workflow_runs": [result]}))
 
 
-def commit(message):
+def commit(message, *options):
     global target
     run("git", "add", "-u")
-    run("git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", message)
+    run("git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", *options, "-qm", message)
     target = run("git", "rev-parse", "HEAD").strip()
     run("git", "update-ref", "refs/remotes/origin/main", target)
     ci_response()
@@ -801,7 +801,12 @@ def verify_auto_staging():
         (private / directory).mkdir(mode=0o700)
     (private / "backup-archive.key").write_text(secrets.token_hex(32) + "\n")
     controller = private / "deploy-staging-jobs.php"
-    controller.write_text('<?php echo json_encode(["ok"=>true,"snapshot"=>["external_running"=>false]]);')
+    controller.write_text(r'''<?php
+$input = json_decode(stream_get_contents(STDIN), true);
+$expected = !isset($input['approval']) ? $input['target'] : ($argv[1] === 'preflight' ? false : '1');
+if (getenv('SHIKAKUMO_OWNER_STOP_CONFIRMED') !== $expected) { exit(1); }
+echo json_encode(["ok"=>true,"snapshot"=>["external_running"=>false]]);
+''')
     (private / "deploy-staging-jobs.sha256").write_text(hashlib.sha256(controller.read_bytes()).hexdigest())
     fake("mysqldump", f'exec {Path(os.environ["WORKBOOKS_MYSQL_ROOT"]) / "usr/bin/mysqldump"} "$@"\n')
     stop = private / "aut-queue.stop"
@@ -822,8 +827,18 @@ def verify_auto_staging():
     run(str(entry), "production", ok=False)
     run("env", "APP_ENV=production", str(entry), ok=False)
     run("bin/deploy", "status")
+
+    previous = target
+    commit("Staging manual recovery candidate", "--allow-empty")
+    run("git", "push", "origin", "main")
+    run("git", "switch", "-q", "-C", "main", previous)
+    manual = json.loads(run("php", str(bootstrap), "run", target, "--resume-previous",
+                            child_env=os.environ | {"SHIKAKUMO_OWNER_STOP_CONFIRMED": target}))
+    assert manual["result"] == "success" and manual["operation_state"] == "previous"
+    assert manual["deployed_sha"] == target and stop.read_text() == "owner existing stop" and not window.exists()
+    run("bin/deploy", "status")
     window.touch()
-    print(f"PASS real staging coordinator: archive, SQL, inherited lock, apply and HTTPS ({time.monotonic()-auto_started:.3f}s)")
+    print(f"PASS AUTO01 and AUTO02: archive, SQL, inherited lock, apply and HTTPS ({time.monotonic()-auto_started:.3f}s)")
 
 
 
@@ -1049,7 +1064,8 @@ if staging:
     commit("Staging access control review fixture")
     run("git", "push", "origin", "main")
     run("git", "switch", "-q", "-C", "main", previous)
-    failed = run("php", str(bootstrap), "run", target, ok=False)
+    failed = run("php", str(private / "auto-bootstrap.php"), "run", target, ok=False,
+                 child_env=os.environ | {"SHIKAKUMO_OWNER_STOP_CONFIRMED": target})
     assert "public_controls_require_individual_review" in failed, failed
     assert window.is_file() and stop.is_file()
     assert run("git", "rev-parse", "HEAD").strip() == previous

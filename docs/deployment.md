@@ -398,6 +398,8 @@ curl 7.80.0の `-q`、`--resolve`、`--noproxy`、`--max-time`、`--request`、`
 
 検証用SSHに接続し、初回設置後は `deploy-stg` を実行する。起動を通常配備・外部ジョブ停止と排出・AUT共通制作設定の同期・元の状態への復帰の承認として記録する。配備対象は `hitosh308/workbooks` の最新 `main` の完全SHAに固定する。`checks` と `Full regression` は同じSHAのmain push CIの最新attemptで成功を確認する。最大15分待機し、失敗・時間切れなら停止マーカーを追加せず終了する。配備済みの最新SHAは既存のstatus照合後に `already_deployed` で正常終了する。公開制御ファイルに差分がある場合は既存の個別レビュー手順を使う。
 
+夜間バッチの発行から作問・受信・照合が終わるまでの稼働時間帯は配備しない。日中の作業窓で起動し、CI待機中も既存の `deploy.lock` を保持する。障害対応で手動配備が必要な場合は [AUTO01の手動配備](#手動配備) を使う。
+
 ### 初回設置
 
 1. 既存のstaging専用DB照合・上位HTTP制御・暗号化archiveを受入済みにする。オーナーが承認した最新mainの完全SHAで [AUTO01の私有ランナー設置](#初回設置と更新) を実行する。AUTO02対応版が `/home/heibon-salaryman/.staging.workbooks-private/deploy-staging.php` に入る。
@@ -428,6 +430,8 @@ deploy-stg
 ```
 
 配備・スモーク成功後に、配備記録と実checkoutを照合し、管理画面と同じ更新処理で共通制作設定を同期する。対応済み品質ルールの整合と発行済み依頼・未発行予約・資格別設定・有効状態・日次上限の保全を検査する。更新は配備の監査主体 `deploy-stg` としてDB監査に記録し、実行記録と旧・新SHAで照合できる。停止時と再開前にローカル原本・外部世代も再照合する。全工程が成功した場合は元からの停止を保持し、この回が止めた対象だけを戻す。
+
+AUT-017提出物は登録済みの検証結果、または [08F-FIX01の終了後再照合](aut-017.md#08f-fix01の終了後再照合) で全枠を照合した比較原本に結び付ける。発行を確認済みで、終了時に未確認だった受信を再照合で解決できた依頼は配備対象に含める。記録されたDrive ID・親・版・ファイル名・MIME型・サイズ・SHA-256と読戻しを照合する。未確認、未解決、部分提出、保全原本に差分がある場合は配備を止める。
 
 進捗はstderr、最終JSONはstdoutに出る。私有 `deploy-run-*.json` に対象SHA・バックアップID・失敗工程・所要時間・復帰状態が残る。配備開始後の障害や中断では `deploy-auto.pending.json` を保持し、次回起動を拒否する。残った `deploy.lock` の保持者、停止マーカー、私有結果・ジョブ記録、配備記録と暗号化バックアップを既存の障害時手順で照合し、復旧承認後に整合を回復する。単に記録や停止マーカーを削除して再実行しない。
 
@@ -474,13 +478,15 @@ deploy-stg
 
 接続用プログラムは本番を操作せず、実crontabの無条件書換えや全UIDプロセスのkillを使わない。既存の環境別停止ゲートとジョブ管理のAPIを利用し、対象を識別できない場合は具体的な理由を現地の私有記録に残して非0で終了する。実環境の停止・復帰の接続と受入は初回設置の必須条件。接続が整うまで通常配備の実機受入はBLOCKED。
 
-### 通常の1コマンド
+### 手動配備
 
-承認した配備SHAと作業窓で実行する。`--resume-previous` は、成功時にこの回が置いた停止だけを解除し、元の稼働状態へ戻す明示承認である。独立した再開判断を後に行う場合は省く。
+オーナーが承認した作業窓で、配備対象の完全SHAを `SHIKAKUMO_OWNER_STOP_CONFIRMED` と `run` の両方に指定する。ランナーはSHAの一致を確認し、対象版のランナーと現地ジョブ制御にだけ承認を渡す。ジョブ制御は同じSHAへの承認と停止・排出の実測結果を確認する。`--resume-previous` は成功時にこの回が置いた停止だけを解除し、元の稼働状態へ戻す明示承認である。独立した再開判断を後に行う場合は省く。
 
 ```sh
 cd /home/heibon-salaryman/staging.workbooks
-/usr/local/bin/php /home/heibon-salaryman/.staging.workbooks-private/deploy-staging.php run <完全40桁SHA> --resume-previous
+TARGET='<承認済みの完全40桁SHA>'
+SHIKAKUMO_OWNER_STOP_CONFIRMED="$TARGET" /usr/local/bin/php \
+    /home/heibon-salaryman/.staging.workbooks-private/deploy-staging.php run "$TARGET" --resume-previous
 ```
 
 1. fetchした最新mainと対象、cleanなmainとfast-forward、同一SHAのmain push CIの最新attemptの `checks`・`Full regression` 成功、既存配備statusを確認する。配備済みSHAの再指定はapplyせず拒否する。
