@@ -7,6 +7,7 @@ use App\Service\Content\ImportPackage;
 use App\Service\Content\Queue\ProductionConfigInput;
 use App\Service\Content\Queue\ProductionConfigStore;
 use App\Service\Content\Queue\QueueDocument;
+use App\Service\Drive\Aut017Intake;
 use App\Service\Drive\Aut017Publication;
 use App\Service\Drive\DriveClient;
 use App\Service\Drive\DriveFailure;
@@ -40,7 +41,7 @@ if ($command === '--help' && $argc === 2) {
     echo 'Usage: php bin/content-drive {list|metadata ID|download ID LOCAL_NAME|update ROLE|verify ROLE|'
         . "refresh-support|register-package ID|resend-results}\n";
     echo "Fixed file roles: support, results (queue.json is managed by queue commands)\n";
-    echo "DB production issuance: aut017-issue\n";
+    echo "DB production: aut017-issue, aut017-receive\n";
     echo "Staging queue commands: queue-initialize, queue-state, queue-tick, queue-register,\n";
     echo "  queue-hold, queue-resume, queue-official\n";
     echo "Owner-approved staging recovery: queue-recover-aut-req-011\n";
@@ -56,7 +57,7 @@ if ($command === '--help' && $argc === 2) {
 }
 $expected = [
     'list' => 2, 'metadata' => 3, 'download' => 4, 'update' => 3, 'verify' => 3, 'refresh-support' => 2,
-    'register-package' => 3, 'resend-results' => 2, 'aut017-issue' => 2,
+    'register-package' => 3, 'resend-results' => 2, 'aut017-issue' => 2, 'aut017-receive' => 2,
     'queue-initialize' => 2, 'queue-state' => 2, 'queue-tick' => 2, 'queue-register' => 2,
     'queue-hold' => 2, 'queue-resume' => 2, 'queue-official' => 2,
     'queue-recover-aut-req-011' => 2,
@@ -76,13 +77,15 @@ $acquiredAt = null;
 $registrationResult = null;
 $queueOperation = str_starts_with($command, 'queue-');
 $configOperation = str_starts_with($command, 'production-config-');
-$automation = $configOperation || $queueOperation
-    || in_array($command, ['refresh-support', 'register-package', 'resend-results', 'aut017-issue'], true);
+$automation = $configOperation || $queueOperation || in_array($command, [
+    'refresh-support', 'register-package', 'resend-results', 'aut017-issue', 'aut017-receive',
+], true);
 $target = match ($command) {
     'list' => 'pending',
     'queue-register', 'queue-recover-aut-req-011' => 'queue',
     'refresh-support' => 'support',
     'aut017-issue' => 'aut017-queue',
+    'aut017-receive' => 'pending',
     'resend-results' => 'results',
     'metadata', 'download', 'register-package' => 'sha256:' . hash('sha256', $id),
     default => in_array($id, ['support', 'results'], true) ? $id : 'invalid-role',
@@ -210,7 +213,8 @@ try {
         $work = $private . '/drive-work';
         $drive = static function () use ($settings, $work, $run, $private, $command): DriveClient {
             $files = new DriveFiles($work);
-            $http = new DriveHttp($settings, $files, $run->admit(...), driveOnly: $command === 'aut017-issue');
+            $driveOnly = in_array($command, ['aut017-issue', 'aut017-receive'], true);
+            $http = new DriveHttp($settings, $files, $run->admit(...), driveOnly: $driveOnly);
 
             return new DriveClient(
                 $settings,
@@ -222,6 +226,9 @@ try {
         };
         if ($command === 'aut017-issue') {
             return (new Aut017Publication($private, $settings, $run, $db(), $drive))->publish();
+        }
+        if ($command === 'aut017-receive') {
+            return (new Aut017Intake($private, $settings, $run, $db(), $drive()))->receive();
         }
         if ($configOperation) {
             return (new ProductionConfigCommands($private, $root, $settings, $drive, $db))
@@ -359,6 +366,11 @@ if (in_array($command, ['queue-tick', 'queue-register', 'queue-recover-aut-req-0
         $audit('succeeded', details: array_intersect_key($result, ['pair' => true, 'sheet_version' => true])
             + ['change' => $result['operation'] ?? null, 'approval_ref' => $result['approval']['approval_ref'] ?? null]);
     }
+} elseif ($command === 'aut017-receive') {
+    $details = array_map(static fn(array $row): array => array_intersect_key($row, array_flip([
+        'request_id', 'result_id', 'job_state', 'state', 'counts', 'error', 'errors', 'retryable',
+    ])), $result['results']);
+    $audit('succeeded', details: ['state' => $result['state'], 'receipts' => $details]);
 } elseif ($command === 'aut017-issue') {
     $audit(isset($result['reason']) ? 'blocked' : 'succeeded', $result['reason'] ?? null, details: $result);
 } else {

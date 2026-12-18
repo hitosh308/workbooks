@@ -1,0 +1,348 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Service\Content;
+
+use App\Service\Content\Queue\QueueDocument;
+use App\Service\Question\QuestionMarkdown;
+use DateTimeImmutable;
+
+final class Aut017Quality
+{
+    /** Compare JSON values with stable object-key ordering. */
+    public static function same(mixed $left, mixed $right): bool
+    {
+        return ImportPackage::digest($left) === ImportPackage::digest($right);
+    }
+
+    /**
+     * @param array<string,mixed> $row
+     * @param list<string> $fields
+     */
+    public static function texts(array $row, array $fields): bool
+    {
+        foreach ($fields as $field) {
+            $value = $row[$field] ?? null;
+            if (!is_string($value) || preg_match('/\S/u', $value) !== 1 || mb_strlen($value) > 12000) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * @param array<string,mixed> $event
+     * @return array<string,array<string,mixed>>
+     */
+    public static function access(array $event): array
+    {
+        $items = $event['observations'] ?? null;
+        $result = [];
+        QueueDocument::check(is_array($items) && array_is_list($items), 'aut017_access');
+        foreach ($items as $item) {
+            QueueDocument::check(
+                self::texts($item, ['id', 'url', 'location', 'opened_at']) && !isset($result[$item['id']])
+                && filter_var($item['url'], FILTER_VALIDATE_URL) !== false
+                && parse_url($item['url'], PHP_URL_SCHEME) === 'https'
+                && parse_url($item['url'], PHP_URL_USER) === null,
+                'aut017_access',
+            );
+            self::sequence($event['sent_at'], $item['opened_at'], $event['received_at']);
+            $result[$item['id']] = $item;
+        }
+
+        return $result;
+    }
+
+    /**
+     * @param array<string,array<string,mixed>> $access
+     * @param array<string,mixed> $reference
+     */
+    public static function seen(array $access, array $reference): bool
+    {
+        foreach ($access as $row) {
+            if (self::same(array_intersect_key($row, $reference), $reference)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** Keep original timestamps and enforce the recorded order independently of the decision. */
+    public static function sequence(string ...$instants): void
+    {
+        $previous = null;
+        foreach ($instants as $value) {
+            $instant = AutContentPackage::instant($value);
+            QueueDocument::check(
+                ($previous === null || $instant >= $previous) && $instant <= new DateTimeImmutable(),
+                'aut017_timeline',
+            );
+            $previous = $instant;
+        }
+    }
+
+    /** @param array<string,mixed> $event */
+    public static function event(array $event, string $started): string
+    {
+        QueueDocument::check(
+            self::texts($event, ['context_id', 'sent_at', 'received_at'])
+            && strlen($event['context_id']) <= 255 && ($event['simulated'] ?? null) === false
+            && array_key_exists('model', $event) && ($event['model'] === null || self::texts($event, ['model']))
+            && QueueDocument::digest($event['input_sha256'] ?? null),
+            'aut017_context',
+        );
+        self::sequence($started, $event['sent_at'], $event['received_at']);
+
+        return mb_convert_case($event['context_id'], MB_CASE_FOLD);
+    }
+
+    /**
+     * @param array<string,mixed> $inputs
+     * @param list<array<string,mixed>> $refs
+     * @param array<string,array<string,mixed>> $sources
+     * @return array<int,mixed>
+     */
+    public static function official(array $inputs, array $refs, array $sources, string $started): array
+    {
+        $event = $inputs['official_observation'] ?? [];
+        self::event($event, $started);
+        $access = self::access($event);
+        $observations = $inputs['official'] ?? null;
+        QueueDocument::check(is_array($observations) && array_is_list($observations)
+            && count($refs) === count($observations), 'aut017_official');
+        $published = $expectedInput = [];
+        foreach ($refs as $offset => $fixed) {
+            $id = $offset + 1;
+            $row = $observations[$offset];
+            $source = array_intersect_key(
+                $sources[$fixed['source_code']] ?? [],
+                array_flip(['code', 'title', 'publisher', 'url']),
+            );
+            $expectedInput[$id] = compact('fixed', 'source');
+            $scope = $row['scope'] ?? [];
+            $items = $scope['items'] ?? null;
+            $exhaustive = ($fixed['verification_mode'] ?? null) === 'ALL';
+            QueueDocument::check(
+                ($row['reference'] ?? null) === $id && self::same($row['fixed'] ?? null, $fixed)
+                && self::same($row['source'] ?? null, $source) && isset($source['url'])
+                && ($row['observed'] ?? null) === $fixed['status']
+                && ($scope['status'] ?? null) === $fixed['status']
+                && in_array($fixed['status'], ['PUBLISHED', 'NOT_PUBLISHED'], true)
+                && ($scope['complete'] ?? null) === true && self::texts($scope, ['range', 'method', 'basis'])
+                && is_array($items) && (bool)$items === $exhaustive && self::seen($access, ['url' => $source['url']]),
+                'aut017_official',
+            );
+            foreach ($items as $item) {
+                QueueDocument::check(
+                    self::texts($item, ['url', 'location']) && self::seen($access, $item),
+                    'aut017_official',
+                );
+            }
+            if ($fixed['status'] === 'PUBLISHED') {
+                $published[$id] = $row;
+            }
+        }
+        QueueDocument::check(ImportPackage::digest($expectedInput) === $event['input_sha256'], 'aut017_official');
+
+        return $published;
+    }
+
+    /**
+     * @param array<string,mixed> $row
+     * @param array<string,mixed> $request
+     * @param array<string,mixed> $plan
+     * @return array{array<string,mixed>,array<string,mixed>}
+     */
+    public static function project(array $row, array $request, array $plan): array
+    {
+        $allocation = $request['settings']['allocations'][$plan['allocation'] - 1];
+        $format = array_column($request['settings']['formats'], null, 'code')[$plan['format_code']];
+        $number = $plan['number'];
+        $draft = $row['author']['output'] ?? [];
+        $local = sprintf('P%04d', $number);
+        $question = $draft + ['local_id' => $local, 'version_no' => 1, 'certification' => $request['certification']];
+        $inclusion = [
+            'question' => $local, 'version_no' => 1, 'certification' => $request['certification'],
+            'exam' => $request['exam'], 'domains' => $allocation['domain_codes'], 'sort_order' => $number,
+        ];
+        $choices = $draft['choices'] ?? [];
+        $correct = count(array_filter(
+            array_column($choices, 'is_correct'),
+            static fn(mixed $value): bool => $value === true,
+        ));
+        $references = [];
+        foreach ($allocation['evidence'] as $evidence) {
+            $references[$evidence['source_code']][$evidence['reference_location']] = true;
+        }
+        QueueDocument::check(
+            ($draft['question_type'] ?? null) === $format['question_type'] && ($draft['media'] ?? null) === []
+            && ($draft['knowledge'] ?? null) === $allocation['knowledge_code']
+            && $draft['difficulty'] === $allocation['difficulty']
+            && array_key_exists('required_selection_count', $draft)
+            && $draft['required_selection_count'] === $format['required_selection_count']
+            && count($choices) === $format['choice_count']
+            && count(array_unique(array_column($choices, 'code'))) === count($choices)
+            && $correct >= $format['correct_count']['min'] && $correct <= $format['correct_count']['max']
+            && self::same($question, $row['question'] ?? null) && self::same($inclusion, $row['inclusion'] ?? null)
+            && ImportPackage::digest($question) === ($row['question_sha256'] ?? null)
+            && !array_intersect_key($draft, array_flip(['local_id', 'code', 'certification', 'version_no', 'update']))
+            && is_array($draft['sources'] ?? null) && array_intersect(
+                ['ANSWER', 'EXPLANATION'],
+                array_column($draft['sources'], 'purpose'),
+            ) !== [],
+            'aut017_question',
+        );
+        foreach ($draft['sources'] as $reference) {
+            QueueDocument::check(
+                isset($references[$reference['code']][$reference['reference_location']]),
+                'aut017_question',
+            );
+        }
+
+        $renderer = new QuestionMarkdown();
+        $markdown = [$question['body'], $question['explanation'], ...array_column($choices, 'body'),
+            ...array_column($choices, 'explanation')];
+        foreach ($markdown as $value) {
+            QueueDocument::check(
+                !str_contains($value, "\0") && $renderer->render($value)['violations'] === [],
+                'aut017_question',
+            );
+        }
+
+        return [$question, $inclusion];
+    }
+
+    /**
+     * @param array<string,mixed> $row
+     * @param array<string,mixed> $question
+     * @param array<string,array<string,mixed>> $sources
+     * @param array<string,true> $authors
+     * @return string Normalized independent reviewer context.
+     */
+    public static function review(array $row, array $question, array $sources, array $authors, string $started): string
+    {
+        $answer = $row['answer'] ?? [];
+        $response = $answer['response'] ?? [];
+        $disclosure = $row['disclosure'] ?? [];
+        $review = $row['review'] ?? [];
+        $opaque = self::event($response, $started);
+        $launch = $response['launch'] ?? [];
+        QueueDocument::check(
+            !isset($authors[$opaque]) && self::event($review, $started) === $opaque
+            && $review['context_id'] === $response['context_id'] && ($response['observations'] ?? null) === []
+            && ($launch['inherited_context'] ?? null) === 'NONE'
+            && ($launch['reviewer_context_id'] ?? null) === $response['context_id'],
+            'aut017_context',
+        );
+        self::sequence($row['author']['received_at'], $row['fixed_at'], $launch['launched_at'], $response['sent_at']);
+        self::sequence($response['received_at'], $answer['fixed_at'], $disclosure['disclosed_at'], $review['sent_at']);
+        $blind = $row['blind'] ?? [];
+        $mapping = $row['mapping'] ?? [];
+        $expected = array_intersect_key($question, array_flip(['body', 'question_type', 'required_selection_count']));
+        $open = ['answer_sha256' => ImportPackage::digest($response), 'disclosed_at' => $disclosure['disclosed_at'],
+            'explanation' => $question['explanation'], 'choices' => []];
+        $correct = $ids = [];
+        QueueDocument::check(
+            is_array($mapping) && array_is_list($mapping) && count($mapping) === count($question['choices'])
+            && preg_match('/\AQ-[a-f0-9]{32}\z/', $blind['question_id'] ?? '') === 1,
+            'aut017_answer',
+        );
+        $expected += ['question_id' => $blind['question_id'], 'choices' => []];
+        foreach ($question['choices'] as $offset => $choice) {
+            $map = $mapping[$offset];
+            $id = $map['id'] ?? '';
+            QueueDocument::check(preg_match('/\AC-[a-f0-9]{32}\z/', $id) === 1 && !isset($ids[$id])
+                && ($map['code'] ?? null) === $choice['code'], 'aut017_answer');
+            $ids[$id] = true;
+            $expected['choices'][] = ['id' => $id, 'body' => $choice['body']];
+            $open['choices'][] = [
+                'id' => $id, 'is_correct' => $choice['is_correct'], 'explanation' => $choice['explanation'],
+            ];
+            if ($choice['is_correct']) {
+                $correct[] = $id;
+            }
+        }
+        $selected = $response['output']['ids'] ?? null;
+        QueueDocument::check(
+            self::same($blind, $expected) && self::same($answer['input'] ?? null, $expected)
+            && $open['answer_sha256'] === ($answer['sha256'] ?? null) && self::same($open, $disclosure)
+            && ($response['output']['question_id'] ?? null) === $blind['question_id']
+            && ($response['output']['concerns'] ?? null) === []
+            && is_array($selected) && array_is_list($selected) && count($selected) === count($correct)
+            && count(array_unique($selected)) === count($correct) && array_diff($selected, $correct) === [],
+            'aut017_answer',
+        );
+        $quality = $review['output'] ?? [];
+        $checks = $quality['checks'] ?? [];
+        $recommendations = $quality['recommendations'] ?? null;
+        QueueDocument::check(
+            ($quality['major_defects'] ?? null) === [] && ($row['defects'] ?? null) === []
+            && count($checks) === count(AutQualityRule::REQUIRED)
+            && !array_diff(AutQualityRule::REQUIRED, array_column($checks, 'check_code'))
+            && is_array($recommendations) && array_is_list($recommendations) && count($recommendations) <= 100
+            && self::texts($quality, ['suitability_evidence']),
+            'aut017_quality',
+        );
+        foreach ($recommendations as $note) {
+            QueueDocument::check(self::texts(['note' => $note], ['note']), 'aut017_quality');
+        }
+        foreach ($checks as $check) {
+            QueueDocument::check($check['result'] === 'PASS' && self::texts($check, ['findings'])
+                && is_array($check['evidence']) && array_is_list($check['evidence'])
+                && count($check['evidence']) >= 1 && count($check['evidence']) <= 100, 'aut017_quality');
+            foreach ($check['evidence'] as $evidence) {
+                QueueDocument::check(self::texts(['evidence' => $evidence], ['evidence']), 'aut017_quality');
+            }
+        }
+        self::rights($question, $quality['rights'] ?? [], $sources, $review, $row['fixed_at']);
+
+        return $opaque;
+    }
+
+    /**
+     * @param array<string,mixed> $question
+     * @param array<string,mixed> $rights
+     * @param array<string,array<string,mixed>> $sources
+     * @param array<string,mixed> $review
+     */
+    private static function rights(array $question, array $rights, array $sources, array $review, string $fixed): void
+    {
+        $refs = [];
+        $fields = array_flip(['code', 'reference_location', 'purpose']);
+        foreach ($question['sources'] as $source) {
+            $key = ImportPackage::digest(array_intersect_key($source, $fields));
+            QueueDocument::check(!isset($refs[$key]), 'aut017_sources');
+            $refs[$key] = true;
+        }
+        $access = self::access($review);
+        $claims = $rights['sources'] ?? null;
+        QueueDocument::check(is_array($claims) && array_is_list($claims) && count($claims) === count($refs)
+            && self::texts($rights, ['rights_checked_at']), 'aut017_sources');
+        self::permission($rights['authorship_rights'] ?? []);
+        self::sequence($fixed, $rights['rights_checked_at'], $review['received_at']);
+        foreach ($claims as $claim) {
+            $key = ImportPackage::digest(array_intersect_key($claim, $fields));
+            QueueDocument::check(
+                isset($refs[$key]) && self::texts($claim, ['url', 'basis', 'checked_at'])
+                && ($sources[$claim['code']]['url'] ?? null) === $claim['url']
+                && self::seen($access, ['url' => $claim['url'], 'location' => $claim['reference_location'],
+                    'opened_at' => $claim['checked_at']]),
+                'aut017_sources',
+            );
+            self::permission($claim['rights'] ?? []);
+            unset($refs[$key]);
+        }
+    }
+
+    /** @param array<string,mixed> $rights */
+    private static function permission(array $rights): void
+    {
+        QueueDocument::check(
+            ($rights['status'] ?? null) === 'PERMITTED' && self::texts($rights, ['terms', 'basis']),
+            'aut017_sources',
+        );
+    }
+}

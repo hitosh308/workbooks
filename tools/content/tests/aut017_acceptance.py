@@ -175,6 +175,8 @@ class AI:
         self.official_mode = None
         self.distinct = False
         self.same_body = False
+        self.nominal = False
+        self.work_modes = {}
 
     def __call__(self, role, delivery, group, revision):
         data = delivery["input"]
@@ -217,9 +219,10 @@ class AI:
                     title += "。条件を限定した改訂"
                 item = draft(row["slot"], title)
                 if self.distinct:
-                    item["body"] = c.sha(f"fixture-title-{number}".encode())
+                    identity = f"{row['certification']}-{number}" if self.nominal else number
+                    item["body"] = c.sha(f"fixture-title-{identity}".encode())
                     for index, choice in enumerate(item["choices"]):
-                        choice["body"] = c.sha(f"fixture-choice-{number}-{index}".encode())
+                        choice["body"] = c.sha(f"fixture-choice-{identity}-{index}".encode())
                 output[key] = item
         elif role == "solve":
             self.contexts[(revision, group)] = context
@@ -237,7 +240,7 @@ class AI:
                 output[key] = {"comparison": comparison}
                 if role == "review":
                     output[key]["quality"] = self.review(row["quality"], opened)
-        event = {"context_id": context, "model": "mechanical-fixture", "simulated": True, "output": output,
+        event = {"context_id": context, "model": "mechanical-fixture", "simulated": not self.nominal, "output": output,
                  "sent_at": sent, "received_at": c.now(), "input_sha256": c.digest(data), "observations": observations}
         if role == "solve":
             event["launch"] = {"reviewer_context_id": context, "inherited_context": "NONE", "launched_at": sent}
@@ -249,7 +252,8 @@ class AI:
         checks = [{"check_code": code, "result": "PASS", "findings": "fixture", "evidence": ["fixture"]}
                   for code in sorted(batch.CHECKS)]
         defects = []
-        if self.review_mode == "item" and data["slot"]["number"] == 1:
+        mode = self.work_modes.get(data["certification"], self.review_mode)
+        if mode == "all-held" or mode == "item" and data["slot"]["number"] == 1:
             checks[0]["result"] = "NOT_CHECKED"
         if self.review_mode == "batch":
             defects.append({"id": "common", "scope": "BATCH", "reason": "共通根拠が不正確"})
@@ -280,10 +284,10 @@ class AI:
         return {"semantic": semantic, "official": official}
 
 
-def run_work(root, vector, drive, ai, cli=False):
+def run_work(root, vector, drive, ai, cli=False, *, trust=TRUST, started=STARTED):
     queue, raw, observation = vector
-    day = Day(queue, raw, observation, TRUST, STARTED)
-    aut017.publication(root, day, simulated=True)
+    day = Day(queue, raw, observation, trust, started)
+    aut017.publication(root, day, simulated=not ai.nominal)
     queue_path = root / "queue.json"
     queue_path.write_bytes(queue)
     results = []
@@ -656,10 +660,40 @@ def write_fixtures(directory):
             (target / "altered-completion.zip").write_bytes(damaged)
 
 
+def intake_fixtures(queue_path, day_path, output, mode):
+    """Exercise 08E with server-issued bytes and in-process doubles for AI and Drive."""
+    queue, raw = queue_path.read_bytes(), day_path.read_bytes()
+    header = c.parse(queue)
+    target = header["requests"][0]
+    observe = {"queue": [metadata("support-folder", "aut017-queue-file", "aut017-queue.json",
+                                   "application/json", queue, "2")] * 2,
+               "day": [metadata("support-folder", header["day_zip"]["file_id"], "aut017-requests.zip",
+                                 "application/zip", raw, header["day_zip"]["version"])] * 2}
+    trust = TRUST | {"queue_id": "aut017-queue-file", "day_id": header["day_zip"]["file_id"],
+                     "parent_id": "support-folder", "skill_sha": target["skill_sha"],
+                     "folder_id": target["submission"]["folder_id"]}
+    ai = AI()
+    ai.nominal = mode != "simulated"
+    ai.distinct = True
+    if mode == "mixed":
+        ai.work_modes = {header["requests"][1]["certification"]: "item",
+                         header["requests"][2]["certification"]: "all-held"}
+    drive = DriveFixture()
+    with tempfile.TemporaryDirectory() as work:
+        result = run_work(Path(work), (queue, raw, observe), drive, ai, trust=trust, started=c.now())
+        assert all(row["phase"] == "submitted" for row in result), result
+    output.mkdir()
+    for meta, artifact in drive.files.values():
+        (output / meta["name"]).write_bytes(artifact)
+    (output / "metadata.json").write_bytes(c.json_bytes([meta for meta, _ in drive.files.values()]))
+
+
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "fixtures":
         write_fixtures(Path(sys.argv[2]))
+    elif len(sys.argv) == 6 and sys.argv[1] == "intake":
+        intake_fixtures(*(Path(arg) for arg in sys.argv[2:5]), sys.argv[5])
     elif len(sys.argv) == 5 and sys.argv[1] == "publication":
         queue, raw = [Path(arg).read_bytes() for arg in sys.argv[2:4]]
         header = c.parse(queue)

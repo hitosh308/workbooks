@@ -449,7 +449,7 @@ final class AutProduction
     /** The original execution state remains unchanged when a new reservation is created. */
     public static function retryable(string $status): bool
     {
-        return in_array($status, ['FAILED', 'PARTIAL', 'PARTIALLY_COMPLETED'], true);
+        return in_array($status, ['FAILED', 'PARTIAL', 'PARTIALLY_COMPLETED', 'COMPLETED_ZERO'], true);
     }
 
     /** @return array{\DateTimeImmutable,\DateTimeImmutable} */

@@ -134,6 +134,12 @@ final class Aut017Publication
         }
         $comparison = (new BatchFiles($this->work, $client, $this->settings->maxBytes()))
             ->projection($batch, $this->db, $legacy, observe: false);
+        $comparison = (new Aut017History($this->work))->append(
+            $this->db,
+            $comparison,
+            $this->date,
+            $this->settings->environment,
+        );
         $planning = [];
         SupportArchive::create(
             $this->db,

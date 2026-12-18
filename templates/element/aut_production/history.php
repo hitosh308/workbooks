@@ -33,17 +33,25 @@ $publication = '/admin/quality?panel=aut';
             <?php endif; ?>
             <dt class="col-sm-4">登録結果</dt><dd class="col-sm-8">
                 <?php if ($detail['result_status'] === null) : ?>
-                    記録なし
+                    <?= $detail['status'] === 'RECEIPT_PENDING' ? '受信確認待ち' : '記録なし' ?>
                 <?php else : ?>
                     <?= h($label($detail['result_status'])) ?>（<?= h($jst($detail['processed_at'])) ?> JST）
-                    <?php if ($detail['result_status'] === 'REGISTERED') : ?>
+                    <?php if (isset($result['aut017']) || $detail['result_status'] === 'REGISTERED') : ?>
                         <?= $this->Html->link('この登録結果をS051で開く', $publication
                             . '&aut_result=' . $detail['registration_result_id']) ?>
                     <?php endif; ?>
                 <?php endif; ?>
             </dd>
             <dt class="col-sm-4">登録件数</dt><dd class="col-sm-8"><?= $registered === null ? '—' : h($registered) . '問' ?></dd>
-            <dt class="col-sm-4">登録エラー</dt><dd class="col-sm-8"><?= h($result['error'] ?? '—') ?></dd>
+            <?php if (isset($result['aut017'])) : ?>
+                <?php foreach (['requested' => '予約数', 'produced' => '制作数', 'passed' => '合格数',
+                    'held' => '保留数', 'failed' => '不合格数', 'unproduced' => '未制作数'] as $key => $caption) : ?>
+                    <dt class="col-sm-4"><?= h($caption) ?></dt>
+                    <dd class="col-sm-8"><?= isset($result['counts'][$key]) ? h($result['counts'][$key]) . '問' : '—' ?></dd>
+                <?php endforeach; ?>
+            <?php endif; ?>
+            <dt class="col-sm-4">登録エラー</dt>
+            <dd class="col-sm-8"><?= h($result['error'] ?? $issuance['receipt_error'] ?? '—') ?></dd>
         </dl>
         <h3 class="h6">試行履歴（JST）</h3>
         <?php if ($detail['attempts'] === []) : ?>

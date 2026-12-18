@@ -8,8 +8,17 @@ use App\Service\Admin\AdminDenied;
 use App\Service\Admin\AdminPassword;
 use App\Service\Admin\AutProduction;
 use App\Service\Admin\CatalogImport;
+use App\Service\Content\Aut017Archive;
+use App\Service\Content\Aut017Evidence;
+use App\Service\Content\AutPublication;
 use App\Service\Content\AutQualityRule;
+use App\Service\Content\ImportPackage;
+use App\Service\Content\ImportPlan;
+use App\Service\Content\Publication;
 use App\Service\Deletion\MemberAdmission;
+use App\Service\Drive\Aut017History;
+use App\Service\Drive\Aut017Intake;
+use App\Service\Drive\Aut017IssueOriginal;
 use App\Service\Drive\Aut017Publication;
 use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveRun;
@@ -20,7 +29,9 @@ use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
 use Cake\Utility\Text;
 use DateTimeImmutable;
+use DateTimeZone;
 use Psr\Http\Message\RequestInterface;
+use RuntimeException;
 use ZipArchive;
 
 final class Aut017PublicationMysqlTest extends DriveClientTest
@@ -28,17 +39,36 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
     private const LIMIT = 33554432;
 
     /** Use the existing socket-only sandbox and an in-process Drive transport. */
-    private function database(): Connection
+    private function database(bool $interruptCommit = false): Connection
     {
         $socket = getenv('DEV004_MYSQL_SOCKET');
         $password = getenv('DEV004_MYSQL_PASSWORD');
         self::assertSame('dev004-isolated', getenv('APP_ENV'));
         self::assertMatchesRegularExpression('~\A/tmp/dev008-ci\.[A-Za-z0-9]+/socket/mysql\.sock\z~', $socket ?: '');
         self::assertMatchesRegularExpression('/\A[0-9a-f]{40}\z/', $password ?: '');
-        $db = new Connection([
+        $config = [
             'driver' => Mysql::class, 'database' => 'dev004_sandbox', 'username' => 'dev004_sandbox',
             'password' => $password, 'persistent' => false, 'unix_socket' => $socket, 'timezone' => 'UTC',
-        ]);
+        ];
+        $db = $interruptCommit ? new class ($config) extends Connection {
+            public ?string $interruption = null;
+
+            public function commit(): bool
+            {
+                $interruption = $this->interruption;
+                $this->interruption = null;
+                if ($interruption === 'before') {
+                    $this->rollback(false);
+                    throw new RuntimeException('Fixture interruption before commit');
+                }
+                $committed = parent::commit();
+                if ($interruption === 'after') {
+                    throw new RuntimeException('Fixture interruption after commit');
+                }
+
+                return $committed;
+            }
+        } : new Connection($config);
         self::assertTrue(MemberAdmission::isolatedDatabase($db));
 
         return $db;
@@ -286,6 +316,327 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         } finally {
             $system(['enabled' => 0, 'skill_version' => null, 'quality_rule_version' => null]);
         }
+    }
+
+    public function testAut017ReceivesDraftsWithTheIssuedRevision(): void
+    {
+        $db = $this->database(interruptCommit: true);
+        $clock = new DateTimeImmutable('now');
+        $date = $clock->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d');
+        $worker = 'worker@example.test';
+        $this->profile([
+            'aut017_enabled' => '1', 'registration_enabled' => '1', 'aut017_submitter_email' => $worker,
+            'aut017_queue_file_id' => 'aut017-queue-file', 'aut017_requests_file_id' => 'aut017-requests-file',
+            'max_attempts' => '1',
+        ]);
+        $settings = DriveSettings::load($this->private, 'staging');
+        $run = new DriveRun($this->private, 'staging');
+        $password = 'Isolated AUT-017 intake password!';
+        $login = 'aut017-intake-' . bin2hex(random_bytes(5));
+        $db->execute(
+            "INSERT INTO admins(login_id,password_hash,role,status,password_changed_at,created,modified)
+            VALUES (?,?,'OWNER','ACTIVE',UTC_TIMESTAMP(),UTC_TIMESTAMP(),UTC_TIMESTAMP())",
+            [$login, AdminPassword::hash($password)],
+        );
+        $token = (new AdminAuth($db))->login($login, $password);
+        $template = (string)file_get_contents(ROOT . '/resources/catalog/certification-catalog-2.create.example.json');
+        $catalog = new CatalogImport($db);
+        $save = static function (array $doc) use ($catalog, $password, $token): void {
+            $doc['request_id'] = Text::uuid();
+            $json = json_encode($doc, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+            $preview = $catalog->dryRun($token, $json);
+            self::assertSame(200, $preview['status'], json_encode($preview));
+            $catalog->confirm($token, $json, $preview['confirmation'], $password, 'correction');
+        };
+        $jobs = [];
+        foreach (['k017-' => 6, 'm017-' => 2, 'n017-' => 1, 'p017-' => 1, 'q017-' => 1, 'r017-' => 3] as $prefix => $n) {
+            $doc = json_decode(str_replace('example-', $prefix, $template), true, flags: JSON_THROW_ON_ERROR);
+            if ($prefix === 'm017-') {
+                $doc['aut_production'][0]['official_references'][0] = array_replace(
+                    $doc['aut_production'][0]['official_references'][0],
+                    ['status' => 'PUBLISHED', 'verification_mode' => 'ALL', 'usage_terms' => '隔離試験の公式問題参照'],
+                );
+            }
+            $save($doc);
+            $profile = (int)$db->execute('SELECT p.id FROM aut_profiles p JOIN exam_versions e
+                ON e.id=p.exam_version_id WHERE e.code=?', [$prefix . '2026'])->fetchColumn(0);
+            $db->update('aut_profiles', ['enabled' => 1], ['id' => $profile]);
+            $uuid = Text::uuid();
+            $jobs[$uuid] = $prefix;
+            $db->insert('aut_jobs', [
+                'request_uuid' => $uuid, 'reservation_group_uuid' => $uuid, 'profile_id' => $profile,
+                'scheduled_on' => $date, 'question_count' => $n, 'status' => 'RESERVED',
+            ]);
+        }
+        $system = static fn(array $fields) => $db->update('aut_system_settings', $fields, ['id' => 1]);
+        $system(['enabled' => 1, 'skill_version' => str_repeat('d', 40), 'quality_rule_version' => AutQualityRule::BATCH]);
+        $remote = ['aut017-requests-file' => '', 'aut017-queue-file' => ''];
+        $submissions = $metadata = $listing = [];
+        $this->override = function (RequestInterface $request) use (
+            $db,
+            &$remote,
+            &$submissions,
+            &$metadata,
+            &$listing,
+        ): ?array {
+            self::assertFalse($db->inTransaction());
+            self::assertStringNotContainsString('sheets.googleapis.com', (string)$request->getUri());
+            $path = $request->getUri()->getPath();
+            $id = basename($path);
+            parse_str($request->getUri()->getQuery(), $query);
+            if ($path === '/drive/v3/files') {
+                $pages = array_chunk(array_values($listing), 2);
+                $page = (int)($query['pageToken'] ?? 0);
+
+                return [200, ['files' => $pages[$page] ?? []]
+                    + (isset($pages[$page + 1]) ? ['nextPageToken' => (string)($page + 1)] : [])];
+            }
+            if (isset($metadata[$id])) {
+                self::assertSame('GET', $request->getMethod());
+
+                return [200, ($query['alt'] ?? null) === 'media' ? $submissions[$id] : $metadata[$id]];
+            }
+            if (!isset($remote[$id])) {
+                return null;
+            }
+            $isZip = $id === 'aut017-requests-file';
+            if ($request->getMethod() === 'PATCH') {
+                $remote[$id] = (string)$request->getBody();
+
+                return [200, '{}'];
+            }
+            if (($query['alt'] ?? null) === 'media') {
+                return [200, $remote[$id]];
+            }
+
+            return [200, [
+                'id' => $id, 'trashed' => false, 'parents' => ['support-folder'],
+                'name' => $isZip ? 'aut017-requests.zip' : 'aut017-queue.json',
+                'mimeType' => $isZip ? DriveSettings::ZIP : DriveSettings::JSON,
+                'version' => $remote[$id] === '' ? '1' : '2', 'size' => (string)strlen($remote[$id]),
+                'sha256Checksum' => hash('sha256', $remote[$id]),
+                'properties' => ['workbooks_environment' => 'staging'],
+            ]];
+        };
+        try {
+            $publication = (new Aut017Publication($this->private, $settings, $run, $db, $this->client(...)))->publish();
+            self::assertSame('ISSUED', $publication['state']);
+            $queuePath = $this->work . '/intake-queue.json';
+            $dayPath = $this->work . '/intake-day.zip';
+            $output = $this->work . '/intake';
+            $this->write($queuePath, $remote['aut017-queue-file']);
+            $this->write($dayPath, $remote['aut017-requests-file']);
+            $this->runProducer(['intake', $queuePath, $dayPath, $output, 'mixed']);
+            $first = array_key_first($jobs);
+            $this->rejectAlteredOriginals($db, $settings, $output, $first);
+            $this->addNewComparisonCandidate($db, $output, (string)array_search('q017-', $jobs, true));
+            $db->execute("UPDATE sources SET url='https://example.com/changed' WHERE code='p017-sky-syllabus'");
+            $simulated = $this->work . '/simulated';
+            $this->runProducer(['intake', $queuePath, $dayPath, $simulated, 'simulated']);
+            foreach (json_decode((string)file_get_contents($output . '/metadata.json'), true) as $file) {
+                $id = $file['id'];
+                $file['size'] = (string)$file['size'];
+                $metadata[$id] = $file + ['owners' => [['emailAddress' => $worker]],
+                    'lastModifyingUser' => ['emailAddress' => $worker]];
+                $submissions[$id] = (string)file_get_contents($output . '/' . $file['name']);
+            }
+            $simulatedUuid = array_search('r017-', $jobs, true);
+            foreach (json_decode((string)file_get_contents($simulated . '/metadata.json'), true) as $file) {
+                if (!str_contains($file['name'], $simulatedUuid) || !str_ends_with($file['name'], '-evidence.zip')) {
+                    continue;
+                }
+                $id = 'simulated-evidence';
+                $file['id'] = $id;
+                $file['size'] = (string)$file['size'];
+                $metadata[$id] = $file + ['owners' => [['emailAddress' => $worker]],
+                    'lastModifyingUser' => ['emailAddress' => $worker]];
+                $submissions[$id] = (string)file_get_contents($simulated . '/' . $file['name']);
+            }
+            foreach ($metadata as $id => $file) {
+                if ($id !== 'simulated-evidence' && str_contains($file['name'], $simulatedUuid)) {
+                    unset($metadata[$id], $submissions[$id]);
+                }
+            }
+            $receive = fn(): array => $run->exclusive(fn(): array => (new Aut017Intake($this->private, $settings, $run, $db, $this->client()))->receive()['results']);
+            $listing = ['fixture-1' => $metadata['fixture-1']];
+            $run->exclusive(fn() => $this->failure('busy', $receive));
+            $partial = $receive()[0];
+            self::assertSame('RECEIPT_PENDING', $partial['state']);
+            self::assertSame('aut017_evidence_pending', $partial['error'], json_encode($partial));
+            $listing = ['fixture-2' => $metadata['fixture-2']];
+            self::assertSame('aut017_completion_pending', $receive()[0]['error']);
+            $listing = array_intersect_key($metadata, ['fixture-1' => true, 'fixture-2' => true]);
+            $original = $submissions['fixture-1'];
+            $submissions['fixture-1'] = 'X' . substr($original, 1);
+            self::assertSame('integrity', $receive()[0]['error']);
+            $submissions['fixture-1'] = $original;
+            $unissued = Text::uuid();
+            $listing = ['unknown' => ['id' => 'unknown', 'name' => "aut017-$unissued-evidence.zip"] + $metadata['fixture-2']];
+            self::assertSame('aut017_unissued', $receive()[0]['error']);
+            $listing = ['fixture-2' => ['properties' => ['workbooks_environment' => 'production']] + $metadata['fixture-2']];
+            self::assertSame('environment', $receive()[0]['error']);
+
+            self::assertSame(0, (int)$db->execute('SELECT COUNT(*) FROM aut_job_attempts')->fetchColumn(0));
+
+            $updated = json_decode(str_replace('example-', 'k017-', $template), true)['aut_production'][0];
+            $updated['formats'][0]['weight'] = 8;
+            $save(['format' => 'certification-catalog-2', 'certification_code' => 'k017-sky-observation',
+                'aut_production' => [$updated]]);
+            $system(['skill_version' => str_repeat('e', 40)]);
+            $listing = array_intersect_key($metadata, ['fixture-1' => true, 'fixture-2' => true]);
+            $listing['duplicate'] = ['id' => 'duplicate'] + $metadata['fixture-1'];
+            $onlyDuplicate = $receive();
+            self::assertContains('aut017_duplicate_submission', array_column($onlyDuplicate, 'error'), json_encode($onlyDuplicate));
+            unset($listing['duplicate']);
+            $db->interruption = 'before';
+            self::assertSame('database_retry', $receive()[0]['error']);
+            self::assertSame(0, (int)$db->execute('SELECT COUNT(*) FROM aut_job_attempts')->fetchColumn(0));
+            $db->interruption = 'after';
+            $lostCommit = $receive()[0];
+            self::assertSame(6, $lostCommit['counts']['registered'], json_encode($lostCommit));
+            self::assertSame($lostCommit, $receive()[0]);
+            $listing = $metadata;
+            $results = $receive();
+            self::assertSame([6, 1, 0, 0, 0, 0], array_column(array_column($results, 'counts'), 'registered'), json_encode($results));
+            self::assertSame(
+                ['COMPLETED', 'PARTIALLY_COMPLETED', 'COMPLETED_ZERO', 'COMPLETED_ZERO', 'COMPLETED_ZERO', 'FAILED'],
+                array_column($results, 'job_state'),
+                json_encode($results),
+            );
+            self::assertSame(['aut017_sources'], array_values($results[3]['errors']));
+            self::assertSame(['aut017_current_duplicate'], array_values($results[4]['errors']));
+            self::assertSame('aut017_simulated', $results[5]['error']);
+            self::assertSame($results, $receive());
+            $listing['fixture-1']['version'] = '2';
+            self::assertSame('aut017_original_conflict', $receive()[0]['error']);
+            $listing = $metadata;
+            foreach ($results as $result) {
+                $dashboard = (new AutPublication($db))->dashboard((int)$result['result_id'], PHP_INT_MAX, 1, true);
+                self::assertNull($dashboard['issue']);
+                self::assertSame($result['counts']['registered'], count($dashboard['candidates']), json_encode($dashboard['warnings']));
+                if ($result['counts']['registered'] > 0) {
+                    self::assertSame(['DRAFT'], array_values(array_unique(array_column($dashboard['rows'], 'status'))));
+                }
+            }
+            $projection = (new Aut017History($this->work))->append(
+                $db,
+                ['rows' => [], 'registered_originals' => []],
+                $clock->modify('+1 day')->format('Y-m-d'),
+                'staging',
+            );
+            self::assertCount(7, $projection['registered_originals']);
+            self::assertCount(4, $projection['rows']);
+            $dashboard = (new AutPublication($db))->dashboard((int)$results[0]['result_id'], PHP_INT_MAX, 1, true);
+            self::assertEqualsCanonicalizing(
+                ['SINGLE/2', 'SINGLE/3', 'SINGLE/4', 'SINGLE/5', 'MULTIPLE/5'],
+                array_values(array_unique(array_map(
+                    static fn(array $row): string => $row['content']['question_type'] . '/' . count($row['content']['choices']),
+                    $dashboard['rows'],
+                ))),
+            );
+            $row = $dashboard['rows'][0];
+            $version = $row['question_version_id'];
+            $payload = ['result' => $results[0]['result_id'], 'selected' => [$version . ':' . $row['basis']['revision']],
+                'parents' => [$version => '1']];
+            $approve = static fn(string $secret) => (new AdminAuth($db))->importOperation(
+                $token,
+                'quality-aut-publish',
+                static fn(int $admin) => (new Publication($db))->approveAut($payload, $admin),
+                password: $secret,
+                targetType: 'publication_event',
+                ownerOnly: true,
+            );
+            try {
+                $approve('incorrect');
+                self::fail('OWNER reauthentication is required.');
+            } catch (AdminDenied $error) {
+                self::assertContains($error->getCode(), [401, 403]);
+            }
+            $approved = $approve($password);
+            self::assertNotEmpty($approved['group']);
+            self::assertSame('PUBLISHED', $db->execute(
+                'SELECT status FROM question_versions WHERE id=?',
+                [$version],
+            )->fetchColumn(0));
+        } finally {
+            $system(['enabled' => 0, 'skill_version' => null, 'quality_rule_version' => null]);
+        }
+    }
+
+    private function rejectAlteredOriginals(Connection $db, DriveSettings $settings, string $output, string $uuid): void
+    {
+        $evidence = Aut017Archive::submission("$output/aut017-$uuid-evidence.zip", true);
+        $completion = Aut017Archive::submission("$output/aut017-$uuid-completion.zip", false);
+        $job = $db->execute(
+            'SELECT j.*,e.code AS exam_code,c.code AS cert_code,r.revision_no,r.approval_status,r.settings,
+                LOWER(HEX(r.settings_hash)) AS settings_hash FROM aut_jobs j JOIN aut_profiles p ON p.id=j.profile_id
+                JOIN aut_profile_revisions r ON r.id=j.issued_revision_id JOIN exam_versions e ON e.id=p.exam_version_id
+                JOIN certifications c ON c.id=e.certification_id WHERE j.request_uuid=?',
+            [$uuid],
+        )->fetch('assoc');
+        $issue = Aut017IssueOriginal::read($this->work, $settings, $job, $evidence['manifest']['binding']);
+        $unapproved = ['approval_status' => 'PENDING'] + $job;
+        $this->failure('aut017_issue_mismatch', fn() => Aut017IssueOriginal::read(
+            $this->work,
+            $settings,
+            $unapproved,
+            $evidence['manifest']['binding'],
+        ));
+        foreach (
+            [
+            'aut017_context' => static function (array &$row): void {
+                $row['author']['context_id'] = $row['answer']['response']['context_id'];
+            },
+            'aut017_quality' => static function (array &$row): void {
+                $row['review']['output']['checks'][0]['evidence'] = [];
+            },
+            'aut017_duplicate' => static function (array &$row): void {
+                $row['comparison']['fingerprints'] = [];
+            },
+            'aut017_sources' => static function (array &$row): void {
+                $row['review']['observations'] = [];
+            },
+            'aut017_answer' => static function (array &$row): void {
+                $row['answer']['response']['output']['ids'] = [$row['mapping'][1]['id']];
+                $row['answer']['sha256'] = ImportPackage::digest($row['answer']['response']);
+                $row['disclosure']['answer_sha256'] = $row['answer']['sha256'];
+            },
+            ] as $category => $change
+        ) {
+            $modified = $evidence;
+            $row = json_decode($evidence['files']['slots/1/1.json'], true);
+            $change($row);
+            $modified['files']['slots/1/1.json'] = json_encode($row, JSON_THROW_ON_ERROR);
+            if ($category === 'aut017_context') {
+                $this->failure($category, fn() => Aut017Evidence::verify($modified, $completion, $issue, []));
+                continue;
+            }
+            $checked = Aut017Evidence::verify($modified, $completion, $issue, []);
+            self::assertSame($category, $checked['errors'][1] ?? null);
+            self::assertArrayNotHasKey(1, $checked['verified']);
+        }
+        $inputs = json_decode($evidence['files']['inputs.json'], true);
+        $inputs['official'][0]['scope']['complete'] = false;
+        $evidence['files']['inputs.json'] = json_encode($inputs, JSON_THROW_ON_ERROR);
+        $this->failure('aut017_official', fn() => Aut017Evidence::verify($evidence, $completion, $issue, []));
+    }
+
+    private function addNewComparisonCandidate(Connection $db, string $output, string $request): void
+    {
+        $completed = Aut017Archive::submission("$output/aut017-$request-completion.zip", false);
+        $data = Aut017Archive::content($completed['files']['content.json'])->data;
+        $data['manifest']['package_id'] = Text::uuid();
+        $data['questions'][0]['certification'] = 'n017-sky-observation';
+        $data['exam_questions'][0]['certification'] = 'n017-sky-observation';
+        $data['exam_questions'][0]['exam'] = 'n017-2026';
+        $data['questions'][0]['knowledge'] = str_replace('q017-', 'n017-', $data['questions'][0]['knowledge']);
+        $data['questions'][0]['sources'][0]['code'] = str_replace('q017-', 'n017-', $data['questions'][0]['sources'][0]['code']);
+        $data['exam_questions'][0]['domains'] = str_replace('q017-', 'n017-', $data['exam_questions'][0]['domains']);
+        $db->transactional(static function () use ($db, $data): void {
+            $plan = new ImportPlan($db, ImportPackage::readJson(json_encode($data, JSON_THROW_ON_ERROR)), true);
+            self::assertSame(0, $plan->counts['errors'], json_encode($plan->issues));
+            $plan->apply();
+        });
     }
 
     /** @param array<string,string> $remote Verified mock files. */

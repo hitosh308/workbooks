@@ -1,0 +1,155 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Service\Drive;
+
+use App\Service\Content\Aut017Archive;
+use App\Service\Content\AutQualityRule;
+use App\Service\Content\ImportPackage;
+use App\Service\Content\Queue\Aut017Plan;
+use App\Service\Content\Queue\QueueDocument;
+use DateTimeImmutable;
+use DateTimeZone;
+
+final class Aut017IssueOriginal
+{
+    /**
+     * @param array<string,mixed> $job Issued job joined to its issued revision.
+     * @param array<string,mixed> $binding Evidence identity.
+     * @return array<string,mixed>
+     */
+    public static function read(string $work, DriveSettings $settings, array $job, array $binding): array
+    {
+        $conditions = Aut017Jobs::conditions($job);
+        $entry = $conditions['entry'] ?? [];
+        $queueFile = $conditions['queue_file'] ?? [];
+        $environment = $settings->environment;
+        $date = $job['scheduled_on'];
+        $approved = Aut017Plan::settings($job);
+        $mib = Aut017Archive::MIB;
+        QueueDocument::check(
+            ($conditions['format'] ?? null) === Aut017Package::DAY && isset($conditions['confirmed_at'])
+            && ($conditions['revision_id'] ?? null) === (int)$job['issued_revision_id']
+            && $job['approval_status'] === 'APPROVED'
+            && $conditions['environment'] === $environment && $conditions['production_date'] === $date
+            && $binding['environment'] === $environment && $binding['production_date'] === $date
+            && $entry['request_uuid'] === $job['request_uuid'] && $entry['certification'] === $job['cert_code']
+            && $entry['exam'] === $job['exam_code'] && $entry['question_count'] === (int)$job['question_count']
+            && $entry['profile_revision'] === (int)$job['revision_no']
+            && $entry['profile_sha256'] === $job['settings_hash']
+            && $entry['quality_rule'] === AutQualityRule::BATCH && AutQualityRule::validSkillCommit($entry['skill_sha'])
+            && $entry['submission']['folder_id'] === $settings->id('pending_folder_id')
+            && ImportPackage::digest(array_intersect_key($binding, $entry))
+                === ImportPackage::digest(array_diff_key($entry, ['request' => true])),
+            'aut017_issue_mismatch',
+        );
+        $started = new DateTimeImmutable($binding['started_at']);
+        QueueDocument::check(
+            $started->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d') === $date
+            && $started >= new DateTimeImmutable($conditions['confirmed_at']) && $started <= new DateTimeImmutable(),
+            'aut017_issue_mismatch',
+        );
+        $packages = new Aut017Package($work, $settings->maxBytes());
+        $queueRef = $binding['originals']['queue'];
+        QueueDocument::check(
+            $queueFile['id'] === $queueRef['file_id'] && $queueFile['id'] === $settings->id('aut017_queue_file_id')
+            && ($queueRef['version'] === null || $queueFile['version'] === $queueRef['version'])
+            && $queueFile['size'] === $queueRef['size'] && $queueFile['sha256Checksum'] === $queueRef['sha256'],
+            'aut017_issue_mismatch',
+        );
+        $queue = Aut017Archive::document(
+            QueueDocument::readBytes($work . '/' . $packages->requireOriginal($queueFile, 'json'), 8 * $mib),
+            'queue',
+        );
+        $dayRef = $queue['day_zip'];
+        QueueDocument::check(
+            $queue['environment'] === $environment && $queue['production_date'] === $date
+            && ImportPackage::digest($queue['requests'][$entry['order'] - 1] ?? null) === ImportPackage::digest($entry)
+            && $dayRef['file_id'] === $settings->id('aut017_requests_file_id')
+            && $dayRef['sha256'] === $conditions['day_sha256']
+            && ImportPackage::digest($dayRef) === ImportPackage::digest($binding['originals']['day_zip'])
+            && ImportPackage::digest($queue['support']) === ImportPackage::digest($binding['originals']['support'])
+            && $binding['request_zip_sha256'] === $entry['request']['sha256'],
+            'aut017_issue_mismatch',
+        );
+        $dayPath = $packages->requireOriginal(
+            ['size' => $dayRef['size'], 'sha256Checksum' => $dayRef['sha256']],
+            'zip',
+        );
+        $allowed = array_column(array_column($queue['requests'], 'request'), 'size', 'path')
+            + ['manifest.json' => 8 * $mib, 'support.zip' => $queue['support']['size']];
+        $files = Aut017Archive::members(
+            $work . '/' . $dayPath,
+            $settings->maxBytes(),
+            count($allowed),
+            static fn(string $name): int => $allowed[$name] ?? 0,
+        );
+        $manifest = Aut017Archive::document($files['manifest.json'] ?? '', 'day');
+        QueueDocument::check(count($files) === count($allowed)
+            && ImportPackage::digest($manifest) === ImportPackage::digest(
+                array_diff_key($queue, ['day_zip' => true, 'format' => true]) + ['format' => Aut017Package::DAY],
+            ), 'aut017_issue_mismatch');
+        $requestBytes = $files[$entry['request']['path']] ?? '';
+        $supportBytes = $files['support.zip'] ?? '';
+        unset($files);
+        Aut017Archive::match($requestBytes, $entry['request']);
+        Aut017Archive::match($supportBytes, $queue['support']);
+        $requestFile = self::nested($requestBytes, ['request.json'], 8 * $mib);
+        $request = Aut017Archive::document($requestFile['request.json'] ?? '', 'request');
+        QueueDocument::check(
+            ImportPackage::digest($request['settings']) === ImportPackage::digest($approved)
+            && ImportPackage::digest(array_intersect_key($request, $binding))
+                === ImportPackage::digest(array_intersect_key($binding, $request))
+            && ImportPackage::digest($request['support']) === ImportPackage::digest($queue['support'])
+            && count($request['plan']) === $entry['question_count'],
+            'aut017_issue_mismatch',
+        );
+        $support = self::nested($supportBytes, [
+            'manifest.json', SupportArchive::AUTHORING, SupportArchive::COVERAGE, SupportArchive::COMPARISON,
+        ], $settings->maxBytes());
+        $proof = Aut017Archive::document($support['manifest.json'] ?? '');
+        QueueDocument::check(
+            $proof['format'] === SupportArchive::BATCH && $proof['environment'] === $environment,
+            'aut017_issue_mismatch',
+        );
+        foreach ([SupportArchive::AUTHORING, SupportArchive::COVERAGE, SupportArchive::COMPARISON] as $name) {
+            Aut017Archive::match($support[$name] ?? '', $proof['files'][$name]);
+        }
+
+        return [
+            'request' => $request,
+            'source_folder' => $settings->id('support_folder_id'),
+            'queue_version' => $queueFile['version'],
+            'support' => array_intersect_key($proof, array_flip([
+                'snapshot_id', 'acquired_at', 'generated_at', 'files', 'counts', 'projection',
+            ])),
+            'authoring' => Aut017Archive::document($support[SupportArchive::AUTHORING]),
+            'comparison' => Aut017Archive::document($support[SupportArchive::COMPARISON]),
+            'earlier' => array_column(array_slice($queue['requests'], 0, $entry['order'] - 1), 'request_uuid'),
+        ];
+    }
+
+    /**
+     * @param list<string> $names
+     * @return array<string,string>
+     */
+    private static function nested(string $bytes, array $names, int $limit): array
+    {
+        $file = tmpfile();
+        QueueDocument::check(is_resource($file), 'local_io');
+        try {
+            QueueDocument::check(fwrite($file, $bytes) === strlen($bytes) && fflush($file), 'local_io');
+            $path = stream_get_meta_data($file)['uri'] ?? null;
+            QueueDocument::check(is_string($path), 'local_io');
+
+            return Aut017Archive::members(
+                $path,
+                $limit,
+                count($names),
+                static fn(string $name): int => in_array($name, $names, true) ? $limit : 0,
+            );
+        } finally {
+            fclose($file);
+        }
+    }
+}
