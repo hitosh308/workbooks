@@ -65,10 +65,11 @@ def verify(origin, container, owner, password, admin, anonymous):
     anon_csrf = anonymous.locator('[name="_csrfToken"]').first.input_value()
     catalog_post(anonymous, url, {"operation": "dry-run", "_csrfToken": anon_csrf, "catalog_json": "{}"}, 401)
     for kind in ("create", "patch"):
-        sample = f"certification-catalog-1.{kind}.example.json"
-        response = admin.request.get(url + "/examples/" + kind)
-        assert response.ok and sample in response.headers["content-disposition"]
-        assert response.body() == (Path("resources/catalog") / sample).read_bytes()
+        for version, suffix in ((1, ""), (2, "-v2")):
+            sample = f"certification-catalog-{version}.{kind}.example.json"
+            response = admin.request.get(url + "/examples/" + kind + suffix)
+            assert response.ok and sample in response.headers["content-disposition"]
+            assert response.body() == (Path("resources/catalog") / sample).read_bytes()
 
     sql(container, "INSERT INTO categories (code,name,status,created,modified) "
         "VALUES ('integrated-browser-category','隔離分野','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))")
@@ -203,3 +204,27 @@ def verify(origin, container, owner, password, admin, anonymous):
     assert "新しいUUID" in conflict and "同じ受付IDで異なるデータ" in conflict
     assert sql(container, f"SELECT COUNT(*) FROM catalog_import_batches WHERE certification_id={cert_id}").strip() == "2"
     print("PASS IMP-ADM-002-C integrated catalog preview, confirmation, replay and individual approval")
+
+    v2 = json.loads(Path("resources/catalog/certification-catalog-2.create.example.json").read_text())
+    v2["request_id"] = str(uuid4())
+    paste(admin, source(v2))
+    expect(admin.locator(confirm_selector)).to_have_count(0)
+    expect(admin.locator('[data-path="/aut_production/1"]')).to_contain_text("予約不可")
+    paste(owner, source(v2))
+    expect(owner.locator('[data-path="/aut_production/0"]')).to_contain_text("承認済みの作問設定")
+    owner.locator("#integrated-reason").select_option("correction")
+    owner.locator("#integrated-current").fill(password)
+    submit(owner, "確認した内容で確定登録", 200)
+    expect(owner.locator("main")).to_contain_text("作問設定 第1版 承認済み")
+    expect(owner.locator("main")).to_contain_text("未承認（この候補は予約不可）")
+
+    candidate = dict(v2["aut_production"][0], official_references=[{"status": "UNAVAILABLE"}])
+    pending = {key: v2[key] for key in ("format", "certification_code")}
+    pending.update(request_id=str(uuid4()), aut_production=[candidate])
+    paste(owner, source(pending))
+    expect(owner.locator('[data-path="/aut_production/0"]')).to_contain_text("有効な設定版を維持")
+    owner.locator("#integrated-reason").select_option("correction")
+    owner.locator("#integrated-current").fill(password)
+    submit(owner, "確認した内容で確定登録", 200)
+    expect(owner.locator("main")).to_contain_text("有効な設定 第1版を維持")
+    print("PASS AUT-017-08A integrated catalog preview, owner confirmation and preservation of the active revision")

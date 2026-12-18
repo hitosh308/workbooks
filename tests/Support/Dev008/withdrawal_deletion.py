@@ -29,8 +29,9 @@ def run(origin, container, executable, fixtures):
     def query(statement):
         return sql(container, statement).strip()
 
-    assert query("SELECT COUNT(DISTINCT table_name), COUNT(*) FROM information_schema.columns "
-                 "WHERE table_schema=DATABASE() AND table_name NOT IN ('cake_migrations','cake_seeds')") == "55\t524"
+    schema_size = query("SELECT COUNT(DISTINCT table_name), COUNT(*) FROM information_schema.columns "
+                        "WHERE table_schema=DATABASE() AND table_name NOT IN ('cake_migrations','cake_seeds')")
+    assert schema_size == "60\t562", schema_size
     member, generation = query(
         "SELECT id, incarnation_uuid FROM members WHERE email='changed@example.invalid'"
     ).split("\t")
@@ -48,7 +49,8 @@ def run(origin, container, executable, fixtures):
               "certification_aliases,exam_versions,exam_domains,questions,question_versions,question_choices,"
               "exam_questions,exam_question_domains,question_version_sources,quality_reviews,quality_review_items,"
               "exam_domain_knowledge_items,exam_version_sources,media_assets,question_version_media,policy_versions,admins,admin_sessions,import_batches,publication_events,"
-              "materials,material_exam_versions,material_links EXTENDED")
+              "materials,material_exam_versions,material_links,"
+              "aut_system_settings,aut_profiles,aut_profile_revisions,aut_jobs,aut_job_attempts EXTENDED")
 
     # A member and an administrator may have the same numeric ID in separate identity domains.
     query(f"""
@@ -68,6 +70,25 @@ def run(origin, container, executable, fixtures):
                 UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
         INSERT INTO admin_audit_logs (admin_id,action,target_type,target_id,result,created)
         VALUES ({member},'login','admin',{member},'OK',UTC_TIMESTAMP(6));
+    """)
+
+    # Populate every AUT table and give its independent records the member's numeric ID.
+    assert query("SELECT id,enabled,daily_question_limit FROM aut_system_settings") == "1\t0\t50"
+    query(f"""
+        INSERT INTO aut_profiles (id,exam_version_id)
+        SELECT {member},MIN(id) FROM exam_versions;
+        INSERT INTO aut_profile_revisions
+            (id,profile_id,revision_no,settings,settings_hash,approval_status,approved_by,approved_at,created)
+        VALUES ({member},{member},1,JSON_OBJECT(),UNHEX(SHA2('{{}}',256)),'APPROVED',
+                {member},UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+        UPDATE aut_profiles SET active_revision_id={member} WHERE id={member};
+        INSERT INTO aut_jobs
+            (id,request_uuid,reservation_group_uuid,profile_id,scheduled_on,question_count,
+             issued_revision_id,issued_conditions,status)
+        VALUES ({member},UUID(),UUID(),{member},UTC_DATE(),1,{member},JSON_OBJECT(),'ISSUED');
+        INSERT INTO aut_job_attempts (id,job_id,attempt_uuid,attempt_no,status,artifacts)
+        VALUES ({member},{member},UUID(),1,'COMPLETED',JSON_ARRAY());
+        UPDATE aut_jobs SET adopted_attempt_id={member} WHERE id={member};
     """)
 
     fixture_vars = f"SET @target={member}, @control={control}, @generation='{generation}';"

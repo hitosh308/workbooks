@@ -1,0 +1,204 @@
+{
+  "format": "certification-catalog-2",
+  "request_id": "5be262a0-4527-4321-8d90-0db49556c303",
+  "certification_code": "example-sky-observation",
+  "certification": {
+    "name": "空の観測技能認定（架空）",
+    "description": "雲と気象の基本を観測・記録する架空の資格です。",
+    "organization": "架空の空の観測協会",
+    "official_url": "https://sky.example.invalid/certification",
+    "aliases": [
+      "空の観測認定"
+    ]
+  },
+  "exam_versions": [
+    {
+      "exam_version_code": "example-2026",
+      "name": "2026年版",
+      "valid_from": "2026-01-01",
+      "valid_to": "2026-12-31",
+      "test_enabled": false,
+      "default_test_count": 20,
+      "sources": [
+        {
+          "code": "example-sky-syllabus",
+          "purpose": "SYLLABUS",
+          "reference_location": "2026年版の出題範囲"
+        }
+      ]
+    },
+    {
+      "exam_version_code": "example-2027",
+      "name": "2027年版",
+      "valid_from": "2027-01-01",
+      "test_enabled": true,
+      "default_test_count": 10,
+      "sources": [
+        {
+          "code": "example-sky-syllabus",
+          "purpose": "SYLLABUS",
+          "reference_location": "2027年版の出題範囲"
+        }
+      ]
+    }
+  ],
+  "exam_domains": [
+    {
+      "exam_version_code": "example-2026",
+      "code": "clouds",
+      "name": "雲の観測",
+      "sort_order": 0,
+      "knowledge": [
+        "example-cloud-types"
+      ],
+      "sources": [
+        {
+          "code": "example-sky-syllabus",
+          "purpose": "SYLLABUS",
+          "reference_location": "第1章 雲の分類"
+        }
+      ]
+    },
+    {
+      "exam_version_code": "example-2027",
+      "code": "clouds",
+      "name": "雲の観測と記録",
+      "sort_order": 0,
+      "knowledge": [
+        "example-cloud-types"
+      ]
+    }
+  ],
+  "knowledge_items": [
+    {
+      "code": "example-cloud-types",
+      "name": "雲の分類",
+      "description": "高度と見た目から雲の種類を見分ける。"
+    }
+  ],
+  "sources": [
+    {
+      "code": "example-sky-syllabus",
+      "title": "空の観測技能認定 試験要項",
+      "source_type": "OFFICIAL",
+      "publisher": "架空の空の観測協会",
+      "url": "https://sky.example.invalid/syllabus",
+      "edition": "2026年11月版",
+      "published_at": "2026-11-16"
+    }
+  ],
+  "aut_production": [
+    {
+      "exam_version_code": "example-2026",
+      "formats": [
+        {
+          "code": "true-false",
+          "question_type": "SINGLE",
+          "choice_count": 2,
+          "correct_count": {
+            "min": 1,
+            "max": 1
+          },
+          "required_selection_count": null,
+          "weight": 1
+        },
+        {
+          "code": "three-choice",
+          "question_type": "SINGLE",
+          "choice_count": 3,
+          "correct_count": {
+            "min": 1,
+            "max": 1
+          },
+          "required_selection_count": null,
+          "weight": 1
+        },
+        {
+          "code": "four-choice",
+          "question_type": "SINGLE",
+          "choice_count": 4,
+          "correct_count": {
+            "min": 1,
+            "max": 1
+          },
+          "required_selection_count": null,
+          "weight": 1
+        },
+        {
+          "code": "five-choice",
+          "question_type": "SINGLE",
+          "choice_count": 5,
+          "correct_count": {
+            "min": 1,
+            "max": 1
+          },
+          "required_selection_count": null,
+          "weight": 1
+        },
+        {
+          "code": "select-two",
+          "question_type": "MULTIPLE",
+          "choice_count": 5,
+          "correct_count": {
+            "min": 2,
+            "max": 2
+          },
+          "required_selection_count": 2,
+          "weight": 1
+        }
+      ],
+      "allocations": [
+        {
+          "knowledge_code": "example-cloud-types",
+          "domain_codes": [
+            "clouds"
+          ],
+          "difficulty": "BASIC",
+          "weight": 1,
+          "learning_goal": "雲の高さと形状から雲の種類を識別する。",
+          "syllabus_ids": [
+            "1.1"
+          ],
+          "evidence": [
+            {
+              "source_code": "example-sky-syllabus",
+              "domain_code": "clouds",
+              "reference_location": "第1章 雲の分類"
+            }
+          ]
+        }
+      ],
+      "official_references": [
+        {
+          "status": "NOT_PUBLISHED",
+          "source_code": "example-sky-syllabus",
+          "scope": "2026年版の公式例題・過去問題",
+          "edition": "2026年版",
+          "checked_at": "2026-12-01T00:00:00Z",
+          "verification_evidence": "架空の試験要項の公式公開資料一覧を確認し、対象版の例題・過去問題の非公開案内を確認した。"
+        }
+      ]
+    },
+    {
+      "exam_version_code": "example-2027",
+      "formats": [
+        {
+          "code": "four-choice",
+          "question_type": "SINGLE",
+          "choice_count": 4,
+          "correct_count": {
+            "min": 1,
+            "max": 1
+          },
+          "required_selection_count": null,
+          "weight": 1
+        }
+      ],
+      "official_references": [
+        {
+          "status": "UNVERIFIED"
+        }
+      ]
+    }
+  ]
+}

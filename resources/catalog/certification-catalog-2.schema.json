@@ -1,0 +1,312 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "certification-catalog-2",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "format": {
+      "const": "certification-catalog-2"
+    },
+    "request_id": {
+      "$ref": "certification-catalog-1.schema.json#/properties/request_id"
+    },
+    "certification_code": {
+      "$ref": "certification-catalog-1.schema.json#/properties/certification_code"
+    },
+    "certification": {
+      "$ref": "certification-catalog-1.schema.json#/properties/certification"
+    },
+    "categories": {
+      "$ref": "certification-catalog-1.schema.json#/properties/categories"
+    },
+    "exam_versions": {
+      "$ref": "certification-catalog-1.schema.json#/properties/exam_versions"
+    },
+    "exam_domains": {
+      "$ref": "certification-catalog-1.schema.json#/properties/exam_domains"
+    },
+    "knowledge_items": {
+      "$ref": "certification-catalog-1.schema.json#/properties/knowledge_items"
+    },
+    "sources": {
+      "$ref": "certification-catalog-1.schema.json#/properties/sources"
+    },
+    "profile": {
+      "$ref": "certification-catalog-1.schema.json#/properties/profile"
+    },
+    "exam_profiles": {
+      "$ref": "certification-catalog-1.schema.json#/properties/exam_profiles"
+    },
+    "occurrences": {
+      "$ref": "certification-catalog-1.schema.json#/properties/occurrences"
+    },
+    "materials": {
+      "$ref": "certification-catalog-1.schema.json#/properties/materials"
+    },
+    "default_exam_version_code": {
+      "$ref": "certification-catalog-1.schema.json#/properties/default_exam_version_code"
+    },
+    "aut_production": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/production"
+      },
+      "maxItems": 500
+    }
+  },
+  "required": [
+    "format",
+    "request_id",
+    "certification_code"
+  ],
+  "$defs": {
+    "production": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "exam_version_code": {
+          "$ref": "certification-catalog-1.schema.json#/$defs/code"
+        },
+        "formats": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/format"
+          },
+          "maxItems": 100
+        },
+        "allocations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/allocation"
+          },
+          "maxItems": 500,
+          "uniqueItems": true
+        },
+        "official_references": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/official_reference"
+          },
+          "maxItems": 100,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "exam_version_code"
+      ]
+    },
+    "weight": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 2147483647
+    },
+    "format": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "$ref": "certification-catalog-1.schema.json#/$defs/code"
+        },
+        "question_type": {
+          "enum": [
+            "SINGLE",
+            "MULTIPLE"
+          ]
+        },
+        "choice_count": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 20
+        },
+        "correct_count": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "min": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20
+            },
+            "max": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20
+            }
+          },
+          "required": [
+            "min",
+            "max"
+          ]
+        },
+        "required_selection_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 20
+        },
+        "weight": {
+          "$ref": "#/$defs/weight"
+        }
+      },
+      "required": [
+        "code",
+        "question_type",
+        "choice_count",
+        "correct_count",
+        "required_selection_count",
+        "weight"
+      ]
+    },
+    "allocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "knowledge_code": {
+          "$ref": "certification-catalog-1.schema.json#/$defs/code"
+        },
+        "domain_codes": {
+          "type": "array",
+          "items": {
+            "$ref": "certification-catalog-1.schema.json#/$defs/code"
+          },
+          "maxItems": 100,
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "difficulty": {
+          "$ref": "../content/import.schema.json#/$defs/question/properties/difficulty"
+        },
+        "weight": {
+          "$ref": "#/$defs/weight"
+        },
+        "learning_goal": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "pattern": "[^\\s]"
+        },
+        "syllabus_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "pattern": "[^\\s]"
+          },
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/evidence"
+          },
+          "maxItems": 100,
+          "uniqueItems": true
+        },
+        "format_codes": {
+          "type": "array",
+          "items": {
+            "$ref": "certification-catalog-1.schema.json#/$defs/code"
+          },
+          "maxItems": 100,
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "knowledge_code",
+        "domain_codes",
+        "difficulty",
+        "weight"
+      ]
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source_code": {
+          "$ref": "certification-catalog-1.schema.json#/$defs/code"
+        },
+        "domain_code": {
+          "anyOf": [
+            {
+              "$ref": "certification-catalog-1.schema.json#/$defs/code"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reference_location": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "pattern": "[^\\s]"
+        }
+      },
+      "required": [
+        "source_code",
+        "domain_code",
+        "reference_location"
+      ]
+    },
+    "official_reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "enum": [
+            "PUBLISHED",
+            "NOT_PUBLISHED",
+            "UNVERIFIED",
+            "UNAVAILABLE"
+          ]
+        },
+        "source_code": {
+          "$ref": "certification-catalog-1.schema.json#/$defs/code"
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "pattern": "[^\\s]"
+        },
+        "edition": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255,
+          "pattern": "[^\\s]"
+        },
+        "checked_at": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 40
+        },
+        "verification_evidence": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "pattern": "[^\\s]"
+        },
+        "usage_terms": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "pattern": "[^\\s]"
+        },
+        "verification_mode": {
+          "enum": [
+            "ALL",
+            "RELATED_CANDIDATES"
+          ]
+        }
+      },
+      "required": [
+        "status"
+      ]
+    }
+  }
+}

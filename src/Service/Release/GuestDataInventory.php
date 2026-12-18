@@ -8,16 +8,21 @@ use RuntimeException;
 
 final class GuestDataInventory
 {
-    private const SCHEMA = 'c2f90331ec4174cfe32f1934deb5f6bdd8edc0c4e8321c4cc0590d1069f4f705';
+    private const SCHEMA = '26a9ce4654ff61999bc6aa2729556ff672988b534e381fc3846fda5eddedc357';
     public const CATALOG_MIGRATION = '20261213000001';
     public const CATALOG_RECEIPT_MIGRATION = '20261215000001';
     public const CATEGORY_ICON_MIGRATION = '20261216000001';
-    public const CATALOG_GENERATION = 21;
+    public const AUT_PRODUCTION_MIGRATION = '20261217000001';
+    public const CATALOG_GENERATION = 22;
     public const CATALOG_COLUMNS = [
         'catalog_import_batches' => 8, 'catalog_import_items' => 13, 'certification_profiles' => 8,
         'exam_occurrences' => 19, 'exam_version_profiles' => 25, 'material_images' => 11,
     ];
     public const REGISTRATION_TABLES = ['aut_registration_results', 'aut_preregistration_reviews'];
+    public const AUT_PRODUCTION_COLUMNS = [
+        'aut_system_settings' => 5, 'aut_profiles' => 4, 'aut_profile_revisions' => 9,
+        'aut_jobs' => 11, 'aut_job_attempts' => 9,
+    ];
 
     private const EMPTY_TABLES = [
         'members', 'member_sessions', 'member_consents', 'learning_sessions', 'learning_session_items',
@@ -58,6 +63,7 @@ final class GuestDataInventory
         self::CATALOG_MIGRATION => 'ExtendPresentationCatalog',
         self::CATALOG_RECEIPT_MIGRATION => 'EnableCatalogImportReceipts',
         self::CATEGORY_ICON_MIGRATION => 'AddCategoryIcon',
+        self::AUT_PRODUCTION_MIGRATION => 'CreateAutProduction',
     ];
 
     /** Hash schema metadata only. View replacement, unknown tables and column drift fail closed. */
@@ -79,7 +85,7 @@ final class GuestDataInventory
             IS_NULLABLE, COLUMN_KEY, EXTRA, COLLATION_NAME FROM information_schema.COLUMNS
             WHERE TABLE_SCHEMA=DATABASE() ORDER BY BINARY TABLE_NAME, ORDINAL_POSITION')->fetchAll('num');
         $digest = hash('sha256', serialize($columns));
-        if (count($columns) !== 524 + 7 || $digest !== self::SCHEMA) {
+        if (count($columns) !== 562 + 7 || $digest !== self::SCHEMA) {
             throw new RuntimeException('Guest database column inventory mismatch.');
         }
 
@@ -94,10 +100,10 @@ final class GuestDataInventory
     public static function history(Mysql $writer, bool $baseline = false, ?int $expectedGeneration = null): array
     {
         $rows = $writer->execute('SELECT /*+ MAX_EXECUTION_TIME(2000) */ version,migration_name,plugin,breakpoint
-            FROM cake_migrations ORDER BY version LIMIT 22')->fetchAll('num');
+            FROM cake_migrations ORDER BY version LIMIT 23')->fetchAll('num');
         $count = count($rows);
         $generation = $expectedGeneration ?? ($baseline ? $count : self::CATALOG_GENERATION);
-        $expected = in_array($generation, [16, 17, 18, 19, 20, self::CATALOG_GENERATION], true)
+        $expected = in_array($generation, [16, 17, 18, 19, 20, 21, self::CATALOG_GENERATION], true)
             ? array_slice(self::MIGRATIONS, 0, $generation, true) : [];
         if (
             $count !== $generation || array_column($rows, 1, 0) !== $expected || count($rows) !== count($expected)
@@ -130,9 +136,10 @@ final class GuestDataInventory
         return match ($generation) {
             16, 17 => $base,
             18 => [...$base, ...self::REGISTRATION_TABLES],
-            19, 20, self::CATALOG_GENERATION => [
+            19, 20, 21 => [
                 ...$base, ...self::REGISTRATION_TABLES, ...array_keys(self::CATALOG_COLUMNS),
             ],
+            self::CATALOG_GENERATION => [...self::tables(21), ...array_keys(self::AUT_PRODUCTION_COLUMNS)],
             default => throw new RuntimeException('Guest migration generation is unapproved.'),
         };
     }
@@ -141,6 +148,13 @@ final class GuestDataInventory
     public static function catalogInstalled(Mysql $db): bool
     {
         return $db->execute('SELECT 1 FROM cake_migrations WHERE version=?', [self::CATALOG_MIGRATION])
+            ->fetchColumn(0) !== false;
+    }
+
+    /** Check whether the AUT production migration is recorded. */
+    public static function autProductionInstalled(Mysql $db): bool
+    {
+        return $db->execute('SELECT 1 FROM cake_migrations WHERE version=?', [self::AUT_PRODUCTION_MIGRATION])
             ->fetchColumn(0) !== false;
     }
 

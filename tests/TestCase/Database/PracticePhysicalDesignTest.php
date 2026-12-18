@@ -810,10 +810,10 @@ final class PracticePhysicalDesignTest extends TestCase
         $db->execute('DELETE FROM cake_migrations WHERE version=20261212000000');
 
         self::assertTrue($migrations->migrate($connection));
-        $this->assertTotals($db, [55, 524]);
+        $this->assertTotals($db, [60, 562]);
         $driver = $db->getWriteDriver();
         self::assertInstanceOf(Mysql::class, $driver);
-        self::assertCount(21, GuestSchema::verify($driver, GuestSchema::mysqlVersion($driver), allowSeedLedger: true));
+        self::assertCount(22, GuestSchema::verify($driver, GuestSchema::mysqlVersion($driver), allowSeedLedger: true));
         foreach ($old as $table => $rows) {
             $actual = $db->execute("SELECT * FROM $table")->fetchAll('assoc');
             if ($table === 'materials') {
@@ -824,7 +824,8 @@ final class PracticePhysicalDesignTest extends TestCase
         }
         foreach (
             ['certification_profiles', 'exam_version_profiles', 'exam_occurrences',
-            'material_images', 'catalog_import_batches', 'catalog_import_items'] as $table
+            'material_images', 'catalog_import_batches', 'catalog_import_items', 'aut_profiles',
+            'aut_profile_revisions', 'aut_jobs', 'aut_job_attempts'] as $table
         ) {
             self::assertSame(0, (int)$db->execute("SELECT COUNT(*) FROM $table")->fetchColumn(0));
         }

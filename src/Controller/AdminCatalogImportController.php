@@ -41,7 +41,9 @@ final class AdminCatalogImportController extends AdminController
     {
         try {
             $this->auth->catalogPreview($this->token, static fn() => null);
-            $name = CatalogImportInput::FORMAT . '.' . $kind . '.example.json';
+            $v2 = str_ends_with($kind, '-v2');
+            $format = $v2 ? CatalogImportInput::AUT_FORMAT : CatalogImportInput::FORMAT;
+            $name = $format . '.' . ($v2 ? substr($kind, 0, -3) : $kind) . '.example.json';
 
             return $this->response->withFile(RESOURCES . 'catalog/' . $name, ['download' => true, 'name' => $name]);
         } catch (AdminDenied $error) {

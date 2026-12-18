@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Admin;
 
 use App\Service\Content\AutContentArchive;
+use App\Service\Question\Question;
 use App\Service\Question\QuestionMarkdown;
 use App\Service\RakutenTextLink;
 use App\Service\SearchText;
@@ -17,6 +18,7 @@ use stdClass;
 final class CatalogImportInput
 {
     public const FORMAT = 'certification-catalog-1';
+    public const AUT_FORMAT = 'certification-catalog-2';
     public const MAX_BYTES = 2 * 1024 * 1024;
     private const MAX_MASTER_ROWS = 1000;
     private const MAX_PRESENTATION_ROWS = 100;
@@ -104,6 +106,7 @@ final class CatalogImportInput
             }
         }
         self::validateMaterials($document->materials ?? []);
+        self::validateProduction($document->aut_production ?? []);
 
         return $document;
     }
@@ -160,10 +163,12 @@ final class CatalogImportInput
     {
         $base = 'https://schemas.workbooks.invalid/';
         $directory = dirname(__DIR__, 3) . '/resources/';
-        $schema = 'catalog/' . self::FORMAT . '.schema.json';
+        $format = ($document->format ?? null) === self::AUT_FORMAT ? self::AUT_FORMAT : self::FORMAT;
+        $schema = 'catalog/' . $format . '.schema.json';
         $resolver = new SchemaResolver();
         $schemas = [
-            $schema,
+            'catalog/' . self::FORMAT . '.schema.json',
+            'catalog/' . self::AUT_FORMAT . '.schema.json',
             'content/import.schema.json',
             'catalog/certification-presentation-1.schema.json',
             'catalog/certification-materials-1.schema.json',
@@ -257,8 +262,12 @@ final class CatalogImportInput
     }
 
     /** Check individual supplied field values independently of the existing record. */
-    private static function validateValues(stdClass $row, string $path, bool $presentation): void
-    {
+    private static function validateValues(
+        stdClass $row,
+        string $path,
+        bool $presentation,
+        bool $timestamp = false,
+    ): void {
         foreach (get_object_vars($row) as $field => $value) {
             if (!is_string($value)) {
                 continue;
@@ -274,12 +283,50 @@ final class CatalogImportInput
                     self::invalid("$path/$field", 'url', '許可されたHTTPS URLを指定してください。');
                 }
             }
-            if ($field === 'checked_at' || str_ends_with($field, 'checked_on')) {
+            if (($field === 'checked_at' && !$timestamp) || str_ends_with($field, 'checked_on')) {
                 try {
                     PresentationInput::checkedOn($value);
                 } catch (AdminDenied $error) {
                     self::invalid("$path/$field", 'checked_on', $error->getMessage());
                 }
+            }
+        }
+    }
+
+    /** @param list<\stdClass> $profiles Validated production settings. */
+    private static function validateProduction(array $profiles): void
+    {
+        self::checkIdentities($profiles, ['exam_version_code'], '/aut_production');
+        foreach ($profiles as $i => $profile) {
+            $path = "/aut_production/$i";
+            $formats = $profile->formats ?? [];
+            self::checkIdentities($formats, ['code'], "$path/formats");
+            foreach ($formats as $j => $format) {
+                $min = (int)$format->correct_count->min;
+                $max = (int)$format->correct_count->max;
+                $required = $format->required_selection_count === null ? null : (int)$format->required_selection_count;
+                if (
+                    $min > $max || $max > $format->choice_count
+                    || !Question::validSelection($format->question_type, $min, $required)
+                    || !Question::validSelection($format->question_type, $max, $required)
+                ) {
+                    self::invalid("$path/formats/$j", 'selection', '選択肢数・正解数の範囲・指定選択数が一致しません。');
+                }
+            }
+            foreach ($profile->allocations ?? [] as $j => $allocation) {
+                $allocationPath = "$path/allocations/$j";
+                self::validateValues($allocation, $allocationPath, false);
+                foreach ($allocation->evidence ?? [] as $k => $evidence) {
+                    self::validateValues($evidence, "$allocationPath/evidence/$k", false);
+                }
+                foreach ($allocation->syllabus_ids ?? [] as $k => $id) {
+                    if (str_contains($id, "\0")) {
+                        self::invalid("$allocationPath/syllabus_ids/$k", 'text', '文字列にNULを含めることはできません。');
+                    }
+                }
+            }
+            foreach ($profile->official_references ?? [] as $j => $official) {
+                self::validateValues($official, "$path/official_references/$j", false, timestamp: true);
             }
         }
     }

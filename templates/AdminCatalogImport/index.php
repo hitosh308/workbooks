@@ -22,11 +22,13 @@ $reviewed = isset($preview['confirmation']);
 <?php if (!$reviewed) : ?>
     <section class="card p-3 p-md-4 mt-3" aria-labelledby="catalog-input-heading">
         <h2 class="h5" id="catalog-input-heading">JSON入力</h2>
-        <p><code><?= h(CatalogImportInput::FORMAT) ?></code> 形式のUTF-8 JSONを、1資格分ずつ登録できます（2 MiBまで）。</p>
+        <p>UTF-8のJSONを1資格分ずつ登録できます（2 MiBまで）。作問設定を含める場合は
+            <code><?= h(CatalogImportInput::AUT_FORMAT) ?></code> を使用してください。
+            <code><?= h(CatalogImportInput::FORMAT) ?></code> も利用できます。</p>
         <p>資格に関連付ける分野は<a href="/admin/categories">分野管理</a>で事前に登録してください。</p>
         <ul class="list-inline">
-            <li class="list-inline-item"><a href="<?= h($path) ?>/examples/create">新規登録のサンプル（JSON）</a></li>
-            <li class="list-inline-item"><a href="<?= h($path) ?>/examples/patch">差分更新のサンプル（JSON）</a></li>
+            <li class="list-inline-item"><a href="<?= h($path) ?>/examples/create-v2">新規登録のサンプル（JSON）</a></li>
+            <li class="list-inline-item"><a href="<?= h($path) ?>/examples/patch-v2">差分更新のサンプル（JSON）</a></li>
         </ul>
         <?= $this->Form->create(null, ['url' => $path, 'type' => 'file', 'id' => 'integrated-import-input']) ?>
         <fieldset>
@@ -45,6 +47,9 @@ $reviewed = isset($preview['confirmation']);
     <section class="card p-3 p-md-4 mt-4" aria-labelledby="catalog-confirm-heading">
         <h2 class="h5" id="catalog-confirm-heading">確定登録</h2>
         <p>公開中のマスターへの変更は確定と同時に反映されます。表示情報は下書きに保存され、公開には個別承認が必要です。</p>
+        <?php if (in_array('aut_production', array_column($preview['details'], 'type'), true)) : ?>
+            <p>作問準備が完了した設定は確定と同時に承認します。準備不足の候補は未承認で保存します。</p>
+        <?php endif; ?>
         <?php if ($owner) : ?>
             <?= $this->Form->create(null, [
                 'url' => $path, 'type' => 'file', 'id' => 'integrated-import-confirm', 'autocomplete' => 'off',

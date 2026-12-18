@@ -151,7 +151,7 @@ final class GuestRestore
         try {
             if (
                 !(new Migrations())->migrate([
-                'connection' => $name, 'target' => (int)GuestDataInventory::CATEGORY_ICON_MIGRATION,
+                'connection' => $name, 'target' => (int)GuestDataInventory::AUT_PRODUCTION_MIGRATION,
                 ])
             ) {
                 throw new RuntimeException('Production isolated restore migration failed.');

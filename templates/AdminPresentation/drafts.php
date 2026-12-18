@@ -69,7 +69,7 @@ $url = fn(array $query): string => $path . ($query ? '?' . http_build_query($que
         <h3 class="h6 mt-0 mb-2">
             <?php if ($receipts) : ?>
                 受付 #<?= (int)$item['id'] ?> · <?= h(match ($item['format']) {
-                    CatalogImportInput::FORMAT => '資格情報の一括登録',
+                    CatalogImportInput::FORMAT, CatalogImportInput::AUT_FORMAT => '資格情報の一括登録',
                     default => '表示情報の登録',
                 }) ?>
             <?php else : ?>
