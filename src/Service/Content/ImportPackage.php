@@ -178,7 +178,7 @@ final class ImportPackage
     }
 
     /** Normalize recursively without converting JSON objects to arrays. */
-    private static function ordered(mixed $value): mixed
+    public static function ordered(mixed $value): mixed
     {
         if (is_object($value)) {
             $fields = get_object_vars($value);

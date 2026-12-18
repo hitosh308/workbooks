@@ -27,6 +27,7 @@ use GuzzleHttp\Psr7\Request;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\RequestInterface;
+use Psr\Http\Message\StreamInterface;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
 use ReflectionClass;
@@ -102,6 +103,64 @@ class DriveClientTest extends TestCase
         self::assertSame($list[0], $client->metadata('package1'));
         self::assertSame([DriveTokens::READ], $this->scopes());
         self::assertSame(0, $this->patches);
+    }
+
+    public function testDbProductionFixedFilesAreManagedAndEnvironmentBound(): void
+    {
+        $profile = [
+            'aut017_enabled' => '1', 'aut017_requests_file_id' => 'aut017-requests-file',
+            'aut017_queue_file_id' => 'aut017-queue-file',
+        ];
+        $this->profile(['aut017_requests_file_id' => 'support'] + $profile);
+        $this->failure('configuration', fn() => DriveSettings::load($this->private, 'staging'));
+        $this->profile($profile);
+
+        $wrongEnvironment = 'production';
+        $this->override = function (RequestInterface $request) use (&$wrongEnvironment): ?array {
+            if (basename($request->getUri()->getPath()) !== 'aut017-queue-file') {
+                return null;
+            }
+            self::assertSame('GET', $request->getMethod());
+            if (str_contains($request->getUri()->getQuery(), 'alt=media')) {
+                return [200, '{}'];
+            }
+
+            return [200, [
+                'id' => 'aut017-queue-file', 'trashed' => false, 'parents' => ['support-folder'],
+                'name' => 'aut017-queue.json', 'mimeType' => DriveSettings::JSON, 'version' => '1',
+                'size' => '2', 'sha256Checksum' => hash('sha256', '{}'),
+                'properties' => $wrongEnvironment === '' ? [] : ['workbooks_environment' => $wrongEnvironment],
+            ]];
+        };
+        $client = $this->client();
+        $this->failure('queue_managed', fn() => $client->update('aut017-queue'));
+        foreach (['production', ''] as $wrongEnvironment) {
+            $this->failure('environment', fn() => $client->inspectFixed('aut017-queue', static function (): void {
+            }));
+        }
+        $wrongEnvironment = 'staging';
+        $file = $client->inspectFixed('aut017-queue', static function (StreamInterface $body): void {
+            self::assertSame('{}', (string)$body);
+        });
+        self::assertSame('1', $file['version']);
+        self::assertSame(0, $this->patches);
+
+        $other = $this->private . '/other';
+        self::assertTrue(mkdir($other, 0700));
+        $production = [
+            'environment' => 'production', 'enabled' => '1',
+            'service_account_email' => 'other@testing.invalid.iam.gserviceaccount.com',
+            'exchange_folder_id' => 'prod-exchange', 'support_folder_id' => 'prod-support-folder',
+            'pending_folder_id' => 'prod-pending', 'results_folder_id' => 'prod-results-folder',
+            'support_file_id' => 'prod-support', 'results_file_id' => 'prod-results',
+        ];
+        $this->write($other . '/drive.json', json_encode($production + $profile, JSON_THROW_ON_ERROR));
+        $this->failure('environment', fn() => DriveSettings::load($this->private, 'staging', $other));
+        $this->write($other . '/drive.json', json_encode($production + [
+            'aut017_queue_file_id' => 'production-aut017-queue', 'aut017_requests_file_id' => 'production-aut017-requests',
+        ] + $profile, JSON_THROW_ON_ERROR));
+        self::assertSame('production-aut017-queue', DriveSettings::load($other, 'production', $this->private)
+            ->writable('aut017-queue')['id']);
     }
 
     /** @return iterable<string,array{array<string,string>|null}> */

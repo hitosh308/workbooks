@@ -11,6 +11,8 @@ $publication = '/admin/quality?panel=aut';
             ->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d H:i:s');
     };
     $result = $detail['result'] === null ? [] : json_decode($detail['result'], true, 64, JSON_THROW_ON_ERROR);
+    $issuance = $detail['issued_conditions'] === null ? []
+        : json_decode($detail['issued_conditions'], true, 64, JSON_THROW_ON_ERROR);
     $registered = $result['counts']['registered'] ?? null;
     ?>
     <section class="border rounded p-3 mb-3 text-break" aria-labelledby="aut-job-heading">
@@ -21,6 +23,14 @@ $publication = '/admin/quality?panel=aut';
             <dt class="col-sm-4">発行時の設定版</dt><dd class="col-sm-8">
                 <?= $detail['issued_revision_no'] === null ? '—' : '第' . h($detail['issued_revision_no']) . '版' ?>
             </dd>
+            <?php if (isset($issuance['confirmed_at'])) : ?>
+                <dt class="col-sm-4">発行確認日時</dt>
+                <dd class="col-sm-8"><?= h($jst($issuance['confirmed_at'])) ?> JST</dd>
+            <?php elseif ($detail['status'] === 'ISSUING') : ?>
+                <dt class="col-sm-4">Drive配布</dt><dd class="col-sm-8">確認待ち
+                    <?= isset($issuance['delivery_error']) ? '（' . h($issuance['delivery_error']) . '）' : '' ?>
+                </dd>
+            <?php endif; ?>
             <dt class="col-sm-4">登録結果</dt><dd class="col-sm-8">
                 <?php if ($detail['result_status'] === null) : ?>
                     記録なし
@@ -59,7 +69,7 @@ $publication = '/admin/quality?panel=aut';
         <?php endif; ?>
     </section>
 <?php endif; ?>
-<h2 class="h5">発行済み依頼</h2>
+<h2 class="h5">発行履歴</h2>
 <?php if ($jobs === []) : ?>
     <p>実行履歴はありません。</p>
 <?php else : ?>

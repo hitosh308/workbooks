@@ -5,6 +5,7 @@ namespace App\Service\Content;
 
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
+use Closure;
 use Psr\Http\Message\StreamInterface;
 use RuntimeException;
 
@@ -20,10 +21,15 @@ final class SupportSnapshot
     /**
      * Write authoring-1 and derive its coverage in one MySQL read view.
      *
+     * @param (\Closure(string,array<string,mixed>):void)|null $planning Capture plan inputs in the same read view.
      * @return array{acquired_at:string,coverage:string,counts:array<string,int>}
      */
-    public static function capture(Connection $db, StreamInterface $authoring, int $limit): array
-    {
+    public static function capture(
+        Connection $db,
+        StreamInterface $authoring,
+        int $limit,
+        ?Closure $planning = null,
+    ): array {
         $driver = $db->getWriteDriver();
         if (!$driver instanceof Mysql || $db->inTransaction() || $driver->inTransaction()) {
             throw new RuntimeException('A standalone MySQL transaction is required.');
@@ -35,7 +41,7 @@ final class SupportSnapshot
         $connectionId = $driver->execute('SELECT CONNECTION_ID()')->fetch('num');
         $driver->execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')->closeCursor();
 
-        return $db->transactional(static function () use ($db, $connectionId, $authoring, $limit): array {
+        return $db->transactional(static function () use ($db, $connectionId, $authoring, $limit, $planning): array {
             // The first InnoDB table read establishes the view. Use its statement time as evidence.
             $anchor = $db->execute("SELECT DATE_FORMAT(UTC_TIMESTAMP(6), '%Y-%m-%dT%H:%i:%s.%fZ') AS acquired_at,
                 COUNT(*) AS categories, CONNECTION_ID() AS connection_id FROM categories")->fetch('assoc');
@@ -49,6 +55,10 @@ final class SupportSnapshot
             $snapshot = self::read($db, $authoring, $limit);
             if ($snapshot['counts']['categories'] !== (int)$anchor['categories']) {
                 throw new RuntimeException('Incomplete snapshot.');
+            }
+
+            if ($planning !== null) {
+                $planning($snapshot['coverage'], ContentExport::productionSources($db));
             }
 
             return ['acquired_at' => $anchor['acquired_at']] + $snapshot;

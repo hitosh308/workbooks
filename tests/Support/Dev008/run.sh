@@ -135,6 +135,8 @@ if [[ "${AUT003_SUPPORT:-0}" == 1 ||
     ( "${DEV014_SETTINGS:-0}" == 1 && "${DEV014_BROWSER_ONLY:-0}" != 1 ) ]]; then
     vendor/bin/phpunit tests/Support/Dev008/SupportSnapshotMysqlTest.php --fail-on-skipped --fail-on-empty-test-suite
     if [[ "${AUT003_SUPPORT:-0}" == 1 ]]; then
+        vendor/bin/phpunit tests/Support/Dev008/Aut017PublicationMysqlTest.php \
+            --filter '::testAut017' --fail-on-skipped --fail-on-empty-test-suite
         exit
     fi
 fi

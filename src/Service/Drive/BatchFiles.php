@@ -538,26 +538,32 @@ final readonly class BatchFiles
      * Keep every final original, including mappings of already registered work. Never infer an empty
      * comparison set from a missing archive. Ignore only unissued inputs and the current competing run.
      *
+     * @param array<string,array<string,mixed>>|null $legacyEntries Retained pre-batch journal if there is no batch.
      * @return array<string,mixed>
      */
-    public function projection(BatchQueue $queue, Connection $db): array
-    {
+    public function projection(
+        ?BatchQueue $queue,
+        Connection $db,
+        ?array $legacyEntries = null,
+        bool $observe = true,
+    ): array {
+        $batchState = $queue?->state() ?? ['entries' => [], 'active' => null];
         $rows = $mapped = $incomplete = [];
         $cutoff = BatchQueue::now();
         $history = [];
         $runs = [];
-        foreach ($queue->state()['entries'] as $entry) {
+        foreach ($batchState['entries'] as $entry) {
             $runs[$entry['request']['run_id']] = true;
         }
-        foreach ($this->drive->listQueueArtifacts('run', 'history') as $file) {
+        foreach ($queue === null ? [] : $this->drive->listQueueArtifacts('run', 'history') as $file) {
             QueueDocument::check(isset($file['run'], $runs[$file['run']]), 'comparison_unknown_run');
             $run = $file['run'];
             unset($file['run']);
             $history[$run][$file['id']] = $file;
         }
-        foreach ([$queue->legacy()['entries'], $queue->state()['entries']] as $entries) {
+        foreach ([$legacyEntries ?? $queue?->legacy()['entries'] ?? [], $batchState['entries']] as $entries) {
             foreach ($entries as $id => $entry) {
-                if ($entry['state'] === 'WAITING' || $id === $queue->state()['active']) {
+                if ($entry['state'] === 'WAITING' || ($observe && $id === $batchState['active'])) {
                     continue;
                 }
                 $request = $entry['request'];
@@ -581,7 +587,9 @@ final readonly class BatchFiles
                                 'comparison_changed',
                             );
                         }
-                        $queue->observePartial($id, $entry['attempts']);
+                        if ($observe) {
+                            $queue?->observePartial($id, $entry['attempts']);
+                        }
                         array_push($rows, ...$partial['rows']);
                         array_push($incomplete, ...$partial['scope']);
                     }
@@ -594,17 +602,19 @@ final readonly class BatchFiles
                         QueueDocument::check(isset($current['attempt']), 'queue_submission');
                         $attempt = $current['attempt'];
                         $previous = $known[$attempt]['evidence'][$current['id']] ?? null;
-                        if ($previous === null) {
-                            $queue->duplicate($id, $current);
-                        } else {
+                        if ($previous !== null) {
                             QueueDocument::check(DriveClient::matches($previous, $current), 'queue_artifact_changed');
-                            if ($previous['version'] !== $current['version']) {
-                                $queue->duplicate($id, $current);
-                            }
+                        }
+                        if ($observe && ($previous['version'] ?? null) !== $current['version']) {
+                            $queue?->duplicate($id, $current);
                         }
                     }
                 }
                 if (!$file) {
+                    QueueDocument::check(
+                        $observe || ($id !== $batchState['active'] && empty($history[$run])),
+                        'comparison_missing',
+                    );
                     QueueDocument::check(empty($entry['counts']['produced']) && empty($entry['received'])
                         && empty($entry['grant']) && empty($entry['attempts']), 'comparison_missing');
                     continue;

@@ -16,8 +16,11 @@ final class AutProduction
     public const DEFAULT_QUESTION_COUNT = 50;
     private const MAX_COUNT = 4_294_967_295;
     public const PAGE_SIZE = 20;
+    private const PREPARATION_ERROR = "(JSON_LENGTH(j.issued_conditions)=1
+        AND JSON_CONTAINS_PATH(j.issued_conditions,'one','$.preparation_error')=1)";
     private const ISSUED = "(j.status NOT IN ('RESERVED','CANCELLED') OR j.issued_revision_id IS NOT NULL
-        OR j.issued_conditions IS NOT NULL OR j.adopted_attempt_id IS NOT NULL
+        OR (j.issued_conditions IS NOT NULL AND NOT " . self::PREPARATION_ERROR . ")
+        OR j.adopted_attempt_id IS NOT NULL
         OR j.registration_result_id IS NOT NULL OR EXISTS (SELECT 1 FROM aut_job_attempts t WHERE t.job_id=j.id))";
     private const OCCUPIED = "(j.status='RESERVED' OR " . self::ISSUED . ')';
     private const EDITIONS = "SELECT e.id AS exam_id,e.code AS exam_code,e.name AS exam_name,e.status AS exam_status,
@@ -258,7 +261,7 @@ final class AutProduction
             'group' => $row['reservation_group_uuid'], 'previous_date' => $oldDate, 'previous_count' => $oldCount,
         ];
         if ($cancel) {
-            $this->db->update('aut_jobs', ['status' => 'CANCELLED'], ['id' => $id]);
+            $this->db->update('aut_jobs', ['status' => 'CANCELLED', 'issued_conditions' => null], ['id' => $id]);
 
             return compact('id', 'context');
         }
@@ -271,7 +274,9 @@ final class AutProduction
         $profile = (int)$row['profile_id'];
         $this->requireReady($system, $profile);
         $this->validateCapacity($range, $count, $profile, (int)$system['daily_question_limit'], $id);
-        $this->db->update('aut_jobs', ['scheduled_on' => $date, 'question_count' => $count], ['id' => $id]);
+        $this->db->update('aut_jobs', [
+            'scheduled_on' => $date, 'question_count' => $count, 'issued_conditions' => null,
+        ], ['id' => $id]);
         $context += ['scheduled_on' => $date, 'question_count' => $count];
 
         return compact('id', 'context');

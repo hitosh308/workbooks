@@ -1,0 +1,176 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Service\Drive;
+
+use App\Service\Admin\AdminDenied;
+use App\Service\Admin\AutProduction;
+use App\Service\Admin\CatalogImportInputError;
+use App\Service\Admin\CatalogImportMaster;
+use App\Service\Admin\CatalogImportPlan;
+use App\Service\Content\AutQualityRule;
+use App\Service\Content\Queue\Aut017Plan;
+use App\Service\Content\Queue\QueueDocument;
+use Cake\Database\Connection;
+use JsonException;
+
+/** DB operations run with the same singleton lock used by the admin reservation and approval writers. */
+final readonly class Aut017Jobs
+{
+    /** Bind to the validated environment database. */
+    public function __construct(private Connection $db)
+    {
+    }
+
+    /** @return array<string,mixed> */
+    public function system(): array
+    {
+        return (new AutProduction($this->db))->system(lock: true);
+    }
+
+    /** @return list<array<string,mixed>> */
+    public function day(string $date): array
+    {
+        return array_values($this->db->execute(
+            "SELECT j.*,p.enabled,e.id AS exam_id,e.code AS exam_code,e.status AS exam_status,
+                c.code AS cert_code,c.status AS cert_status,r.id AS revision_id,r.revision_no AS active_revision_no,
+                LOWER(HEX(r.settings_hash)) AS settings_hash,r.settings,
+                EXISTS (SELECT 1 FROM aut_job_attempts t WHERE t.job_id=j.id) AS has_attempts
+             FROM aut_jobs j JOIN aut_profiles p ON p.id=j.profile_id
+             JOIN exam_versions e ON e.id=p.exam_version_id JOIN certifications c ON c.id=e.certification_id
+             LEFT JOIN aut_profile_revisions r ON r.id=p.active_revision_id AND r.profile_id=p.id
+                AND r.approval_status='APPROVED'
+             WHERE j.scheduled_on=? AND j.status<>'CANCELLED'
+             ORDER BY BINARY c.code,BINARY e.code,j.id FOR UPDATE",
+            [$date],
+        )->fetchAll('assoc'));
+    }
+
+    /**
+     * Keep a reason on each unissued reservation while continuing to check other editions.
+     *
+     * @param list<array<string,mixed>> $rows Day's rows under the singleton lock.
+     * @param array<string,mixed> $system Locked configuration.
+     * @return array{eligible:list<array<string,mixed>>,rejected:int}
+     */
+    public function candidates(array $rows, array $system): array
+    {
+        $eligible = [];
+        $rejected = 0;
+        $remaining = (int)$system['daily_question_limit'];
+        $quality = $system['quality_rule_version'];
+        $edition = [];
+        foreach ($rows as $row) {
+            if (!self::unissued($row)) {
+                $remaining -= (int)$row['question_count'];
+                $edition[(int)$row['profile_id']] = true;
+            }
+        }
+        foreach ($rows as $row) {
+            if (!self::unissued($row)) {
+                continue;
+            }
+            $id = (int)$row['id'];
+            $count = (int)$row['question_count'];
+            $profile = (int)$row['profile_id'];
+            $reason = match (true) {
+                !(bool)$system['enabled'] => 'aut017_stopped',
+                !AutQualityRule::validSkillCommit($system['skill_version']) => 'aut017_skill',
+                !is_string($quality) || preg_match('/\A[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}\z/', $quality) !== 1
+                    => 'aut017_quality',
+                !(bool)$row['enabled'] => 'aut017_edition_disabled',
+                AutProduction::preparationIssues($row) !== [] => 'aut017_settings',
+                isset($edition[$profile]) => 'aut017_duplicate',
+                $count < 1 || $count > $remaining
+                    || (int)$system['daily_question_limit'] > AutProduction::MAX_DAILY_LIMIT => 'aut017_limit',
+                default => null,
+            };
+            if ($reason !== null) {
+                $this->reject($id, $reason);
+                $rejected++;
+                continue;
+            }
+            try {
+                $settings = Aut017Plan::settings($row);
+                $this->validateMasters((int)$row['exam_id'], $settings);
+            } catch (AdminDenied | CatalogImportInputError | JsonException) {
+                $this->reject($id, 'aut017_settings');
+                $rejected++;
+                continue;
+            } catch (DriveFailure $failure) {
+                $this->reject($id, $failure->category);
+                $rejected++;
+                continue;
+            }
+            $eligible[] = $row + ['verified_settings' => $settings];
+            $edition[$profile] = true;
+            $remaining -= $count;
+        }
+
+        return compact('eligible', 'rejected');
+    }
+
+    /** @param array<string,mixed> $settings Canonical approved revision. */
+    private function validateMasters(int $exam, array $settings): void
+    {
+        $master = new CatalogImportMaster(new CatalogImportPlan($this->db, true), []);
+        foreach ($settings['allocations'] as $allocation) {
+            foreach ($allocation['domain_codes'] as $domain) {
+                $master->productionKnowledge($exam, $domain, $allocation['knowledge_code']);
+            }
+            foreach ($allocation['evidence'] as $evidence) {
+                QueueDocument::check($evidence['domain_code'] === null
+                    || in_array($evidence['domain_code'], $allocation['domain_codes'], true), 'aut017_master');
+                $master->productionSource(
+                    $exam,
+                    $evidence['source_code'],
+                    $evidence['domain_code'],
+                    $evidence['reference_location'],
+                );
+            }
+        }
+        foreach ($settings['official_references'] as $reference) {
+            $master->productionSource($exam, $reference['source_code']);
+        }
+    }
+
+    /** @param array<string,mixed> $row Current DB row. */
+    public static function unissued(array $row): bool
+    {
+        $conditions = self::conditions($row);
+
+        return $row['status'] === 'RESERVED' && $row['issued_revision_id'] === null
+            && $row['adopted_attempt_id'] === null && $row['registration_result_id'] === null
+            && !(bool)$row['has_attempts']
+            && ($row['issued_conditions'] === null || array_keys($conditions) === ['preparation_error']);
+    }
+
+    /**
+     * @param array<string,mixed> $row Current DB row.
+     * @return array<string,mixed>
+     */
+    public static function conditions(array $row): array
+    {
+        return $row['issued_conditions'] === null
+            ? []
+            : json_decode($row['issued_conditions'], true, 64, JSON_THROW_ON_ERROR);
+    }
+
+    /** Save a stable reason without closing the reservation. */
+    public function reject(int $id, string $reason): void
+    {
+        $this->save($id, ['preparation_error' => $reason], ['status' => 'RESERVED']);
+    }
+
+    /**
+     * @param array<string,mixed> $conditions Private issue record.
+     * @param array<string,mixed> $fields Other fields to update.
+     */
+    public function save(int $id, array $conditions, array $fields = []): void
+    {
+        $this->db->update('aut_jobs', $fields + ['issued_conditions' => json_encode(
+            $conditions,
+            JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE,
+        )], ['id' => $id]);
+    }
+}

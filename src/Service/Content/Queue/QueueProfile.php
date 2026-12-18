@@ -216,24 +216,11 @@ final readonly class QueueProfile
                     && !array_diff($slot['domains'], $domains), 'queue_plan_scope');
             }
         }
-        $weights = array_column($allocation, 'weight');
-        $total = array_sum($weights);
-        $scores = array_fill(0, count($weights), 0);
+        $weights = new WeightedAllocation(array_column($allocation, 'weight'));
         $plan = [];
         for ($number = 1; $number <= $requested; $number++) {
-            $best = 0;
-            foreach ($weights as $index => $weight) {
-                $scores[$index] += $weight;
-                $knowledge = $allocation[$index]['knowledge'];
-                $bestKnowledge = $allocation[$best]['knowledge'];
-                if (
-                    $scores[$index] > $scores[$best]
-                    || ($scores[$index] === $scores[$best] && $byKnowledge[$knowledge] < $byKnowledge[$bestKnowledge])
-                ) {
-                    $best = $index;
-                }
-            }
-            $scores[$best] -= $total;
+            $counts = array_map(static fn(array $slot): int => $byKnowledge[$slot['knowledge']], $allocation);
+            $best = $weights->next($counts);
             $byKnowledge[$allocation[$best]['knowledge']]++;
             $slot = array_intersect_key($allocation[$best], array_flip([
                 'knowledge', 'domains', 'difficulty', 'choice_count', 'learning_goal', 'syllabus_ids',

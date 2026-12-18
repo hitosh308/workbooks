@@ -30,6 +30,7 @@ final class DriveHttp
         private readonly DriveFiles $files,
         private readonly Closure $admit,
         ?Closure $send = null,
+        private readonly bool $driveOnly = false,
     ) {
         $this->send = $send ?? self::send(...);
         $this->deadline = hrtime(true) + $settings->runTimeout() * 1000000000;
@@ -58,12 +59,12 @@ final class DriveHttp
         }
         $uri = (string)$request->getUri();
         $method = $request->getMethod();
-        $sheet = $this->settings->id('results_sheet_id') !== '';
+        $sheet = !$this->driveOnly && $this->settings->id('results_sheet_id') !== '';
         $allowed = match ($method) {
             'POST' => $uri === DriveSettings::TOKEN_URI || ($sheet && $uri === $this->settings->resultsSheetUrl(true)),
             'GET' => preg_match('~\A' . preg_quote(self::API, '~') . '(?:/[A-Za-z0-9_-]+)?(?:\?[^#]*)?\z~', $uri) === 1
                 || ($sheet && $uri === $this->settings->resultsSheetUrl())
-                || ($this->settings->id('queue_sheet_id') !== ''
+                || (!$this->driveOnly && $this->settings->id('queue_sheet_id') !== ''
                     && in_array($uri, [
                         $this->settings->queueSheetUrl(),
                         $this->settings->profilesSheetUrl(),

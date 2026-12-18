@@ -64,6 +64,21 @@ final class ContentExport
             LEFT JOIN exam_domains d ON d.id=l.exam_domain_id ORDER BY r.id,l.exam_domain_id',
     ];
 
+    /**
+     * Capture the source links and current source states in the support read view.
+     *
+     * @return array<string,list<array<string,mixed>>>
+     */
+    public static function productionSources(Connection $db): array
+    {
+        $sources = $db->execute('SELECT code,source_type,status FROM sources ORDER BY id')->fetchAll('assoc');
+
+        return [
+            'exam_sources' => array_values($db->execute(self::QUERIES['exam_sources'])->fetchAll('assoc')),
+            'sources' => array_values($sources),
+        ];
+    }
+
     /** Spool to a private temporary stream to bound response-body memory. */
     public static function stream(Connection $db): Stream
     {

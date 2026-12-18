@@ -73,6 +73,8 @@ final class StagingAutPreservation
             'drive-work/support-observation-*.json', 'drive-work/registration-observation-*.json',
             'drive-work/batch-queue-*.json', 'drive-work/in-batch-*.zip',
             'drive-work/in-*-evidence.zip', 'drive-work/in-*-completion.zip',
+            'drive-work/aut017-' . str_repeat('[0-9a-f]', 64) . '.zip',
+            'drive-work/aut017-' . str_repeat('[0-9a-f]', 64) . '.json',
             'logs/*.log', 'logs/*.log.*'] as $pattern) {
             $base = str_starts_with($pattern, 'logs/') ? $this->root : $this->private;
             foreach (glob($base . '/' . $pattern) as $path) {
