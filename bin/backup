@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use App\Service\Deletion\MemberAdmission;
+use App\Service\Drive\Aut017Preservation;
 use App\Service\MaterialImages;
 use App\Service\Release\GuestAdmission;
 use App\Service\Release\GuestBackupRecord;
@@ -21,7 +22,8 @@ final class DailyBackup
 {
     private const HOME = '/home/heibon-salaryman';
     private const SESSION_TABLES = ['admin_sessions', 'member_sessions'];
-    private const WORK_FILES = ['client.cnf', 'database.sql', 'manifest.json', 'media.json', 'paths', 'result'];
+    private const WORK_FILES = ['client.cnf', 'database.sql', 'manifest.json', 'media.json', 'paths', 'result',
+        'aut017-preservation.json'];
     private const ARCHIVE_FILES = ['tar-paths', 'files.sha256', 'verified-files', 'bundle.tar.gz', 'sealed.wba', 'deploy.sql'];
     private const ARCHIVE_READ = ['verify', 'restore', 'prepare-deploy'];
     private const SHA = '/\A[0-9a-f]{40}\z/';
@@ -48,6 +50,7 @@ final class DailyBackup
     private array $stagingCatalogImages = [];
     private array $stagingMigration = [];
     private array $archiveRecord = [];
+    private array $aut017 = [];
     private ?BackupArchive $archiveTool = null;
 
     public function __construct(
@@ -389,6 +392,15 @@ final class DailyBackup
             $relative = substr($this->work, strlen(self::HOME) + 1);
             $fixed = "$relative/database.sql\0$relative/manifest.json\0";
             self::need(fwrite($list, $fixed) === strlen($fixed));
+            if ($this->aut017 !== []) {
+                $this->write($this->work . '/' . Aut017Preservation::FILE, self::json($this->aut017));
+                $aut017 = $relative . '/' . Aut017Preservation::FILE . "\0";
+                self::need(fwrite($list, $aut017) === strlen($aut017));
+                foreach (array_keys($this->aut017['files']) as $name) {
+                    $path = substr($this->private, strlen(self::HOME) + 1) . "/drive-work/$name\0";
+                    self::need(fwrite($list, $path) === strlen($path));
+                }
+            }
             if (!$this->staging) {
                 self::need(fwrite($list, "$relative/media.json\0") === strlen("$relative/media.json\0"));
                 $roots = ['public' => $this->public . '/img', 'media' => $media, 'policies' => $policies];
@@ -515,6 +527,9 @@ final class DailyBackup
         foreach ($this->stagingCatalogImages as $entry => $digest) {
             $expected[substr($media . '/' . $entry, strlen(self::HOME) + 1)] = $digest;
         }
+        foreach ($this->aut017['files'] ?? [] as $name => $digest) {
+            $expected[substr($this->private, strlen(self::HOME) + 1) . '/drive-work/' . $name] = $digest;
+        }
         $this->archiveTool->inventory($expected);
         $tar = $this->work . '/bundle.tar.gz';
         $this->command([
@@ -601,7 +616,7 @@ final class DailyBackup
         $writer = $db->getWriteDriver();
         self::need($writer instanceof Mysql);
         $this->phase = 'mysqldump';
-        $this->dump($db, $profile);
+        $this->dumpWithAut017($db, $profile);
         $this->phase = 'media-inventory';
         $this->mediaFiles = GuestBackupRecord::media(
             $this->public . '/img',
@@ -815,7 +830,7 @@ final class DailyBackup
             $this->phase = 'media-inventory';
             [$this->stagingMigration, $this->stagingCatalogImages] = $this->stagingCatalog($db);
             $this->phase = 'mysqldump';
-            $this->dump($db, $profile);
+            $this->dumpWithAut017($db, $profile);
             $this->phase = 'media-inventory';
             self::need([$this->stagingMigration, $this->stagingCatalogImages] === $this->stagingCatalog($db));
             if ($this->archive) {
@@ -824,6 +839,23 @@ final class DailyBackup
                 $this->snapshot($sha);
             }
         });
+    }
+
+    private function dumpWithAut017(Connection $db, array $profile): void
+    {
+        // A candidate backup CLI can be used against the preceding deployed checkout.
+        if (!class_exists(Aut017Preservation::class)) {
+            $this->dump($db, $profile);
+
+            return;
+        }
+        $work = $this->private . '/drive-work';
+        $before = Aut017Preservation::inspect($db, $work, $this->environment);
+        $this->dump($db, $profile);
+        self::need($before === Aut017Preservation::inspect($db, $work, $this->environment));
+        if ($before !== []) {
+            $this->aut017 = $before + ['temporary_work' => (bool)glob($work . '/.aut017-build-*')];
+        }
     }
 
     private function stagingCatalog(Connection $db): array

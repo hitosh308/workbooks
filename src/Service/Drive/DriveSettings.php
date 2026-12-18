@@ -201,8 +201,39 @@ final class DriveSettings
     /** Require a separate opt-in for the DB-driven route. */
     public function requireAut017(): void
     {
-        if ($this->id('aut017_enabled') !== '1') {
+        if (!$this->aut017Enabled()) {
             throw new DriveFailure('aut017_disabled');
+        }
+    }
+
+    /** Select the operating route without discarding the legacy preservation configuration. */
+    public function aut017Enabled(): bool
+    {
+        return $this->id('aut017_enabled') === '1';
+    }
+
+    /** Gate legacy writes under deploy.lock, even when Drive transport is disabled. */
+    public static function requireLegacyWrite(string $private, string $environment, string $command): void
+    {
+        $writes = [
+            'update', 'refresh-support', 'register-package', 'resend-results',
+            'queue-initialize', 'queue-tick', 'queue-register', 'queue-hold', 'queue-resume',
+            'queue-recover-aut-req-011', 'production-config-apply', 'production-config-rollback',
+            'production-config-queue',
+        ];
+        if (!in_array($command, $writes, true) || !self::exists($private . '/drive.json')) {
+            return;
+        }
+        try {
+            [$values] = WorkbooksPrivateJson::read($private . '/drive.json');
+        } catch (RuntimeException) {
+            throw new DriveFailure('private_configuration');
+        }
+        if (($values['environment'] ?? null) !== $environment) {
+            throw new DriveFailure('environment');
+        }
+        if (!in_array($values['aut017_enabled'] ?? '0', ['', '0'], true)) {
+            throw new DriveFailure('legacy_route_disabled');
         }
     }
 

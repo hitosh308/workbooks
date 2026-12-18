@@ -515,6 +515,36 @@ def verify_aut_reservations(origin, container, owner, password, admin, anonymous
     assert audit("reserve", "DENIED") >= 8
     assert scalar(f"SELECT JSON_EXTRACT(details,'$.source_job_id') FROM admin_audit_logs WHERE "
                   f"action='aut-production-retry' AND result='OK' AND target_id={job(b, days[9])}") == str(issued)
+    post(admin, "skill", 403, dict(deployment="a" * 40, expected="", current=password))
+    assert "配備済みコミット" in post(
+        owner, "skill", 409, dict(deployment="a" * 40, expected="", current=password))
+    assert scalar("SELECT skill_version IS NULL FROM aut_system_settings") == "1"
+    old_request = str(uuid4())
+    sql(container, f"""
+        INSERT INTO aut_jobs (request_uuid,reservation_group_uuid,profile_id,scheduled_on,question_count,
+            issued_revision_id,issued_conditions,status)
+        SELECT '{old_request}','{old_request}',id,'{jst - timedelta(days=2)}',3,active_revision_id,
+            JSON_OBJECT('confirmed_at','2020-01-01T00:00:00Z','recovery_check',
+                JSON_OBJECT('state','ABSENT','at','2020-01-02T00:00:00Z')),'ISSUED'
+        FROM aut_profiles WHERE id={a};
+    """)
+    old_job = int(scalar(f"SELECT id FROM aut_jobs WHERE request_uuid='{old_request}'"))
+    detail = url + f"?tab=history&job={old_job}"
+    assert owner.goto(detail).ok and admin.goto(detail).ok
+    expect(admin.get_by_text("未配布または提出なしを確認", exact=False)).to_be_visible()
+    expect(admin.get_by_role("button", name="この依頼を終了")).to_have_count(0)
+    expect(owner.get_by_role("button", name="この依頼を終了")).to_be_visible()
+    post(admin, "close", 403, dict(job=old_job, reason="回収不可", current=password))
+    post(owner, "close", 422, dict(job=old_job, reason="", current=password))
+    post(owner, "close", 303, dict(job=old_job, reason="提出なしを確認し終了", current=password))
+    assert owner.goto(detail).ok
+    expect(owner.locator("section[aria-labelledby=aut-job-heading]")).to_contain_text("終了処置済み")
+    expect(owner.get_by_text("提出なしを確認し終了", exact=False)).to_be_visible()
+    expect(owner.get_by_role("link", name="この依頼から再予約")).to_be_visible()
+    assert audit("close", "OK") == 1
+    assert scalar(f"SELECT status,question_count,JSON_EXTRACT(issued_conditions,'$.confirmed_at') "
+                  f"FROM aut_jobs WHERE id={old_job}") == 'ABANDONED\t3\t"2020-01-01T00:00:00Z"'
+    print("PASS AUT-017-08F history recovery, OWNER closure, audit, retry link and deployment trust")
     print("PASS AUT-017-08B JST scheduling, contention, atomic booking, result readback, roles, reauthentication and links")
 
     start = jst + timedelta(days=40)

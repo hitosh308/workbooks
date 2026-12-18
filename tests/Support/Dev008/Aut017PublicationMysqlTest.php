@@ -89,9 +89,13 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         ]);
         $settings = DriveSettings::load($this->private, 'staging');
         $run = new DriveRun($this->private, 'staging');
+        $deployed = static fn(): string => str_repeat('a', 40);
         $publish = fn(): array => $run->exclusive(fn(): array => (
-            new Aut017Publication($this->private, $settings, $run, $db, $this->client(...), $clockRead)
+            new Aut017Publication($this->private, $settings, $run, $db, $this->client(...), $clockRead, $deployed)
         )->publish());
+        $reconcile = fn(): array => $run->exclusive(fn(): array => (
+            new Aut017Publication($this->private, $settings, $run, $db, $this->client(...), $clockRead, $deployed)
+        )->reconcilePast());
         $catalog = new CatalogImport($db);
         $password = 'Isolated AUT-017 test password!';
         $login = 'aut017-owner-' . bin2hex(random_bytes(5));
@@ -153,6 +157,10 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             $system(['enabled' => 1]);
             self::assertSame('BLOCKED', $publish()['state']);
             self::assertStringContainsString('aut017_skill', $job($dayA)['issued_conditions']);
+            $system(['skill_version' => str_repeat('b', 40), 'quality_rule_version' => AutQualityRule::BATCH]);
+            self::assertSame('BLOCKED', $publish()['state']);
+            self::assertStringContainsString('aut017_skill', $job($dayA)['issued_conditions']);
+            $system(['quality_rule_version' => null]);
             $system(['skill_version' => str_repeat('a', 40)]);
             self::assertSame('BLOCKED', $publish()['state']);
             self::assertStringContainsString('aut017_quality', $job($dayA)['issued_conditions']);
@@ -172,7 +180,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             ]);
             $small = DriveSettings::load($this->private, 'staging');
             $this->failure('capacity', fn(): array => $run->exclusive(fn() => (
-                new Aut017Publication($this->private, $small, $run, $db, $this->client(...), $clockRead)
+                new Aut017Publication($this->private, $small, $run, $db, $this->client(...), $clockRead, $deployed)
             )->publish()));
             self::assertSame('RESERVED', $job($dayA)['status']);
             self::assertSame([], $this->history);
@@ -248,6 +256,14 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                 self::assertSame('ISSUING', $job($dayZ)['status']);
                 $system(['enabled' => 0]);
                 self::assertSame('STOPPED', $publish()['state']);
+                if ($failureMode === 'zip-not-sent') {
+                    $clock = $clock->modify('+1 day');
+                    self::assertSame('ABSENT', $reconcile()['state']);
+                    self::assertSame('ISSUING', $job($dayA)['status']);
+                    self::assertSame(['aut017-requests-file'], $patches);
+                    self::assertSame(['aut017-requests-file' => '', 'aut017-queue-file' => ''], $remote);
+                    $clock = $clock->modify('-1 day');
+                }
                 $system(['enabled' => 1]);
             }
             try {
@@ -282,14 +298,33 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                 self::assertSame($sha, hash_file('sha256', $this->work . '/aut017-' . $sha . '.' . $extension));
             }
 
-            // Replay the same failure on its original production date to exercise the allowed recovery path.
+            $mode = 'confirm-unavailable';
+            self::assertSame('UNCONFIRMED', $reconcile()['state']);
+            self::assertSame('ISSUING', $job($dayA)['status']);
+            // The virtual clock is ahead of wall time. Reproduce the persisted OWNER closure of the previous day.
+            $db->execute("UPDATE aut_jobs SET status='ABANDONED',issued_conditions=JSON_SET(issued_conditions,
+                '$.closed',JSON_OBJECT('actor',1,'at','2031-01-07T00:00:00Z','reason','isolated recovery',
+                    'check',JSON_EXTRACT(issued_conditions,'$.recovery_check')))
+                WHERE id IN (?,?)", [$dayA, $dayZ]);
+            $mode = 'readback';
+            $this->failure('aut017_distribution_unconfirmed', $publish);
+            self::assertSame($files, $remote);
+            $queueSha = $priorPublication['queue_original']['sha256Checksum'];
+            $queueOriginal = $this->work . '/aut017-' . $queueSha . '.json';
+            self::assertTrue(rename($queueOriginal, $queueOriginal . '.fixture'));
+            self::assertSame('CONFIRMED', $reconcile()['state']);
+            self::assertSame($queueSha, hash_file('sha256', $queueOriginal));
+            self::assertSame($files, $remote);
+            self::assertSame($remoteVersions, $versions);
+            $recovered = json_decode($job($dayZ)['issued_conditions'], true, flags: JSON_THROW_ON_ERROR);
+            self::assertSame($priorPublication['queue_prepared_at'], $recovered['issuance_not_before']);
+            self::assertSame('UNCONFIRMED', $recovered['closed']['check']['state']);
             $clock = $sameDay;
-            self::assertSame('ISSUED', $publish()['state']);
             self::assertSame('ALREADY_ISSUED', $publish()['state']);
             self::assertSame(['aut017-requests-file', 'aut017-requests-file', 'aut017-queue-file'], $patches);
             self::assertSame($sent['aut017-requests-file'][0], $remote['aut017-requests-file']);
-            self::assertSame('ISSUED', $job($dayA)['status']);
-            self::assertSame('ISSUED', $job($dayZ)['status']);
+            self::assertSame('ABANDONED', $job($dayA)['status']);
+            self::assertSame('ABANDONED', $job($dayZ)['status']);
             self::assertStringContainsString('aut017_settings', $job($pending)['issued_conditions']);
             self::assertStringContainsString('aut017_edition_disabled', $job($disabled)['issued_conditions']);
             self::assertStringContainsString('aut017_limit', $job($excess)['issued_conditions']);
@@ -311,6 +346,15 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             self::assertSame(['aut017-requests-file', 'aut017-queue-file'], array_slice($patches, 3));
             self::assertSame($nextDate, json_decode($remote['aut017-queue-file'], true)['production_date']);
             self::assertSame($priorZip, hash_file('sha256', $this->work . '/aut017-' . $priorZip . '.zip'));
+            $this->write($this->work . '/next-day.zip', $remote['aut017-requests-file']);
+            $archive = new ZipArchive();
+            self::assertTrue($archive->open($this->work . '/next-day.zip', ZipArchive::CHECKCONS));
+            $this->write($this->work . '/next-support.zip', $archive->getFromName('support.zip'));
+            $archive->close();
+            self::assertTrue($archive->open($this->work . '/next-support.zip', ZipArchive::CHECKCONS));
+            $comparison = json_decode($archive->getFromName(SupportArchive::COMPARISON), true, flags: JSON_THROW_ON_ERROR);
+            $archive->close();
+            self::assertSame([11, 6], array_map(count(...), array_column($comparison['incomplete'], 'unconfirmed')));
             $clock = $clock->modify('+1 day');
             self::assertSame('IDLE', $publish()['state']);
             self::assertSame($nextDate, json_decode($remote['aut017-queue-file'], true)['production_date']);
@@ -420,7 +464,14 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             ]];
         };
         try {
-            $publication = (new Aut017Publication($this->private, $settings, $run, $db, $this->client(...)))->publish();
+            $publication = (new Aut017Publication(
+                $this->private,
+                $settings,
+                $run,
+                $db,
+                $this->client(...),
+                deployed: static fn(): string => str_repeat('d', 40),
+            ))->publish();
             self::assertSame('ISSUED', $publication['state']);
             $queuePath = $this->work . '/intake-queue.json';
             $dayPath = $this->work . '/intake-day.zip';
@@ -428,6 +479,10 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             $this->write($queuePath, $remote['aut017-queue-file']);
             $this->write($dayPath, $remote['aut017-requests-file']);
             $this->runProducer(['intake', $queuePath, $dayPath, $output, 'mixed']);
+            // Production already had the fixed queue while the server was still resolving its read-back.
+            $db->execute("UPDATE aut_jobs SET issued_conditions=JSON_SET(issued_conditions,
+                '$.confirmed_at',DATE_FORMAT(UTC_TIMESTAMP()+INTERVAL 1 DAY,'%Y-%m-%dT%H:%i:%sZ'))
+                WHERE scheduled_on=? AND status='ISSUED'", [$date]);
             $first = array_key_first($jobs);
             $this->rejectAlteredOriginals($db, $settings, $output, $first);
             $this->addNewComparisonCandidate($db, $output, (string)array_search('q017-', $jobs, true));
@@ -464,6 +519,12 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             $partial = $receive()[0];
             self::assertSame('RECEIPT_PENDING', $partial['state']);
             self::assertSame('aut017_evidence_pending', $partial['error'], json_encode($partial));
+            $listing['fixture-2'] = ['size' => (string)(self::LIMIT + 1)] + $metadata['fixture-2'];
+            $oversize = $receive()[0];
+            self::assertSame('capacity', $oversize['error']);
+            $waiting = $db->execute('SELECT issued_conditions FROM aut_jobs WHERE request_uuid=?', [$first])->fetchColumn(0);
+            $conditions = json_decode($waiting, true, flags: JSON_THROW_ON_ERROR);
+            self::assertSame(['completion'], array_keys($conditions['receipt_waiting']));
             $listing = ['fixture-2' => $metadata['fixture-2']];
             self::assertSame('aut017_completion_pending', $receive()[0]['error']);
             $listing = array_intersect_key($metadata, ['fixture-1' => true, 'fixture-2' => true]);
@@ -511,6 +572,17 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             self::assertSame(['aut017_current_duplicate'], array_values($results[4]['errors']));
             self::assertSame('aut017_simulated', $results[5]['error']);
             self::assertSame($results, $receive());
+            $db->begin();
+            try {
+                $db->execute('UPDATE aut_jobs SET registration_result_id=NULL WHERE registration_result_id=?', [
+                    $results[0]['result_id'],
+                ]);
+                $this->failure('aut017_restore_mismatch', fn() => (
+                    new Aut017History($this->work)
+                )->requireCommit($db, $results[0]['request_id'], 'staging'));
+            } finally {
+                $db->rollback(false);
+            }
             $listing['fixture-1']['version'] = '2';
             self::assertSame('aut017_original_conflict', $receive()[0]['error']);
             $listing = $metadata;
@@ -567,16 +639,157 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             }
             self::assertSame('DRAFT', $db->execute('SELECT status FROM question_versions WHERE id=?', [$version])->fetchColumn(0));
             putenv('APP_ENV=staging');
+            $jobId = (int)$db->execute('SELECT id FROM aut_jobs WHERE registration_result_id=?', [
+                $results[0]['result_id'],
+            ])->fetchColumn(0);
+            $decision = static fn(string $operation, ?string $secret, string $reason) => (new AdminAuth($db))->importOperation(
+                $token,
+                'aut-production-' . $operation,
+                static fn(int $admin) => (new AutProduction($db))->apply($operation, [
+                    'job' => (string)$jobId, 'reason' => $reason,
+                ], $admin),
+                password: $secret,
+                targetType: 'aut_jobs',
+                ownerOnly: true,
+                reauthenticateOwner: $operation === 'release',
+            );
+            $decision('hold', null, '標本の根拠に重大な不備');
+            $held = (new AutPublication($db))->dashboard((int)$results[0]['result_id'], PHP_INT_MAX, 1, true);
+            self::assertSame('依頼の未公開問題を公開保留中です。', $held['issue']);
+            self::assertSame([], $held['candidates']);
+            try {
+                $approve($password);
+                self::fail('Held drafts must not publish via a stale selection.');
+            } catch (AdminDenied $error) {
+                self::assertSame(409, $error->getCode());
+            }
+            try {
+                $decision('release', 'incorrect', '再確認済み');
+                self::fail('Releasing a hold requires OWNER reauthentication.');
+            } catch (AdminDenied $error) {
+                self::assertContains($error->getCode(), [401, 403]);
+            }
+            $decision('release', $password, '再確認済み');
+            self::assertSame(['aut-production-hold', 'aut-production-release'], array_column($db->execute(
+                "SELECT action FROM admin_audit_logs WHERE target_type='aut_jobs' AND target_id=? AND result='OK'
+                    AND action IN ('aut-production-hold','aut-production-release') ORDER BY id",
+                [$jobId],
+            )->fetchAll('assoc'), 'action'));
             $approved = $approve($password);
             self::assertNotEmpty($approved['group']);
             self::assertSame('PUBLISHED', $db->execute(
                 'SELECT status FROM question_versions WHERE id=?',
                 [$version],
             )->fetchColumn(0));
+            $decision('hold', null, '公開後に残りの問題を確認');
+            self::assertSame('PUBLISHED', $db->execute(
+                'SELECT status FROM question_versions WHERE id=?',
+                [$version],
+            )->fetchColumn(0));
+            $decision('release', $password, '残りの問題を確認済み');
+
+            foreach ([1, 2, 5] as $index) {
+                $source = $db->execute('SELECT id,profile_id,status FROM aut_jobs WHERE registration_result_id=?', [
+                    $results[$index]['result_id'],
+                ])->fetch('assoc');
+                $future = AutProduction::today()->modify('+2 days')->format('Y-m-d');
+                $reservation = $db->transactional(fn() => (new AutProduction($db))->apply('retry', [
+                    'job' => (string)$source['id'], 'from' => $future, 'count' => '1', 'reservation' => Text::uuid(),
+                ]));
+                $duplicate = $db->execute('SELECT request_uuid,status FROM aut_jobs WHERE id=?', [
+                    $reservation['id'],
+                ])->fetch('assoc');
+                self::assertSame('RESERVED', $duplicate['status']);
+                self::assertNotSame($results[$index]['request_id'], $duplicate['request_uuid']);
+                self::assertSame($source['status'], $db->execute('SELECT status FROM aut_jobs WHERE id=?', [
+                    $source['id'],
+                ])->fetchColumn(0));
+            }
+            $this->checkTerminalRecovery($db, $results[3], $results[4], $metadata, $listing, $receive, $date);
         } finally {
             putenv('APP_ENV=dev004-isolated');
             $system(['enabled' => 0, 'skill_version' => null, 'quality_rule_version' => null]);
         }
+    }
+
+    /**
+     * @param array<string,mixed> $closedFixture
+     * @param array<string,mixed> $failedFixture
+     * @param array<string,array<string,mixed>> $metadata
+     * @param array<string,array<string,mixed>> $listing
+     * @param \Closure():array $receive
+     */
+    private function checkTerminalRecovery(
+        Connection $db,
+        array $closedFixture,
+        array $failedFixture,
+        array $metadata,
+        array &$listing,
+        Closure $receive,
+        string $date,
+    ): void {
+        $closed = $closedFixture['request_id'];
+        $failed = $failedFixture['request_id'];
+        // Recreate the two terminal dispositions against the real issued and submitted originals in this sandbox.
+        foreach ([$closed, $failed] as $uuid) {
+            $path = "$this->work/aut017-commit-$uuid.json";
+            self::assertTrue(rename($path, $path . '.fixture'));
+        }
+        $db->execute("UPDATE aut_jobs SET status='ABANDONED',registration_result_id=NULL,adopted_attempt_id=NULL,
+             issued_conditions=JSON_SET(issued_conditions,'$.closed',
+                 JSON_OBJECT('reason','test closure','check',JSON_OBJECT('state','UNCONFIRMED')))
+             WHERE request_uuid=?", [$closed]);
+        $db->update('aut_jobs', ['status' => 'FAILED', 'adopted_attempt_id' => null], ['request_uuid' => $failed]);
+        $failedFixture['job_state'] = 'FAILED';
+        $failedFixture['status'] = 'REJECTED';
+        $failedFixture['error'] = 'aut017_inputs';
+        $failedFixture['artifacts']['verified'] = false;
+        unset($failedFixture['artifacts']['production']);
+        $failedBytes = json_encode(array_diff_key($failedFixture, ['result_id' => true]), JSON_THROW_ON_ERROR);
+        $db->update('aut_registration_results', ['result' => $failedBytes, 'status' => 'REJECTED'], [
+            'id' => $failedFixture['result_id'],
+        ]);
+        $history = new Aut017History($this->work);
+        $history->rememberCommit($failedFixture);
+        $nextDate = (new DateTimeImmutable($date))->modify('+1 day')->format('Y-m-d');
+        $projection = static fn(): array => $history->append(
+            $db,
+            ['rows' => [], 'registered_originals' => []],
+            $nextDate,
+            'staging',
+        );
+        $unconfirmed = array_column($projection()['incomplete'], 'unconfirmed', 'request_id');
+        self::assertSame(['P0001'], $unconfirmed['aut017-' . $closed]);
+        self::assertSame(['P0001'], $unconfirmed['aut017-' . $failed]);
+        $tableCounts = static fn(): array => $db->execute('SELECT
+            (SELECT COUNT(*) FROM aut_registration_results),
+            (SELECT COUNT(*) FROM aut_job_attempts),
+            (SELECT COUNT(*) FROM question_versions)')->fetch('num');
+        $before = $tableCounts();
+        $listing = array_filter($metadata, static fn(array $file): bool => $file['name'] === "aut017-$closed-completion.zip");
+        $partial = array_column($receive(), null, 'request_id');
+        self::assertSame('COMPARISON_INCOMPLETE', $partial[$closed]['state']);
+        self::assertSame('COMPARISON_READY', $partial[$failed]['state']);
+        $incomplete = array_column($projection()['incomplete'], null, 'request_id');
+        self::assertSame(['P0001'], $incomplete['aut017-' . $closed]['unconfirmed']);
+        self::assertArrayNotHasKey('aut017-' . $failed, $incomplete);
+        $listing = array_filter($metadata, static fn(array $file): bool => str_contains($file['name'], $closed) || str_contains($file['name'], $failed));
+        $recovered = $receive();
+        self::assertEqualsCanonicalizing(['COMPARISON_READY', 'COMPARISON_READY'], array_column($recovered, 'state'));
+        self::assertSame($recovered, $receive());
+        $rows = array_column($projection()['rows'], 'state', 'request_id');
+        self::assertSame('HELD', $rows['aut017-' . $closed]);
+        self::assertSame('HELD', $rows['aut017-' . $failed]);
+        self::assertSame($before, $tableCounts());
+        self::assertSame(['ABANDONED', 'FAILED'], array_column($db->execute(
+            'SELECT status FROM aut_jobs WHERE request_uuid IN (?,?) ORDER BY id',
+            [$closed, $failed],
+        )->fetchAll('assoc'), 'status'));
+        $history->requireCommit($db, $failed, 'staging');
+        $closedRow = $db->execute('SELECT registration_result_id FROM aut_jobs WHERE request_uuid=?', [
+            $closed,
+        ])->fetch('assoc');
+        self::assertNull($closedRow['registration_result_id']);
     }
 
     private function rejectAlteredOriginals(Connection $db, DriveSettings $settings, string $output, string $uuid): void

@@ -247,6 +247,7 @@ final class Publication
                 );
                 $this->transition($r, $action, 'ARCHIVED', $admin, null, $meta);
             } elseif ($action === 'republish' && in_array($from, ['PUBLISHED', 'SUSPENDED'], true)) {
+                ($this->aut ??= new AutPublication($this->db))->requireVersionOpen((int)$r['question_version_id']);
                 $t = $this->eligible($r, true);
                 $approval = $this->db->execute(
                     "SELECT reason,approval_group_uuid FROM publication_events
@@ -538,6 +539,7 @@ final class Publication
         foreach ($events as $event) {
             $fixed = json_decode($event['reason'], true, flags: JSON_THROW_ON_ERROR);
             $r = $this->record($fixed['review'], true, $aut);
+            ($this->aut ??= new AutPublication($this->db))->requireVersionOpen((int)$r['question_version_id']);
             if (
                 $r['status'] !== 'APPROVED' || $r['revision'] !== $fixed['revision'] || !$this->currentReview($r)
                 || $event['content_hash'] !== hex2bin($r['hash'])

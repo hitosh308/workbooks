@@ -92,6 +92,10 @@ $this->Html->script('aut-publication', ['block' => true, 'defer' => true]);
         <p class="mb-1 mt-3 fw-semibold"><?= h($request['certification_name'] . ' / ' . $request['exam_name']) ?></p>
     <?php endif; ?>
     <p class="mb-2 text-body-secondary"><?= h($receiptTime($request ?? $package)) ?> JST</p>
+    <?php if (isset($aut['job'])) : ?>
+        <p><?= $this->Html->link('依頼の実行履歴・公開保留', '/admin/aut-production?tab=history&job=' . $aut['job']['id']) ?>
+            <?= h(($aut['hold']['active'] ?? false) ? $aut['hold']['reason'] : '') ?></p>
+    <?php endif; ?>
     <?php
     $totals = Aut017Registration::displayCounts($production);
     $held = isset($totals['held'], $totals['failed']) ? $totals['held'] + $totals['failed'] + $counts['held'] : null;

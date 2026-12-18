@@ -53,7 +53,7 @@ final readonly class Aut017Jobs
      * @param array<string,mixed> $system Locked configuration.
      * @return array{eligible:list<array<string,mixed>>,rejected:int}
      */
-    public function candidates(array $rows, array $system): array
+    public function candidates(array $rows, array $system, ?string $deployed): array
     {
         $eligible = [];
         $rejected = 0;
@@ -74,7 +74,8 @@ final readonly class Aut017Jobs
             $profile = (int)$row['profile_id'];
             $reason = match (true) {
                 !(bool)$system['enabled'] => 'aut017_stopped',
-                !AutQualityRule::validSkillCommit($system['skill_version']) => 'aut017_skill',
+                !AutQualityRule::validSkillCommit($system['skill_version'])
+                    || $system['skill_version'] !== $deployed => 'aut017_skill',
                 $system['quality_rule_version'] !== AutQualityRule::BATCH => 'aut017_quality',
                 !(bool)$row['enabled'] => 'aut017_edition_disabled',
                 AutProduction::preparationIssues($row) !== [] => 'aut017_settings',

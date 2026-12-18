@@ -1,0 +1,302 @@
+<?php
+declare(strict_types=1);
+
+namespace App\Service\Drive;
+
+use App\Service\Content\Aut017Quality;
+use App\Service\Content\Aut017Registration;
+use App\Service\Content\Queue\QueueDocument;
+use Cake\Database\Connection;
+use RuntimeException;
+use WorkbooksPrivateJson;
+
+final class Aut017Preservation
+{
+    public const FILE = 'aut017-preservation.json';
+    private const TABLES = [
+        'aut_system_settings', 'aut_profiles', 'aut_profile_revisions', 'aut_jobs', 'aut_job_attempts',
+    ];
+    private const ORIGINAL = '/\A(?:aut017-[a-f0-9]{64}\.(?:json|zip)|in-aut017-[a-f0-9]{64}\.zip'
+        . '|production-aut017-[a-f0-9]{64}\.json)\z/';
+
+    /**
+     * Collect under the existing backup writer lock. Run again after the SQL snapshot or on the dedicated restore DB.
+     *
+     * @return array<string,mixed>
+     */
+    public static function inspect(Connection $db, string $work, string $environment): array
+    {
+        $placeholders = implode(',', array_fill(0, count(self::TABLES), '?'));
+        $present = $db->execute(
+            "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()
+             AND TABLE_NAME IN ($placeholders)",
+            self::TABLES,
+        )->fetchColumn(0);
+        if ((int)$present === 0) {
+            return [];
+        }
+        QueueDocument::check((int)$present === count(self::TABLES), 'aut017_backup_schema');
+        $tables = [];
+        foreach (self::TABLES as $table) {
+            $tables[$table] = self::rows($db, "SELECT * FROM $table ORDER BY id");
+        }
+        $tables['aut_registration_results'] = self::rows($db, 'SELECT r.id,r.package_id,r.request_id,r.zip_sha256,
+            r.status,r.actor,r.processed_at,r.duration_ms,SHA2(r.result,256) AS result,
+            SHA2(r.reviews,256) AS reviews,SHA2(r.evidence,256) AS evidence
+            FROM aut_registration_results r JOIN aut_jobs j ON j.registration_result_id=r.id ORDER BY r.id');
+        $tables['aut_preregistration_reviews'] = self::rows($db, 'SELECT a.* FROM aut_preregistration_reviews a
+            JOIN aut_jobs j ON j.registration_result_id=a.result_id ORDER BY a.result_id,a.production_id');
+        $tables['admin_audit_logs'] = self::rows(
+            $db,
+            "SELECT * FROM admin_audit_logs WHERE action LIKE 'aut-production-%' ORDER BY id",
+        );
+        $originals = $unconfirmed = $leaders = [];
+        $sql = 'SELECT j.*,r.result,r.request_id AS result_request,r.package_id AS result_attempt,
+                LOWER(HEX(r.zip_sha256)) AS result_sha256,a.attempt_uuid,a.artifacts AS adopted_artifacts
+            FROM aut_jobs j LEFT JOIN aut_registration_results r ON r.id=j.registration_result_id
+            LEFT JOIN aut_job_attempts a ON a.id=j.adopted_attempt_id AND a.job_id=j.id ORDER BY j.id';
+        $jobs = $db->execute($sql)->fetchAll('assoc');
+        foreach ($jobs as $job) {
+            $conditions = Aut017Jobs::conditions($job);
+            if (isset($conditions['publication'])) {
+                $date = $conditions['production_date'] ?? '';
+                $day = $conditions['day_sha256'] ?? '';
+                if (isset($leaders[$date][$day])) {
+                    $unconfirmed[$job['request_uuid']][] = 'duplicate_publication';
+                } else {
+                    $leaders[$date][$day] = $conditions['publication'];
+                }
+            }
+        }
+        foreach ($jobs as $job) {
+            if ($job['issued_revision_id'] === null) {
+                continue;
+            }
+            $id = $job['request_uuid'];
+            $conditions = Aut017Jobs::conditions($job);
+            $publication = $leaders[$job['scheduled_on']][$conditions['day_sha256'] ?? ''] ?? [];
+            if (
+                ($conditions['environment'] ?? null) !== $environment || $publication === []
+                || ($conditions['day_sha256'] ?? null) !== ($publication['zip_original']['sha256Checksum'] ?? null)
+            ) {
+                $unconfirmed[$id][] = 'issue_binding';
+            } else {
+                self::reference($publication['zip_original'] ?? null, 'aut017-', 'zip', $id, $originals, $unconfirmed);
+                if (isset($publication['queue_original']) || isset($conditions['confirmed_at'])) {
+                    self::reference(
+                        $publication['queue_original'] ?? null,
+                        'aut017-',
+                        'json',
+                        $id,
+                        $originals,
+                        $unconfirmed,
+                    );
+                }
+                if (
+                    isset($conditions['confirmed_at'])
+                    && ($conditions['queue_file']['sha256Checksum'] ?? null)
+                        !== ($publication['queue_original']['sha256Checksum'] ?? null)
+                ) {
+                    $unconfirmed[$id][] = 'queue_binding';
+                }
+            }
+            if (
+                in_array($job['status'], ['ISSUING', 'ISSUED', 'RECEIPT_PENDING'], true)
+                || ($job['status'] === 'ABANDONED' && !in_array(
+                    $conditions['recovery_check']['state'] ?? $conditions['closed']['check']['state'] ?? null,
+                    ['ABSENT', 'CONFIRMED'],
+                    true,
+                ))
+            ) {
+                $unconfirmed[$id][] = $conditions['receipt_error'] ?? $conditions['delivery_error'] ?? $job['status'];
+            }
+            self::artifacts($conditions['receipt_waiting'] ?? [], $id, $originals, $unconfirmed);
+            $comparison = $conditions['comparison_recovery'] ?? [];
+            self::artifacts($comparison['artifacts'] ?? [], $id, $originals, $unconfirmed);
+            if (isset($comparison['reason']) || isset($comparison['missing'])) {
+                $unconfirmed[$id][] = $comparison['reason'] ?? 'comparison_' . $comparison['missing'];
+            }
+            if ($job['result'] !== null) {
+                $result = QueueDocument::decode($job['result']);
+                if (
+                    $job['result_request'] !== $id || ($result['aut017'] ?? null) !== Aut017Registration::FORMAT
+                    || ($result['environment'] ?? null) !== $environment || ($result['request_id'] ?? null) !== $id
+                    || $job['result_sha256'] !== ($result['artifacts']['evidence']['sha256Checksum'] ?? null)
+                    || ($job['adopted_attempt_id'] !== null && (
+                        $job['attempt_uuid'] !== $job['result_attempt'] || $job['adopted_artifacts'] === null
+                        || !Aut017Quality::same(
+                            QueueDocument::decode($job['adopted_artifacts']),
+                            $result['artifacts'] ?? [],
+                        )
+                    ))
+                ) {
+                    $unconfirmed[$id][] = 'receipt_binding';
+                }
+                if (!($result['artifacts']['verified'] ?? false)) {
+                    $unconfirmed[$id][] = $result['error'] ?? 'receipt_unverified';
+                }
+                self::artifacts($result['artifacts'] ?? [], $id, $originals, $unconfirmed);
+            }
+        }
+        $attempts = $db->execute('SELECT j.request_uuid,a.artifacts FROM aut_job_attempts a
+            JOIN aut_jobs j ON j.id=a.job_id ORDER BY a.id');
+        while ($attempt = $attempts->fetch('assoc')) {
+            if ($attempt['artifacts'] !== null) {
+                self::artifacts(
+                    QueueDocument::decode($attempt['artifacts']),
+                    $attempt['request_uuid'],
+                    $originals,
+                    $unconfirmed,
+                );
+            }
+        }
+        $files = self::files($work, $originals, $unconfirmed);
+        $history = new Aut017History($work);
+        foreach (glob($work . '/aut017-commit-*.json') ?: [] as $path) {
+            $name = basename($path);
+            if (preg_match(Aut017History::COMMIT_FILE, $name, $match) === 1) {
+                try {
+                    $handle = WorkbooksPrivateJson::open($path);
+                    fclose($handle);
+                    $digest = hash_file('sha256', $path);
+                    QueueDocument::check(is_string($digest), 'aut017_backup_mismatch');
+                    $files[$name] = $digest;
+                    $history->requireCommit($db, $match[1], $environment);
+                } catch (RuntimeException) {
+                    $unconfirmed[$match[1]][] = 'aut017_restore_mismatch';
+                }
+            }
+        }
+        ksort($files);
+
+        return ['format' => 'aut017-preservation-1', 'environment' => $environment, 'tables' => $tables,
+            'files' => $files, 'unconfirmed' => $unconfirmed];
+    }
+
+    /**
+     * Verify the imported DB while the environment and Drive remain stopped.
+     *
+     * @return array<string,mixed>
+     */
+    public static function verifyRestored(Connection $db, string $private, string $manifest, string $environment): array
+    {
+        $current = self::inspect($db, $private . '/drive-work', $environment);
+        if (!DriveSettings::exists($manifest)) {
+            QueueDocument::check(
+                ($current['tables']['aut_job_attempts']['count'] ?? 0) === 0
+                && ($current['files'] ?? []) === [] && ($current['unconfirmed'] ?? []) === [],
+                'aut017_backup_missing',
+            );
+
+            return [];
+        }
+        $saved = QueueDocument::read($manifest, 16777216);
+        $fields = array_flip(['format', 'environment', 'tables', 'files']);
+        QueueDocument::check(Aut017Quality::same(
+            array_intersect_key($saved, $fields),
+            array_intersect_key($current, $fields),
+        ), 'aut017_backup_mismatch');
+
+        return $saved;
+    }
+
+    /** @return array{count:int,sha256:string} */
+    private static function rows(Connection $db, string $sql): array
+    {
+        $rows = $db->execute($sql);
+        $context = hash_init('sha256');
+        $count = 0;
+        while ($row = $rows->fetch('assoc')) {
+            hash_update($context, serialize($row));
+            $count++;
+        }
+
+        return ['count' => $count, 'sha256' => hash_final($context)];
+    }
+
+    /**
+     * @param array<string,mixed> $artifacts Receipt observations.
+     * @param array<string,array<string,int>> $originals References by file and request.
+     * @param array<string,list<string>> $unconfirmed Unconfirmed relations.
+     */
+    private static function artifacts(array $artifacts, string $id, array &$originals, array &$unconfirmed): void
+    {
+        foreach (
+            ['completion' => ['in-aut017-', 'zip'], 'evidence' => ['in-aut017-', 'zip'],
+            'production' => ['production-aut017-', 'json']] as $role => [$prefix, $extension]
+        ) {
+            if (isset($artifacts[$role]) || ($role !== 'completion' && ($artifacts['verified'] ?? false))) {
+                self::reference($artifacts[$role] ?? null, $prefix, $extension, $id, $originals, $unconfirmed);
+            }
+        }
+    }
+
+    /**
+     * @param array<string,array<string,int>> $originals References by file and request.
+     * @param array<string,list<string>> $unconfirmed Unconfirmed relations.
+     */
+    private static function reference(
+        mixed $record,
+        string $prefix,
+        string $extension,
+        string $id,
+        array &$originals,
+        array &$unconfirmed,
+    ): void {
+        try {
+            $ref = Aut017Package::descriptor($record);
+            $originals[$prefix . $ref['sha256Checksum'] . '.' . $extension][$id] = $ref['size'];
+        } catch (DriveFailure) {
+            $unconfirmed[$id][] = 'original_reference';
+        }
+    }
+
+    /**
+     * @param array<string,array<string,int>> $originals References by file and request.
+     * @param array<string,list<string>> $unconfirmed Unconfirmed relations.
+     * @return array<string,string>
+     */
+    private static function files(string $work, array $originals, array &$unconfirmed): array
+    {
+        $files = [];
+        foreach (glob($work . '/*') ?: [] as $path) {
+            $name = basename($path);
+            if (!preg_match(self::ORIGINAL, $name)) {
+                continue;
+            }
+            try {
+                $handle = WorkbooksPrivateJson::open($path);
+            } catch (RuntimeException) {
+                $unconfirmed['files'][] = $name;
+                continue;
+            }
+            try {
+                $context = hash_init('sha256');
+                $size = hash_update_stream($context, $handle);
+                $hash = hash_final($context);
+            } finally {
+                fclose($handle);
+            }
+            if (!str_contains($name, $hash)) {
+                $unconfirmed['files'][] = $name;
+                continue;
+            }
+            $files[$name] = $hash;
+            foreach ($originals[$name] ?? [] as $id => $expected) {
+                if ($expected !== $size) {
+                    $unconfirmed[$id][] = $name;
+                }
+            }
+            unset($originals[$name]);
+        }
+        foreach ($originals as $name => $requests) {
+            foreach (array_keys($requests) as $id) {
+                $unconfirmed[$id][] = $name;
+            }
+        }
+        ksort($files);
+        ksort($unconfirmed);
+
+        return $files;
+    }
+}

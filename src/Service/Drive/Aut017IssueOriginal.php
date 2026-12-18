@@ -44,9 +44,11 @@ final class Aut017IssueOriginal
             'aut017_issue_mismatch',
         );
         $started = new DateTimeImmutable($binding['started_at']);
+        $readyAt = new DateTimeImmutable($conditions['issuance_not_before'] ?? $conditions['confirmed_at']);
         QueueDocument::check(
             $started->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d') === $date
-            && $started >= new DateTimeImmutable($conditions['confirmed_at']) && $started <= new DateTimeImmutable(),
+            && $readyAt <= new DateTimeImmutable($conditions['confirmed_at'])
+            && $started >= $readyAt && $started <= new DateTimeImmutable(),
             'aut017_issue_mismatch',
         );
         $packages = new Aut017Package($work, $settings->maxBytes());

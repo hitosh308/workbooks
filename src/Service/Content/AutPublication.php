@@ -4,9 +4,11 @@ declare(strict_types=1);
 namespace App\Service\Content;
 
 use App\Service\Admin\AdminDenied;
+use App\Service\Admin\AutProduction;
 use App\Service\Admin\QuestionScope;
 use App\Service\Content\Queue\ApprovedRegistration;
 use App\Service\Deletion\MemberAdmission;
+use App\Service\Drive\Aut017Jobs;
 use Cake\Database\Connection;
 use Closure;
 use Throwable;
@@ -96,6 +98,8 @@ final class AutPublication
             }
         }
         $package = $resultId ? $this->receiptRow($resultId, false) : null;
+        $job = $package ? $this->publicationJob((int)$package['id'], false) : null;
+        $hold = $job === null ? [] : Aut017Jobs::conditions($job)['publication_hold'] ?? [];
         $receipt = null;
         $issue = null;
         $counts = ['published' => 0, 'pending' => 0, 'held' => 0];
@@ -106,6 +110,9 @@ final class AutPublication
                 $receipt = $this->documents($package);
             } catch (AdminDenied $error) {
                 $issue = $error->getMessage();
+            }
+            if ($hold['active'] ?? false) {
+                $issue = '依頼の未公開問題を公開保留中です。';
             }
             $mapping = $this->mappings($resultId, false);
             if ($receipt !== null && !$this->sameMemberSet($receipt, array_column($mapping, 'production_id'))) {
@@ -125,6 +132,9 @@ final class AutPublication
                 $visible = intdiv($index, $pageSize) + 1 === $page;
                 if ($row['status'] === 'PUBLISHED' && $row['inclusion_status'] === 'ACTIVE') {
                     $state = 'published';
+                    if ($hold['active'] ?? false) {
+                        $row['blocked'] = null;
+                    }
                 } elseif ($receipt !== null && $issue === null) {
                     try {
                         [$target, $basis] = $this->inspect($receipt, $row, false);
@@ -187,7 +197,39 @@ final class AutPublication
             'issue',
             'candidates',
             'warnings',
+            'job',
+            'hold',
         );
+    }
+
+    /** @return array<string,mixed>|null */
+    private function publicationJob(int $result, bool $lock): ?array
+    {
+        return $this->db->execute(
+            'SELECT id,issued_conditions FROM aut_jobs WHERE registration_result_id=?' . ($lock ? ' FOR UPDATE' : ''),
+            [$result],
+        )->fetch('assoc') ?: null;
+    }
+
+    /** Check every publication entry point, including a manual review of an AUT draft. */
+    public function requireVersionOpen(int $id): void
+    {
+        $jobs = $this->db->execute(
+            'SELECT j.issued_conditions FROM aut_jobs j JOIN aut_preregistration_reviews a
+             ON a.result_id=j.registration_result_id WHERE a.question_version_id=? FOR UPDATE',
+            [$id],
+        )->fetchAll('assoc');
+        foreach ($jobs as $job) {
+            $this->requireOpen($job);
+        }
+    }
+
+    /** @param array<string,mixed>|null $job Execution row. */
+    private function requireOpen(?array $job): void
+    {
+        if ($job !== null && AutProduction::publicationHeld(Aut017Jobs::conditions($job))) {
+            throw new AdminDenied('依頼の未公開問題を公開保留中です。', 409);
+        }
     }
 
     /**
@@ -318,6 +360,7 @@ final class AutPublication
     private function lockedReceipt(int $id): array
     {
         if (!isset($this->lockedReceipts[$id])) {
+            $this->requireOpen($this->publicationJob($id, true));
             $receipt = $this->receiptRow($id, true);
             if (!$receipt || $receipt['status'] !== 'REGISTERED') {
                 throw new AdminDenied('登録済みの制作パッケージを確認してください。', 409);
