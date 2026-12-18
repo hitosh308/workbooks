@@ -1,7 +1,7 @@
 # Codex引継ぎ
 ## 現在の作業状況
 
-- AUT-017-08B（`feature/aut-017-08b`、基準main `e4ce36b`）は [08A統合PR #151](https://github.com/hitosh308/workbooks/pull/151) のDBと統合JSONを利用し、自動作問管理の3タブ、日別枠の予約・変更・取消・再予約、OWNERの作問設定変更を追加。FIX01で予約期間・日次上限の入力範囲と新規予約の問題数初期値を修正。次回は最新PR HEADの全回帰CI・実測時間とレビューを確認する。[操作・DB契約](aut-017.md#08bの自動作問管理) · [基準CI](https://github.com/hitosh308/workbooks/actions/runs/50191945217)
+- AUT-017-08C-FIX01（`feature/aut-017-08c`）は発行対応版を `AUT012-PRE-1.0` に限定し、過去日の `ISSUING` が残る間は固定Driveファイルの更新を保留する。理由と制作日は管理画面とバッチ結果で確認できる。次回はPR最新HEADの全回帰とレビューを確認し、固定ファイル契約を08D・08Eへ、発行確認待ちの復旧・再予約を08Fへ引き継ぐ。実ID・共有設定と定期起動は切替工程。[発行仕様](aut-017.md#08cの夜間発行とdrive契約) · [PR #153](https://github.com/hitosh308/workbooks/pull/153) · [FIX01着手前の全回帰](https://github.com/hitosh308/workbooks/actions/runs/50203487402)
 - IMP-AD-008（`feature/imp-ad-008`、基準main `653ce7a`）はS051の自動作問を20問ずつの一覧にし、ページをまたぐ選択、資格・試験版ごとの初公開確認、公開結果の要約を追加。手動レビューと履歴・証跡は問題管理の別タブから開く。次回はPRのCI結果とPMレビューを確認する。[操作・画面・受入](imp-ad-008.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ad-008)
 - IMP-UI-010（`feature/imp-ui-010`、基準main `ef3936b5`）はトップのH1・説明文・SEO情報を更新。隔離ChromiumでPC 1280・1407pxの1行表示、390pxと320px・文字サイズ200%の折り返し、資格検索と演習再開を確認。次回はPR最新HEADの全回帰CI・実測時間とオーナーレビューを確認する。[実装・検証・画面キャプチャ](imp-ui-010.md) · [レビュー用PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ui-010)
 - DEV-021-STG-OPEN01（`feature/dev-021-stg-open01`、基準main `b18a5399`）は検証専用の一般閲覧・動的サイトマップ・Basicへの切戻しを実装。次回はPR最新HEADの全回帰・実測時間、PMレビューとオーナー承認を確認する。実機での認証解除と再開はそれぞれ個別承認後の工程。[切替・切戻し手順](deployment.md#dev-021-stg-open01-検証環境の一般閲覧切替) · [設計と残存リスク](dev-021.md#dev-021-stg-open01-一般閲覧の設計)

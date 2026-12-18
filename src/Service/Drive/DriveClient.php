@@ -470,6 +470,7 @@ final class DriveClient
      * @param \Closure(\Psr\Http\Message\StreamInterface):void|null $checkCurrent Check the current verified bytes.
      * @param DriveRecord|null $expectedBase
      * @param array{size:int,sha256Checksum:string}|null $expectedSource
+     * @param (\Closure():void)|null $beforeWrite Recheck the route immediately before sending.
      * @return array{file:DriveRecord,result:string}
      */
     public function update(
@@ -479,7 +480,12 @@ final class DriveClient
         ?Closure $checkCurrent = null,
         ?array $expectedBase = null,
         ?array $expectedSource = null,
+        ?Closure $beforeWrite = null,
     ): array {
+        $aut017 = in_array($role, ['aut017-queue', 'aut017-requests'], true);
+        if ($aut017 && ($expectedBase === null || $beforeWrite === null)) {
+            throw new DriveFailure('queue_managed');
+        }
         if (in_array($role, ['queue', 'approved-input'], true) && !$verifyOnly && $expectedBase === null) {
             throw new DriveFailure('queue_managed');
         }
@@ -496,7 +502,10 @@ final class DriveClient
                 throw new DriveFailure('integrity');
             }
             $before = $this->metadata($target['id']);
-            if ($expectedBase !== null && !self::matches($expectedBase, $before)) {
+            if (
+                $expectedBase !== null && (!self::matches($expectedBase, $before)
+                || ($aut017 && $expectedBase['version'] !== $before['version']))
+            ) {
                 throw new DriveFailure('changed');
             }
             if ($verifyOnly || hash_equals($hash, $before['sha256Checksum'])) {
@@ -518,6 +527,7 @@ final class DriveClient
                 $source,
             );
             ($this->admit)();
+            $beforeWrite?->__invoke();
             $this->http->requireVerificationTime();
             $writeFailure = null;
             try {
@@ -594,6 +604,12 @@ final class DriveClient
         $mime = $target['mime'] ?? DriveSettings::ZIP;
         $parent = $target['parent'] ?? $this->settings->id('pending_folder_id');
         $this->identity($metadata, $id, $mime, $parent, $target['name'] ?? null);
+        if (
+            in_array($target['name'] ?? null, ['aut017-queue.json', 'aut017-requests.zip'], true)
+            && ($metadata['properties']['workbooks_environment'] ?? null) !== $this->settings->environment
+        ) {
+            throw new DriveFailure('environment');
+        }
 
         $size = $metadata['size'] ?? null;
         $hash = $metadata['sha256Checksum'] ?? null;

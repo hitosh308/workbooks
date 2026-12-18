@@ -119,6 +119,9 @@ final class CatalogImport
     {
         $uuid = $input['request_id'];
         $format = $input['format'];
+        if ($format === CatalogImportInput::AUT_FORMAT && !empty($input['aut_production'])) {
+            (new AutProduction($this->db))->system(lock: true);
+        }
         $existing = $this->db->execute(
             'SELECT id,format,created_by,certification_id,LOWER(HEX(payload_hash)) AS payload_hash
              FROM catalog_import_batches WHERE request_uuid=? FOR UPDATE',

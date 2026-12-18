@@ -137,6 +137,10 @@ $filter = ['from' => $from, 'to' => $to, 'profile' => $selected, 'count' => $cou
             <li class="list-group-item px-0">
                 <strong><?= h($row['scheduled_on']) ?></strong>
                 <?= h($row['question_count']) ?>問（<?= h($label($row['status'])) ?>、依頼 #<?= h($row['id']) ?>）
+                <?php $reason = $issuanceError($row['issued_conditions']); ?>
+                <?php if ($reason !== null) : ?>
+                    <div class="text-body-secondary"><?= h($reason) ?></div>
+                <?php endif; ?>
                 <?php if ((bool)$row['issued']) : ?>
                     <?= $this->Html->link('実行履歴', $path . '?tab=history&job=' . $row['id']) ?>
                 <?php elseif ($owner && $row['status'] === 'RESERVED') : ?>

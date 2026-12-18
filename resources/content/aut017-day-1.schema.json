@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.workbooks.invalid/content/aut017-day-1.schema.json",
+  "title": "aut017-day-1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "environment",
+    "production_date",
+    "support",
+    "requests"
+  ],
+  "properties": {
+    "format": {
+      "const": "aut017-day-1"
+    },
+    "environment": {
+      "enum": [
+        "staging",
+        "production"
+      ]
+    },
+    "production_date": {
+      "type": "string",
+      "format": "date"
+    },
+    "support": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/$defs/support"
+    },
+    "requests": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/$defs/requests"
+    }
+  }
+}

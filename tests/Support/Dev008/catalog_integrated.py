@@ -546,3 +546,17 @@ def verify_aut_reservations(origin, container, owner, password, admin, anonymous
     assert scalar("SELECT CONCAT_WS(':',COUNT(*),MIN(scheduled_on),MAX(scheduled_on)) FROM aut_jobs "
                   f"WHERE reservation_group_uuid='{longest['reservation']}'") == f"31:{start}:{last}"
     print("PASS AUT-017-08B-FIX01 reservation date boundaries, daily limit boundaries and count defaults")
+
+    yesterday = (jst - timedelta(days=1)).isoformat()
+    warning = f"{yesterday}（JST）分の発行確認が完了していないため"
+    try:
+        sql(container, f"UPDATE aut_jobs SET status='ISSUING',scheduled_on='{yesterday}' WHERE id={issued}")
+        assert owner.goto(url).ok and admin.goto(url + "?tab=history").ok
+        for page in (owner, admin):
+            expect(page.get_by_role("alert").filter(has_text=warning)).to_be_visible()
+        sql(container, f"UPDATE aut_jobs SET status='ISSUED' WHERE id={issued}")
+        assert owner.reload().ok
+        expect(owner.get_by_role("alert").filter(has_text=warning)).to_have_count(0)
+    finally:
+        sql(container, f"UPDATE aut_jobs SET status='PARTIALLY_COMPLETED',scheduled_on='{days[0]}' WHERE id={issued}")
+    print("PASS AUT-017-08C-FIX01 unresolved prior issuance warning and cleared warning after confirmation")

@@ -18,6 +18,7 @@ final class DriveSettings
     ];
     private const QUEUE_FOLDERS = ['request_folder_id', 'evidence_folder_id', 'processed_folder_id'];
     private const QUEUE_IDS = [...self::QUEUE_FOLDERS, 'queue_sheet_id', 'queue_file_id'];
+    private const AUT017_IDS = ['aut017_queue_file_id', 'aut017_requests_file_id'];
     private const ID_FIELDS = [...self::FOLDER_ID_FIELDS, 'support_file_id', 'results_file_id'];
 
     /** @param array<string,string> $values Private Drive settings. */
@@ -71,6 +72,9 @@ final class DriveSettings
         if (array_intersect_key($this->values, array_flip(self::QUEUE_IDS))) {
             $fields = [...$fields, ...self::QUEUE_IDS];
         }
+        if (array_intersect_key($this->values, array_flip(self::AUT017_IDS))) {
+            $fields = [...$fields, ...self::AUT017_IDS];
+        }
         if (isset($this->values['results_sheet_id']) || isset($this->values['results_tab_id'])) {
             $fields[] = 'results_sheet_id';
             $this->resultsSheetUrl();
@@ -82,9 +86,16 @@ final class DriveSettings
             }
             $ids[$id] = true;
         }
+        foreach (self::AUT017_IDS as $field) {
+            if ($this->id($field) !== '' && $this->id($field) === $this->id('legacy_results_sheet_id')) {
+                throw new DriveFailure('configuration');
+            }
+        }
         $input = $this->id('approved_input_file_id');
         if (
             !in_array($this->values['approved_production_enabled'] ?? '0', ['0', '1'], true)
+            || !in_array($this->id('aut017_enabled'), ['', '0', '1'], true)
+            || ($this->id('aut017_enabled') === '1' && !isset($this->values['aut017_queue_file_id']))
             || ($input !== '' && (!self::validId($input) || isset($ids[$input])))
             || ($this->approvedProductionEnabled() && ($this->environment !== 'staging' || $input === ''))
         ) {
@@ -104,7 +115,18 @@ final class DriveSettings
         if (($other['environment'] ?? '') !== $expected || ($other['service_account_email'] ?? '') === $this->email()) {
             throw new DriveFailure('environment');
         }
-        $fields = [...self::ID_FIELDS, ...self::QUEUE_IDS, 'results_sheet_id', 'approved_input_file_id'];
+        $fields = [
+            ...self::ID_FIELDS, ...self::QUEUE_IDS, ...self::AUT017_IDS,
+            'results_sheet_id', 'approved_input_file_id',
+        ];
+        foreach (self::AUT017_IDS as $field) {
+            if (
+                ($this->id($field) !== '' && ($other['legacy_results_sheet_id'] ?? '') === $this->id($field))
+                || (($other[$field] ?? '') !== '' && $other[$field] === $this->id('legacy_results_sheet_id'))
+            ) {
+                throw new DriveFailure('environment');
+            }
+        }
         foreach ($fields as $field) {
             foreach ($fields as $otherField) {
                 if ($this->id($field) !== '' && ($other[$otherField] ?? '') === $this->id($field)) {
@@ -156,6 +178,7 @@ final class DriveSettings
                 'name' => 'results.json', 'mime' => self::JSON,
             ],
             'queue' => $this->queueTarget(),
+            'aut017-queue', 'aut017-requests' => $this->aut017Target($role),
             'approved-input' => [
                 'id' => $this->id('approved_input_file_id'), 'parent' => $this->id('request_folder_id'),
                 'name' => 'production-input.zip', 'mime' => self::ZIP,
@@ -175,10 +198,35 @@ final class DriveSettings
         ];
     }
 
+    /** Require a separate opt-in for the DB-driven route. */
+    public function requireAut017(): void
+    {
+        if ($this->id('aut017_enabled') !== '1') {
+            throw new DriveFailure('aut017_disabled');
+        }
+    }
+
+    /** @return array{id:string,parent:string,name:string,mime:string} */
+    private function aut017Target(string $role): array
+    {
+        $this->requireAut017();
+        $queue = $role === 'aut017-queue';
+
+        return [
+            'id' => $this->id($queue ? 'aut017_queue_file_id' : 'aut017_requests_file_id'),
+            'parent' => $this->id('support_folder_id'),
+            'name' => $queue ? 'aut017-queue.json' : 'aut017-requests.zip',
+            'mime' => $queue ? self::JSON : self::ZIP,
+        ];
+    }
+
     /** @return list<string> */
     public function writableRoles(): array
     {
         $roles = ['support', 'results'];
+        if ($this->id('aut017_enabled') === '1') {
+            array_push($roles, 'aut017-queue', 'aut017-requests');
+        }
         if ($this->environment === 'staging' && ($this->values['queue_enabled'] ?? '0') === '1') {
             $roles[] = 'queue';
             if ($this->id('approved_input_file_id') !== '') {

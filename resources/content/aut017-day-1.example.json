@@ -1,0 +1,31 @@
+{
+  "format": "aut017-day-1",
+  "environment": "staging",
+  "production_date": "2031-01-06",
+  "support": {
+    "path": "support.zip",
+    "size": 512,
+    "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "requests": [
+    {
+      "order": 1,
+      "request_uuid": "5be262a0-4527-4321-8d90-0db49556c303",
+      "certification": "example-sky-observation",
+      "exam": "example-2026",
+      "question_count": 1,
+      "profile_revision": 1,
+      "profile_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "quality_rule": "AUT012-PRE-1.0",
+      "skill_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "submission": {
+        "folder_id": "staging-submissions-fixture"
+      },
+      "request": {
+        "path": "requests/5be262a0-4527-4321-8d90-0db49556c303.zip",
+        "size": 1024,
+        "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      }
+    }
+  ]
+}

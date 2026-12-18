@@ -1,0 +1,79 @@
+{
+  "format": "aut017-request-1",
+  "environment": "staging",
+  "production_date": "2031-01-06",
+  "order": 1,
+  "request_uuid": "5be262a0-4527-4321-8d90-0db49556c303",
+  "certification": "example-sky-observation",
+  "exam": "example-2026",
+  "question_count": 1,
+  "profile_revision": 1,
+  "profile_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "quality_rule": "AUT012-PRE-1.0",
+  "skill_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "submission": {
+    "folder_id": "staging-submissions-fixture"
+  },
+  "support": {
+    "path": "support.zip",
+    "size": 512,
+    "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "settings": {
+    "exam_version_code": "example-2026",
+    "formats": [
+      {
+        "code": "true-false",
+        "question_type": "SINGLE",
+        "choice_count": 2,
+        "correct_count": {
+          "min": 1,
+          "max": 1
+        },
+        "required_selection_count": null,
+        "weight": 1
+      }
+    ],
+    "allocations": [
+      {
+        "knowledge_code": "example-cloud-types",
+        "domain_codes": [
+          "clouds"
+        ],
+        "difficulty": "BASIC",
+        "weight": 1,
+        "learning_goal": "雲の高さと形状から雲の種類を識別する。",
+        "syllabus_ids": [
+          "1.1"
+        ],
+        "evidence": [
+          {
+            "source_code": "example-sky-syllabus",
+            "domain_code": "clouds",
+            "reference_location": "第1章 雲の分類"
+          }
+        ],
+        "format_codes": [
+          "true-false"
+        ]
+      }
+    ],
+    "official_references": [
+      {
+        "status": "NOT_PUBLISHED",
+        "source_code": "example-sky-syllabus",
+        "scope": "2026年版の公式例題・過去問題",
+        "edition": "2026年版",
+        "checked_at": "2026-12-01T00:00:00Z",
+        "verification_evidence": "架空の試験要項の公式公開資料一覧を確認し、対象版の例題・過去問題の非公開案内を確認した。"
+      }
+    ]
+  },
+  "plan": [
+    {
+      "number": 1,
+      "format_code": "true-false",
+      "allocation": 1
+    }
+  ]
+}

@@ -7,6 +7,7 @@ use App\Service\Content\QuestionContent;
 use App\Service\Content\Queue\QueueDocument;
 use App\Service\Content\SupportSnapshot;
 use Cake\Database\Connection;
+use Closure;
 use DateTimeImmutable;
 use DateTimeZone;
 use Laminas\Diactoros\Stream;
@@ -30,6 +31,7 @@ final class SupportArchive
 
     /**
      * @param array<string,mixed>|null $projection Verified unregistered originals at the cutoff.
+     * @param (\Closure(string,array<string,mixed>):void)|null $planning Capture plan inputs in the same read view.
      * @return array<string,mixed>
      */
     public static function create(
@@ -38,6 +40,7 @@ final class SupportArchive
         string $environment,
         int $limit,
         ?array $projection = null,
+        ?Closure $planning = null,
     ): array {
         WorkbooksPrivateJson::directory($directory);
         $mask = umask(0077);
@@ -47,7 +50,7 @@ final class SupportArchive
             umask($mask);
         }
         try {
-            $snapshot = SupportSnapshot::capture($db, $authoring, $limit);
+            $snapshot = SupportSnapshot::capture($db, $authoring, $limit, $planning);
             $size = $authoring->getSize();
         } catch (LengthException) {
             throw new DriveFailure('capacity');
