@@ -1,6 +1,7 @@
 <?php
 use App\Service\Admin\AutProduction;
 
+$this->Html->script('aut-reservation-input', ['block' => true, 'defer' => true]);
 $min = $tomorrow->format('Y-m-d');
 $limit = (int)$system['daily_question_limit'];
 $enabled = (bool)$system['enabled'];
@@ -13,6 +14,8 @@ foreach ($editions as $edition) {
 }
 $selected = is_scalar($selected) ? (string)$selected : '';
 $count = is_scalar($count) ? (string)$count : '';
+$from = is_string($from) ? $from : '';
+$to = is_string($to) ? $to : '';
 $filter = ['from' => $from, 'to' => $to, 'profile' => $selected, 'count' => $count, 'retry' => $retryId];
 ?>
 <h2 class="h5"><?= $retryId === null ? '作問を予約する' : '失敗・一部完了した依頼を再予約する' ?></h2>
@@ -26,7 +29,8 @@ $filter = ['from' => $from, 'to' => $to, 'profile' => $selected, 'count' => $cou
         <a href="<?= h($path) ?>?tab=history&amp;job=<?= h($retryId) ?>">元の実行結果を見る</a>
     </p>
 <?php endif; ?>
-<form method="get" action="<?= h($path) ?>" class="row g-2 align-items-end mb-3">
+<form method="get" action="<?= h($path) ?>" class="row g-2 align-items-end mb-3"
+      data-max-reservation-days="<?= h(AutProduction::MAX_RESERVATION_DAYS) ?>">
     <input type="hidden" name="tab" value="reservations">
     <?php if ($retryId !== null) : ?>
         <input type="hidden" name="retry" value="<?= h($retryId) ?>">
@@ -47,22 +51,32 @@ $filter = ['from' => $from, 'to' => $to, 'profile' => $selected, 'count' => $cou
     <div class="col-12 col-sm-6 col-xl-auto">
         <label for="aut-from" class="form-label">制作日・開始日（JST）</label>
         <input type="date" class="form-control" id="aut-from" name="from" min="<?= h($min) ?>"
-               value="<?= h($from) ?>" required>
+               max="9999-12-31" value="<?= h($from) ?>" required>
     </div>
     <div class="col-12 col-sm-6 col-xl-auto">
         <label for="aut-to" class="form-label">終了日（期間予約のみ）</label>
         <input type="date" class="form-control" id="aut-to" name="to" min="<?= h($min) ?>"
-               value="<?= h($to !== $from ? $to : '') ?>">
+               max="9999-12-31" value="<?= h($to !== $from ? $to : '') ?>" aria-describedby="aut-range-help">
     </div>
     <?php if ($owner && $eligible !== []) : ?>
         <div class="col-12 col-sm-6 col-xl-auto">
             <label for="aut-count" class="form-label">1日当たりの問題数</label>
             <input type="number" class="form-control" id="aut-count" name="count" min="1"
-                   max="<?= h($limit) ?>" value="<?= h($count) ?>">
+                   max="<?= h($limit) ?>" value="<?= h($count) ?>" required>
         </div>
     <?php endif; ?>
     <div class="col-auto"><button class="btn btn-outline-primary" type="submit">日別の予約枠を確認</button></div>
+    <div class="col-12 form-text" id="aut-range-help">
+        開始日・終了日を含めて最大<?= h(AutProduction::MAX_RESERVATION_DAYS) ?>日間
+    </div>
 </form>
+<?php if ($rangeError !== null && !isset($message)) : ?>
+    <p class="alert alert-danger" role="alert"><?= h($rangeError->getMessage()) ?></p>
+<?php endif; ?>
+<?php if ($countError !== null && !isset($message)) : ?>
+    <p class="alert alert-danger" role="alert"><?= h($countError->getMessage()) ?></p>
+<?php endif; ?>
+<?php if ($rangeError === null) : ?>
 <h3 class="h6">日別の予約枠（システム全体で1日<?= h($limit) ?>問）</h3>
 <div class="table-responsive">
     <table class="table table-sm align-middle">
@@ -88,7 +102,8 @@ $filter = ['from' => $from, 'to' => $to, 'profile' => $selected, 'count' => $cou
         <?php endif; ?>
     </nav>
 <?php endif; ?>
-<?php if ($owner && isset($eligible[$selected])) : ?>
+<?php endif; ?>
+<?php if ($owner && isset($eligible[$selected]) && $rangeError === null && $countError === null) : ?>
     <?php $edition = $eligible[$selected] ?>
     <?= $this->Form->create(null, ['url' => $path . '/' . ($retryId === null ? 'reserve' : 'retry'),
         'id' => 'aut-reserve', 'class' => 'border rounded p-3 mb-4 text-break']) ?>
@@ -102,7 +117,7 @@ $filter = ['from' => $from, 'to' => $to, 'profile' => $selected, 'count' => $cou
         <?= h($from) ?><?= $to !== $from && $to !== '' ? ' 〜 ' . h($to) : '' ?>（1日<?= h($count) ?>問）</p>
     <button class="btn btn-primary" type="submit"><?= $retryId === null ? '予約を確定' : '再予約を確定' ?></button>
     <?= $this->Form->end() ?>
-<?php elseif ($owner && ($eligible === [] || $retryId !== null)) : ?>
+<?php elseif ($owner && ($eligible === [] || ($retryId !== null && !isset($eligible[$selected])))) : ?>
     <p>予約できる試験版を <a href="<?= h($path) ?>?tab=settings">作問設定</a> で確認してください。</p>
 <?php endif; ?>
 

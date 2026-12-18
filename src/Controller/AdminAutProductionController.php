@@ -34,6 +34,10 @@ final class AdminAutProductionController extends AdminController
         try {
             $query = $this->request->getQueryParams();
             $data = $this->page($query);
+            $inputError = $data['rangeError'] ?? (isset($query['count']) ? ($data['countError'] ?? null) : null);
+            if ($inputError !== null) {
+                $this->setResponse($this->response->withStatus($inputError->getCode()));
+            }
             $saved = $query['saved'] ?? null;
             $proof = $query['proof'] ?? null;
             if (
@@ -73,14 +77,9 @@ final class AdminAutProductionController extends AdminController
             }
             $query = ['tab' => $tab];
             if (in_array($operation, ['reserve', 'retry'], true)) {
-                try {
-                    AutProduction::range($input['from'] ?? null, $input['to'] ?? null);
-                    $query += array_intersect_key($input, array_flip(['from', 'to', 'profile', 'count']));
-                    if ($operation === 'retry') {
-                        $query['retry'] = $input['job'];
-                    }
-                } catch (AdminDenied) {
-                    // Render the unfiltered page and its validation error.
+                $query += array_intersect_key($input, array_flip(['from', 'to', 'profile', 'count']));
+                if ($operation === 'retry' && isset($input['job'])) {
+                    $query['retry'] = $input['job'];
                 }
             }
             try {
@@ -133,7 +132,7 @@ final class AdminAutProductionController extends AdminController
                 return $data + compact('pending');
             }
 
-            return $data + $this->reservations($aut, $query, $owner, $page);
+            return $data + $this->reservations($aut, $query, $owner, $page, (int)$system['daily_question_limit']);
         });
     }
 
@@ -141,7 +140,7 @@ final class AdminAutProductionController extends AdminController
      * @param array<string,mixed> $query Submitted scheduling filters.
      * @return array<string,mixed>
      */
-    private function reservations(AutProduction $aut, array $query, bool $owner, int $page): array
+    private function reservations(AutProduction $aut, array $query, bool $owner, int $page, int $limit): array
     {
         $retry = null;
         if ($owner && isset($query['retry'])) {
@@ -151,10 +150,16 @@ final class AdminAutProductionController extends AdminController
             }
         }
 
-        $tomorrow = AutProduction::today()->modify('+1 day')->format('Y-m-d');
-        $from = $query['from'] ?? $tomorrow;
+        $tomorrow = AutProduction::today()->modify('+1 day');
+        $from = $query['from'] ?? $tomorrow->format('Y-m-d');
         $to = $query['to'] ?? $from;
-        [$start, $end] = AutProduction::range($from, $to);
+        $rangeError = null;
+        try {
+            [$start, $end] = AutProduction::range($from, $to);
+        } catch (AdminDenied $error) {
+            $rangeError = $error;
+            $start = $end = $tomorrow;
+        }
         $days = (int)$start->diff($end)->days + 1;
         $capacityPage = min(
             AutProduction::positive($query['capacity_page'] ?? '1'),
@@ -163,10 +168,17 @@ final class AdminAutProductionController extends AdminController
         $first = $start->modify('+' . (($capacityPage - 1) * self::CAPACITY_DAYS) . ' days');
         $last = min($end, $first->modify('+' . (self::CAPACITY_DAYS - 1) . ' days'));
         $dates = iterator_to_array(AutProduction::dates($first, $last));
-        $usage = array_column($aut->capacity($dates[0], $last->format('Y-m-d')), 'occupied', 'scheduled_on');
+        $usage = $rangeError === null
+            ? array_column($aut->capacity($dates[0], $last->format('Y-m-d')), 'occupied', 'scheduled_on') : [];
         $moreDays = $last < $end;
         $selected = $retry['profile_id'] ?? ($query['profile'] ?? null);
-        $count = $query['count'] ?? $retry['question_count'] ?? 1;
+        $count = $query['count'] ?? $retry['question_count'] ?? min(AutProduction::DEFAULT_QUESTION_COUNT, $limit);
+        $countError = null;
+        try {
+            AutProduction::positive($count, $limit, "1日当たりの問題数は1〜{$limit}問の整数を指定してください。");
+        } catch (AdminDenied $error) {
+            $countError = $error;
+        }
         $groups = $aut->reservations($page);
         $uuid = Text::uuid();
 
@@ -180,6 +192,8 @@ final class AdminAutProductionController extends AdminController
             'moreDays',
             'selected',
             'count',
+            'rangeError',
+            'countError',
             'groups',
             'uuid',
         );

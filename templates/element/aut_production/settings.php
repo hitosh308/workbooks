@@ -21,9 +21,9 @@ $limit = (int)$system['daily_question_limit'];
     <?= $this->Form->create(null, ['url' => $path . '/limit', 'class' => 'row g-2 align-items-end mb-4']) ?>
     <?= $this->Form->hidden('expected', ['value' => $limit]) ?>
     <div class="col-sm-auto">
-        <label class="form-label" for="aut-limit">変更後の日次制作上限</label>
+        <label class="form-label" for="aut-limit">変更後の日次制作上限（1〜<?= h(AutProduction::MAX_DAILY_LIMIT) ?>問）</label>
         <input class="form-control" id="aut-limit" name="limit" type="number" min="1"
-               max="<?= h(AutProduction::MAX_COUNT) ?>" value="<?= h($limit) ?>" required>
+               max="<?= h(AutProduction::MAX_DAILY_LIMIT) ?>" value="<?= h($limit) ?>" required>
     </div>
     <div class="col-sm-auto">
         <?= $this->element('aut_production/password', ['id' => 'aut-limit-current']) ?>

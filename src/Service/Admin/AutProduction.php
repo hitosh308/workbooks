@@ -11,7 +11,10 @@ use RuntimeException;
 
 final class AutProduction
 {
-    public const MAX_COUNT = 4_294_967_295;
+    public const MAX_DAILY_LIMIT = 500;
+    public const MAX_RESERVATION_DAYS = 31;
+    public const DEFAULT_QUESTION_COUNT = 50;
+    private const MAX_COUNT = 4_294_967_295;
     public const PAGE_SIZE = 20;
     private const ISSUED = "(j.status NOT IN ('RESERVED','CANCELLED') OR j.issued_revision_id IS NOT NULL
         OR j.issued_conditions IS NOT NULL OR j.adopted_attempt_id IS NOT NULL
@@ -392,7 +395,11 @@ final class AutProduction
         $field = $operation === 'limit' ? 'daily_question_limit' : 'enabled';
         $current = (int)$system[$field];
         $value = match ($operation) {
-            'limit' => self::positive($input['limit'] ?? null, self::MAX_COUNT),
+            'limit' => self::positive(
+                $input['limit'] ?? null,
+                self::MAX_DAILY_LIMIT,
+                sprintf('日次制作上限は1〜%d問の整数を指定してください。', self::MAX_DAILY_LIMIT),
+            ),
             'resume' => 1,
             'stop' => 0,
         };
@@ -440,6 +447,13 @@ final class AutProduction
             throw new AdminDenied('制作日は日本時間の翌日以降を指定してください。', 422);
         }
 
+        if ($from->diff($to)->days >= self::MAX_RESERVATION_DAYS) {
+            throw new AdminDenied(
+                sprintf('予約期間は開始日・終了日を含めて最大%d日間です。', self::MAX_RESERVATION_DAYS),
+                422,
+            );
+        }
+
         return [$from, $to];
     }
 
@@ -458,14 +472,17 @@ final class AutProduction
     }
 
     /** Validate integer form values without coercing malformed or overflowing inputs. */
-    public static function positive(mixed $value, int $max = PHP_INT_MAX): int
-    {
+    public static function positive(
+        mixed $value,
+        int $max = PHP_INT_MAX,
+        string $message = '有効な対象と正の整数を指定してください。',
+    ): int {
         if (!is_string($value) && !is_int($value)) {
-            throw new AdminDenied('有効な対象と正の整数を指定してください。', 422);
+            throw new AdminDenied($message, 422);
         }
         $number = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => $max]]);
         if ($number === false) {
-            throw new AdminDenied('有効な対象と正の整数を指定してください。', 422);
+            throw new AdminDenied($message, 422);
         }
 
         return $number;

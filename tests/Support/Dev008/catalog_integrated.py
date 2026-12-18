@@ -331,6 +331,33 @@ def verify_aut_reservations(origin, container, owner, password, admin, anonymous
     assert "無効" in post(owner, "reserve", 409, booking(a, days[0], 1))
     for profile in (a, b):
         post(owner, "enable", 303, dict(profile=profile, expected=0, current=password))
+    # The daily limit is an integer from 1 to 500. A fresh reservation uses the smaller of 50 and that limit.
+    assert owner.goto(settings).ok
+    limit_input = owner.locator("#aut-limit")
+    expect(limit_input).to_have_value("50")
+    expect(limit_input).to_have_attribute("min", "1")
+    expect(limit_input).to_have_attribute("max", "500")
+    for limit, validity in ((0, "rangeUnderflow"), (501, "rangeOverflow"), (1.5, "stepMismatch")):
+        limit_input.fill(str(limit))
+        assert limit_input.evaluate(f"el => el.validity.{validity}")
+        assert "日次制作上限は1〜500問" in post(owner, "limit", 422, dict(expected=50, limit=limit, current=password))
+    assert scalar("SELECT daily_question_limit FROM aut_system_settings WHERE id=1") == "50"
+    post(owner, "limit", 303, dict(expected=50, limit=1, current=password))
+    assert owner.goto(url).ok
+    expect(owner.locator("#aut-count")).to_have_value("1")
+    expect(owner.locator("#aut-count")).to_have_attribute("max", "1")
+    post(owner, "limit", 303, dict(expected=1, limit=500, current=password))
+    assert owner.goto(url).ok
+    expect(owner.locator("#aut-count")).to_have_value("50")
+    expect(owner.locator("#aut-count")).to_have_attribute("max", "500")
+    post(owner, "limit", 303, dict(expected=500, limit=50, current=password))
+    excess = booking(a, days[0], 51)
+    assert "日次上限（50問）" in post(owner, "reserve", 409, excess)
+    assert scalar(f"SELECT COUNT(*) FROM aut_jobs WHERE reservation_group_uuid='{excess['reservation']}'") == "0"
+    assert owner.goto(url + f"?profile={a}&count=51").status == 422
+    expect(owner.get_by_role("alert").filter(has_text="1日当たりの問題数")).to_be_visible()
+    expect(owner.locator("#aut-count")).to_have_value("51")
+    expect(owner.locator("#aut-reserve")).to_have_count(0)
     post(owner, "reserve", 422, booking(a, jst.isoformat(), 1))
     post(owner, "reserve", 422, booking(a, "2030-02-30", 1))
     post(owner, "reserve", 422, booking(a, days[1], 1, days[0]))
@@ -338,6 +365,7 @@ def verify_aut_reservations(origin, container, owner, password, admin, anonymous
     # Exercise the actual preview and confirmation form on mobile, then replay its exact submission.
     owner.set_viewport_size({"width": 390, "height": 844})
     assert owner.goto(url).ok
+    expect(owner.locator("#aut-count")).to_have_value("50")
     owner.locator("#aut-edition").select_option(str(a))
     owner.locator("#aut-from").fill(days[0])
     owner.locator("#aut-count").fill("18")
@@ -448,6 +476,9 @@ def verify_aut_reservations(origin, container, owner, password, admin, anonymous
     retry = owner.get_by_role("link", name="この依頼から再予約")
     retry.click()
     expect(owner.get_by_text(f"元の依頼 #{issued}", exact=False)).to_be_visible()
+    expect(owner.locator("#aut-count")).to_have_value("30")
+    assert owner.goto(url + f"?retry={issued}&count=4").ok
+    expect(owner.locator("#aut-count")).to_have_value("4")
     post(admin, "retry", 403, booking(a, days[8], 4) | {"job": issued})
     post(owner, "retry", 303, booking(a, days[8], 4) | {"job": issued})
     assert job(b, days[8])
@@ -485,3 +516,33 @@ def verify_aut_reservations(origin, container, owner, password, admin, anonymous
     assert scalar(f"SELECT JSON_EXTRACT(details,'$.source_job_id') FROM admin_audit_logs WHERE "
                   f"action='aut-production-retry' AND result='OK' AND target_id={job(b, days[9])}") == str(issued)
     print("PASS AUT-017-08B JST scheduling, contention, atomic booking, result readback, roles, reauthentication and links")
+
+    start = jst + timedelta(days=40)
+    last = (start + timedelta(days=30)).isoformat()
+    overflow = (start + timedelta(days=31)).isoformat()
+    assert owner.goto(url + f"?profile={a}&count=2").ok
+    from_input, to_input = owner.locator("#aut-from"), owner.locator("#aut-to")
+    from_input.fill(start.isoformat())
+    expect(to_input).to_have_attribute("min", start.isoformat())
+    expect(to_input).to_have_attribute("max", last)
+    to_input.fill(overflow)
+    assert to_input.evaluate("el => el.validity.rangeOverflow")
+    to_input.fill(last)
+    assert to_input.evaluate("el => el.checkValidity()")
+    owner.get_by_role("button", name="日別の予約枠を確認").click()
+    expect(owner.locator("#aut-count")).to_have_value("2")
+    expect(owner.locator("#aut-reserve")).to_be_visible()
+
+    overlong = booking(a, start.isoformat(), 2, overflow)
+    assert "最大31日間" in post(owner, "reserve", 422, overlong)
+    assert scalar(f"SELECT COUNT(*) FROM aut_jobs WHERE reservation_group_uuid='{overlong['reservation']}'") == "0"
+    assert owner.goto(url + "?" + urlencode(dict(overlong))).status == 422
+    expect(owner.get_by_role("alert").filter(has_text="最大31日間")).to_be_visible()
+    expect(owner.locator("#aut-to")).to_have_value(overflow)
+    expect(owner.locator("#aut-count")).to_have_value("2")
+    expect(owner.locator("#aut-reserve")).to_have_count(0)
+    longest = booking(a, start.isoformat(), 2, last)
+    post(owner, "reserve", 303, longest)
+    assert scalar("SELECT CONCAT_WS(':',COUNT(*),MIN(scheduled_on),MAX(scheduled_on)) FROM aut_jobs "
+                  f"WHERE reservation_group_uuid='{longest['reservation']}'") == f"31:{start}:{last}"
+    print("PASS AUT-017-08B-FIX01 reservation date boundaries, daily limit boundaries and count defaults")
