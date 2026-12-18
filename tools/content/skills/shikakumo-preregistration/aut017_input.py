@@ -1,16 +1,15 @@
 """Read the fixed 08C publication without extracting any archive to disk."""
 
 import io
-import os
 import re
 import stat
-import subprocess
 import zipfile
 from datetime import timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
+from markdown_it import MarkdownIt
 from referencing import Registry, Resource
 
 import batch
@@ -61,18 +60,26 @@ def schema(name, value):
     c.require(error is None, f"{name}: invalid at {error.json_path}" if error else "")
 
 
-def s050(mode, raw):
-    within(len(raw) <= 2 * c.MIB, "S050 JSON exceeds 2 MiB")
-    helper = Path(__file__).with_name("aut017_s050.php")
-    try:
-        result = subprocess.run([os.environ.get("PHP_CLI", "php"), str(helper), mode], input=raw,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-    except (OSError, subprocess.SubprocessError) as error:
-        raise RuntimeError("S050 validator unavailable") from error
-    if result.returncode == 3:
-        raise ValueError("S050 Markdown or media violation")
-    if result.returncode != 0:
-        raise RuntimeError("S050 validator did not confirm the document")
+@lru_cache
+def markdown_parser():
+    parser = MarkdownIt("commonmark", {"maxNesting": 24}).enable("table")
+    # Expose unsafe destinations as tokens so they can be rejected instead of parsed as plain text.
+    parser.validateLink = lambda _: True
+    return parser
+
+
+def validate_markdown(question):
+    fields = [question["body"], question["explanation"]] + [
+        row[key] for row in question["choices"] for key in ("body", "explanation")
+    ]
+    parser = markdown_parser()
+    for field in fields:
+        tokens = parser.parse(field)
+        for item in tokens:
+            for token in [item, *(item.children or [])]:
+                if token.type == "link_open":
+                    c.require(batch.allowed_source_url(token.attrGet("href")), "S050 Markdown or media violation")
+                c.require(token.type not in ("html_block", "html_inline", "image"), "S050 Markdown or media violation")
 
 
 def members(raw, names, limit, member_limits=None):
@@ -95,13 +102,26 @@ def members(raw, names, limit, member_limits=None):
     return data
 
 
-def fixed_file(observed, after, raw, expected_id, parent, environment, name, mime):
-    c.require(observed == after and expected_id == observed["id"] and DRIVE_ID.fullmatch(expected_id)
+def connector_file(observed, raw, expected_id, parent, name, mime):
+    c.require(expected_id == observed["id"] and DRIVE_ID.fullmatch(expected_id)
               and observed["parents"] == [parent] and observed["name"] == name and observed["mimeType"] == mime
-              and observed["trashed"] is False and observed["properties"]["workbooks_environment"] == environment
-              and VERSION.fullmatch(observed["version"]) and type(observed["size"]) is int
-              and c.file_record(raw) == {"size": observed["size"], "sha256": observed["sha256Checksum"]},
-              f"{name}: Drive observation mismatch")
+              and observed.get("trashed", False) is False, f"{name}: Drive observation mismatch")
+    if observed.get("version") is not None:
+        c.require(VERSION.fullmatch(observed["version"]), f"{name}: invalid observed version")
+    if observed.get("size") is not None:
+        c.require(str(observed["size"]) == str(len(raw)), f"{name}: observed size mismatch")
+    if observed.get("sha256Checksum") is not None:
+        c.require(observed["sha256Checksum"] == c.sha(raw), f"{name}: observed hash mismatch")
+
+
+def fixed_file(observed, after, raw, expected_id, parent, environment, name, mime):
+    for entry in (observed, after):
+        connector_file(entry, raw, expected_id, parent, name, mime)
+        props = entry.get("properties") or {}
+        c.require(props.get("workbooks_environment", environment) == environment, "Drive environment mismatch")
+    versions = {row["version"] for row in (observed, after) if row.get("version") is not None}
+    c.require(len(versions) <= 1, f"{name}: Drive version changed")
+    return versions
 
 
 def scopes(request, authoring, coverage):
@@ -176,18 +196,20 @@ class Day:
                   and trust["day_id"] != trust["queue_id"], "invalid trusted fixed files")
         within(len(queue_raw) <= JSON_LIMIT and len(day_raw) <= limit, "publication exceeds transfer capacity")
         env = trust["environment"]
+        versions = {}
         for kind, raw, name, mime in (
             ("queue", queue_raw, "aut017-queue.json", "application/json"),
             ("day", day_raw, "aut017-requests.zip", "application/zip"),
         ):
-            fixed_file(*observation[kind], raw, trust[kind + "_id"], trust["parent_id"], env, name, mime)
+            versions[kind] = fixed_file(*observation[kind], raw, trust[kind + "_id"], trust["parent_id"], env, name, mime)
         queue = c.parse(queue_raw)
         schema("content/aut017-queue-1.schema.json", queue)
         date = c.instant(started).astimezone(JST).date().isoformat()
         c.require(c.fields(queue, CONTEXT) == {"environment": env, "production_date": date}, "wrong environment/JST day")
         day_ref = queue["day_zip"]
-        c.require(day_ref == c.file_record(day_raw) | {"file_id": trust["day_id"], "version": observation["day"][0]["version"]},
-                  "day ZIP reference mismatch")
+        c.require(c.fields(day_ref, ("size", "sha256", "file_id")) ==
+                  c.file_record(day_raw) | {"file_id": trust["day_id"]}
+                  and versions["day"] <= {day_ref["version"]}, "day ZIP reference mismatch")
         entries = queue["requests"]
         c.require(sum(row["question_count"] for row in entries) <= 500
                   and len({row["request_uuid"] for row in entries}) == len(entries), "day reservation bounds")
@@ -206,6 +228,20 @@ class Day:
         self.support = c.read_support(support, env, limit, batch=True)
         manifest, authoring, coverage, projection = self.support
         self.proof = c.fields(manifest, ("snapshot_id", "acquired_at", "generated_at", "files", "counts", "projection"))
+        self.incomplete = projection.get("incomplete", [])
+        c.require(isinstance(self.incomplete, list), "comparison incomplete scope")
+        for partial in self.incomplete:
+            for field in ("request_id", "run_id", "attempt_id"):
+                c.code(partial[field])
+            c.require(partial["missing"] in (None, "evidence", "completion")
+                      and all(isinstance(partial.get(field), list) for field in ("recovered", "unconfirmed")),
+                      "comparison incomplete scope")
+            recovered, unconfirmed = (set(c.code(ident) for ident in partial[field])
+                                      for field in ("recovered", "unconfirmed"))
+            c.require(not recovered & unconfirmed and recovered <= {
+                row["production_id"] for row in projection["rows"]
+                if all(row.get(key) == partial[key] for key in ("request_id", "run_id", "attempt_id"))
+            }, "comparison incomplete scope links")
         self.rows = {f"{kind}/{i}": row for kind, rows in (
             ("registered", authoring["questions"]), ("prior", projection["rows"])
         ) for i, row in enumerate(rows, 1)}
@@ -229,7 +265,7 @@ class Day:
                       and request["settings"]["exam_version_code"] == request["exam"]
                       and c.digest(request["settings"]) == request["profile_sha256"], "request/settings binding mismatch")
             self.requests.append((request, ref["sha256"], scopes(request, authoring, coverage)))
-        queue_ref = c.file_record(queue_raw) | {"file_id": trust["queue_id"], "version": observation["queue"][0]["version"]}
+        queue_ref = c.file_record(queue_raw) | {"file_id": trust["queue_id"], "version": next(iter(versions["queue"]), None)}
         self.originals = {"queue": queue_ref, "day_zip": day_ref, "support": queue["support"]}
         self.observation = observation
         self.started = started

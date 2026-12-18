@@ -119,7 +119,35 @@
           ],
           "properties": {
             "queue": {
-              "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/properties/day_zip"
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "file_id",
+                "version",
+                "size",
+                "sha256"
+              ],
+              "properties": {
+                "file_id": {
+                  "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/properties/day_zip/properties/file_id"
+                },
+                "version": {
+                  "anyOf": [
+                    {
+                      "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/properties/day_zip/properties/version"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "size": {
+                  "$ref": "#/$defs/file/properties/size"
+                },
+                "sha256": {
+                  "$ref": "#/$defs/file/properties/sha256"
+                }
+              }
             },
             "day_zip": {
               "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/properties/day_zip"

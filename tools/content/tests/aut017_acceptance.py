@@ -1,6 +1,8 @@
 """AUT-017 mechanical acceptance. All model calls here are simulated."""
 
 import copy
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -8,13 +10,14 @@ import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "skills" / "shikakumo-preregistration"))
+SKILL = HERE.parent / "skills" / "shikakumo-preregistration"
+sys.path.insert(0, str(SKILL))
 
 import aut017
 import batch
 import contract as c
 from aut017_input import Capacity, Day, LIMIT, RESOURCES, members, schema
-from aut017_quality import Worker, project
+from aut017_quality import project
 
 SHA = "b" * 40
 STARTED = "2031-01-06T00:00:00.000000Z"
@@ -53,7 +56,7 @@ def specs(counts):
     return units
 
 
-def support(requests, registered=(), prior=()):
+def support(requests, registered=(), prior=(), incomplete=()):
     fmt = "support-2"
     counts = {key: 0 for key in ("logical_questions", "inclusions", "published_active_inclusions")}
     totals = counts | {"versions": len(registered)}
@@ -83,7 +86,7 @@ def support(requests, registered=(), prior=()):
     author, coverage_raw = map(c.json_bytes, (authoring, coverage))
     projection = {"format": "aut-comparison-2", "cutoff": "2031-01-05T23:30:00.000000Z",
                   "counts": dict(aut017.collections.Counter(row["state"] for row in prior)), "mapped_count": 0}
-    comparison = projection | {"rows": list(prior), "registered_originals": [],
+    comparison = projection | {"rows": list(prior), "incomplete": list(incomplete), "registered_originals": [],
                                "registered": {"count": len(registered), "sha256": c.sha(author)}}
     docs = {c.AUTHORING: author, c.COVERAGE: coverage_raw, "comparison-content.json": c.json_bytes(comparison)}
     manifest = {"format": fmt, "environment": "staging", "snapshot_id": "0" * 32,
@@ -99,8 +102,8 @@ def metadata(folder, ident, name, mime, raw, version="1"):
             "size": len(raw), "sha256Checksum": c.sha(raw), "properties": {"workbooks_environment": "staging"}}
 
 
-def publication(requests, *, override=None, registered=(), prior=()):
-    files = {"support.zip": support(requests, registered, prior)}
+def publication(requests, *, override=None, registered=(), prior=(), incomplete=()):
+    files = {"support.zip": support(requests, registered, prior, incomplete)}
     descriptor = c.file_record(files["support.zip"]) | {"path": "support.zip"}
     context = c.fields(requests[0], ("environment", "production_date"))
     entries = []
@@ -167,76 +170,192 @@ class AI:
         self.roles = []
         self.reuse = False
         self.mismatch = False
+        self.mismatch_first_only = False
         self.review_mode = None
         self.official_mode = None
         self.distinct = False
         self.same_body = False
 
-    def __call__(self, role, data):
+    def __call__(self, role, delivery, group, revision):
+        data = delivery["input"]
         self.roles.append((role, data))
-        if role == "official_inventory":
-            status = self.official_mode or data["fixed"]["status"]
-            output = {"status": status, "range": data["fixed"]["scope"], "complete": True,
-                      "method": "fixture", "basis": "fixture",
-                      "documents": [{"url": data["source"]["url"], "location": "fixture"}],
-                      "item_ids": ["source-Q1", "source-Q2"] if status == "PUBLISHED" else []}
+        sent = c.now()
+        context = f"fixture-{role}-{len(self.roles)}"
+        if role in ("review", "recheck"):
+            context = self.contexts[(1 if role == "recheck" else revision, group)]
+        if self.reuse and role in ("author", "solve"):
+            context = "reused"
+        observations = []
+
+        def opened(url, location):
+            moment = c.now()
+            if self.review_mode != "unobserved" or role != "review":
+                observations.append({"id": f"open-{len(observations)}", "url": url, "location": location,
+                                     "opened_at": moment})
+            return moment
+
+        output = {}
+        if role == "official":
+            for key, row in data.items():
+                status = self.official_mode if self.official_mode in ("UNVERIFIED", "UNAVAILABLE") else row["fixed"]["status"]
+                url = row["source"]["url"]
+                opened(url, "公開元")
+                items = {}
+                if row["fixed"].get("verification_mode") == "ALL":
+                    for number in range(1, 3):
+                        location = str(number)
+                        opened(url, location)
+                        items[f"source-Q{number}"] = {"url": url, "location": location}
+                output[key] = {"status": status, "range": row["fixed"]["scope"], "complete": True,
+                               "method": "fixture", "basis": "fixture", "items": items}
         elif role == "author":
-            assert "official_references" not in data and "official" not in data
-            number = data["slot"]["number"]
-            title = "共通の問題文" if self.same_body else f"{data['certification']}の問題文{number}"
-            if data.get("revision") and not self.same_body:
-                title += "。条件を限定した改訂"
-            output = draft(data["slot"], title)
-            if self.distinct:
-                output["body"] = c.sha(f"fixture-title-{number}".encode())
-                for index, choice in enumerate(output["choices"]):
-                    choice["body"] = c.sha(f"fixture-choice-{number}-{index}".encode())
+            for key, row in data.items():
+                assert "official_references" not in row and "official" not in row
+                number = row["slot"]["number"]
+                title = "共通の問題文" if self.same_body else f"{row['certification']}の問題文{number}"
+                if row.get("revision") and not self.same_body:
+                    title += "。条件を限定した改訂"
+                item = draft(row["slot"], title)
+                if self.distinct:
+                    item["body"] = c.sha(f"fixture-title-{number}".encode())
+                    for index, choice in enumerate(item["choices"]):
+                        choice["body"] = c.sha(f"fixture-choice-{number}-{index}".encode())
+                output[key] = item
         elif role == "solve":
-            assert set(data) == {"question_id", "body", "question_type", "required_selection_count", "choices"}
-            assert all(row.keys() == {"id", "body"} for row in data["choices"])
-            count = data["required_selection_count"] or 1
-            start = int(self.mismatch and "改訂" not in data["body"])
-            output = {"question_id": data["question_id"], "ids": [row["id"] for row in data["choices"][start:start+count]],
-                      "concerns": []}
-        elif role == "review":
-            assert data["disclosure"]["answer_sha256"]
-            rights = {"status": "PERMITTED", "terms": "fixture", "basis": "fixture"}
-            checked = c.now()
-            checks = [{"check_code": code, "result": "PASS", "findings": "fixture", "evidence": ["fixture"]}
-                      for code in sorted(batch.CHECKS)]
-            defects = []
-            if self.review_mode == "item" and data["slot"]["number"] == 1:
-                checks[0]["result"] = "NOT_CHECKED"
-            if self.review_mode == "batch":
-                defects.append({"id": "common", "scope": "BATCH", "reason": "共通根拠が不正確"})
-            catalog = {row["code"]: row["url"] for row in data["source_catalog"]}
-            output = {"checks": checks, "recommendations": ["参考改善"], "suitability_evidence": "fixture",
-                      "major_defects": defects, "rights": {"authorship_rights": rights, "rights_checked_at": checked,
-                      "sources": [row | {"url": catalog[row["code"]], "basis": "fixture", "checked_at": checked, "rights": rights}
-                                  for row in data["sources"]]}}
+            self.contexts[(revision, group)] = context
+            for key, row in data.items():
+                assert set(row) == {"question_id", "body", "question_type", "required_selection_count", "choices"}
+                assert key == row["question_id"] and key.startswith("Q-")
+                assert all(choice.keys() == {"id", "body"} for choice in row["choices"])
+                count = row["required_selection_count"] or 1
+                wrong = self.mismatch and (not self.mismatch_first_only or row["body"].endswith("問題文1"))
+                start = int(wrong and "改訂" not in row["body"])
+                output[key] = {"question_id": key, "ids": [x["id"] for x in row["choices"][start:start+count]], "concerns": []}
         else:
-            semantic = {key: {"result": "CLEAR", "goal": "fixture", "conditions": "fixture",
-                              "basis": "fixture", "distractors": "fixture"} for key in data["candidates"]}
-            official = {}
-            for ref in data["official"]:
-                url = ref["source"]["url"]
-                selected = {"source-Q1": {"url": url, "location": "1", "result": "CLEAR", "basis": "fixture"}}
-                excluded = {}
-                if ref["fixed"]["verification_mode"] == "RELATED_CANDIDATES":
-                    excluded["source-Q2"] = "fixture: different topic"
-                elif self.official_mode != "skip-one":
-                    selected["source-Q2"] = selected["source-Q1"] | {"location": "2"}
-                official[str(ref["reference"])] = {"method": "fixture", "range": "2 fixtures",
-                                                   "selected": selected, "excluded": excluded}
-            output = {"semantic": semantic, "official": official}
-        ident = "constant" if self.reuse and role in ("author", "solve") else f"context-{len(self.roles)}"
-        envelope = {"context_id": ident, "model": "mechanical-fixture", "fresh_context": True, "simulated": True,
-                    "output": output}
-        if role == "official_inventory":
-            envelope["publisher_urls"] = [data["source"]["url"]]
-        if role == "compare":
-            envelope["publisher_urls"] = [ref["source"]["url"] for ref in data["official"]]
-        return envelope
+            for key, row in data["items"].items():
+                comparison = self.comparison(row, data, opened, observations)
+                output[key] = {"comparison": comparison}
+                if role == "review":
+                    output[key]["quality"] = self.review(row["quality"], opened)
+        event = {"context_id": context, "model": "mechanical-fixture", "simulated": True, "output": output,
+                 "sent_at": sent, "received_at": c.now(), "input_sha256": c.digest(data), "observations": observations}
+        if role == "solve":
+            event["launch"] = {"reviewer_context_id": context, "inherited_context": "NONE", "launched_at": sent}
+        return event
+
+    def review(self, data, opened):
+        assert data["disclosure"]["answer_sha256"]
+        rights = {"status": "PERMITTED", "terms": "fixture", "basis": "fixture"}
+        checks = [{"check_code": code, "result": "PASS", "findings": "fixture", "evidence": ["fixture"]}
+                  for code in sorted(batch.CHECKS)]
+        defects = []
+        if self.review_mode == "item" and data["slot"]["number"] == 1:
+            checks[0]["result"] = "NOT_CHECKED"
+        if self.review_mode == "batch":
+            defects.append({"id": "common", "scope": "BATCH", "reason": "共通根拠が不正確"})
+        catalog = {row["code"]: row["url"] for row in data["source_catalog"]}
+        sources = []
+        for row in data["sources"]:
+            url = catalog[row["code"]]
+            checked = opened(url, row["reference_location"])
+            sources.append(row | {"url": url, "basis": "fixture", "checked_at": checked, "rights": rights})
+        return {"checks": checks, "recommendations": ["参考改善"], "suitability_evidence": "fixture",
+                "major_defects": defects, "rights": {"authorship_rights": rights, "rights_checked_at": c.now(), "sources": sources}}
+
+    def comparison(self, row, data, opened, observations):
+        semantic = {key: {"result": "CLEAR", "goal": "fixture", "conditions": "fixture",
+                          "basis": "fixture", "distractors": "fixture"} for key in row["candidate_ids"]}
+        official = {}
+        for key, ref in data["official"].items():
+            url = ref["source"]["url"]
+            opened(url, "公開元")
+            searched = [observations[-1]["id"]] if observations else []
+            opened(url, "1")
+            selected = {"source-Q1": {"url": url, "location": "1", "result": "CLEAR", "basis": "fixture"}}
+            if ref["fixed"]["verification_mode"] == "ALL" and self.official_mode != "skip-one":
+                opened(url, "2")
+                selected["source-Q2"] = selected["source-Q1"] | {"location": "2" if self.official_mode != "move" else "1"}
+            official[key] = {"method": "fixture", "range": "fixture", "complete": True, "selected": selected,
+                             "searched": searched, "outstanding": ["candidate-not-checked"] if self.official_mode == "outstanding" else []}
+        return {"semantic": semantic, "official": official}
+
+
+def run_work(root, vector, drive, ai, cli=False):
+    queue, raw, observation = vector
+    day = Day(queue, raw, observation, TRUST, STARTED)
+    aut017.publication(root, day, simulated=True)
+    queue_path = root / "queue.json"
+    queue_path.write_bytes(queue)
+    results = []
+    count = 0
+
+    def action(name, data, revision=1):
+        nonlocal count
+        count += 1
+        path = root / f"cli-input-{count}"
+        if name in ("official", "freeze", "seal", "review", "recheck"):
+            path.mkdir()
+            for group, event in data.items():
+                (path / f"{group}.json").write_bytes(c.json_bytes(event))
+        else:
+            path.write_bytes(c.json_bytes(data))
+        env = os.environ | {"PHP_CLI": "/fixture/php-is-unavailable"}
+        command = [sys.executable, "-B", str(SKILL / "aut017.py"), str(root), name, str(path),
+                   "--revision", str(max(revision, 1))]
+        return c.parse(subprocess.check_output(command, env=env))
+
+    while (work := aut017.next_request(root)) is not None:
+        def inventory():
+            return drive.inventory(work.folder, work.prefix)
+
+        context = {"queue_readback": str(queue_path), "queue_observation": observation["queue"][1],
+                   "inventory": inventory()}
+        try:
+            step = action("begin", context) if cli else work.start(context)
+        except (ValueError, KeyError) as error:
+            results.append({"state": "BLOCKED", "reason": str(error)})
+            break
+        ai.contexts = {}
+        completed = None
+        while step["phase"] != "submitted":
+            phase = step["phase"]
+            if phase.startswith("send-"):
+                kind = phase.split("-")[1]
+                path = Path(step["path"])
+                action("send-" + kind, inventory()) if cli else work.send(kind, inventory())
+                try:
+                    drive.upload(work.folder, path.name, path.read_bytes())
+                except OSError:
+                    pass
+                found = inventory()
+                entries = [x for x in found["files"] if x["name"] == path.name]
+                if not entries:
+                    results.append({"state": "BLOCKED", "reason": "upload unconfirmed", "work": work})
+                    return results
+                meta = entries[0]
+                payload, after = drive.read(meta["id"], LIMIT)
+                returned = root / "returned.zip"
+                returned.write_bytes(payload)
+                context = {"path": str(returned), "inventory": found, "observation": [meta, after]}
+                step = action("confirm-" + kind, context) if cli else work.confirm(kind, context)
+                if kind == "completion":
+                    completed = aut017.p.load(work.state_file("completion-receipt"))
+                continue
+            revision = step["revision"]
+            events = {group: ai(phase, aut017.p.load(Path(path)), group, revision) for group, path in step["groups"].items()}
+            try:
+                if cli:
+                    step = action({"author": "freeze", "solve": "seal"}.get(phase, phase), events, revision)
+                elif phase == "official":
+                    step = work.official(events)
+                elif phase == "recheck":
+                    step = work.review(2, events, "recheck")
+                else:
+                    step = {"author": work.freeze, "solve": work.seal, "review": work.review}[phase](revision, events)
+            except (ValueError, KeyError, TypeError, AttributeError, RuntimeError) as error:
+                step = work.hold(str(error))
+        results.append(step | {"request_uuid": work.request["request_uuid"], "completion": completed})
+    return results
 
 
 def inspect_archives(drive, outcome):
@@ -284,8 +403,7 @@ class Acceptance(unittest.TestCase):
         self.ai = AI()
 
     def produce(self, requests, **kwargs):
-        day = Day(*publication(requests, **kwargs), TRUST, STARTED)
-        return aut017.Production(day, self.root, Worker(self.ai, True), self.drive).run()
+        return run_work(self.root, publication(requests, **kwargs), self.drive, self.ai)
 
     def test_day_and_plan_boundaries(self):
         for count in (1, 50, 500):
@@ -323,15 +441,15 @@ class Acceptance(unittest.TestCase):
     def test_five_formats_order_and_earlier_request(self):
         results = self.produce(specs([5, 2]))
         self.assertEqual([result["counts"]["PASS"] for result in results], [5, 2], results)
-        self.assertEqual([role for role, _ in self.ai.roles].count("official_inventory"), 2)
+        self.assertEqual([role for role, _ in self.ai.roles].count("official"), 2)
         first, _ = inspect_archives(self.drive, results[0])
         questions = first["completion"][1]["content.json"]["questions"]
         self.assertEqual([len(row["choices"]) for row in questions], [2, 3, 4, 5, 5])
         self.assertEqual([sum(choice["is_correct"] for choice in row["choices"]) for row in questions], [1, 1, 1, 1, 2])
         second, _ = inspect_archives(self.drive, results[1])
         self.assertEqual(second["evidence"][1]["inputs.json"]["population"]["earlier_same_day"], 5)
-        self.assertTrue(any(key.startswith("same-day/") for role, data in self.ai.roles if role == "compare"
-                            for key in data["candidates"]))
+        self.assertTrue(any(key.startswith("same-day/") for role, data in self.ai.roles if role == "review"
+                            for key in data["candidate_rows"]))
         request = specs([5])[0]
         settings = request["settings"]
         slot = {"number": 5, "format": settings["formats"][4], "allocation": settings["allocations"][0]}
@@ -345,27 +463,18 @@ class Acceptance(unittest.TestCase):
             project(request, slot, question)
 
     def test_official_modes_and_incomplete_ranges(self):
-        for mode in ("ALL", "RELATED_CANDIDATES", "missing-item"):
+        for mode in ("ALL", "RELATED_CANDIDATES", "skip-one", "move", "outstanding"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
                 self.root, self.drive = Path(root), DriveFixture()
-                self.ai.official_mode = None
+                self.ai.official_mode = mode
                 requests = specs([1])
                 official = requests[0]["settings"]["official_references"][0]
                 official.update(status="PUBLISHED", usage_terms="fixture",
-                                verification_mode=mode if mode != "missing-item" else "ALL")
-                if mode == "missing-item":
-                    # The publisher inventory has two IDs; the later comparison leaves one out.
-                    def omit(role, data):
-                        output = self.ai(role, data)
-                        if role == "compare":
-                            del output["output"]["official"]["1"]["selected"]["source-Q2"]
-                        return output
-                    day = Day(*publication(requests), TRUST, STARTED)
-                    outcome = aut017.Production(day, self.root, Worker(omit, True), self.drive).run()[0]
-                else:
-                    outcome = self.produce(requests)[0]
-                _, result = inspect_archives(self.drive, outcome)
-                self.assertEqual(result["counts"]["HELD" if mode == "missing-item" else "PASS"], 1)
+                                verification_mode=mode if mode in ("ALL", "RELATED_CANDIDATES") else "ALL")
+                archives, result = inspect_archives(self.drive, self.produce(requests)[0])
+                self.assertEqual(result["counts"]["PASS" if mode in ("ALL", "RELATED_CANDIDATES") else "HELD"], 1)
+                if mode == "RELATED_CANDIDATES":
+                    self.assertFalse(archives["evidence"][1]["inputs.json"]["official"][0]["scope"]["items"])
         for status in ("UNVERIFIED", "UNAVAILABLE"):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as root:
                 self.root, self.drive = Path(root), DriveFixture()
@@ -389,20 +498,32 @@ class Acceptance(unittest.TestCase):
                             rows["slots/1/2.json"]["answer"]["response"]["context_id"])
         self.assertLessEqual(rows["slots/1/2.json"]["answer"]["fixed_at"],
                              rows["slots/1/2.json"]["disclosure"]["disclosed_at"])
-        for mode, expected in (("item", (1, 1)), ("batch", (0, 1)), ("reuse", (0, 1))):
+        for mode, expected in (("item", (1, 1)), ("batch", (0, 2)), ("reuse", (0, 2)), ("unobserved", (0, 2))):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
                 self.root, self.drive, self.ai = Path(root), DriveFixture(), AI()
                 self.ai.reuse = mode == "reuse"
                 self.ai.review_mode = mode
                 archives, result = inspect_archives(self.drive, self.produce(specs([2]))[0])
                 self.assertEqual((result["counts"]["PASS"], result["counts"]["HELD"]), expected)
-                self.assertEqual(bool(result["batch_hold"]), mode != "item")
+                self.assertEqual(bool(result["batch_hold"]), mode in ("batch", "reuse"))
+
+    def test_revision_is_limited_to_failed_slot_and_rechecks_changed_candidates(self):
+        self.ai.mismatch = True
+        self.ai.mismatch_first_only = True
+        archives, result = inspect_archives(self.drive, self.produce(specs([11]))[0])
+        self.assertEqual(result["counts"]["PASS"], 11)
+        evidence_rows = archives["evidence"][1]
+        self.assertIn("slots/1/2.json", evidence_rows)
+        self.assertNotIn("slots/2/2.json", evidence_rows)
+        self.assertIn("initial_comparison", evidence_rows["slots/2/1.json"])
+        authors = [data for role, data in self.ai.roles if role == "author"]
+        self.assertEqual([len(group) for group in authors], [10, 1, 1])
 
     def test_duplicate_revisions_and_registered_and_prior(self):
         self.ai.same_body = True
         _, result = inspect_archives(self.drive, self.produce(specs([6]))[0])
         self.assertEqual(result["counts"]["FAIL"], 4)
-        self.assertTrue(any(role == "author" and "revision" in payload for role, payload in self.ai.roles))
+        self.assertTrue(any(role == "author" and any("revision" in row for row in payload.values()) for role, payload in self.ai.roles))
         for population in ("registered", "prior"):
             with self.subTest(population=population), tempfile.TemporaryDirectory() as root:
                 self.root, self.drive = Path(root), DriveFixture()
@@ -416,23 +537,53 @@ class Acceptance(unittest.TestCase):
 
     def test_upload_reconciliation_and_no_new_attempt_for_partial(self):
         self.drive.lose = {"completion", "evidence"}
-        day = Day(*publication(specs([1])), TRUST, STARTED)
-        runner = aut017.Production(day, self.root, Worker(self.ai, True), self.drive)
-        first = runner.run()
-        self.assertEqual(first[0]["state"], "SUBMITTED", first)
+        vector = publication(specs([1]))
+        first = run_work(self.root, vector, self.drive, self.ai)
+        self.assertEqual(first[0]["phase"], "submitted", first)
         role_count = len(self.ai.roles)
-        self.assertEqual(runner.run(), first)
+        self.assertIsNone(aut017.next_request(self.root))
         self.assertEqual(len(self.drive.calls), 2)
-        self.assertEqual(len(self.ai.roles), role_count)
         with tempfile.TemporaryDirectory() as root:
-            self.assertEqual(aut017.Production(day, Path(root), Worker(self.ai, True), self.drive).run()[0]["state"], "BLOCKED")
+            self.assertEqual(run_work(Path(root), vector, self.drive, self.ai)[0]["state"], "BLOCKED")
+        self.assertEqual(len(self.ai.roles), role_count)
         with tempfile.TemporaryDirectory() as root:
             partial = DriveFixture()
             partial.not_created = {"evidence"}
-            runner = aut017.Production(day, Path(root), Worker(AI(), True), partial)
-            self.assertIn("outcome unconfirmed", runner.run()[0]["reason"])
-            self.assertIn("prior upload", runner.run()[0]["reason"])
+            outcome = run_work(Path(root), vector, partial, AI())[0]
+            self.assertIn("upload unconfirmed", outcome["reason"])
+            work = outcome["work"]
+            with self.assertRaisesRegex(ValueError, "prior upload"):
+                work.send("evidence", partial.inventory(work.folder, work.prefix))
             self.assertEqual(len(partial.calls), 2)
+
+    def test_command_line_connector_without_php_and_unobserved_drive_version(self):
+        queue, raw, observations = publication(specs([1]))
+        for pair in observations.values():
+            for observed in pair:
+                observed.pop("version", None)
+                observed.pop("sha256Checksum", None)
+        [outcome] = run_work(self.root, (queue, raw, observations), self.drive, self.ai, cli=True)
+        archives, result = inspect_archives(self.drive, outcome)
+        self.assertIsNone(result["binding"]["originals"]["queue"]["version"])
+        self.assertEqual(result["counts"]["PASS"], 1)
+        document = archives["completion"][1]["content.json"]
+        php = os.environ.get("PHP_CLI", "php")
+        helper = SKILL / "aut017_s050.php"
+        subprocess.run([php, str(helper), "content"], input=c.json_bytes(document), check=True)
+
+    def test_approved_partial_scope_is_preserved(self):
+        request = specs([1])[0]
+        slot = {"format": request["settings"]["formats"][0], "allocation": request["settings"]["allocations"][0]}
+        pin = {"request_id": "prior-request", "run_id": "prior-run", "attempt_id": "prior-attempt"}
+        prior = pin | draft(slot, "既存保留の問題") | {"state": "HELD", "environment": "staging", "production_id": "P001",
+            "sha256": "a"*64, "original": {"object": "a"*64, "sha256": "a"*64}}
+        partial = pin | {"missing": "evidence", "recovered": ["P001"], "unconfirmed": ["P002"], "originals": {}}
+        [outcome] = self.produce([request], prior=[prior], incomplete=[partial])
+        archives, result = inspect_archives(self.drive, outcome)
+        self.assertEqual(result["counts"]["PASS"], 1)
+        scope = archives["evidence"][1]["inputs.json"]
+        self.assertEqual(scope["comparison_incomplete"], [partial])
+        self.assertEqual(scope["population"]["prior"], 1)
 
     def test_full_50_and_500_with_simulated_workers(self):
         for count in (50, 500):
@@ -451,6 +602,9 @@ class Acceptance(unittest.TestCase):
                 archives, result = inspect_archives(self.drive, self.produce([request])[0])
                 self.assertEqual(result["counts"]["PASS"], count, result.get("batch_hold"))
                 self.assertEqual(len(archives["completion"][1]["content.json"]["exam_questions"]), count)
+                groups = count // 10
+                self.assertEqual(aut017.collections.Counter(role for role, _ in self.ai.roles),
+                                 {"official": 1, "author": groups, "solve": groups, "review": groups})
 
     def test_output_capacity_and_500_slot_dispositions(self):
         for count in (50, 500):
@@ -461,10 +615,8 @@ class Acceptance(unittest.TestCase):
                 self.assertEqual(result["counts"]["UNPRODUCED"], count)
         self.root, self.drive, self.ai = self.root / "capacity", DriveFixture(), AI()
         requests = specs([50])
-        day = Day(*publication(requests), TRUST, STARTED)
-        runner = aut017.Production(day, self.root, Worker(self.ai, True), self.drive)
-        [outcome] = runner.run()
-        binding = aut017.p.load(self.root / outcome["request_uuid"] / "prepared.json")["binding"]
+        [outcome] = self.produce(requests)
+        binding = aut017.p.load(self.root / outcome["request_uuid"] / "attempt.json")
         slots = [{"number": number, "state": "PASS", "reason": None} for number in range(1, 51)]
         revisions = {}
         for number in range(1, 51):
@@ -484,12 +636,11 @@ def write_fixtures(directory):
     for name, count, official in (("passed", 5, None), ("held", 1, "UNAVAILABLE")):
         requests = specs([count])
         queue, day_raw, observation = publication(requests)
-        day = Day(queue, day_raw, observation, TRUST, STARTED)
         ai = AI()
         ai.official_mode = official
         drive = DriveFixture()
         with tempfile.TemporaryDirectory() as tmp:
-            [outcome] = aut017.Production(day, Path(tmp), Worker(ai, True), drive).run()
+            [outcome] = run_work(Path(tmp), (queue, day_raw, observation), drive, ai)
         archives, result = inspect_archives(drive, outcome)
         target = directory / name
         target.mkdir()
