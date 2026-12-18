@@ -217,7 +217,8 @@ final class StagingDeploy
     {
         if ($this->automatic) {
             // SSH disconnects must not replace the private failure record with an output error.
-            @fwrite(STDERR, gmdate('H:i:s') . " UTC $state $phase\n");
+            $time = new DateTimeImmutable('now', new DateTimeZone('Asia/Tokyo'));
+            @fwrite(STDERR, $time->format('Y-m-d H:i:s T') . " $state $phase\n");
         }
     }
 
@@ -831,7 +832,7 @@ set_error_handler(static function (int $severity): bool {
 });
 try {
     if (($argv[1] ?? '') === '--help' && $argc === 2) {
-        echo "Usage: deploy-stg | php deploy-staging.php {install|run} FULL_SHA [--resume-previous]\n";
+        echo "Usage: deploy-shikakumo-stg | php deploy-staging.php {install|run} FULL_SHA [--resume-previous]\n";
         exit(0);
     }
     if (($argv[1] ?? '') === 'inspect' && $argc === 2) {
