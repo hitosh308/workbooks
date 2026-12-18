@@ -1,4 +1,5 @@
 <?php
+use App\Service\Content\Aut017Registration;
 use App\Service\Content\AutPublication;
 
 $package = $aut['package'];
@@ -15,6 +16,8 @@ $jump = static fn(array $query): string => $url(changes: $query, anchor: '#aut-p
 $jst = static fn(string $utc): string => (new DateTimeImmutable($utc, new DateTimeZone('UTC')))
     ->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y/m/d H:i:s');
 $statusLabels = ['REGISTERED' => '登録済み', 'HELD' => '登録保留', 'REJECTED' => '登録不可'];
+$jobLabels = ['COMPLETED' => '全件完了', 'PARTIALLY_COMPLETED' => '一部完了',
+    'COMPLETED_ZERO' => '0件完了', 'FAILED' => '失敗'];
 $receiptTime = static fn(array $row): string =>
     !empty($row['created_at']) ? '制作 ' . $jst($row['created_at']) : '受付 ' . $jst($row['processed_at']);
 $stateLabels = ['published' => '公開済み', 'pending' => '公開承認待ち', 'held' => '保留'];
@@ -65,7 +68,7 @@ $this->Html->script('aut-publication', ['block' => true, 'defer' => true]);
             'type' => 'select', 'label' => '制作依頼', 'value' => $package['id'] ?? null,
             'options' => array_map(static fn(array $row): string => implode(' · ', array_filter([
                 $row['certification_name'] ?? '対象情報なし', $row['exam_name'], $receiptTime($row),
-                $statusLabels[$row['status']] ?? $row['status'],
+                $jobLabels[$row['job_status'] ?? ''] ?? $statusLabels[$row['status']] ?? $row['status'],
             ])), $receipts),
         ]) ?>
     </div>
@@ -90,13 +93,21 @@ $this->Html->script('aut-publication', ['block' => true, 'defer' => true]);
     <?php endif; ?>
     <p class="mb-2 text-body-secondary"><?= h($receiptTime($request ?? $package)) ?> JST</p>
     <?php
-    $totals = $production['counts'] ?? [];
+    $totals = Aut017Registration::displayCounts($production);
     $held = isset($totals['held'], $totals['failed']) ? $totals['held'] + $totals['failed'] + $counts['held'] : null;
     $summary = [
         '制作' => $totals['produced'] ?? null, '合格' => $totals['passed'] ?? null,
         '登録' => $totals['registered'] ?? array_sum($counts), '公開済み' => $counts['published'],
         '公開承認待ち' => $counts['pending'], '保留・不合格' => $held,
     ];
+    if (($production['aut017'] ?? null) === Aut017Registration::FORMAT) {
+        $summary = [
+            '制作' => $totals['produced'] ?? null, 'AI合格' => $totals['passed'] ?? null,
+            '登録' => $totals['registered'] ?? null, '登録保留' => $totals['registration_held'] ?? null,
+            'AI保留' => $totals['held'] ?? null, '不合格' => $totals['failed'] ?? null,
+            '公開済み' => $counts['published'], '公開承認待ち' => $counts['pending'], '公開保留' => $counts['held'],
+        ];
+    }
     ?>
     <dl class="aut-summary mb-2">
     <?php foreach ($summary as $label => $total) : ?>
@@ -105,6 +116,8 @@ $this->Html->script('aut-publication', ['block' => true, 'defer' => true]);
     </dl>
     <?php if ($aut['issue']) : ?>
         <p class="alert alert-warning"><?= h($aut['issue']) ?></p>
+    <?php elseif (($production['job_state'] ?? null) === 'COMPLETED_ZERO') : ?>
+        <p>0件完了。登録条件を満たした問題はありません。</p>
     <?php elseif ($package['status'] !== 'REGISTERED') : ?>
         <p class="alert alert-warning"><?= h(match ($production['error'] ?? null) {
             'request_mismatch' => '制作依頼と登録パッケージの対象を確認してください。',
@@ -132,10 +145,15 @@ $this->Html->script('aut-publication', ['block' => true, 'defer' => true]);
             <dt>制作依頼ID</dt><dd><?= h($package['request_id'] ?? '記録なし') ?></dd>
             <dt>パッケージUUID</dt><dd><?= h($package['package_id'] ?? '記録なし') ?></dd>
             <dt>登録結果ID・受付日時</dt><dd><?= (int)$package['id'] ?> · <?= h($jst($package['processed_at'])) ?> JST</dd>
-            <dt>登録状態</dt><dd><?= h($package['status']) ?> <?= h($production['error'] ?? '') ?></dd>
+            <dt>登録状態</dt><dd><?= h($jobLabels[$production['job_state'] ?? ''] ?? $package['status']) ?> <?= h($production['error'] ?? '') ?></dd>
             <?php if ($receipt !== null) : ?>
                 <dt>資格・試験版コード</dt><dd><?= h($receipt['certification'] . ' / ' . $receipt['exam']) ?></dd>
                 <dt>品質ルール</dt><dd><?= h($receipt['rule_version']) ?></dd>
+                <?php foreach (array_intersect_key($receipt['aut017_artifacts'] ?? [], ['completion' => true, 'evidence' => true])
+                    as $kind => $artifact) : ?>
+                    <dt><?= $kind === 'completion' ? '完成ZIP' : '証跡ZIP' ?></dt>
+                    <dd>版 <?= h($artifact['version']) ?> · SHA-256 <?= h($artifact['sha256Checksum']) ?></dd>
+                <?php endforeach; ?>
             <?php endif; ?>
         </dl>
     </details>

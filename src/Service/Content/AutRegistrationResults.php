@@ -21,8 +21,9 @@ final class AutRegistrationResults
     public static function previous(Connection $db, string $digest, bool $lock = false): ?array
     {
         $row = $db->execute(
-            'SELECT id,result FROM aut_registration_results WHERE zip_sha256=UNHEX(?)
-             ORDER BY id DESC LIMIT 1' . ($lock ? ' FOR UPDATE' : ''),
+            "SELECT id,result FROM aut_registration_results WHERE zip_sha256=UNHEX(?)
+             AND NOT JSON_CONTAINS_PATH(result,'one','$.aut017')
+             ORDER BY id DESC LIMIT 1" . ($lock ? ' FOR UPDATE' : ''),
             [$digest],
         )->fetch('assoc');
 
@@ -53,17 +54,43 @@ final class AutRegistrationResults
         ?AutContentPackage $package,
         int $started,
     ): array {
+        return self::store(
+            $db,
+            $result,
+            $reviews,
+            $started,
+            $package?->manifest['package_id'],
+            $package?->manifest['request_id'],
+            $reviews ? $package?->evidenceBytes['reviews'] : null,
+            $reviews ? $package?->evidenceBytes['evidence'] : null,
+        );
+    }
+
+    /**
+     * @param array<string,mixed> $result
+     * @param list<array<string,mixed>> $reviews
+     * @return array<string,mixed>
+     */
+    public static function store(
+        Connection $db,
+        array $result,
+        array $reviews,
+        int $started,
+        ?string $packageId,
+        ?string $requestId,
+        ?string $reviewBytes,
+        ?string $evidenceBytes,
+    ): array {
         $processed = AutContentPackage::instant($result['processed_at'])->format('Y-m-d H:i:s.u');
         $db->execute(
             'INSERT INTO aut_registration_results
                 (package_id,request_id,zip_sha256,status,actor,processed_at,duration_ms,result,reviews,evidence)
                 VALUES (?,?,UNHEX(?),?,?,?,?,?,?,?)',
             [
-                $package?->manifest['package_id'], $package?->manifest['request_id'], $result['zip_sha256'],
+                $packageId, $requestId, $result['zip_sha256'],
                 $result['status'], self::ACTOR, $processed,
                 (int)((hrtime(true) - $started) / 1000000), self::encode($result),
-                $reviews ? $package?->evidenceBytes['reviews'] : null,
-                $reviews ? $package?->evidenceBytes['evidence'] : null,
+                $reviewBytes, $evidenceBytes,
             ],
         );
         $id = (string)$db->execute('SELECT LAST_INSERT_ID()')->fetchColumn(0);
@@ -79,8 +106,7 @@ final class AutRegistrationResults
             );
         }
 
-        return self::previous($db, $result['zip_sha256'], lock: true)
-            ?? throw new DriveFailure('database_retry', retryable: true);
+        return self::byId($db, $id) ?? throw new DriveFailure('database_retry', retryable: true);
     }
 
     /** Require the verified Drive ledger to be a subset of the current DB before registration. */
@@ -135,7 +161,10 @@ final class AutRegistrationResults
         $document = self::encode(['format' => self::FORMAT, 'environment' => $environment]);
         $document = substr($document, 0, -1) . ',"results":[';
         $records = [];
-        $statement = $db->execute('SELECT id,result FROM aut_registration_results ORDER BY id');
+        $statement = $db->execute(
+            "SELECT id,result FROM aut_registration_results
+             WHERE NOT JSON_CONTAINS_PATH(result,'one','$.aut017') ORDER BY id",
+        );
         try {
             while ($row = $statement->fetch('assoc')) {
                 $record = json_decode($row['result'], false, flags: JSON_THROW_ON_ERROR);

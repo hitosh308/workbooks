@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Test\TestCase\View;
 
+use App\Service\Content\Aut017Registration;
 use App\View\AppView;
 use Cake\TestSuite\TestCase;
 
@@ -34,6 +35,51 @@ final class UiElementsTest extends TestCase
         $plainCard = $view->element('ui/certification', $data);
         self::assertStringNotContainsString('data-category-icon', $plainCard);
         self::assertMatchesRegularExpression('/<li class="catalog-tag">\s*基礎\s*<\/li>/', $plainCard);
+    }
+
+    public function testAut017ViewsDisplayAiPassesAndRegistrationHoldsSeparately(): void
+    {
+        $view = new AppView();
+        $view->set('page', 1);
+        $result = [
+            'aut017' => Aut017Registration::FORMAT,
+            'counts' => ['requested' => 50, 'produced' => 50, 'passed' => 50, 'registered' => 47,
+                'registration_held' => 3, 'held' => 0, 'failed' => 0, 'unproduced' => 0],
+        ];
+        $historic = $result;
+        unset($historic['counts']['registration_held']);
+        $historic['counts']['passed'] = 47;
+        $historic['counts']['held'] = 3;
+        $historic['errors'] = [48 => 'draft_scope', 49 => 'draft_scope', 50 => 'draft_scope'];
+        foreach ([$result, $historic] as $receipt) {
+            $encoded = json_encode($receipt, JSON_THROW_ON_ERROR);
+            $url = static fn(): string => '/admin/quality';
+            $history = $view->element('aut_production/history', [
+                'detail' => [
+                    'id' => 1, 'scheduled_on' => '2026-12-18', 'cert_name' => '資格', 'exam_name' => '試験',
+                    'status' => 'PARTIALLY_COMPLETED', 'question_count' => 50, 'result' => $encoded,
+                    'registration_result_id' => 1, 'issued_conditions' => null, 'issued_revision_no' => 1,
+                    'result_status' => 'REGISTERED', 'processed_at' => '2026-12-18 00:00:00', 'attempts' => [],
+                ],
+                'jobs' => [], 'page' => 1, 'owner' => false, 'url' => $url, 'label' => static fn(string $status) => $status,
+            ]);
+            $publication = $view->element('aut_publication', [
+                'aut' => [
+                    'package' => ['id' => 1, 'status' => 'REGISTERED', 'processed_at' => '2026-12-18 00:00:00',
+                        'result' => $encoded],
+                    'counts' => ['published' => 0, 'pending' => 47, 'held' => 0],
+                    'receipts' => [], 'receipt' => null, 'rows' => [], 'candidates' => [], 'page' => 1, 'pages' => 1,
+                    'issue' => null, 'warnings' => [], 'owner' => false,
+                ],
+                'url' => $url, 'context' => [], 'autError' => null, 'autApproval' => null,
+            ]);
+            foreach (['AI合格数' => 50, '登録件数' => 47, '登録保留数' => 3] as $label => $total) {
+                self::assertMatchesRegularExpression("~>$label</dt>\s*<dd[^>]*>{$total}問</dd>~u", $history);
+            }
+            foreach (['AI合格' => 50, '登録' => 47, '登録保留' => 3] as $label => $total) {
+                self::assertStringContainsString("<dt>$label</dt><dd>{$total}件</dd>", $publication);
+            }
+        }
     }
 
     public function testMaterialRequiresEligibleScreenAndStandardLayout(): void

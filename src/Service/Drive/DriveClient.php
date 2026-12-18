@@ -18,6 +18,8 @@ final class DriveClient
     private const IDENTITY = 'id,name,mimeType,parents,trashed,properties';
     private const FIELDS = self::IDENTITY . ',size,sha256Checksum,version,createdTime';
     private const JSON_LIMIT = 262144;
+    private const AUT017_SUBMISSION = '~\Aaut017-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})'
+        . '-(completion|evidence)\.zip\z~';
 
     /** @param \Closure():void $admit Check for a stop before publishing a local result. */
     public function __construct(
@@ -39,9 +41,9 @@ final class DriveClient
 
     /**
      * @param array{parent:string,mime:string,name:string,pattern:string,principal:string}|null $target
-     * @return list<DriveRecord>
+     * @return ($aut017 is true ? list<array<string,mixed>> : list<DriveRecord>)
      */
-    private function listFiles(string $folder, ?array $target = null): array
+    private function listFiles(string $folder, ?array $target = null, bool $aut017 = false): array
     {
         $this->folder($this->settings->id('exchange_folder_id'));
         $this->folder($folder, $this->settings->id('exchange_folder_id'));
@@ -55,6 +57,7 @@ final class DriveClient
             'includeItemsFromAllDrives' => 'true',
         ];
         $files = [];
+        $ids = [];
         $seen = [];
         $maxPages = $this->settings->maxPages();
         for ($page = 0; $page < $maxPages; $page++) {
@@ -65,9 +68,10 @@ final class DriveClient
             }
             foreach ($batch as $metadata) {
                 $id = is_array($metadata) ? ($metadata['id'] ?? null) : null;
-                if (!is_string($id) || !DriveSettings::validId($id) || isset($files[$id])) {
+                if (!is_string($id) || !DriveSettings::validId($id) || isset($ids[$id])) {
                     throw new DriveFailure('remote_response');
                 }
+                $ids[$id] = true;
                 if ($this->settings->isFolderId($id) || $this->fixed($id) !== null) {
                     throw new DriveFailure('target');
                 }
@@ -75,6 +79,23 @@ final class DriveClient
                     str_starts_with($target['pattern'] ?? '', '~^run-')
                     && !preg_match($target['pattern'], $metadata['name'] ?? '')
                 ) {
+                    continue;
+                }
+                if ($aut017 && $target !== null) {
+                    $name = $metadata['name'] ?? null;
+                    if (
+                        !is_string($name) || !str_starts_with($name, $target['name'])
+                        || !preg_match(self::AUT017_SUBMISSION, $name, $match)
+                    ) {
+                        continue;
+                    }
+                    $file = ['id' => $id, 'name' => $name, 'request_uuid' => $match[1], 'role' => $match[2]];
+                    try {
+                        $file += $this->queueRecord($metadata, $id, $target);
+                    } catch (DriveFailure $error) {
+                        $file['error'] = $error->category;
+                    }
+                    $files[$id] = $file;
                     continue;
                 }
                 $files[$id] = $target === null ? $this->record($metadata, $id)
@@ -306,6 +327,75 @@ final class DriveClient
         } catch (DriveFailure $failure) {
             throw new DriveFailure($failure->category, $failure->retryable, true);
         }
+    }
+
+    /** @return list<array<string,mixed>> Complete inventory, including invalid and duplicate names. */
+    public function listAut017(?string $request = null): array
+    {
+        $target = $this->aut017Target();
+        if ($request !== null) {
+            if (preg_match(self::AUT017_SUBMISSION, 'aut017-' . $request . '-evidence.zip') !== 1) {
+                throw new DriveFailure('target');
+            }
+            $target['name'] .= $request . '-';
+        }
+
+        return $this->listFiles($target['parent'], $target, aut017: true);
+    }
+
+    /**
+     * @param array<string,mixed> $expected Fully checked inventory record.
+     * @param \Closure(\Psr\Http\Message\StreamInterface):void $inspect
+     * @return DriveRecord
+     */
+    public function inspectAut017(array $expected, Closure $inspect): array
+    {
+        $target = $this->aut017Target();
+        $id = $expected['id'];
+        if (!DriveSettings::validId($id) || $this->settings->isFolderId($id) || $this->fixed($id) !== null) {
+            throw new DriveFailure('target');
+        }
+        $fetch = function () use ($id, $target, $expected): array {
+            $meta = $this->json($this->get(
+                DriveHttp::API . '/' . $id,
+                ['fields' => self::FIELDS . ',owners(emailAddress),lastModifyingUser(emailAddress)'],
+                self::JSON_LIMIT,
+            ));
+            if (($meta['name'] ?? null) !== $expected['name']) {
+                throw new DriveFailure('changed');
+            }
+
+            return $this->queueRecord($meta, $id, $target);
+        };
+        $current = $fetch();
+        $pinned = array_intersect_key($expected, $current);
+        if (!self::matches($pinned, $current) || $current['version'] !== $expected['version']) {
+            throw new DriveFailure('changed', retryable: true);
+        }
+        [$observed, $file] = $this->verified($current, $fetch);
+        if ($observed['version'] !== $current['version']) {
+            fclose($file);
+            throw new DriveFailure('changed', retryable: true);
+        }
+        $body = Utils::streamFor($file);
+        try {
+            $inspect($body);
+
+            return $observed;
+        } finally {
+            $body->close();
+        }
+    }
+
+    /** @return array{parent:string,mime:string,name:string,pattern:string,principal:string} */
+    private function aut017Target(): array
+    {
+        $this->settings->requireAut017();
+
+        return [
+            'parent' => $this->settings->id('pending_folder_id'), 'mime' => DriveSettings::ZIP, 'name' => 'aut017-',
+            'pattern' => self::AUT017_SUBMISSION, 'principal' => $this->settings->aut017Submitter(),
+        ];
     }
 
     /** @return list<DriveRecord> */

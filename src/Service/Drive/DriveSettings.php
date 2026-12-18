@@ -349,6 +349,17 @@ final class DriveSettings
         }
     }
 
+    /** Use the configured AUT-017 submitting principal, including a shared existing worker if configured. */
+    public function aut017Submitter(): string
+    {
+        $email = $this->values['aut017_submitter_email'] ?? $this->id('queue_worker_email');
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strtolower($email) !== $email) {
+            throw new DriveFailure('configuration');
+        }
+
+        return $email;
+    }
+
     /** Enable AUT-005 separately from AUT-002 and AUT-003. */
     public function requireRegistrationEnabled(): void
     {

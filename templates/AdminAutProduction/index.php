@@ -9,6 +9,8 @@ $label = static fn (string $status): string => match ($status) {
     'CANCELLED' => '取消済み',
     'ISSUING' => '発行確認待ち',
     'ISSUED' => '発行済み',
+    'RECEIPT_PENDING' => '受信確認待ち',
+    'COMPLETED_ZERO' => '0件完了',
     'RUNNING' => '実行中',
     'COMPLETED' => '完了',
     'FAILED' => '失敗',

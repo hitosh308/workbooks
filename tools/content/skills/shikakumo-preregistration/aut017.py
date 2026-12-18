@@ -199,12 +199,16 @@ def inventory(data, folder, prefix):
     return found
 
 
+def input_digest(delivery):
+    return c.digest(c.fields(delivery, ("scope", "input")) if "scope" in delivery else delivery["input"])
+
+
 def group_event(delivery, event, simulated, *, reviewer=None, contexts=None, blind=False):
     within(len(c.json_bytes(event)) <= JSON_LIMIT, "group response exceeds capacity")
     context = event["context_id"]
     c.require(c.text(context) and len(context) <= 255
               and (event["model"] is None or c.text(event["model"]))
-              and event["simulated"] is simulated and event["input_sha256"] == c.digest(delivery["input"])
+              and event["simulated"] is simulated and event["input_sha256"] == input_digest(delivery)
               and c.instant(delivery["prepared_at"]) <= c.instant(event["sent_at"]) <= c.instant(event["received_at"])
               <= c.instant(c.now()), "group response identity or timeline")
     if reviewer is not None:
@@ -221,11 +225,11 @@ def group_event(delivery, event, simulated, *, reviewer=None, contexts=None, bli
     return quality.observed_accesses(event)
 
 
-def event_item(event, output, observations=()):
+def event_item(event, output, observations=(), *, target=None):
     # A group's per-slot records retain the deliveries, response, and the observations used by that slot.
     return c.fields(event, ("context_id", "model", "launch", "simulated", "sent_at", "received_at", "input_sha256")) | {
         "output": output, "observations": list(observations),
-    }
+    } | ({"target_sha256": c.digest(target)} if target is not None else {})
 
 
 class Work:
@@ -268,9 +272,16 @@ class Work:
     def deliver(self, stage, revision, groups):
         folder = self.home / str(revision) / stage
         deliveries = {}
+        scoped = stage in ("author", "review", "recheck")
+        attempt = p.load(self.state_file("attempt")) if scoped else None
         for group, data in groups.items():
-            within(len(c.json_bytes(data)) <= JSON_LIMIT, f"{stage}: group input exceeds capacity")
-            write(folder / f"{group}.json", {"prepared_at": c.now(), "input": data})
+            payload = {"input": data}
+            if scoped:
+                payload["scope"] = c.fields(attempt, ("request_uuid", "attempt_id")) | {
+                    "stage": stage, "revision": revision, "group": int(group),
+                }
+            within(len(c.json_bytes(payload if scoped else data)) <= JSON_LIMIT, f"{stage}: group input exceeds capacity")
+            write(folder / f"{group}.json", {"prepared_at": c.now()} | payload)
             deliveries[group] = str(folder / f"{group}.json")
         write(self.state_file(f"{revision}-{stage}-groups"), list(deliveries))
         return {"phase": stage, "revision": revision, "groups": deliveries}
@@ -315,7 +326,7 @@ class Work:
                     drafts[number] = {"revision": revision, "state": "UNPRODUCED", "reason": "author output missing"}
                     continue
                 drafts[number] = quality.freeze(self.request, self.slots[number], revision,
-                                                 event_item(event, response[number]), previous.get(number))
+                                                 event_item(event, response[number], target=item), previous.get(number))
         review_contexts = p.load(self.state_file("review-contexts-1")) if revision == 2 else []
         c.require(not set(authors.values()) & set(review_contexts), "author reused an independent review context")
         write(self.state_file(f"author-contexts-{revision}"), sorted(set(authors.values()) | set(preceding)))
@@ -418,8 +429,10 @@ class Work:
             if event is not None:
                 group_event(delivery, event, self.day["simulated"], reviewer=reviewers[group])
                 c.require(response.keys() <= delivery["input"]["items"].keys(), "unexpected reviewed slot")
-            for key in delivery["input"]["items"]:
+            for key, target in delivery["input"]["items"].items():
                 row = current[key]
+                if phase == "recheck":
+                    row["initial_comparison"] = row.pop("comparison")
                 if key not in response:
                     row.update(state="HELD", reason="quality or comparison evidence missing")
                     continue
@@ -429,14 +442,13 @@ class Work:
                     refs = claims.get("sources", []) if isinstance(claims, dict) else []
                     refs = {(x.get("url"), x.get("reference_location")) for x in refs if isinstance(x, dict)}
                     access = [obs for obs in event.get("observations", []) if (obs["url"], obs["location"]) in refs]
-                    current[key] = row = quality.evaluate_review(row, event_item(event, output["quality"], access), self.catalog)
+                    current[key] = row = quality.evaluate_review(row, event_item(event, output["quality"], access, target=target), self.catalog)
                 declaration = declarations[key]
                 if row["state"] == "PASS":
                     official = delivery["input"]["official"]
-                    assessment = quality.evaluate_comparison(declaration["matches"], official,
-                        event_item(event, output["comparison"], comparison_access(official, output["comparison"], event)))
-                    if phase == "recheck":
-                        row["initial_comparison"] = row["comparison"]
+                    assessment = quality.evaluate_comparison(declaration["matches"], official, event_item(
+                        event, output["comparison"], comparison_access(official, output["comparison"], event), target=target,
+                    ))
                     row["comparison"] = assessment | declaration
                     row.update(c.fields(assessment, ("state", "reason")))
         self.save_records(revision, "rechecked" if phase == "recheck" else "reviewed", current)

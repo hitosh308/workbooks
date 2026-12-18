@@ -1,5 +1,6 @@
 <?php
 use App\Service\Admin\AutProduction;
+use App\Service\Content\Aut017Registration;
 
 $publication = '/admin/quality?panel=aut';
 ?>
@@ -13,7 +14,8 @@ $publication = '/admin/quality?panel=aut';
     $result = $detail['result'] === null ? [] : json_decode($detail['result'], true, 64, JSON_THROW_ON_ERROR);
     $issuance = $detail['issued_conditions'] === null ? []
         : json_decode($detail['issued_conditions'], true, 64, JSON_THROW_ON_ERROR);
-    $registered = $result['counts']['registered'] ?? null;
+    $totals = Aut017Registration::displayCounts($result);
+    $registered = $totals['registered'] ?? null;
     ?>
     <section class="border rounded p-3 mb-3 text-break" aria-labelledby="aut-job-heading">
         <h2 class="h5" id="aut-job-heading">依頼 #<?= h($detail['id']) ?> の実行結果</h2>
@@ -33,17 +35,25 @@ $publication = '/admin/quality?panel=aut';
             <?php endif; ?>
             <dt class="col-sm-4">登録結果</dt><dd class="col-sm-8">
                 <?php if ($detail['result_status'] === null) : ?>
-                    記録なし
+                    <?= $detail['status'] === 'RECEIPT_PENDING' ? '受信確認待ち' : '記録なし' ?>
                 <?php else : ?>
                     <?= h($label($detail['result_status'])) ?>（<?= h($jst($detail['processed_at'])) ?> JST）
-                    <?php if ($detail['result_status'] === 'REGISTERED') : ?>
+                    <?php if (isset($result['aut017']) || $detail['result_status'] === 'REGISTERED') : ?>
                         <?= $this->Html->link('この登録結果をS051で開く', $publication
                             . '&aut_result=' . $detail['registration_result_id']) ?>
                     <?php endif; ?>
                 <?php endif; ?>
             </dd>
             <dt class="col-sm-4">登録件数</dt><dd class="col-sm-8"><?= $registered === null ? '—' : h($registered) . '問' ?></dd>
-            <dt class="col-sm-4">登録エラー</dt><dd class="col-sm-8"><?= h($result['error'] ?? '—') ?></dd>
+            <?php if (isset($result['aut017'])) : ?>
+                <?php foreach (['requested' => '予約数', 'produced' => '制作数', 'passed' => 'AI合格数',
+                    'registration_held' => '登録保留数', 'held' => 'AI保留数', 'failed' => '不合格数', 'unproduced' => '未制作数'] as $key => $caption) : ?>
+                    <dt class="col-sm-4"><?= h($caption) ?></dt>
+                    <dd class="col-sm-8"><?= isset($totals[$key]) ? h($totals[$key]) . '問' : '—' ?></dd>
+                <?php endforeach; ?>
+            <?php endif; ?>
+            <dt class="col-sm-4">登録エラー</dt>
+            <dd class="col-sm-8"><?= h($result['error'] ?? $issuance['receipt_error'] ?? '—') ?></dd>
         </dl>
         <h3 class="h6">試行履歴（JST）</h3>
         <?php if ($detail['attempts'] === []) : ?>

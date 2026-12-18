@@ -54,12 +54,16 @@ final class AutPublication
         $scopeSql = '';
         $scopeParams = [];
         if ($scope !== null) {
-            $scopeSql = 'AND EXISTS (SELECT 1 FROM aut_preregistration_reviews m
+            $scopeSql = 'AND (EXISTS (SELECT 1 FROM aut_preregistration_reviews m
                 JOIN exam_questions i ON i.id=m.exam_question_id JOIN exam_versions e ON e.id=i.exam_version_id
-                WHERE m.result_id=r.id AND e.certification_id=? AND (? IS NULL OR e.id=?))';
-            $scopeParams = [$scope->certification, $scope->exam, $scope->exam];
+                WHERE m.result_id=r.id AND e.certification_id=? AND (? IS NULL OR e.id=?))
+                OR (j.id IS NOT NULL AND c.id=? AND (? IS NULL OR e.id=?)))';
+            $scopeParams = [$scope->certification, $scope->exam, $scope->exam,
+                $scope->certification, $scope->exam, $scope->exam];
         }
         $receiptFields = "SELECT r.id,r.status,r.processed_at,c.name AS certification_name,e.name AS exam_name,
+            j.request_uuid, j.status AS job_status,
+            COALESCE(JSON_UNQUOTE(JSON_EXTRACT(r.result,'$.aut017')), '') AS aut017,
             CASE WHEN JSON_VALID(CONVERT(r.reviews USING utf8mb4))
                 THEN JSON_UNQUOTE(JSON_EXTRACT(CONVERT(r.reviews USING utf8mb4),'$.created_at'))
             END AS created_at
@@ -68,7 +72,9 @@ final class AutPublication
                 SELECT a.exam_question_id FROM aut_preregistration_reviews a
                 WHERE a.result_id=r.id ORDER BY a.question_version_id LIMIT 1
             )
-            LEFT JOIN exam_versions e ON e.id=i.exam_version_id
+            LEFT JOIN aut_jobs j ON j.registration_result_id=r.id
+            LEFT JOIN aut_profiles p ON p.id=j.profile_id
+            LEFT JOIN exam_versions e ON e.id=COALESCE(i.exam_version_id,p.exam_version_id)
             LEFT JOIN certifications c ON c.id=e.certification_id";
         $receipts = $this->db->execute(
             "$receiptFields WHERE r.id<? $scopeSql ORDER BY r.id DESC LIMIT 21",
@@ -331,6 +337,81 @@ final class AutPublication
     }
 
     /**
+     * @param array<string,mixed> $row
+     * @return array<string,mixed>
+     */
+    private function aut017Documents(array $row): array
+    {
+        $result = json_decode($row['result'], true, flags: JSON_THROW_ON_ERROR);
+        $document = json_decode($row['reviews'], true, 64);
+        $evidence = json_decode($row['evidence'], true, 64);
+        AutContentPackage::require(($document['format'] ?? null) === Aut017Registration::FORMAT
+            && is_array($document['binding'] ?? null) && is_array($document['reviews'] ?? null)
+            && is_array($evidence['items'] ?? null), '採用試行の登録証跡を読み取れません。');
+        $binding = $document['binding'];
+        $job = $this->db->execute(
+            'SELECT j.request_uuid,j.issued_conditions,j.issued_revision_id,j.status,
+                r.revision_no,r.approval_status,LOWER(HEX(r.settings_hash)) AS settings_hash,
+                a.attempt_uuid,a.artifacts,e.code AS exam,c.code AS certification
+             FROM aut_jobs j JOIN aut_job_attempts a ON a.job_id=j.id AND a.id=j.adopted_attempt_id
+             JOIN aut_profile_revisions r ON r.id=j.issued_revision_id AND r.profile_id=j.profile_id
+             JOIN aut_profiles p ON p.id=j.profile_id JOIN exam_versions e ON e.id=p.exam_version_id
+             JOIN certifications c ON c.id=e.certification_id WHERE j.registration_result_id=?',
+            [$row['id']],
+        )->fetch('assoc');
+        $conditions = $job ? json_decode($job['issued_conditions'], true, flags: JSON_THROW_ON_ERROR) : [];
+        $entry = $conditions['entry'] ?? [];
+        $artifacts = $job ? json_decode($job['artifacts'], true, flags: JSON_THROW_ON_ERROR) : [];
+        $reviews = $document['reviews'];
+        $items = $evidence['items'];
+        AutContentPackage::require(
+            $job !== false && $job['approval_status'] === 'APPROVED'
+            && in_array($job['status'], ['COMPLETED', 'PARTIALLY_COMPLETED'], true)
+            && $job['request_uuid'] === $row['request_id'] && $job['request_uuid'] === $binding['request_uuid']
+            && $job['attempt_uuid'] === $row['package_id'] && $job['attempt_uuid'] === $binding['attempt_id']
+            && $job['certification'] === $binding['certification'] && $job['exam'] === $binding['exam']
+            && $conditions['environment'] === $binding['environment']
+            && $conditions['production_date'] === $binding['production_date'] && isset($conditions['confirmed_at'])
+            && $conditions['revision_id'] === (int)$job['issued_revision_id']
+            && (int)$job['revision_no'] === $binding['profile_revision']
+            && $job['settings_hash'] === $binding['profile_sha256']
+            && Aut017Quality::same(array_intersect_key($binding, $entry), array_diff_key($entry, ['request' => true]))
+            && $binding['quality_rule'] === AutQualityRule::BATCH && $binding['verification'] === 'AI_WORK_PROCESS'
+            && $conditions['day_sha256'] === $binding['originals']['day_zip']['sha256']
+            && $conditions['queue_file']['sha256Checksum'] === $binding['originals']['queue']['sha256']
+            && $entry['request']['sha256'] === $binding['request_zip_sha256']
+            && ($artifacts['verified'] ?? false) === true
+            && Aut017Quality::same($artifacts, $result['artifacts'] ?? null)
+            && ($artifacts['evidence']['sha256Checksum'] ?? null) === $row['zip_digest']
+            && ($result['aut017'] ?? null) === Aut017Registration::FORMAT && $result['status'] === 'REGISTERED'
+            && $result['request_id'] === $row['request_id'] && $result['package_id'] === $row['package_id']
+            && $result['environment'] === $binding['environment'] && $result['zip_sha256'] === $row['zip_digest']
+            && ($evidence['format'] ?? null) === Aut017Registration::FORMAT
+            && $row['actor'] === AutRegistrationResults::ACTOR && $reviews && count($reviews) === count($items)
+            && count($reviews) === ($result['counts']['registered'] ?? null) && !array_diff_key($reviews, $items)
+            && $row['processed_at'] === AutContentPackage::instant($result['processed_at'])->format('Y-m-d H:i:s.u'),
+            '発行時承認・採用試行・登録証跡が一致しません。',
+        );
+        $registered = [];
+        foreach ($result['registered'] as $version) {
+            $registered[$version['question_code']][$version['version_no']] = true;
+        }
+        AutContentPackage::require(count($registered) === count($reviews), '採用試行の登録件数が一致しません。');
+
+        return [
+            'id' => (int)$row['id'], 'format' => Aut017Registration::FORMAT, 'rule_version' => $binding['quality_rule'],
+            'package_id' => $row['package_id'], 'request_id' => $row['request_id'], 'run_id' => $row['package_id'],
+            'environment' => $binding['environment'],
+            'certification' => $binding['certification'], 'exam' => $binding['exam'],
+            'created_at' => $binding['started_at'],
+            'registered_at' => $row['processed_at'], 'registered' => $registered,
+            'reviews' => $reviews, 'items' => $items, 'quality_summary' => $evidence['quality_summary'],
+            'documents' => [hash('sha256', $row['reviews']), hash('sha256', $row['evidence'])],
+            'aut017_artifacts' => $artifacts,
+        ];
+    }
+
+    /**
      * @param array<string,mixed> $receipt Validated package evidence.
      * @param list<string> $members Production IDs in the registration mapping.
      */
@@ -378,6 +459,10 @@ final class AutPublication
      */
     private function documents(array $row): array
     {
+        $result = json_decode($row['result'], true, flags: JSON_THROW_ON_ERROR);
+        if (($result['aut017'] ?? null) === Aut017Registration::FORMAT) {
+            return $this->aut017Documents($row);
+        }
         $format = AutContentArchive::decode($row['reviews'])->format ?? null;
         $v = match ($format) {
             'aut-reviews-3' => 3,
@@ -386,7 +471,6 @@ final class AutPublication
         };
         $r = AutContentArchive::document($row['reviews'], "aut-reviews-$v");
         $e = AutContentArchive::document($row['evidence'], "aut-evidence-$v");
-        $result = json_decode($row['result'], true, flags: JSON_THROW_ON_ERROR);
         AutContentPackage::require(($v === 3) === isset($result['approved_production']), '登録証跡の形式が一致しません。');
         foreach (AutContentPackage::identityKeys($r['rule_version'], $v === 3) as $key) {
             AutContentPackage::require(
@@ -540,16 +624,28 @@ final class AutPublication
             '出題分野と知識項目が登録前レビューの対象に一致しません。',
         );
         $batch = $receipt['rule_version'] === AutQualityRule::BATCH;
-        PreregistrationReview::verify(
-            $review,
-            $item,
-            $target['content'],
-            array_column($target['sources'], null, 'code'),
-            $receipt['support'],
-            $registered,
-            $receipt['rule_version'] === AutQualityRule::VERSION,
-            $batch,
-        );
+        if ($receipt['format'] === Aut017Registration::FORMAT) {
+            $checks = array_column($review['checks'], 'result', 'check_code');
+            AutContentPackage::require(
+                count($checks) === count(AutQualityRule::REQUIRED)
+                && !array_diff(AutQualityRule::REQUIRED, array_keys($checks))
+                && array_unique($checks) === [array_key_first($checks) => 'PASS']
+                && $review['major_defects'] === [] && $review['decision'] === 'PASS'
+                && $receipt['quality_summary']['residual_major_defects']['passed'] === 0,
+                '採用試行の必須8項目と重大不備を確認してください。',
+            );
+        } else {
+            PreregistrationReview::verify(
+                $review,
+                $item,
+                $target['content'],
+                array_column($target['sources'], null, 'code'),
+                $receipt['support'],
+                $registered,
+                $receipt['rule_version'] === AutQualityRule::VERSION,
+                $batch,
+            );
+        }
         $this->requireCurrentReview($target, $adopted, $resuming, $lock);
         $this->requireRule($receipt);
 
@@ -627,6 +723,11 @@ final class AutPublication
     /** @param array<string,mixed> $receipt Validated identity from the original documents. */
     private function requireRule(array $receipt): void
     {
+        if ($receipt['format'] === Aut017Registration::FORMAT) {
+            AutContentPackage::require(getenv('APP_ENV') === $receipt['environment'], '公開先環境が一致しません。');
+
+            return;
+        }
         if ($receipt['format'] === 'aut-reviews-3') {
             $settings = json_decode((string)getenv('AUT_QUALITY_APPROVED_RULE_V2'), true);
             $holds = $settings['publication_holds'] ?? null;
