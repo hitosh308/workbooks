@@ -12,6 +12,10 @@ final class DeployFailure extends RuntimeException
 {
 }
 
+final class DeployCiPending extends RuntimeException
+{
+}
+
 final class Deploy
 {
     private const LIVE_ROOT = '/home/heibon-salaryman/workbooks';
@@ -592,7 +596,7 @@ final class Deploy
         echo "OK private review prepared\n";
     }
 
-    private function verifyCi(string $target): void
+    private function verifyCi(string $target, bool $probe = false): void
     {
         $api = 'https://api.github.com/repos/' . self::REPOSITORY . '/actions/workflows/ci.yml/runs'
             . "?event=push&branch=main&head_sha=$target&per_page=10";
@@ -601,11 +605,20 @@ final class Deploy
             true,
             flags: JSON_THROW_ON_ERROR,
         );
-        $run = $response['workflow_runs'][0] ?? [];
-        self::need(($run['status'] ?? null) === 'completed' && ($run['conclusion'] ?? null) === 'success'
-            && ($run['event'] ?? null) === 'push' && ($run['head_branch'] ?? null) === 'main'
+        $runs = $response['workflow_runs'] ?? null;
+        if ($probe && $runs === []) {
+            throw new DeployCiPending();
+        }
+        $run = $runs[0] ?? [];
+        self::need(($run['event'] ?? null) === 'push' && ($run['head_branch'] ?? null) === 'main'
             && ($run['head_sha'] ?? null) === $target && ($run['path'] ?? null) === '.github/workflows/ci.yml'
             && ($run['head_repository']['full_name'] ?? null) === self::REPOSITORY, 'target main CI');
+        if ($probe && in_array($run['status'] ?? null, ['queued', 'in_progress', 'requested', 'waiting', 'pending'], true)
+            && ($run['conclusion'] ?? null) === null) {
+            throw new DeployCiPending();
+        }
+        self::need(($run['status'] ?? null) === 'completed' && ($run['conclusion'] ?? null) === 'success',
+            'target main CI');
         if ($this->bootstrap || $this->guest || $this->staging) {
             $id = $run['id'] ?? null;
             $attempt = $run['run_attempt'] ?? null;
@@ -1148,10 +1161,10 @@ final class Deploy
         }
 
         $this->layout();
-        if ($action === 'ci') {
+        if (in_array($action, ['ci', 'ci-probe'], true)) {
             self::need($this->staging, 'CI preflight is staging only');
             $this->revision($target);
-            $this->verifyCi($target);
+            $this->verifyCi($target, $action === 'ci-probe');
             return;
         }
         if ($action === 'apply' || ($this->guest && in_array($action, ['check', 'dry-run'], true))) {
@@ -1338,7 +1351,7 @@ final class Deploy
         }
         $action = $positionals[0] ?? '';
         self::need(count($positionals) <= 2
-            && in_array($action, ['init', 'check', 'dry-run', 'review', 'apply', 'ci', 'status', 'data-load', 'data-remove'], true),
+            && in_array($action, ['init', 'check', 'dry-run', 'review', 'apply', 'ci', 'ci-probe', 'status', 'data-load', 'data-remove'], true),
             'invalid command; see --help');
         umask(0077);
         (new self(getcwd()))->run($action, $positionals[1] ?? null, $options);
@@ -1360,6 +1373,8 @@ try {
         throw new DeployFailure('PHP 8.3 or newer CLI required');
     }
     Deploy::main($argv);
+} catch (DeployCiPending) {
+    exit(75);
 } catch (DeployFailure $error) {
     fwrite(STDERR, 'FAIL ' . $error->getMessage() . "\n");
     exit(1);

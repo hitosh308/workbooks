@@ -394,6 +394,45 @@ umask 077
 
 curl 7.80.0の `-q`、`--resolve`、`--noproxy`、`--max-time`、`--request`、`--output`、`--write-out`、`--fail`、`--silent`、`--show-error` を使う。リダイレクト追従、DNSへの自動フォールバック、証明書検証の無効化は行わない。共有サーバー内で制限を保った到達経路を提供できない場合は `apply` を保留し、ローカルTLS vhostを提供できる独立した検証環境で回帰試験を行う。
 
+## DEV-021-DEPLOY-AUTO02 検証のワンコマンド配備
+
+検証用SSHに接続し、初回設置後は `deploy-stg` を実行する。起動を通常配備・外部ジョブ停止と排出・AUT共通制作設定の同期・元の状態への復帰の承認として記録する。配備対象は `hitosh308/workbooks` の最新 `main` の完全SHAに固定する。`checks` と `Full regression` は同じSHAのmain push CIの最新attemptで成功を確認する。最大15分待機し、失敗・時間切れなら停止マーカーを追加せず終了する。配備済みの最新SHAは既存のstatus照合後に `already_deployed` で正常終了する。公開制御ファイルに差分がある場合は既存の個別レビュー手順を使う。
+
+### 初回設置
+
+1. 既存のstaging専用DB照合・上位HTTP制御・暗号化archiveを受入済みにする。オーナーが承認した最新mainの完全SHAで [AUTO01の私有ランナー設置](#初回設置と更新) を実行する。AUTO02対応版が `/home/heibon-salaryman/.staging.workbooks-private/deploy-staging.php` に入る。
+2. 既存の [現地ジョブ制御](#外部ジョブの接続条件) に読取り専用の `preflight` を追加し、更新した実バイトのSHA-256を私有の `deploy-staging-jobs.sha256` に反映する。Web・手動DB・cron・外部Workの全対象を実測できる構成を受け入れる。応答は `{"ok":true}` とし、JST 04:00の発行から実際の作問・定期受信・照合終了までの現地時間枠や次の起動予定、稼働中Work、未照合の外部成果物を調べる。判定不能または安全な作業窓を確保できない場合は非0か `{"ok":false}` を返す。`stop` は安全条件を再確認してから停止し、`drained` は同じ世代の停止・排出を実測する。定期スケジュールは維持し、現地の受付ゲートで制御する。
+3. `approval: "deploy-stg"` は本経路の包括承認を表す。ランナーは排他下でアダプターの停止・排出・復帰プロセスにだけ `SHIKAKUMO_OWNER_STOP_CONFIRMED=1` を渡す。現地アダプターは承認と実測結果の両方を確認する。初回の現地接続と受入が運用開始条件になる。
+4. 同じ承認済みSHAからSSHユーザーのPATHに入口を置く。私有ランナーと同様に既存の承認済みPHP（64ビット8.3以上）・Git・Composerを使う。`bin/deploy-stg` のPHP絶対パスと固定PATHが実機の承認済みツール位置と一致することを確認する。
+
+```sh
+(
+    set -eu
+    umask 077
+    cd /home/heibon-salaryman/staging.workbooks
+    TARGET='<承認したmainの完全40桁SHA>'
+    test "$(git rev-parse refs/remotes/origin/main)" = "$TARGET"
+    mkdir -p "$HOME/bin"
+    ENTRY=$(mktemp "$HOME/bin/.deploy-stg.XXXXXXXX")
+    trap 'rm -f "$ENTRY"' EXIT
+    git show "$TARGET:bin/deploy-stg" > "$ENTRY"
+    chmod 700 "$ENTRY"
+    mv "$ENTRY" "$HOME/bin/deploy-stg"
+)
+```
+
+必要な場合は初回だけSSHログイン時のPATHに `$HOME/bin` を追加する。次回からの起動コマンドは以下のとおり。
+
+```sh
+deploy-stg
+```
+
+配備・スモーク成功後に、配備記録と実checkoutを照合し、管理画面と同じ更新処理で共通制作設定を同期する。対応済み品質ルールの整合と発行済み依頼・未発行予約・資格別設定・有効状態・日次上限の保全を検査する。更新は配備の監査主体 `deploy-stg` としてDB監査に記録し、実行記録と旧・新SHAで照合できる。停止時と再開前にローカル原本・外部世代も再照合する。全工程が成功した場合は元からの停止を保持し、この回が止めた対象だけを戻す。
+
+進捗はstderr、最終JSONはstdoutに出る。私有 `deploy-run-*.json` に対象SHA・バックアップID・失敗工程・所要時間・復帰状態が残る。配備開始後の障害や中断では `deploy-auto.pending.json` を保持し、次回起動を拒否する。残った `deploy.lock` の保持者、停止マーカー、私有結果・ジョブ記録、配備記録と暗号化バックアップを既存の障害時手順で照合し、復旧承認後に整合を回復する。単に記録や停止マーカーを削除して再実行しない。
+
+隔離試験は既存ランナーの `DEPLOY_TEST_MODE=staging-archive` を使う。実HTTPS・実配備処理のAUTO02受入に絞る場合は、Apache・nginx・PHPを指定した `DEPLOY_TEST_MODE=staging` に `DEPLOY_TEST_STAGING_AUTO_ONLY=1` を追加する。
+
 ## DEV-021-DEPLOY-AUTO01 検証の通常更新
 
 検証専用 `bin/deploy-staging` は、承認された完全SHAの既存 `bin/deploy`・`bin/backup staging --method=archive` を統括する。PHP 8.3以上の64ビットCLI、FreeBSDの `flock(2)` と既存のGit・Composer・tar・gzip・MySQLクライアントを使い、PythonやGNU専用コマンドを要求しない。本番パス・環境値・接続先を引数で変更できない。実機設置・配備、cron変更と本番操作は本タスクでは行っていない。
