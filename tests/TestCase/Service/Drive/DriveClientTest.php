@@ -54,6 +54,32 @@ class DriveClientTest extends TestCase
     protected array $history = [];
     private ?array $properties = ['workbooks_environment' => 'staging'];
 
+    public function testLegacyWriteInterlockKeepsReadOnlyCommandsAvailable(): void
+    {
+        $this->profile(['enabled' => '0', 'aut017_enabled' => '1']);
+        $profile = file_get_contents($this->private . '/drive.json');
+        $blocked = ['update', 'refresh-support', 'register-package', 'resend-results', 'queue-initialize',
+            'queue-tick', 'queue-register', 'queue-hold', 'queue-resume', 'queue-recover-aut-req-011',
+            'production-config-apply', 'production-config-rollback', 'production-config-queue'];
+        foreach ($blocked as $command) {
+            $this->failure('legacy_route_disabled', fn() => DriveSettings::requireLegacyWrite(
+                $this->private,
+                'staging',
+                $command,
+            ));
+        }
+        foreach (
+            ['queue-state', 'queue-official', 'production-config-master', 'production-config-dry-run',
+            'list', 'metadata', 'download', 'verify'] as $command
+        ) {
+            DriveSettings::requireLegacyWrite($this->private, 'staging', $command);
+        }
+        self::assertSame($profile, file_get_contents($this->private . '/drive.json'));
+        self::assertSame([], $this->history);
+        $this->profile(['enabled' => '0', 'aut017_enabled' => '0']);
+        DriveSettings::requireLegacyWrite($this->private, 'staging', 'production-config-rollback');
+    }
+
     protected function setUp(): void
     {
         parent::setUp();

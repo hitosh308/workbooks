@@ -141,7 +141,7 @@ final class Aut017Publication
     {
         $this->settings->requireAut017();
         $this->run->admitQueue();
-        $date = $this->production->priorIssuingDay($this->date);
+        $date = $this->production->priorIssuingDay($this->date) ?? $this->closedDistributionDay();
         if ($date === null) {
             return $this->result('IDLE');
         }
@@ -151,36 +151,45 @@ final class Aut017Publication
             return $this->fixed($this->jobs->day($date));
         });
         $leader = reset($fixed);
-        if ($leader === false || !in_array('ISSUING', array_column($fixed, 'job_status'), true)) {
+        if ($leader === false || !in_array($leader['job_status'], ['ISSUING', 'ABANDONED'], true)) {
             return $this->result('IDLE');
         }
         $remote = [];
         $reason = null;
+        $source = $leader['publication'] ?? [];
+        $readyAt = $source['queue_prepared_at'] ?? $source['frozen_at'] ?? null;
         try {
             $client = ($this->drive)();
-            $publication = $leader['publication'] ?? [];
+            $publication = $source;
             $zip = Aut017Package::descriptor($publication['zip_original'] ?? null);
-            $this->packages->requireOriginal($zip, 'zip');
             $queue = isset($publication['queue_original'])
                 ? Aut017Package::descriptor($publication['queue_original']) : null;
+            foreach ($fixed as $row) {
+                QueueDocument::check($row['job_status'] === $leader['job_status']
+                    && $row['day_sha256'] === $zip['sha256Checksum'], 'aut017_original');
+            }
+            $zipFile = $client->inspectFixed('aut017-requests', function (StreamInterface $body) use ($zip): void {
+                $this->packages->recoverMissing($zip, 'zip', $body);
+            });
+            $queueFile = $client->inspectFixed('aut017-queue', function (StreamInterface $body) use ($queue): void {
+                if ($queue !== null) {
+                    $this->packages->recoverMissing($queue, 'json', $body);
+                }
+            });
+            $this->packages->requireOriginal($zip, 'zip');
             if ($queue !== null) {
                 $this->packages->requireOriginal($queue, 'json');
             }
-            foreach ($fixed as $row) {
-                QueueDocument::check($row['job_status'] === 'ISSUING'
-                    && $row['day_sha256'] === $zip['sha256Checksum'], 'aut017_original');
-            }
-            $zipFile = $client->inspectFixed('aut017-requests', static function (): void {
-            });
-            $queueFile = $client->inspectFixed('aut017-queue', static function (): void {
-            });
             $verifiedZip = $client->inspectFixed('aut017-requests', static function (): void {
             }, $zipFile);
             QueueDocument::check(Aut017Quality::same($zipFile, $verifiedZip), 'changed');
             $remote = ['zip' => $zipFile, 'queue' => $queueFile];
             $zipMatches = self::transferred($zip, $publication['zip_base'], $zipFile);
             if ($queue !== null && self::transferred($queue, $publication['queue_base'], $queueFile)) {
-                QueueDocument::check($zipMatches && Aut017Quality::same($zipFile, $publication['zip_file']), 'changed');
+                QueueDocument::check(
+                    is_string($readyAt) && $zipMatches && Aut017Quality::same($zipFile, $publication['zip_file']),
+                    'changed',
+                );
                 $state = 'CONFIRMED';
             } else {
                 QueueDocument::check(
@@ -195,8 +204,6 @@ final class Aut017Publication
             $reason = $failure->category;
         }
         $check = ['state' => $state, 'at' => gmdate('Y-m-d\TH:i:s\Z'), 'reason' => $reason, 'remote' => $remote];
-        $source = $leader['publication'] ?? [];
-        $readyAt = $source['queue_prepared_at'] ?? $source['frozen_at'] ?? null;
         $saved = $this->db->transactional(function () use ($date, $fixed, $check, $state, $remote, $readyAt): bool {
             $this->run->admitQueue();
             $this->jobs->system();
@@ -204,7 +211,12 @@ final class Aut017Publication
                 return false;
             }
             foreach ($fixed as $id => $row) {
+                $status = $row['job_status'];
                 unset($row['job_status']);
+                $comparison = array_diff_key($check, ['at' => true]);
+                if (Aut017Quality::same($comparison, array_intersect_key($row['recovery_check'] ?? [], $comparison))) {
+                    continue;
+                }
                 $row['recovery_check'] = $check;
                 $fields = [];
                 if ($state === 'CONFIRMED') {
@@ -212,7 +224,9 @@ final class Aut017Publication
                     $row['queue_file'] = $remote['queue'];
                     $row['confirmed_at'] = $check['at'];
                     $row['issuance_not_before'] = $readyAt;
-                    $fields['status'] = 'ISSUED';
+                    if ($status === 'ISSUING') {
+                        $fields['status'] = 'ISSUED';
+                    }
                 }
                 $this->jobs->save($id, $row, $fields);
             }
@@ -221,6 +235,20 @@ final class Aut017Publication
         });
 
         return ['state' => $saved ? $state : 'CHANGED', 'production_date' => $date, 'reason' => $reason];
+    }
+
+    /** Only the latest frozen distribution can still occupy the fixed Drive IDs. */
+    private function closedDistributionDay(): ?string
+    {
+        $row = $this->db->execute(
+            "SELECT status,scheduled_on,issued_conditions FROM aut_jobs WHERE scheduled_on<=?
+             AND JSON_CONTAINS_PATH(issued_conditions,'one','$.publication')=1
+             ORDER BY scheduled_on DESC,id LIMIT 1",
+            [$this->date],
+        )->fetch('assoc');
+
+        return $row !== false && $row['scheduled_on'] < $this->date && $row['status'] === 'ABANDONED'
+            && !isset(Aut017Jobs::conditions($row)['confirmed_at']) ? $row['scheduled_on'] : null;
     }
 
     /**
@@ -257,7 +285,7 @@ final class Aut017Publication
     /** @return array<string,mixed> */
     private function prepare(string $directory, DriveClient $client): array
     {
-        $this->requireComparisonScope($client);
+        $this->requireComparisonScope();
         $legacy = $batch = null;
         if (DriveSettings::exists($this->private . '/aut-batch-state.json')) {
             $batch = new BatchQueue($this->private, QueueProfile::load($this->private, $this->settings));
@@ -314,27 +342,16 @@ final class Aut017Publication
         ];
     }
 
-    /** Fail closed on missing comparison scope or newly visible submissions from a closed request. */
-    private function requireComparisonScope(DriveClient $client): void
+    /** Open earlier requests still need receipt or a disposition before another distribution. */
+    private function requireComparisonScope(): void
     {
         $prior = $this->db->execute(
-            "SELECT request_uuid,status,issued_conditions FROM aut_jobs
+            "SELECT 1 FROM aut_jobs
              WHERE scheduled_on<? AND issued_revision_id IS NOT NULL
-               AND status IN ('ISSUING','ISSUED','RECEIPT_PENDING','ABANDONED')",
+               AND status IN ('ISSUING','ISSUED','RECEIPT_PENDING') LIMIT 1",
             [$this->date],
-        )->fetchAll('assoc');
-        $closed = [];
-        foreach ($prior as $job) {
-            QueueDocument::check($job['status'] === 'ABANDONED', 'aut017_prior_pending');
-            QueueDocument::check(
-                (Aut017Jobs::conditions($job)['closed']['check']['state'] ?? null) === 'ABSENT',
-                'aut017_prior_unverified',
-            );
-            $closed[$job['request_uuid']] = true;
-        }
-        foreach ($closed === [] ? [] : $client->listAut017() as $file) {
-            QueueDocument::check(!isset($closed[$file['request_uuid']]), 'aut017_prior_unverified');
-        }
+        )->fetchColumn(0);
+        QueueDocument::check($prior === false, 'aut017_prior_pending');
     }
 
     /**
@@ -362,8 +379,9 @@ final class Aut017Publication
         if (isset($originals['queue_original'])) {
             $this->packages->requireOriginal(Aut017Package::descriptor($originals['queue_original']), 'json');
         }
+        $recovery = $conditions['recovery_check'] ?? $conditions['closed']['check'] ?? [];
         $expected = $leader['status'] === 'ABANDONED' && !isset($conditions['confirmed_at'])
-            ? $conditions['closed']['check']['remote'] ?? []
+            ? (($recovery['state'] ?? null) === 'ABSENT' ? $recovery['remote'] ?? [] : [])
             : ['queue' => $conditions['queue_file'] ?? null, 'zip' => $conditions['publication']['zip_file'] ?? null];
         QueueDocument::check($conditions['environment'] === $this->settings->environment
             && Aut017Quality::same($queue, $expected['queue'] ?? [])

@@ -6,6 +6,7 @@ namespace App\Service\Drive;
 use App\Poc07\AtomicFile;
 use App\Service\Content\ImportPackage;
 use App\Service\Content\Queue\QueueDocument;
+use Psr\Http\Message\StreamInterface;
 use Throwable;
 use WorkbooksPrivateJson;
 use ZipArchive;
@@ -92,6 +93,33 @@ final readonly class Aut017Package
         );
 
         return $name;
+    }
+
+    /**
+     * Restore a missing local original from a verified read of its fixed Drive role.
+     *
+     * @param array{size:int,sha256Checksum:string} $record Immutable reference from the issuance record.
+     */
+    public function recoverMissing(array $record, string $extension, StreamInterface $body): void
+    {
+        $path = $this->work . '/' . self::name($record, $extension);
+        if (DriveSettings::exists($path)) {
+            return;
+        }
+        QueueDocument::check(
+            $body->getSize() === $record['size'] && $record['size'] <= $this->limit,
+            'aut017_original',
+        );
+        $bytes = $body->read($record['size']);
+        QueueDocument::check(
+            strlen($bytes) === $record['size'] && hash_equals($record['sha256Checksum'], hash('sha256', $bytes)),
+            'aut017_original',
+        );
+        try {
+            AtomicFile::replace($path, $bytes);
+        } catch (Throwable) {
+            throw new DriveFailure('local_io', retryable: true);
+        }
     }
 
     /**

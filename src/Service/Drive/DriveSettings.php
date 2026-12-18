@@ -212,6 +212,31 @@ final class DriveSettings
         return $this->id('aut017_enabled') === '1';
     }
 
+    /** Gate legacy writes under deploy.lock, even when Drive transport is disabled. */
+    public static function requireLegacyWrite(string $private, string $environment, string $command): void
+    {
+        $writes = [
+            'update', 'refresh-support', 'register-package', 'resend-results',
+            'queue-initialize', 'queue-tick', 'queue-register', 'queue-hold', 'queue-resume',
+            'queue-recover-aut-req-011', 'production-config-apply', 'production-config-rollback',
+            'production-config-queue',
+        ];
+        if (!in_array($command, $writes, true) || !self::exists($private . '/drive.json')) {
+            return;
+        }
+        try {
+            [$values] = WorkbooksPrivateJson::read($private . '/drive.json');
+        } catch (RuntimeException) {
+            throw new DriveFailure('private_configuration');
+        }
+        if (($values['environment'] ?? null) !== $environment) {
+            throw new DriveFailure('environment');
+        }
+        if (!in_array($values['aut017_enabled'] ?? '0', ['', '0'], true)) {
+            throw new DriveFailure('legacy_route_disabled');
+        }
+    }
+
     /** @return array{id:string,parent:string,name:string,mime:string} */
     private function aut017Target(string $role): array
     {

@@ -204,18 +204,13 @@ try {
         if ($command === 'production-config-master') {
             return ProductionConfigCommands::master($db(), $argv[2], $argv[3]);
         }
+        DriveSettings::requireLegacyWrite($private, $environment, $command);
         if ($command === 'production-config-rollback') {
             (new ProductionConfigStore($private))->rollback();
 
             return ['operation' => 'ROLLED_BACK'];
         }
         $settings = DriveSettings::load($private, $environment, $other);
-        if (
-            $settings->aut017Enabled() && ($configOperation || $queueOperation
-                || in_array($command, ['register-package', 'resend-results', 'refresh-support', 'update'], true))
-        ) {
-            throw new DriveFailure('legacy_route_disabled');
-        }
         $work = $private . '/drive-work';
         $drive = static function () use ($settings, $work, $run, $private, $command): DriveClient {
             $files = new DriveFiles($work);

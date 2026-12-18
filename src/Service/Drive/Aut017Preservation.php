@@ -102,11 +102,20 @@ final class Aut017Preservation
             }
             if (
                 in_array($job['status'], ['ISSUING', 'ISSUED', 'RECEIPT_PENDING'], true)
-                || ($job['status'] === 'ABANDONED' && ($conditions['closed']['check']['state'] ?? null) !== 'ABSENT')
+                || ($job['status'] === 'ABANDONED' && !in_array(
+                    $conditions['recovery_check']['state'] ?? $conditions['closed']['check']['state'] ?? null,
+                    ['ABSENT', 'CONFIRMED'],
+                    true,
+                ))
             ) {
                 $unconfirmed[$id][] = $conditions['receipt_error'] ?? $conditions['delivery_error'] ?? $job['status'];
             }
             self::artifacts($conditions['receipt_waiting'] ?? [], $id, $originals, $unconfirmed);
+            $comparison = $conditions['comparison_recovery'] ?? [];
+            self::artifacts($comparison['artifacts'] ?? [], $id, $originals, $unconfirmed);
+            if (isset($comparison['reason']) || isset($comparison['missing'])) {
+                $unconfirmed[$id][] = $comparison['reason'] ?? 'comparison_' . $comparison['missing'];
+            }
             if ($job['result'] !== null) {
                 $result = QueueDocument::decode($job['result']);
                 if (

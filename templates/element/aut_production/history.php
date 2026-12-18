@@ -71,6 +71,15 @@ $publication = '/admin/quality?panel=aut';
                 <dd class="col-sm-8"><?= h($closed['reason']) ?>（管理者 #<?= h($closed['actor']) ?>、
                     <?= h($jst($closed['at'])) ?> JST）</dd>
             <?php endif; ?>
+            <?php if (isset($issuance['comparison_recovery'])) :
+                $comparison = $issuance['comparison_recovery']; ?>
+                <dt class="col-sm-4">比較原本の再照合</dt>
+                <dd class="col-sm-8">
+                    <?= isset($comparison['artifacts']['production']) ? '確認済み原本を比較に利用' : '比較原本は未確認' ?>
+                    <?= isset($comparison['missing']) ? '（未確認の提出あり）' : '' ?>
+                    <?= h($comparison['reason'] ?? '') ?>（<?= h($jst($comparison['checked_at'])) ?> JST）
+                </dd>
+            <?php endif; ?>
             <?php if ($hold !== null) : ?>
                 <dt class="col-sm-4"><?= $hold['active'] ? '公開保留中' : '公開保留を解除済み' ?></dt>
                 <dd class="col-sm-8"><?= h($hold['reason']) ?>（管理者 #<?= h($hold['actor']) ?>、

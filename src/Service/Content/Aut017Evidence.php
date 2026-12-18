@@ -13,14 +13,21 @@ use ValueError;
 final class Aut017Evidence
 {
     /**
+     * Comparison-only recovery authenticates the authored originals and returns no registration candidates.
+     *
      * @param array{manifest:array<string,mixed>,files:array<string,string>} $evidence
      * @param array{manifest:array<string,mixed>,files:array<string,string>}|null $completion
      * @param array<string,mixed> $issue Verified issue originals.
      * @param \Closure(): array<string, array<string, mixed>>|array<string, array<string, mixed>> $earlier Verified prior rows.
      * @return array<string,mixed>
      */
-    public static function verify(array $evidence, ?array $completion, array $issue, array|Closure $earlier): array
-    {
+    public static function verify(
+        array $evidence,
+        ?array $completion,
+        array $issue,
+        array|Closure $earlier,
+        bool $comparisonOnly = false,
+    ): array {
         $manifest = $evidence['manifest'];
         $binding = $manifest['binding'];
         $files = $evidence['files'];
@@ -181,6 +188,9 @@ final class Aut017Evidence
         ), 'aut017_duplicate');
         $stageInputs = new Aut017Inputs($binding, $request, $sources, $history);
         $stageInputs->verifyAuthors();
+        if ($comparisonOnly) {
+            return compact('result', 'produced', 'producedRevisions');
+        }
         $errors = $verified = $originals = $declarations = [];
         if ($hasReviews || $accepted) {
             $official = Aut017Quality::official(

@@ -110,15 +110,14 @@ final readonly class Aut017History
     }
 
     /**
-     * @param array<string,mixed> $result
+     * @param array<string,mixed> $artifacts
      * @return array<string,mixed>
      */
-    private function originals(array $result): array
+    private function originals(array $artifacts, bool $requireCompletion = true): array
     {
-        $artifacts = $result['artifacts'];
         $file = $artifacts['evidence'];
         $this->requireBytes($file);
-        if (isset($artifacts['completion'])) {
+        if ($requireCompletion && isset($artifacts['completion'])) {
             $this->requireBytes($artifacts['completion']);
         }
         $original = Aut017Package::descriptor($artifacts['production']);
@@ -138,36 +137,40 @@ final readonly class Aut017History
         $rows = $registered = [];
         foreach ($requests as $request) {
             $row = $db->execute(
-                'SELECT j.status,r.result FROM aut_jobs j
+                'SELECT j.status,j.question_count,j.issued_conditions,r.result FROM aut_jobs j
                 LEFT JOIN aut_registration_results r ON r.id=j.registration_result_id WHERE j.request_uuid=?',
                 [$request],
             )->fetch('assoc');
             if ($row === false) {
                 throw new DriveFailure('aut017_prior_pending', retryable: true);
             }
-            if ($row['status'] === 'ABANDONED') {
-                throw new DriveFailure('aut017_prior_unverified', retryable: true);
-            }
-            if (!is_string($row['result'])) {
+            $result = is_string($row['result']) ? QueueDocument::decode($row['result']) : [];
+            if (!$result && $row['status'] !== 'ABANDONED') {
                 throw new DriveFailure('aut017_prior_pending', retryable: true);
             }
-            $result = QueueDocument::decode($row['result']);
-            if (
-                ($result['aut017'] ?? null) !== Aut017Registration::FORMAT
-                || !($result['artifacts']['verified'] ?? false)
-            ) {
-                throw new DriveFailure('aut017_prior_unverified', retryable: true);
-            }
             try {
-                $originals = $this->originals($result);
+                if (self::terminal($row, $result)) {
+                    $recovery = Aut017Jobs::conditions($row)['comparison_recovery'] ?? [];
+                    QueueDocument::check(isset($recovery['artifacts']['production'])
+                        && $recovery['missing'] === null && $recovery['reason'] === null, 'aut017_prior_unverified');
+                    $originals = $this->originals($recovery['artifacts']);
+                    QueueDocument::check(
+                        count($originals['rows']) === (int)$row['question_count'],
+                        'aut017_prior_unverified',
+                    );
+                } else {
+                    QueueDocument::check(($result['aut017'] ?? null) === Aut017Registration::FORMAT
+                        && ($result['artifacts']['verified'] ?? false), 'aut017_prior_unverified');
+                    $originals = $this->originals($result['artifacts']);
+                }
             } catch (DriveFailure) {
                 throw new DriveFailure('aut017_prior_unverified', retryable: true);
             }
             foreach ($originals['rows'] as $number => $row) {
                 $rows["same-day/$request/$number"] = $row;
                 $local = sprintf('P%04d', $number);
-                $code = ImportPlan::codeForLocalQuestion($result['package_id'], $local);
-                foreach ($result['registered'] as $version) {
+                foreach ($result['registered'] ?? [] as $version) {
+                    $code = ImportPlan::codeForLocalQuestion($result['package_id'], $local);
                     if ($version['question_code'] === $code) {
                         $registered[$code . '/1'] = ImportPackage::digest(
                             Aut017Comparison::projection(array_diff_key($row, ['learning_goal' => true])),
@@ -186,47 +189,67 @@ final readonly class Aut017History
      */
     public function append(Connection $db, array $projection, string $date, string $environment): array
     {
-        $closed = $db->execute("SELECT request_uuid,question_count,issued_conditions FROM aut_jobs
-            WHERE scheduled_on<? AND status='ABANDONED' AND issued_revision_id IS NOT NULL
-            ORDER BY scheduled_on,id", [$date]);
-        while ($row = $closed->fetch('assoc')) {
-            $conditions = Aut017Jobs::conditions($row);
-            QueueDocument::check(($conditions['closed']['check']['state'] ?? null) === 'ABSENT'
-                && ($conditions['environment'] ?? null) === $environment, 'aut017_prior_unverified');
-            if (isset($conditions['confirmed_at'])) {
-                $scope = 'aut017-' . $row['request_uuid'];
-                $count = (int)$row['question_count'];
-                QueueDocument::check($count >= 1 && $count <= 500, 'aut017_original');
-                $projection['incomplete'][] = [
-                    'request_id' => $scope, 'run_id' => $scope, 'attempt_id' => 'NO-SUBMISSION',
-                    'missing' => 'evidence', 'recovered' => [],
-                    'unconfirmed' => array_map(static fn(int $n): string => sprintf('P%04d', $n), range(1, $count)),
-                ];
-            }
-        }
-        $receipts = $db->execute('SELECT r.id,r.result FROM aut_jobs j JOIN aut_registration_results r
-            ON r.id=j.registration_result_id WHERE j.scheduled_on<?
-            ORDER BY j.scheduled_on,j.id', [$date])->fetchAll('assoc');
-        foreach ($receipts as $receipt) {
-            $result = QueueDocument::decode($receipt['result']);
+        $jobs = $db->execute("SELECT j.request_uuid,j.question_count,j.status,j.issued_conditions,r.id,r.result
+            FROM aut_jobs j LEFT JOIN aut_registration_results r ON r.id=j.registration_result_id
+            WHERE j.scheduled_on<? AND j.issued_revision_id IS NOT NULL
+                AND (j.status='ABANDONED' OR r.id IS NOT NULL)
+            ORDER BY j.scheduled_on,j.id", [$date]);
+        while ($job = $jobs->fetch('assoc')) {
+            $result = is_string($job['result']) ? QueueDocument::decode($job['result']) : [];
             if (($result['error'] ?? null) === 'aut017_simulated') {
                 continue;
             }
-            QueueDocument::check(($result['aut017'] ?? null) === Aut017Registration::FORMAT
-                && ($result['artifacts']['verified'] ?? false), 'aut017_prior_unverified');
-            QueueDocument::check($result['environment'] === $environment, 'environment');
-            $registered = $db->execute('SELECT a.production_id,q.code,v.version_no,v.id
-                FROM aut_preregistration_reviews a
-                JOIN question_versions v ON v.id=a.question_version_id JOIN questions q ON q.id=v.question_id
-                WHERE a.result_id=?', [$receipt['id']])->fetchAll('assoc');
-            $mapped = array_column($registered, null, 'production_id');
-            $file = $result['artifacts']['evidence'];
-            $originals = $this->originals($result);
+            $raw = Aut017Jobs::conditions($job);
+            QueueDocument::check(($raw['environment'] ?? null) === $environment, 'environment');
+            $scope = 'aut017-' . $job['request_uuid'];
+            $mapped = [];
+            $terminal = self::terminal($job, $result);
+            if ($terminal) {
+                $record = $raw['comparison_recovery'] ?? [];
+                $file = $record['artifacts']['evidence'] ?? null;
+                $attempt = isset($record['attempt']) ? 'aut017-' . $record['attempt'] : 'NO-VERIFIED-EVIDENCE';
+                $originals = ['rows' => []];
+                $missing = 'evidence';
+                if ($file !== null && isset($record['artifacts']['production'])) {
+                    try {
+                        $originals = $this->originals($record['artifacts'], requireCompletion: false);
+                        $missing = $record['missing'];
+                    } catch (DriveFailure) {
+                        // Keep these slots unconfirmed until the retained files can be read again.
+                    }
+                }
+                $count = (int)$job['question_count'];
+                QueueDocument::check($count >= 1 && $count <= 500, 'aut017_original');
+                $codes = static fn(array $numbers): array => array_map(
+                    static fn(int $n): string => sprintf('P%04d', $n),
+                    array_values($numbers),
+                );
+                $recovered = $codes(array_keys($originals['rows']));
+                $unconfirmed = $codes(array_diff(range(1, $count), array_keys($originals['rows'])));
+                if ($missing !== null || $unconfirmed !== [] || isset($record['reason'])) {
+                    $projection['incomplete'][] = [
+                        'request_id' => $scope, 'run_id' => $scope, 'attempt_id' => $attempt,
+                        'missing' => $missing, 'recovered' => $recovered, 'unconfirmed' => $unconfirmed,
+                    ];
+                }
+            } else {
+                QueueDocument::check(($result['aut017'] ?? null) === Aut017Registration::FORMAT
+                    && ($result['artifacts']['verified'] ?? false), 'aut017_prior_unverified');
+                QueueDocument::check($result['environment'] === $environment, 'environment');
+                $registered = $db->execute('SELECT a.production_id,q.code,v.version_no,v.id
+                    FROM aut_preregistration_reviews a
+                    JOIN question_versions v ON v.id=a.question_version_id JOIN questions q ON q.id=v.question_id
+                    WHERE a.result_id=?', [$job['id']])->fetchAll('assoc');
+                $mapped = array_column($registered, null, 'production_id');
+                $file = $result['artifacts']['evidence'];
+                $attempt = 'aut017-' . $result['package_id'];
+                $originals = $this->originals($result['artifacts']);
+            }
             foreach ($originals['rows'] as $number => $row) {
                 $local = sprintf('P%04d', $number);
                 $identity = [
-                    'environment' => $environment, 'request_id' => 'aut017-' . $result['request_id'],
-                    'run_id' => 'aut017-' . $result['request_id'], 'attempt_id' => 'aut017-' . $result['package_id'],
+                    'environment' => $environment, 'request_id' => $scope,
+                    'run_id' => $scope, 'attempt_id' => $attempt,
                     'production_id' => $local, 'revision' => $originals['revisions'][$number],
                     'sha256' => ImportPackage::digest($row), 'learning_goal' => $row['learning_goal'],
                     'original' => ['id' => $file['id'], 'version' => $file['version'],
@@ -245,13 +268,24 @@ final readonly class Aut017History
                         continue;
                     }
                 }
-                $state = $originals['states'][$number];
-                $projection['rows'][] = ['state' => $state === 'FAIL' ? 'FAIL' : 'HELD'] + $identity + $row;
+                $state = !$terminal && $originals['states'][$number] === 'FAIL' ? 'FAIL' : 'HELD';
+                $projection['rows'][] = ['state' => $state] + $identity + $row;
             }
         }
         $projection['counts'] = array_count_values(array_column($projection['rows'], 'state'));
         $projection['mapped_count'] = count($projection['registered_originals']);
 
         return $projection;
+    }
+
+    /**
+     * @param array<string,mixed> $job Current execution.
+     * @param array<string,mixed> $result Immutable registration result.
+     */
+    private static function terminal(array $job, array $result): bool
+    {
+        return $job['status'] === 'ABANDONED' || ($job['status'] === 'FAILED'
+            && ($result['aut017'] ?? null) === Aut017Registration::FORMAT
+            && !($result['artifacts']['verified'] ?? false));
     }
 }
