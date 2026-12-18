@@ -46,20 +46,23 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
             return $handler->handle($request);
         }
         $catalog = $request->getParam('controller') === 'Catalog';
+        $public = $catalog || $request->getParam('controller') === 'Announcements';
         $token = $request->getCookie(MemberSessions::COOKIE);
         if ($catalog && $token === null && (!MemberAdmission::required() || ReleaseMode::guest())) {
             return $handler->handle($request)->withAddedHeader('Vary', 'Cookie');
         }
-        if (!$catalog && !preg_match($pattern, $request->getPath())) {
+        if (!$public && !preg_match($pattern, $request->getPath())) {
             return $handler->handle($request);
         }
         $login = $request->getParam('controller') === 'MemberAccess'
             && in_array($request->getParam('action'), ['index', 'start', 'callback', 'consent', 'logout'], true);
         try {
             $response = ReleaseMode::guest() ? $handler->handle($request) : (MemberAdmission::required()
-                ? $this->admitted($request, $handler, $catalog, $token, $login)
+                ? $this->admitted($request, $handler, $public, $token, $login)
                 : ($login ? LoginSessionFiles::request($request->getSession(), fn() => $handler->handle($request))
-                    : $handler->handle($catalog ? $this->memberNavigation($request, $token) : $request)));
+                    : $handler->handle(
+                        $public && $token !== null ? $this->memberNavigation($request, $token) : $request,
+                    )));
         } catch (Throwable $exception) {
             $status = $exception instanceof HttpException ? $exception->getCode() : 500;
             if ($exception instanceof MemberAuthException) {
@@ -112,7 +115,7 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
             $response = $response->withHeader('Referrer-Policy', 'no-referrer');
         }
 
-        return $catalog ? $response->withAddedHeader('Vary', 'Cookie')
+        return $public ? $response->withAddedHeader('Vary', 'Cookie')
             : $response->withHeader('X-Robots-Tag', 'noindex');
     }
 
@@ -120,7 +123,7 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
     private function admitted(
         ServerRequest $request,
         RequestHandlerInterface $handler,
-        bool $catalog,
+        bool $public,
         mixed $token,
         bool $login,
     ): ResponseInterface {
@@ -129,7 +132,7 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
             throw new MemberAuthException(MemberAuthStatus::StorageUnavailable);
         }
 
-        $dispatch = function () use ($request, $handler, $catalog, $token, $db): ResponseInterface {
+        $dispatch = function () use ($request, $handler, $public, $token, $db): ResponseInterface {
             $path = $request->getPath();
             $deferred = ($path === '/account/withdrawal/confirm'
                 && WithdrawalReauthentication::finalizationEnabled($db))
@@ -148,7 +151,7 @@ final class PracticeResponseMiddleware implements MiddlewareInterface
                 }
             }
 
-            $prepared = $catalog && $token !== null ? $this->memberNavigation($request, $token) : $request;
+            $prepared = $public && $token !== null ? $this->memberNavigation($request, $token) : $request;
 
             return $handler->handle($prepared);
         };

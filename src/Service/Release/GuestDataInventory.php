@@ -8,12 +8,13 @@ use RuntimeException;
 
 final class GuestDataInventory
 {
-    private const SCHEMA = '26a9ce4654ff61999bc6aa2729556ff672988b534e381fc3846fda5eddedc357';
+    private const SCHEMA = 'f6505d449937108c5391f7f2bb6bbfc91fb98dfb365db500916abecca92202a6';
     public const CATALOG_MIGRATION = '20261213000001';
     public const CATALOG_RECEIPT_MIGRATION = '20261215000001';
     public const CATEGORY_ICON_MIGRATION = '20261216000001';
     public const AUT_PRODUCTION_MIGRATION = '20261217000001';
-    public const CATALOG_GENERATION = 22;
+    public const ANNOUNCEMENTS_MIGRATION = '20261217000002';
+    public const LATEST_GENERATION = 23;
     public const CATALOG_COLUMNS = [
         'catalog_import_batches' => 8, 'catalog_import_items' => 13, 'certification_profiles' => 8,
         'exam_occurrences' => 19, 'exam_version_profiles' => 25, 'material_images' => 11,
@@ -64,6 +65,7 @@ final class GuestDataInventory
         self::CATALOG_RECEIPT_MIGRATION => 'EnableCatalogImportReceipts',
         self::CATEGORY_ICON_MIGRATION => 'AddCategoryIcon',
         self::AUT_PRODUCTION_MIGRATION => 'CreateAutProduction',
+        self::ANNOUNCEMENTS_MIGRATION => 'CreateAnnouncements',
     ];
 
     /** Hash schema metadata only. View replacement, unknown tables and column drift fail closed. */
@@ -85,7 +87,7 @@ final class GuestDataInventory
             IS_NULLABLE, COLUMN_KEY, EXTRA, COLLATION_NAME FROM information_schema.COLUMNS
             WHERE TABLE_SCHEMA=DATABASE() ORDER BY BINARY TABLE_NAME, ORDINAL_POSITION')->fetchAll('num');
         $digest = hash('sha256', serialize($columns));
-        if (count($columns) !== 562 + 7 || $digest !== self::SCHEMA) {
+        if (count($columns) !== 571 + 7 || $digest !== self::SCHEMA) {
             throw new RuntimeException('Guest database column inventory mismatch.');
         }
 
@@ -100,10 +102,10 @@ final class GuestDataInventory
     public static function history(Mysql $writer, bool $baseline = false, ?int $expectedGeneration = null): array
     {
         $rows = $writer->execute('SELECT /*+ MAX_EXECUTION_TIME(2000) */ version,migration_name,plugin,breakpoint
-            FROM cake_migrations ORDER BY version LIMIT 23')->fetchAll('num');
+            FROM cake_migrations ORDER BY version LIMIT 24')->fetchAll('num');
         $count = count($rows);
-        $generation = $expectedGeneration ?? ($baseline ? $count : self::CATALOG_GENERATION);
-        $expected = in_array($generation, [16, 17, 18, 19, 20, 21, self::CATALOG_GENERATION], true)
+        $generation = $expectedGeneration ?? ($baseline ? $count : self::LATEST_GENERATION);
+        $expected = in_array($generation, [16, 17, 18, 19, 20, 21, 22, self::LATEST_GENERATION], true)
             ? array_slice(self::MIGRATIONS, 0, $generation, true) : [];
         if (
             $count !== $generation || array_column($rows, 1, 0) !== $expected || count($rows) !== count($expected)
@@ -129,7 +131,7 @@ final class GuestDataInventory
      *
      * @return list<string>
      */
-    public static function tables(int $generation = self::CATALOG_GENERATION): array
+    public static function tables(int $generation = self::LATEST_GENERATION): array
     {
         $base = [...self::EMPTY_TABLES, ...self::OTHER_TABLES];
 
@@ -139,7 +141,8 @@ final class GuestDataInventory
             19, 20, 21 => [
                 ...$base, ...self::REGISTRATION_TABLES, ...array_keys(self::CATALOG_COLUMNS),
             ],
-            self::CATALOG_GENERATION => [...self::tables(21), ...array_keys(self::AUT_PRODUCTION_COLUMNS)],
+            22 => [...self::tables(21), ...array_keys(self::AUT_PRODUCTION_COLUMNS)],
+            self::LATEST_GENERATION => [...self::tables(22), 'announcements'],
             default => throw new RuntimeException('Guest migration generation is unapproved.'),
         };
     }
@@ -155,6 +158,13 @@ final class GuestDataInventory
     public static function autProductionInstalled(Mysql $db): bool
     {
         return $db->execute('SELECT 1 FROM cake_migrations WHERE version=?', [self::AUT_PRODUCTION_MIGRATION])
+            ->fetchColumn(0) !== false;
+    }
+
+    /** Check whether the announcements migration is recorded. */
+    public static function announcementsInstalled(Mysql $db): bool
+    {
+        return $db->execute('SELECT 1 FROM cake_migrations WHERE version=?', [self::ANNOUNCEMENTS_MIGRATION])
             ->fetchColumn(0) !== false;
     }
 
@@ -209,6 +219,10 @@ final class GuestDataInventory
                     AND BINARY action IN ('aut-production-reserve','aut-production-change','aut-production-cancel',
                         'aut-production-retry','aut-production-stop','aut-production-resume',
                         'aut-production-disable','aut-production-enable','aut-production-limit'))
+                OR (BINARY action IN ('announcement-draft','announcement-publish','announcement-stop') AND (
+                    target_type IS NULL AND target_id IS NULL AND BINARY result='DENIED'
+                    OR BINARY target_type='announcements' AND target_id IS NOT NULL AND BINARY result='OK'
+                ))
                 OR (target_id IS NOT NULL AND BINARY result='OK' AND (
                     BINARY target_type='aut_jobs' AND BINARY action IN ('aut-production-reserve',
                         'aut-production-change','aut-production-cancel','aut-production-retry')

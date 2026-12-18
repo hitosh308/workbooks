@@ -29,17 +29,27 @@ if (!$guestRelease) {
             'label' => 'メインナビゲーション', 'class' => 'ui-main-nav d-none d-md-block',
             'items' => $items, 'icons' => $mainNavigationIcons,
         ]) ?>
-        <?php if (!$guestRelease && is_string($memberLogoutContext)) : ?>
-            <nav aria-label="アカウント" class="d-flex align-items-center flex-wrap">
-                <?= $this->Html->link('会員設定', '/account/settings', ['class' => 'nav-link px-2 py-2']) ?>
-                <?= $this->Form->postButton('ログアウト', '/account/logout', [
-                    'class' => 'btn btn-sm btn-outline-secondary',
-                    'data' => ['account_context' => $memberLogoutContext],
-                ]) ?>
-            </nav>
-        <?php elseif (!$guestRelease) : ?>
-            <?= $this->element('ui/navigation', ['label' => 'アカウント', 'items' => [$account]]) ?>
-        <?php endif; ?>
+        <div class="ui-header-actions d-flex align-items-center">
+            <?php if (!$guestRelease && is_string($memberLogoutContext)) : ?>
+                <nav aria-label="アカウント" class="d-flex align-items-center flex-wrap">
+                    <?= $this->Html->link('会員設定', '/account/settings', ['class' => 'nav-link px-2 py-2']) ?>
+                    <?= $this->Form->postButton('ログアウト', '/account/logout', [
+                        'class' => 'btn btn-sm btn-outline-secondary',
+                        'data' => ['account_context' => $memberLogoutContext],
+                    ]) ?>
+                </nav>
+            <?php elseif (!$guestRelease) : ?>
+                <?= $this->element('ui/navigation', ['label' => 'アカウント', 'items' => [$account]]) ?>
+            <?php endif; ?>
+            <a href="<?= h($this->Url->build('/announcements')) ?>" aria-label="お知らせ"
+               <?= str_starts_with($this->getRequest()->getPath(), '/announcements') ? 'aria-current="page"' : '' ?>
+               class="btn ui-header-bell d-inline-flex align-items-center justify-content-center">
+                <svg class="ui-nav-icon" aria-hidden="true" focusable="false" width="22" height="22" viewBox="0 0 24 24"
+                     fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9 M10 21a2 2 0 0 0 4 0"/>
+                </svg>
+            </a>
+        </div>
     </div>
 </header>
 <main id="main-content" class="container ui-main py-4 py-md-5" tabindex="-1">

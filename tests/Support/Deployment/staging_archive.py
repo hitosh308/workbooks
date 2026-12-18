@@ -593,14 +593,16 @@ sql(f"""
             'publication',JSON_OBJECT('zip_original',JSON_OBJECT('size',{len(issue_bytes)},'sha256Checksum','{issue_digest}'))),
         'ISSUING');
 """.encode())
+sql(b"""INSERT INTO announcements(category,title,body,starts_at,status,modified)
+    VALUES ('maintenance','Backup announcement','Fixture','2030-12-17 00:00:00','PUBLISHED',UTC_TIMESTAMP(6));""")
 catalog_record = backup("manual")
 catalog_id = catalog_record["backup_id"]
 backup("restore", catalog_id)
 restored_catalog = private / "archive-restores" / catalog_id
 assert (restored_catalog / image.relative_to(sandbox)).read_bytes() == image_bytes
 catalog_manifest = json.loads((restored_catalog / private.name / "backup-archive-work/manifest.json").read_text())
-assert catalog_manifest["migration"].split(",")[-1] == "20261217000001"
-assert len(catalog_manifest["migration"].split(",")) == 22
+assert catalog_manifest["migration"].split(",")[-1] == "20261217000002"
+assert len(catalog_manifest["migration"].split(",")) == 23
 aut_manifest = restored_catalog / private.name / "backup-archive-work/aut017-preservation.json"
 aut_record = json.loads(aut_manifest.read_text())
 assert aut_record["unconfirmed"][job_id] == ["ISSUING"] and aut_record["temporary_work"] is True
@@ -611,8 +613,9 @@ sql((restored_catalog / private.name / "backup-archive-work/database.sql").read_
     name=restore_db, client="restore")
 assert sql(b"SELECT COUNT(*) FROM cake_migrations;"
            b"SELECT m.code,i.status FROM materials m JOIN material_images i ON i.id=m.material_image_id;"
-           b"SELECT enabled,daily_question_limit FROM aut_system_settings;",
-           name=restore_db, client="restore") == b"22\narchive-book\tDRAFT\n0\t50\n"
+           b"SELECT enabled,daily_question_limit FROM aut_system_settings;"
+           b"SELECT title,starts_at,status FROM announcements;",
+           name=restore_db, client="restore") == b"23\narchive-book\tDRAFT\n0\t50\nBackup announcement\t2030-12-17 00:00:00\tPUBLISHED\n"
 isolated_aut_readback = r"""
     require 'config/environment.php';
     require 'vendor/autoload.php';
@@ -633,7 +636,7 @@ assert json.loads(checked.stdout) == {job_id: ["ISSUING"]}
 sql(f"UPDATE aut_jobs SET question_count=2 WHERE request_uuid='{job_id}'".encode(), name=restore_db, client="restore")
 changed = subprocess.run(isolated_aut_command, cwd=root, env=isolated_aut_env, capture_output=True)
 assert changed.returncode != 0 and b"aut017_backup_mismatch" in changed.stdout + changed.stderr
-print("PASS staging generation 22 archive: AUT settings, draft and image, missing and altered image rejection")
+print("PASS staging generation 23 archive: announcements, AUT settings, draft and image, missing and altered image rejection")
 
 # An orphan from an interrupted registration must stop both backup and the coordinator.
 orphan = image.parent / ("material-" + "f" * 64 + ".png")

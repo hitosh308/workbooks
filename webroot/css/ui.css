@@ -95,6 +95,13 @@ select:focus-visible, textarea:focus-visible, summary:focus-visible, .form-contr
     gap: .125rem;
 }
 .ui-nav-icon { flex: none; }
+.ui-header-bell { min-width: var(--ui-touch); color: var(--ui-navy); }
+.ui-header-bell:hover, .ui-header-bell[aria-current="page"] { background: var(--ui-surface); color: var(--ui-action); }
+.announcement-body { white-space: pre-wrap; }
+@media (max-width: 767.98px) {
+    .ui-header .ui-header-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+    .ui-header-actions { max-width: 12rem; justify-self: end; }
+}
 .ui-bottom-nav {
     position: sticky;
     bottom: 0;

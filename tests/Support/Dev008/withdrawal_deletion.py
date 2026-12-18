@@ -31,7 +31,7 @@ def run(origin, container, executable, fixtures):
 
     schema_size = query("SELECT COUNT(DISTINCT table_name), COUNT(*) FROM information_schema.columns "
                         "WHERE table_schema=DATABASE() AND table_name NOT IN ('cake_migrations','cake_seeds')")
-    assert schema_size == "60\t562", schema_size
+    assert schema_size == "61\t571", schema_size
     member, generation = query(
         "SELECT id, incarnation_uuid FROM members WHERE email='changed@example.invalid'"
     ).split("\t")
@@ -50,7 +50,7 @@ def run(origin, container, executable, fixtures):
               "exam_questions,exam_question_domains,question_version_sources,quality_reviews,quality_review_items,"
               "exam_domain_knowledge_items,exam_version_sources,media_assets,question_version_media,policy_versions,admins,admin_sessions,import_batches,publication_events,"
               "materials,material_exam_versions,material_links,"
-              "aut_system_settings,aut_profiles,aut_profile_revisions,aut_jobs,aut_job_attempts EXTENDED")
+              "aut_system_settings,aut_profiles,aut_profile_revisions,aut_jobs,aut_job_attempts,announcements EXTENDED")
 
     # A member and an administrator may have the same numeric ID in separate identity domains.
     query(f"""
@@ -70,6 +70,10 @@ def run(origin, container, executable, fixtures):
                 UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
         INSERT INTO admin_audit_logs (admin_id,action,target_type,target_id,result,created)
         VALUES ({member},'login','admin',{member},'OK',UTC_TIMESTAMP(6));
+        INSERT INTO announcements (id,category,title,body,starts_at,status,modified)
+        VALUES ({member},'other','Shared announcement','Withdrawal fixture',UTC_TIMESTAMP(),'PUBLISHED',UTC_TIMESTAMP(6));
+        INSERT INTO admin_audit_logs (admin_id,action,target_type,target_id,result,created)
+        VALUES ({member},'announcement-publish','announcements',{member},'OK',UTC_TIMESTAMP(6));
     """)
 
     # Populate every AUT table and give its independent records the member's numeric ID.

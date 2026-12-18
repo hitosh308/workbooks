@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 use App\Service\Admin\AdminAuth;
 use App\Service\Admin\AdminDenied;
+use App\Service\Admin\AnnouncementManagement;
 use App\Service\Admin\CertificationManagement;
 use App\Service\Deletion\MemberAdmission;
 use App\Service\MaterialImages;
@@ -59,7 +60,7 @@ try {
     $version = $writer->execute('SELECT VERSION()')->fetchColumn(0);
     $mode = $argv[1];
     $targets = [16 => 20261206000006, 17 => 20261208000001, 18 => 20261211000001, 19 => 20261213000001,
-        20 => 20261215000001, 21 => 20261216000001];
+        20 => 20261215000001, 21 => 20261216000001, 22 => 20261217000001];
     if ($mode === 'migrate-source') {
         $generation = (int)($argv[2] ?? 0);
         $require(isset($targets[$generation]), 'known source generation');
@@ -232,6 +233,20 @@ try {
             $require($error->getCode() === 409, 'missing revision rejected and audited');
         }
         $edit(['name' => 'After edit', 'revision' => $editor->form($id)['revision']] + $input);
+        $announcements = new AnnouncementManagement($source);
+        foreach (['draft', 'publish'] as $operation) {
+            $admin->importOperation(
+                $token,
+                'announcement-' . $operation,
+                static fn() => $announcements->apply($operation, '', [
+                    'title' => ucfirst($operation), 'category' => 'catalog', 'body' => "First line\nSecond line",
+                    'starts_at' => '2030-12-17T09:00', 'related_url' => '/certifications',
+                ]),
+                password: $operation === 'publish' ? $password : null,
+                targetType: 'announcements',
+                ownerOnly: $operation === 'publish',
+            );
+        }
         GuestDataInventory::check($writer);
         file_put_contents("$work/media.json", json_encode(GuestBackupRecord::media(
             "$work/public",
@@ -251,7 +266,7 @@ try {
             $generation = (int)($argv[2] ?? 0);
             $require(isset($targets[$generation]), 'known legacy snapshot generation');
             $dump = "$work/database-$generation.sql";
-            $deny(static fn() => GuestRestoreSql::inspect($dump, GuestDataInventory::CATALOG_GENERATION), 'legacy dump was accepted as current');
+            $deny(static fn() => GuestRestoreSql::inspect($dump, GuestDataInventory::LATEST_GENERATION), 'legacy dump was accepted as current');
             GuestRestoreSql::import($restore, $dump, $generation);
             GuestSchema::verify($restore, $version, expectedGeneration: $generation);
             GuestDataInventory::check($restore, history: false);
@@ -263,7 +278,7 @@ try {
                     === '<a href="https://example.invalid/book">fixture</a>', 'legacy official HTML preserved');
             }
             echo "MySQL $version. Generation $generation restored exactly, then migrated to generation "
-                . GuestDataInventory::CATALOG_GENERATION . " PASS.\n";
+                . GuestDataInventory::LATEST_GENERATION . " PASS.\n";
 
             return;
         }
@@ -271,13 +286,21 @@ try {
         $dump = "$root/database.sql";
         $altered = "$work/altered.sql";
         file_put_contents($altered, file_get_contents($dump) . "USE dev004_sandbox;\n");
-        $deny(static fn() => GuestRestoreSql::import($restore, $altered, GuestDataInventory::CATALOG_GENERATION), 'cross-database SQL accepted');
+        $deny(static fn() => GuestRestoreSql::import($restore, $altered, GuestDataInventory::LATEST_GENERATION), 'cross-database SQL accepted');
         file_put_contents($altered, file_get_contents($dump) . "INSERT INTO `members` VALUES (1);\n");
-        $deny(static fn() => GuestRestoreSql::import($restore, $altered, GuestDataInventory::CATALOG_GENERATION), 'member SQL accepted');
-        GuestRestoreSql::import($restore, $dump, GuestDataInventory::CATALOG_GENERATION);
-        $require(count(GuestSchema::verify($restore, $version)) === GuestDataInventory::CATALOG_GENERATION, 'restore schema');
+        $deny(static fn() => GuestRestoreSql::import($restore, $altered, GuestDataInventory::LATEST_GENERATION), 'member SQL accepted');
+        GuestRestoreSql::import($restore, $dump, GuestDataInventory::LATEST_GENERATION);
+        $require(count(GuestSchema::verify($restore, $version)) === GuestDataInventory::LATEST_GENERATION, 'restore schema');
         $require((int)$restore->execute('SELECT COUNT(*) FROM admins')->fetchColumn(0) === 1, 'restore owners');
-        $require((int)$restore->execute('SELECT COUNT(*) FROM admin_audit_logs')->fetchColumn(0) === 5, 'restore audit');
+        $require((int)$restore->execute('SELECT COUNT(*) FROM admin_audit_logs')->fetchColumn(0) === 7, 'restore audit');
+        $require(
+            $restore->execute('SELECT title,body,starts_at,related_url,status FROM announcements ORDER BY id')
+                ->fetchAll('num') === [
+                    ['Draft', "First line\nSecond line", '2030-12-17 00:00:00', '/certifications', 'DRAFT'],
+                    ['Publish', "First line\nSecond line", '2030-12-17 00:00:00', '/certifications', 'PUBLISHED'],
+                ] && GuestBackupRecord::counts($restore)['announcements'] === '2',
+            'restored announcement text, publication schedule, link and count',
+        );
         $require($restore->execute("SELECT c.name,c.status,k.code,k.icon_key
             FROM certifications c JOIN certification_categories cc ON cc.certification_id=c.id
             JOIN categories k ON k.id=cc.category_id WHERE c.code='backup-cert-editor'")->fetch('num')
@@ -327,7 +350,7 @@ try {
         );
         $require(is_file($orphan) && is_file($file), 'media inventory preserved both files');
         unlink($orphan);
-        $deny(static fn() => GuestRestoreSql::import($restore, $dump, GuestDataInventory::CATALOG_GENERATION), 'nonempty DB overwritten');
+        $deny(static fn() => GuestRestoreSql::import($restore, $dump, GuestDataInventory::LATEST_GENERATION), 'nonempty DB overwritten');
         mkdir("$work/guest-release");
         mkdir("$work/tmp");
         mkdir("$work/tmp/sessions");

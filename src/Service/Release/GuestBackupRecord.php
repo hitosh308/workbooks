@@ -36,6 +36,9 @@ final class GuestBackupRecord
         if (GuestDataInventory::autProductionInstalled($db)) {
             $tables = [...$tables, ...array_keys(GuestDataInventory::AUT_PRODUCTION_COLUMNS)];
         }
+        if (GuestDataInventory::announcementsInstalled($db)) {
+            $tables[] = 'announcements';
+        }
         $selects = array_map(static fn(string $table): string => "(SELECT COUNT(*) FROM `$table`)", $tables);
         $row = $db->execute('SELECT /*+ MAX_EXECUTION_TIME(10000) */ ' . implode(',', $selects))->fetch('num');
         if (!$row) {
