@@ -355,28 +355,26 @@ final class DriveClient
         if (!DriveSettings::validId($id) || $this->settings->isFolderId($id) || $this->fixed($id) !== null) {
             throw new DriveFailure('target');
         }
-        $fetch = function () use ($id, $target, $expected): array {
+        $role = str_ends_with($expected['name'], '-completion.zip') ? 'completion' : 'evidence';
+        $fetch = function () use ($id, $target, $expected, $role): array {
             $meta = $this->json($this->get(
                 DriveHttp::API . '/' . $id,
                 ['fields' => self::FIELDS . ',owners(emailAddress),lastModifyingUser(emailAddress)'],
                 self::JSON_LIMIT,
             ));
             if (($meta['name'] ?? null) !== $expected['name']) {
-                throw new DriveFailure('changed');
+                Aut017DriveCheck::reject('receipt-read', $role, $expected['version'], $meta['version'] ?? null, [
+                    'name',
+                ]);
             }
 
-            return $this->queueRecord($meta, $id, $target);
+            return $this->queueRecord($meta, $id, $target) + [
+                'name' => $meta['name'], 'parent' => $target['parent'], 'principal' => $target['principal'],
+            ];
         };
         $current = $fetch();
-        $pinned = array_intersect_key($expected, $current);
-        if (!self::matches($pinned, $current) || $current['version'] !== $expected['version']) {
-            throw new DriveFailure('changed', retryable: true);
-        }
-        [$observed, $file] = $this->verified($current, $fetch);
-        if ($observed['version'] !== $current['version']) {
-            fclose($file);
-            throw new DriveFailure('changed', retryable: true);
-        }
+        Aut017DriveCheck::requireMatch('receipt-read', $role, $expected, $current, retryable: true);
+        [$observed, $file] = $this->verified($current, $fetch, $role, 'receipt-readback');
         $body = Utils::streamFor($file);
         try {
             $inspect($body);
@@ -546,14 +544,23 @@ final class DriveClient
      * @param DriveRecord|null $expected
      * @return DriveRecord
      */
-    public function inspectFixed(string $role, Closure $inspect, ?array $expected = null): array
-    {
+    public function inspectFixed(
+        string $role,
+        Closure $inspect,
+        ?array $expected = null,
+        ?string $stage = null,
+    ): array {
         $record = $this->metadata($this->settings->writable($role)['id']);
-        if ($expected !== null && !self::matches($expected, $record)) {
-            throw new DriveFailure('changed');
+        $stage ??= in_array($role, ['aut017-queue', 'aut017-requests'], true) ? 'fixed-read' : null;
+        if ($expected !== null) {
+            if ($stage !== null) {
+                Aut017DriveCheck::requireMatch($stage, $role, $expected, $record);
+            } elseif (!self::matches($expected, $record)) {
+                throw new DriveFailure('changed');
+            }
         }
 
-        return $this->inspectVerified($record, $inspect);
+        return $this->inspectVerified($record, $inspect, $stage !== null ? $role : null, $stage);
     }
 
     /**
@@ -592,15 +599,14 @@ final class DriveClient
                 throw new DriveFailure('integrity');
             }
             $before = $this->metadata($target['id']);
-            if (
-                $expectedBase !== null && (!self::matches($expectedBase, $before)
-                || ($aut017 && $expectedBase['version'] !== $before['version']))
-            ) {
+            if ($aut017 && $expectedBase !== null) {
+                Aut017DriveCheck::requireMatch('update-base', $role, $expectedBase, $before, exactVersion: true);
+            } elseif ($expectedBase !== null && !self::matches($expectedBase, $before)) {
                 throw new DriveFailure('changed');
             }
             if ($verifyOnly || hash_equals($hash, $before['sha256Checksum'])) {
                 return [
-                    'file' => $this->verifyUpdate($before, $hash),
+                    'file' => $this->verifyUpdate($before, $hash, $aut017 ? $role : null),
                     'result' => $verifyOnly ? 'verified' : 'current',
                 ];
             }
@@ -618,6 +624,15 @@ final class DriveClient
             );
             ($this->admit)();
             $beforeWrite?->__invoke();
+            if ($aut017) {
+                Aut017DriveCheck::requireMatch(
+                    'update-before-patch',
+                    $role,
+                    $before,
+                    $this->fetchRecord($target['id']),
+                    exactVersion: true,
+                );
+            }
             $this->http->requireVerificationTime();
             $writeFailure = null;
             try {
@@ -629,7 +644,11 @@ final class DriveClient
                 $writeFailure = $failure;
             }
             try {
-                [$record, $file] = $this->verified($this->fetchRecord($target['id']));
+                [$record, $file] = $this->verified(
+                    $this->fetchRecord($target['id']),
+                    role: $aut017 ? $role : null,
+                    stage: 'update-readback',
+                );
                 fclose($file);
                 if (!hash_equals($record['sha256Checksum'], $hash)) {
                     if ($writeFailure !== null && $writeFailure->retryable && self::matches($before, $record)) {
@@ -637,10 +656,10 @@ final class DriveClient
                     }
                     throw new DriveFailure('integrity');
                 }
-                if (
-                    !self::matches(['id' => $before['id'], 'mimeType' => $before['mimeType'],
-                    'version' => $before['version']], $record)
-                ) {
+                $identity = array_intersect_key($before, ['id' => true, 'mimeType' => true, 'version' => true]);
+                if ($aut017) {
+                    Aut017DriveCheck::requireMatch('update-readback', $role, $identity, $record);
+                } elseif (!self::matches($identity, $record)) {
                     throw new DriveFailure('changed');
                 }
             } catch (DriveFailure $failure) {
@@ -759,17 +778,34 @@ final class DriveClient
      * @param (\Closure():DriveRecord)|null $fetch
      * @return array{DriveRecord,resource}
      */
-    private function verified(array $record, ?Closure $fetch = null): array
-    {
+    private function verified(
+        array $record,
+        ?Closure $fetch = null,
+        ?string $role = null,
+        string $stage = 'readback',
+    ): array {
         $id = $record['id'];
         $response = $this->get(DriveHttp::API . '/' . $id, ['alt' => 'media'], $this->settings->maxBytes());
         $body = $response->getBody();
         try {
-            if ($body->getSize() !== $record['size'] || !hash_equals($record['sha256Checksum'], $this->digest($body))) {
+            $size = $body->getSize();
+            if ($size !== $record['size'] || !hash_equals($record['sha256Checksum'], $this->digest($body))) {
+                if ($role !== null) {
+                    Aut017DriveCheck::reject(
+                        $stage,
+                        $role,
+                        $record['version'],
+                        null,
+                        [$size !== $record['size'] ? 'size' : 'sha256Checksum'],
+                        'integrity',
+                    );
+                }
                 throw new DriveFailure('integrity');
             }
             $after = $fetch === null ? $this->fetchRecord($id) : $fetch();
-            if (!self::matches($record, $after)) {
+            if ($role !== null) {
+                Aut017DriveCheck::requireMatch($stage, $role, $record, $after, retryable: true);
+            } elseif (!self::matches($record, $after)) {
                 throw new DriveFailure('changed');
             }
             $file = $body->detach();
@@ -788,9 +824,13 @@ final class DriveClient
      * @param \Closure(\Psr\Http\Message\StreamInterface):void $inspect Inspect the verified contents.
      * @return DriveRecord
      */
-    private function inspectVerified(array $record, Closure $inspect): array
-    {
-        [$observed, $file] = $this->verified($record);
+    private function inspectVerified(
+        array $record,
+        Closure $inspect,
+        ?string $role = null,
+        ?string $stage = null,
+    ): array {
+        [$observed, $file] = $this->verified($record, role: $role, stage: $stage ?? 'readback');
         $body = Utils::streamFor($file);
         try {
             $inspect($body);
@@ -805,9 +845,9 @@ final class DriveClient
      * @param DriveRecord $record Current metadata for the fixed file.
      * @return DriveRecord
      */
-    private function verifyUpdate(array $record, string $hash): array
+    private function verifyUpdate(array $record, string $hash, ?string $role = null): array
     {
-        [$record, $file] = $this->verified($record);
+        [$record, $file] = $this->verified($record, role: $role, stage: 'update-verify');
         fclose($file);
         if (!hash_equals($record['sha256Checksum'], $hash)) {
             throw new DriveFailure('integrity');

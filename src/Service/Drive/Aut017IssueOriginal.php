@@ -53,12 +53,11 @@ final class Aut017IssueOriginal
         );
         $packages = new Aut017Package($work, $settings->maxBytes());
         $queueRef = $binding['originals']['queue'];
-        QueueDocument::check(
-            $queueFile['id'] === $queueRef['file_id'] && $queueFile['id'] === $settings->id('aut017_queue_file_id')
-            && ($queueRef['version'] === null || $queueFile['version'] === $queueRef['version'])
-            && $queueFile['size'] === $queueRef['size'] && $queueFile['sha256Checksum'] === $queueRef['sha256'],
-            'aut017_issue_mismatch',
-        );
+        QueueDocument::check($queueFile['id'] === $settings->id('aut017_queue_file_id'), 'aut017_issue_mismatch');
+        Aut017DriveCheck::requireMatch('receipt-issued-original', 'aut017-queue', $queueFile, [
+            'id' => $queueRef['file_id'], 'size' => $queueRef['size'], 'sha256Checksum' => $queueRef['sha256'],
+            'version' => $queueRef['version'] ?? $queueFile['version'], 'mimeType' => DriveSettings::JSON,
+        ], 'aut017_issue_mismatch');
         $queue = Aut017Archive::document(
             QueueDocument::readBytes($work . '/' . $packages->requireOriginal($queueFile, 'json'), 8 * $mib),
             'queue',

@@ -1,8 +1,10 @@
 """Read the fixed 08C publication without extracting any archive to disk."""
 
 import io
+import json
 import re
 import stat
+import sys
 import zipfile
 from datetime import timedelta, timezone
 from functools import lru_cache
@@ -102,26 +104,46 @@ def members(raw, names, limit, member_limits=None):
     return data
 
 
-def connector_file(observed, raw, expected_id, parent, name, mime):
-    c.require(expected_id == observed["id"] and DRIVE_ID.fullmatch(expected_id)
-              and observed["parents"] == [parent] and observed["name"] == name and observed["mimeType"] == mime
-              and observed.get("trashed", False) is False, f"{name}: Drive observation mismatch")
-    if observed.get("version") is not None:
-        c.require(VERSION.fullmatch(observed["version"]), f"{name}: invalid observed version")
-    if observed.get("size") is not None:
-        c.require(str(observed["size"]) == str(len(raw)), f"{name}: observed size mismatch")
-    if observed.get("sha256Checksum") is not None:
-        c.require(observed["sha256Checksum"] == c.sha(raw), f"{name}: observed hash mismatch")
+def drive_check(stage, role, expected, observed, mismatches):
+    if mismatches:
+        def safe_version(value):
+            return value if isinstance(value, str) and VERSION.fullmatch(value) else None
+
+        print(json.dumps({"event": "aut017_drive_changed", "stage": stage, "role": role,
+                          "expected_version": safe_version(expected), "observed_version": safe_version(observed),
+                          "mismatches": mismatches}), file=sys.stderr)
+        raise ValueError(f"{stage}: {', '.join(mismatches)} mismatch")
 
 
-def fixed_file(observed, after, raw, expected_id, parent, environment, name, mime):
-    for entry in (observed, after):
-        connector_file(entry, raw, expected_id, parent, name, mime)
-        props = entry.get("properties") or {}
-        c.require(props.get("workbooks_environment", environment) == environment, "Drive environment mismatch")
-    versions = {row["version"] for row in (observed, after) if row.get("version") is not None}
-    c.require(len(versions) <= 1, f"{name}: Drive version changed")
-    return versions
+def connector_file(observed, raw, expected_id, parent, name, mime, environment, stage, role, base=None):
+    version = observed.get("version")
+    props = observed.get("properties") or {}
+    fields = {
+        "id": expected_id == observed.get("id") and DRIVE_ID.fullmatch(expected_id),
+        "parents": observed.get("parents") == [parent],
+        "name": observed.get("name") == name,
+        "mimeType": observed.get("mimeType") == mime,
+        "trashed": observed.get("trashed", False) is False,
+        "environment": isinstance(props, dict) and props.get("workbooks_environment", environment) == environment,
+        "size": observed.get("size") is None or str(observed["size"]) == str(len(raw)),
+        "sha256Checksum": observed.get("sha256Checksum") is None or observed["sha256Checksum"] == c.sha(raw),
+        "version": version is None or isinstance(version, str) and VERSION.fullmatch(version)
+        and (base is None or int(version) >= int(base)),
+    }
+    drive_check(stage, role, base, version, [field for field, matches in fields.items() if not matches])
+
+
+def observed_file(before, after, raw, expected_id, parent, name, mime, environment, stage, role):
+    connector_file(before, raw, expected_id, parent, name, mime, environment, stage, role)
+    base, current = before.get("version"), after.get("version")
+    connector_file(after, raw, expected_id, parent, name, mime, environment, stage, role, base)
+    if base is not None and current is not None and base != current:
+        # Both observations must identify the downloaded bytes when their versions differ.
+        drive_check(stage, role, base, current, [
+            field for field in ("size", "sha256Checksum")
+            if before.get(field) is None or after.get(field) is None
+        ])
+    return current if current is not None else base
 
 
 def scopes(request, authoring, coverage):
@@ -201,15 +223,19 @@ class Day:
             ("queue", queue_raw, "aut017-queue.json", "application/json"),
             ("day", day_raw, "aut017-requests.zip", "application/zip"),
         ):
-            versions[kind] = fixed_file(*observation[kind], raw, trust[kind + "_id"], trust["parent_id"], env, name, mime)
+            versions[kind] = observed_file(
+                *observation[kind], raw, trust[kind + "_id"], trust["parent_id"], name, mime, env, "publication-read", kind
+            )
         queue = c.parse(queue_raw)
         schema("content/aut017-queue-1.schema.json", queue)
         date = c.instant(started).astimezone(JST).date().isoformat()
         c.require(c.fields(queue, CONTEXT) == {"environment": env, "production_date": date}, "wrong environment/JST day")
         day_ref = queue["day_zip"]
         c.require(c.fields(day_ref, ("size", "sha256", "file_id")) ==
-                  c.file_record(day_raw) | {"file_id": trust["day_id"]}
-                  and versions["day"] <= {day_ref["version"]}, "day ZIP reference mismatch")
+                  c.file_record(day_raw) | {"file_id": trust["day_id"]}, "day ZIP reference mismatch")
+        first_day_version = observation["day"][0].get("version") or versions["day"]
+        if first_day_version is not None and int(first_day_version) < int(day_ref["version"]):
+            drive_check("day ZIP reference", "day", day_ref["version"], first_day_version, ["version"])
         entries = queue["requests"]
         c.require(sum(row["question_count"] for row in entries) <= 500
                   and len({row["request_uuid"] for row in entries}) == len(entries), "day reservation bounds")
@@ -265,7 +291,7 @@ class Day:
                       and request["settings"]["exam_version_code"] == request["exam"]
                       and c.digest(request["settings"]) == request["profile_sha256"], "request/settings binding mismatch")
             self.requests.append((request, ref["sha256"], scopes(request, authoring, coverage)))
-        queue_ref = c.file_record(queue_raw) | {"file_id": trust["queue_id"], "version": next(iter(versions["queue"]), None)}
+        queue_ref = c.file_record(queue_raw) | {"file_id": trust["queue_id"], "version": versions["queue"]}
         self.originals = {"queue": queue_ref, "day_zip": day_ref, "support": queue["support"]}
         self.observation = observation
         self.started = started

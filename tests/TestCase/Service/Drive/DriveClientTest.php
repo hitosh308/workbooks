@@ -142,7 +142,8 @@ class DriveClientTest extends TestCase
         $this->profile($profile);
 
         $wrongEnvironment = 'production';
-        $this->override = function (RequestInterface $request) use (&$wrongEnvironment): ?array {
+        $version = '1';
+        $this->override = function (RequestInterface $request) use (&$wrongEnvironment, &$version): ?array {
             if (basename($request->getUri()->getPath()) !== 'aut017-queue-file') {
                 return null;
             }
@@ -153,7 +154,7 @@ class DriveClientTest extends TestCase
 
             return [200, [
                 'id' => 'aut017-queue-file', 'trashed' => false, 'parents' => ['support-folder'],
-                'name' => 'aut017-queue.json', 'mimeType' => DriveSettings::JSON, 'version' => '1',
+                'name' => 'aut017-queue.json', 'mimeType' => DriveSettings::JSON, 'version' => $version,
                 'size' => '2', 'sha256Checksum' => hash('sha256', '{}'),
                 'properties' => $wrongEnvironment === '' ? [] : ['workbooks_environment' => $wrongEnvironment],
             ]];
@@ -169,6 +170,18 @@ class DriveClientTest extends TestCase
             self::assertSame('{}', (string)$body);
         });
         self::assertSame('1', $file['version']);
+        $this->write($this->work . '/aut017-queue.json', '{"next":true}');
+        $moveVersion = static function () use (&$version): void {
+            $version = '2';
+        };
+        $this->failure('changed', fn() => $client->update(
+            'aut017-queue',
+            expectedBase: $file,
+            beforeWrite: $moveVersion,
+        ));
+        $later = $client->inspectFixed('aut017-queue', static function (): void {
+        }, $file);
+        self::assertSame('2', $later['version']);
         self::assertSame(0, $this->patches);
 
         $other = $this->private . '/other';

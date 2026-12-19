@@ -191,7 +191,8 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             ]);
 
             $remote = ['aut017-requests-file' => '', 'aut017-queue-file' => ''];
-            $versions = array_fill_keys(array_keys($remote), 1);
+            $versions = ['aut017-requests-file' => 5, 'aut017-queue-file' => 1];
+            $zipReadbacks = 0;
             $sent = $patches = [];
             $mode = 'zip-not-sent';
             $this->override = function (RequestInterface $request) use (
@@ -200,6 +201,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                 &$sent,
                 &$patches,
                 &$mode,
+                &$zipReadbacks,
                 $db,
                 $run,
             ): ?array {
@@ -214,8 +216,8 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                     $this->failure('busy', fn() => $run->exclusive(static fn() => null));
                     $patches[] = $id;
                     $sent[$id][] = (string)$request->getBody();
-                    if ($mode === 'zip-not-sent') {
-                        self::assertTrue($isZip);
+                    if ($mode === 'zip-not-sent' || (!$isZip && $mode === 'queue-not-sent')) {
+                        self::assertSame($mode === 'zip-not-sent', $isZip);
 
                         return [503, ''];
                     }
@@ -236,25 +238,57 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                     return [200, $remote[$id]];
                 }
 
+                $version = $versions[$id];
+                if ($isZip && $version === 6 && ++$zipReadbacks === 2) {
+                    // Return the successful ZIP read-back at v6, then observe metadata-only v7.
+                    $versions[$id]++;
+                }
+
                 return [200, [
                     'id' => $id, 'trashed' => false, 'parents' => ['support-folder'],
                     'name' => $isZip ? 'aut017-requests.zip' : 'aut017-queue.json',
                     'mimeType' => $isZip ? DriveSettings::ZIP : DriveSettings::JSON,
-                    'version' => (string)$versions[$id], 'size' => (string)strlen($remote[$id]),
+                    'version' => (string)$version, 'size' => (string)strlen($remote[$id]),
                     'sha256Checksum' => hash('sha256', $remote[$id]),
                     'properties' => ['workbooks_environment' => 'staging'],
                 ]];
             };
-            foreach (['zip-not-sent', 'queue-unknown'] as $failureMode) {
+            foreach (['zip-not-sent', 'queue-not-sent', 'queue-unknown'] as $failureMode) {
                 $mode = $failureMode;
                 try {
                     $publish();
                     self::fail('Expected interrupted delivery.');
                 } catch (DriveFailure $error) {
-                    self::assertTrue($error->updateUnconfirmed);
+                    self::assertTrue($error->updateUnconfirmed, $error->category);
                 }
                 self::assertSame('ISSUING', $job($dayA)['status']);
                 self::assertSame('ISSUING', $job($dayZ)['status']);
+                if ($failureMode === 'queue-not-sent') {
+                    $conditions = json_decode($job($dayA)['issued_conditions'], true, flags: JSON_THROW_ON_ERROR);
+                    $fixedQueue = $conditions['publication']['queue_original'];
+                    self::assertSame('6', $conditions['publication']['zip_file']['version']);
+                    self::assertSame(7, $versions['aut017-requests-file']);
+                    self::assertSame($conditions['day_sha256'], hash('sha256', $remote['aut017-requests-file']));
+                    self::assertSame('', $remote['aut017-queue-file']);
+                    self::assertSame($fixedQueue['sha256Checksum'], hash('sha256', $sent['aut017-queue-file'][0]));
+                    $clock = $clock->modify('+1 day');
+                    self::assertSame('ABSENT', $reconcile()['state']);
+                    self::assertSame('ISSUING', $job($dayA)['status']);
+                    $clock = $clock->modify('-1 day');
+
+                    $zipBytes = $remote['aut017-requests-file'];
+                    $priorPatches = $patches;
+                    $remote['aut017-requests-file'][0] = 'X';
+                    $this->failure('changed', $publish);
+                    $remote['aut017-requests-file'] = $zipBytes;
+                    $versions['aut017-requests-file'] = 5;
+                    $this->failure('changed', $publish);
+                    $versions['aut017-requests-file'] = 7;
+                    self::assertSame($priorPatches, $patches);
+                    $retryConditions = json_decode($job($dayA)['issued_conditions'], true, flags: JSON_THROW_ON_ERROR);
+                    self::assertSame($conditions['entry'], $retryConditions['entry']);
+                    self::assertSame($conditions['publication'], $retryConditions['publication']);
+                }
                 $system(['enabled' => 0]);
                 self::assertSame('STOPPED', $publish()['state']);
                 if ($failureMode === 'zip-not-sent') {
@@ -308,6 +342,9 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                     'check',JSON_EXTRACT(issued_conditions,'$.recovery_check')))
                 WHERE id IN (?,?)", [$dayA, $dayZ]);
             $mode = 'readback';
+            $versions['aut017-requests-file']++;
+            $versions['aut017-queue-file']++;
+            $remoteVersions = $versions;
             $this->failure('aut017_distribution_unconfirmed', $publish);
             self::assertSame($files, $remote);
             $queueSha = $priorPublication['queue_original']['sha256Checksum'];
@@ -322,7 +359,10 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             self::assertSame('UNCONFIRMED', $recovered['closed']['check']['state']);
             $clock = $sameDay;
             self::assertSame('ALREADY_ISSUED', $publish()['state']);
-            self::assertSame(['aut017-requests-file', 'aut017-requests-file', 'aut017-queue-file'], $patches);
+            self::assertSame([
+                'aut017-requests-file', 'aut017-requests-file', 'aut017-queue-file', 'aut017-queue-file',
+            ], $patches);
+            self::assertSame($sent['aut017-queue-file'][0], $remote['aut017-queue-file']);
             self::assertSame($sent['aut017-requests-file'][0], $remote['aut017-requests-file']);
             self::assertSame('ABANDONED', $job($dayA)['status']);
             self::assertSame('ABANDONED', $job($dayZ)['status']);
@@ -340,11 +380,13 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             self::assertSame('ALREADY_ISSUED', $publish()['state']);
             self::assertSame($prior, $job($dayA));
             $priorZip = hash('sha256', $remote['aut017-requests-file']);
+            $versions['aut017-requests-file']++;
+            $versions['aut017-queue-file']++;
             $clock = $clock->modify('+1 day');
             self::assertNull((new AutProduction($db))->priorIssuingDay($nextDate));
             self::assertSame('ISSUED', $publish()['state']);
             self::assertSame('ISSUED', $job($nextJob)['status']);
-            self::assertSame(['aut017-requests-file', 'aut017-queue-file'], array_slice($patches, 3));
+            self::assertSame(['aut017-requests-file', 'aut017-queue-file'], array_slice($patches, 4));
             self::assertSame($nextDate, json_decode($remote['aut017-queue-file'], true)['production_date']);
             self::assertSame($priorZip, hash_file('sha256', $this->work . '/aut017-' . $priorZip . '.zip'));
             $this->write($this->work . '/next-day.zip', $remote['aut017-requests-file']);
@@ -551,13 +593,19 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             $onlyDuplicate = $receive();
             self::assertContains('aut017_duplicate_submission', array_column($onlyDuplicate, 'error'), json_encode($onlyDuplicate));
             unset($listing['duplicate']);
+            // Completion bytes are unchanged since the producer recorded its upload receipt.
+            $metadata['fixture-1']['version'] = '2';
+            $listing['fixture-1']['version'] = '2';
             $db->interruption = 'before';
             self::assertSame('database_retry', $receive()[0]['error']);
             self::assertSame(0, (int)$db->execute('SELECT COUNT(*) FROM aut_job_attempts')->fetchColumn(0));
             $db->interruption = 'after';
             $lostCommit = $receive()[0];
             self::assertSame(11, $lostCommit['counts']['registered'], json_encode($lostCommit));
+            $metadata['fixture-1']['version'] = '3';
+            $listing['fixture-1']['version'] = '3';
             self::assertSame($lostCommit, $receive()[0]);
+            self::assertSame(1, (int)$db->execute('SELECT COUNT(*) FROM aut_job_attempts')->fetchColumn(0));
             $listing = $metadata;
             $results = $receive();
             self::assertSame([11, 1, 0, 0, 0, 0], array_column(array_column($results, 'counts'), 'registered'), json_encode($results));
@@ -584,7 +632,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             } finally {
                 $db->rollback(false);
             }
-            $listing['fixture-1']['version'] = '2';
+            $listing['fixture-1']['version'] = '1';
             self::assertSame('aut017_original_conflict', $receive()[0]['error']);
             $listing = $metadata;
             putenv('APP_ENV=staging');
@@ -957,7 +1005,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         self::assertSame('aut017-queue-1', $queue['format']);
         self::assertSame('staging', $queue['environment']);
         self::assertSame($date, $queue['production_date']);
-        self::assertSame('2', $queue['day_zip']['version']);
+        self::assertSame('6', $queue['day_zip']['version']);
         self::assertSame(strlen($bytes), $queue['day_zip']['size']);
         self::assertSame(hash('sha256', $bytes), $queue['day_zip']['sha256']);
         self::assertSame(['a017-sky-observation', 'z017-sky-observation'], array_column($queue['requests'], 'certification'));

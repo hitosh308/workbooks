@@ -170,33 +170,45 @@ final class Aut017Publication
             }
             $zipFile = $client->inspectFixed('aut017-requests', function (StreamInterface $body) use ($zip): void {
                 $this->packages->recoverMissing($zip, 'zip', $body);
-            });
+            }, $publication['zip_file'] ?? null, stage: 'reconcile-past');
             $queueFile = $client->inspectFixed('aut017-queue', function (StreamInterface $body) use ($queue): void {
                 if ($queue !== null) {
                     $this->packages->recoverMissing($queue, 'json', $body);
                 }
-            });
+            }, stage: 'reconcile-past');
             $this->packages->requireOriginal($zip, 'zip');
             if ($queue !== null) {
                 $this->packages->requireOriginal($queue, 'json');
             }
-            $verifiedZip = $client->inspectFixed('aut017-requests', static function (): void {
-            }, $zipFile);
-            QueueDocument::check(Aut017Quality::same($zipFile, $verifiedZip), 'changed');
+            $zipFile = $client->inspectFixed('aut017-requests', static function (): void {
+            }, $zipFile, stage: 'reconcile-past');
             $remote = ['zip' => $zipFile, 'queue' => $queueFile];
             $zipMatches = self::transferred($zip, $publication['zip_base'], $zipFile);
             if ($queue !== null && self::transferred($queue, $publication['queue_base'], $queueFile)) {
-                QueueDocument::check(
-                    is_string($readyAt) && $zipMatches && Aut017Quality::same($zipFile, $publication['zip_file']),
-                    'changed',
+                QueueDocument::check(is_string($readyAt) && isset($publication['zip_file']), 'aut017_original');
+                $this->requireTransferred(
+                    $zip,
+                    $publication['zip_base'],
+                    $zipFile,
+                    'reconcile-past',
+                    'aut017-requests',
                 );
                 $state = 'CONFIRMED';
             } else {
-                QueueDocument::check(
-                    Aut017Quality::same($queueFile, $publication['queue_base'])
-                        && ($zipMatches || Aut017Quality::same($zipFile, $publication['zip_base'])),
-                    'changed',
+                Aut017DriveCheck::requireMatch(
+                    'reconcile-past',
+                    'aut017-queue',
+                    $publication['queue_base'],
+                    $queueFile,
                 );
+                if (!$zipMatches) {
+                    Aut017DriveCheck::requireMatch(
+                        'reconcile-past',
+                        'aut017-requests',
+                        $publication['zip_base'],
+                        $zipFile,
+                    );
+                }
                 $state = 'ABSENT';
             }
         } catch (DriveFailure $failure) {
@@ -280,6 +292,19 @@ final class Aut017Publication
         return $current['id'] === $base['id'] && $current['mimeType'] === $base['mimeType']
             && $current['size'] === $original['size'] && $current['sha256Checksum'] === $original['sha256Checksum']
             && QueuePublication::newer($current['version'], $base['version']);
+    }
+
+    /**
+     * @param array{size:int,sha256Checksum:string} $original Durable payload.
+     * @param DriveRecord $base Before publication.
+     * @param DriveRecord $current Read-back.
+     */
+    private function requireTransferred(array $original, array $base, array $current, string $stage, string $role): void
+    {
+        Aut017DriveCheck::requireMatch($stage, $role, $original + $base, $current);
+        if (!QueuePublication::newer($current['version'], $base['version'])) {
+            Aut017DriveCheck::reject($stage, $role, $base['version'], $current['version'], ['version']);
+        }
     }
 
     /** @return array<string,mixed> */
@@ -383,9 +408,25 @@ final class Aut017Publication
         $expected = $leader['status'] === 'ABANDONED' && !isset($conditions['confirmed_at'])
             ? (($recovery['state'] ?? null) === 'ABSENT' ? $recovery['remote'] ?? [] : [])
             : ['queue' => $conditions['queue_file'] ?? null, 'zip' => $conditions['publication']['zip_file'] ?? null];
-        QueueDocument::check($conditions['environment'] === $this->settings->environment
-            && Aut017Quality::same($queue, $expected['queue'] ?? [])
-            && Aut017Quality::same($zip, $expected['zip'] ?? []), 'aut017_distribution_unconfirmed');
+        QueueDocument::check(
+            $conditions['environment'] === $this->settings->environment && isset($expected['queue'], $expected['zip'])
+            && array_diff_key($queue, $expected['queue']) === [] && array_diff_key($zip, $expected['zip']) === [],
+            'aut017_distribution_unconfirmed',
+        );
+        Aut017DriveCheck::requireMatch(
+            'previous-distribution',
+            'aut017-queue',
+            $expected['queue'],
+            $queue,
+            'aut017_distribution_unconfirmed',
+        );
+        Aut017DriveCheck::requireMatch(
+            'previous-distribution',
+            'aut017-requests',
+            $expected['zip'],
+            $zip,
+            'aut017_distribution_unconfirmed',
+        );
     }
 
     /**
@@ -528,9 +569,8 @@ final class Aut017Publication
                 });
             }
             $file = $publication['zip_file'];
-            $checkZip = function () use ($client, $file, $verify): void {
-                $observed = $client->inspectFixed('aut017-requests', $verify, $file);
-                QueueDocument::check($observed['version'] === $file['version'], 'changed');
+            $checkZip = function () use ($client, &$file, $verify): void {
+                $file = $client->inspectFixed('aut017-requests', $verify, $file, stage: 'queue-zip-check');
             };
             $checkZip();
             $queue = $this->send(
@@ -585,17 +625,13 @@ final class Aut017Publication
     ): array {
         $name = $this->packages->requireOriginal($original, $extension);
         $current = $client->inspectFixed($role, static function (): void {
-        });
-        QueueDocument::check($current['id'] === $base['id'] && $current['mimeType'] === $base['mimeType'], 'changed');
+        }, stage: 'delivery-read');
         if ($current['size'] === $original['size'] && $current['sha256Checksum'] === $original['sha256Checksum']) {
-            QueueDocument::check(QueuePublication::newer($current['version'], $base['version']), 'changed');
+            $this->requireTransferred($original, $base, $current, 'delivery-read', $role);
 
             return $current;
         }
-        QueueDocument::check(
-            DriveClient::matches($base, $current) && $current['version'] === $base['version'],
-            'changed',
-        );
+        Aut017DriveCheck::requireMatch('delivery-write-base', $role, $base, $current, exactVersion: true);
         $updated = $client->update(
             $role,
             localName: $name,
@@ -603,7 +639,7 @@ final class Aut017Publication
             expectedSource: $original,
             beforeWrite: $beforeWrite,
         )['file'];
-        QueueDocument::check(QueuePublication::newer($updated['version'], $base['version']), 'changed');
+        $this->requireTransferred($original, $base, $updated, 'delivery-readback', $role);
 
         return $updated;
     }
