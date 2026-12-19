@@ -12,6 +12,8 @@ use App\Service\Content\AutQualityRule;
 use App\Service\Content\Queue\Aut017Plan;
 use App\Service\Content\Queue\QueueDocument;
 use Cake\Database\Connection;
+use DateTimeImmutable;
+use DateTimeZone;
 use JsonException;
 
 /** DB operations run with the same singleton lock used by the admin reservation and approval writers. */
@@ -153,6 +155,12 @@ final readonly class Aut017Jobs
         return $row['issued_conditions'] === null
             ? []
             : json_decode($row['issued_conditions'], true, 64, JSON_THROW_ON_ERROR);
+    }
+
+    /** Record AUT-017 events in UTC with the same precision as producer observations. */
+    public static function utcTimestamp(?DateTimeImmutable $time = null): string
+    {
+        return ($time ?? new DateTimeImmutable())->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z');
     }
 
     /** Save a stable reason without closing the reservation. */

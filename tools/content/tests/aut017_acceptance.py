@@ -315,8 +315,10 @@ def run_work(root, vector, drive, ai, cli=False, *, trust=TRUST, started=STARTED
         def inventory():
             return drive.inventory(work.folder, work.prefix)
 
-        context = {"queue_readback": str(queue_path), "queue_observation": observation["queue"][1],
-                   "inventory": inventory()}
+        queue_readback = observation["queue"][1].copy()
+        if queue_readback.get("version") is not None:
+            queue_readback["version"] = str(int(queue_readback["version"]) + 1)
+        context = {"queue_readback": str(queue_path), "queue_observation": queue_readback, "inventory": inventory()}
         try:
             step = action("begin", context) if cli else work.start(context)
         except (ValueError, KeyError) as error:
@@ -428,6 +430,19 @@ class Acceptance(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "compatible allocation"):
             Day(*publication(constrained), TRUST, STARTED)
 
+    def test_input_accepts_monotonic_drive_versions_with_verified_bytes(self):
+        queue, day, observation = publication(specs([1]))
+        observation["day"] = [row | {"version": version} for row, version in zip(observation["day"], ("6", "7"))]
+        observation["queue"] = [row | {"version": version} for row, version in zip(observation["queue"], ("8", "9"))]
+        verified = Day(queue, day, observation, TRUST, STARTED)
+        self.assertEqual(verified.originals["day_zip"], c.parse(queue)["day_zip"])
+        self.assertEqual(verified.originals["queue"]["version"], "9")
+        for rows, reason in ((list(reversed(observation["day"])), "version"),
+                             ([observation["day"][0], observation["day"][1] | {"sha256Checksum": "0"*64}], "sha256Checksum"),
+                             ([observation["day"][0], observation["day"][1] | {"sha256Checksum": None}], "sha256Checksum")):
+            with self.assertRaisesRegex(ValueError, reason):
+                Day(queue, day, observation | {"day": rows}, TRUST, STARTED)
+
     def test_input_tamper_stale_environment_versions_and_zip(self):
         queue, day, observation = publication(specs([1]))
         for bad in (queue+b" ", day+b" "):
@@ -439,7 +454,9 @@ class Acceptance(unittest.TestCase):
                 Day(queue, day, observation, TRUST | overrides, STARTED)
         with self.assertRaises(ValueError):
             Day(queue, day, observation, TRUST, "2031-01-06T15:00:00Z")
-        wrong = observation | {"day": [row | {"version": "2"} for row in observation["day"]]}
+        queue = c.json_bytes(c.parse(queue) | {"day_zip": c.parse(queue)["day_zip"] | {"version": "2"}})
+        wrong = observation | {"queue": [row | {"size": len(queue), "sha256Checksum": c.sha(queue)}
+                                         for row in observation["queue"]]}
         with self.assertRaisesRegex(ValueError, "day ZIP reference"):
             Day(queue, day, wrong, TRUST, STARTED)
         with self.assertRaisesRegex(ValueError, "ZIP member"):
@@ -663,15 +680,16 @@ def write_fixtures(directory):
             (target / "altered-completion.zip").write_bytes(damaged)
 
 
-def intake_fixtures(queue_path, day_path, output, mode):
+def intake_fixtures(queue_path, day_path, output, mode, queue_version):
     """Exercise 08E with server-issued bytes and in-process doubles for AI and Drive."""
     queue, raw = queue_path.read_bytes(), day_path.read_bytes()
     header = c.parse(queue)
     target = header["requests"][0]
     observe = {"queue": [metadata("support-folder", "aut017-queue-file", "aut017-queue.json",
-                                   "application/json", queue, "2")] * 2,
+                                   "application/json", queue, queue_version)] * 2,
                "day": [metadata("support-folder", header["day_zip"]["file_id"], "aut017-requests.zip",
                                  "application/zip", raw, header["day_zip"]["version"])] * 2}
+    observe["day"][1] = observe["day"][1] | {"version": str(int(header["day_zip"]["version"]) + 1)}
     trust = TRUST | {"queue_id": "aut017-queue-file", "day_id": header["day_zip"]["file_id"],
                      "parent_id": "support-folder", "skill_sha": target["skill_sha"],
                      "folder_id": target["submission"]["folder_id"]}
@@ -696,8 +714,8 @@ def intake_fixtures(queue_path, day_path, output, mode):
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "fixtures":
         write_fixtures(Path(sys.argv[2]))
-    elif len(sys.argv) == 6 and sys.argv[1] == "intake":
-        intake_fixtures(*(Path(arg) for arg in sys.argv[2:5]), sys.argv[5])
+    elif len(sys.argv) == 7 and sys.argv[1] == "intake":
+        intake_fixtures(*(Path(arg) for arg in sys.argv[2:5]), *sys.argv[5:7])
     elif len(sys.argv) == 5 and sys.argv[1] == "publication":
         queue, raw = [Path(arg).read_bytes() for arg in sys.argv[2:4]]
         header = c.parse(queue)

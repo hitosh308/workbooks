@@ -11,7 +11,9 @@ from pathlib import Path
 import batch
 import contract as c
 import produce as p
-from aut017_input import Capacity, Day, IDENTITY, JSON_LIMIT, JST, LIMIT, RESOURCES, connector_file, schema, within
+from aut017_input import (
+    Capacity, Day, IDENTITY, JSON_LIMIT, JST, LIMIT, RESOURCES, connector_file, drive_check, observed_file, schema, within,
+)
 import aut017_quality as quality
 
 COMPLETION = "aut017-completion-1"
@@ -260,10 +262,11 @@ class Work:
         queue = self.day["originals"]["queue"]
         observed = data["queue_observation"]
         initial = self.day["drive_observation"]["queue"][0]
-        connector_file(observed, raw, queue["file_id"], initial["parents"][0], initial["name"], initial["mimeType"])
-        c.require(c.file_record(raw) == c.fields(queue, ("size", "sha256"))
-                  and (queue["version"] is None or observed.get("version") in (None, queue["version"])),
-                  "queue changed before production")
+        connector_file(observed, raw, queue["file_id"], initial["parents"][0], initial["name"], initial["mimeType"],
+                       self.request["environment"], "production-begin", "queue", queue["version"])
+        actual = c.file_record(raw)
+        drive_check("production-begin", "queue", queue["version"], observed.get("version"),
+                    [key for key in ("size", "sha256") if actual[key] != queue[key]])
         self.home.mkdir(mode=0o700)
         write(self.state_file("attempt"), self.binding | {"attempt_id": str(uuid.uuid4())})
         requested = quality.official_inputs(self.request["settings"]["official_references"], self.catalog)
@@ -587,11 +590,9 @@ class Work:
         found = inventory(data["inventory"], self.folder, self.prefix)
         ident = found[path.name]["id"]
         before, after = data["observation"]
-        for obs in (before, after):
-            connector_file(obs, raw, ident, self.folder, path.name, ZIP_MIME)
-        versions = {obs["version"] for obs in (before, after) if obs.get("version") is not None}
-        c.require(len(versions) <= 1, "submission version changed")
-        receipt = {"file_id": ident, "version": next(iter(versions), None), "folder_id": self.folder, "name": path.name}
+        version = observed_file(before, after, raw, ident, self.folder, path.name, ZIP_MIME,
+                                self.request["environment"], "submission-readback", kind)
+        receipt = {"file_id": ident, "version": version, "folder_id": self.folder, "name": path.name}
         prepared = p.load(self.state_file("prepared"))
         if kind == "completion":
             c.require(found.keys() == {path.name}, "unexpected concurrent submission")

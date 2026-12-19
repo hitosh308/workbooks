@@ -170,40 +170,54 @@ final class Aut017Publication
             }
             $zipFile = $client->inspectFixed('aut017-requests', function (StreamInterface $body) use ($zip): void {
                 $this->packages->recoverMissing($zip, 'zip', $body);
-            });
+            }, $publication['zip_file'] ?? null, stage: 'reconcile-past');
             $queueFile = $client->inspectFixed('aut017-queue', function (StreamInterface $body) use ($queue): void {
                 if ($queue !== null) {
                     $this->packages->recoverMissing($queue, 'json', $body);
                 }
-            });
+            }, stage: 'reconcile-past');
             $this->packages->requireOriginal($zip, 'zip');
             if ($queue !== null) {
                 $this->packages->requireOriginal($queue, 'json');
             }
-            $verifiedZip = $client->inspectFixed('aut017-requests', static function (): void {
-            }, $zipFile);
-            QueueDocument::check(Aut017Quality::same($zipFile, $verifiedZip), 'changed');
+            $zipFile = $client->inspectFixed('aut017-requests', static function (): void {
+            }, $zipFile, stage: 'reconcile-past');
             $remote = ['zip' => $zipFile, 'queue' => $queueFile];
             $zipMatches = self::transferred($zip, $publication['zip_base'], $zipFile);
             if ($queue !== null && self::transferred($queue, $publication['queue_base'], $queueFile)) {
-                QueueDocument::check(
-                    is_string($readyAt) && $zipMatches && Aut017Quality::same($zipFile, $publication['zip_file']),
-                    'changed',
+                QueueDocument::check(is_string($readyAt) && isset($publication['zip_file']), 'aut017_original');
+                $this->requireTransferred(
+                    $zip,
+                    $publication['zip_base'],
+                    $zipFile,
+                    'reconcile-past',
+                    'aut017-requests',
                 );
                 $state = 'CONFIRMED';
             } else {
-                QueueDocument::check(
-                    Aut017Quality::same($queueFile, $publication['queue_base'])
-                        && ($zipMatches || Aut017Quality::same($zipFile, $publication['zip_base'])),
-                    'changed',
+                Aut017DriveCheck::requireMatch(
+                    'reconcile-past',
+                    'aut017-queue',
+                    $publication['queue_base'],
+                    $queueFile,
                 );
+                if (!$zipMatches) {
+                    Aut017DriveCheck::requireMatch(
+                        'reconcile-past',
+                        'aut017-requests',
+                        $publication['zip_base'],
+                        $zipFile,
+                    );
+                }
                 $state = 'ABSENT';
             }
         } catch (DriveFailure $failure) {
             $state = 'UNCONFIRMED';
             $reason = $failure->category;
         }
-        $check = ['state' => $state, 'at' => gmdate('Y-m-d\TH:i:s\Z'), 'reason' => $reason, 'remote' => $remote];
+        $check = [
+            'state' => $state, 'at' => Aut017Jobs::utcTimestamp($this->now()), 'reason' => $reason, 'remote' => $remote,
+        ];
         $saved = $this->db->transactional(function () use ($date, $fixed, $check, $state, $remote, $readyAt): bool {
             $this->run->admitQueue();
             $this->jobs->system();
@@ -280,6 +294,19 @@ final class Aut017Publication
         return $current['id'] === $base['id'] && $current['mimeType'] === $base['mimeType']
             && $current['size'] === $original['size'] && $current['sha256Checksum'] === $original['sha256Checksum']
             && QueuePublication::newer($current['version'], $base['version']);
+    }
+
+    /**
+     * @param array{size:int,sha256Checksum:string} $original Durable payload.
+     * @param DriveRecord $base Before publication.
+     * @param DriveRecord $current Read-back.
+     */
+    private function requireTransferred(array $original, array $base, array $current, string $stage, string $role): void
+    {
+        Aut017DriveCheck::requireMatch($stage, $role, $original + $base, $current);
+        if (!QueuePublication::newer($current['version'], $base['version'])) {
+            Aut017DriveCheck::reject($stage, $role, $base['version'], $current['version'], ['version']);
+        }
     }
 
     /** @return array<string,mixed> */
@@ -383,9 +410,25 @@ final class Aut017Publication
         $expected = $leader['status'] === 'ABANDONED' && !isset($conditions['confirmed_at'])
             ? (($recovery['state'] ?? null) === 'ABSENT' ? $recovery['remote'] ?? [] : [])
             : ['queue' => $conditions['queue_file'] ?? null, 'zip' => $conditions['publication']['zip_file'] ?? null];
-        QueueDocument::check($conditions['environment'] === $this->settings->environment
-            && Aut017Quality::same($queue, $expected['queue'] ?? [])
-            && Aut017Quality::same($zip, $expected['zip'] ?? []), 'aut017_distribution_unconfirmed');
+        QueueDocument::check(
+            $conditions['environment'] === $this->settings->environment && isset($expected['queue'], $expected['zip'])
+            && array_diff_key($queue, $expected['queue']) === [] && array_diff_key($zip, $expected['zip']) === [],
+            'aut017_distribution_unconfirmed',
+        );
+        Aut017DriveCheck::requireMatch(
+            'previous-distribution',
+            'aut017-queue',
+            $expected['queue'],
+            $queue,
+            'aut017_distribution_unconfirmed',
+        );
+        Aut017DriveCheck::requireMatch(
+            'previous-distribution',
+            'aut017-requests',
+            $expected['zip'],
+            $zip,
+            'aut017_distribution_unconfirmed',
+        );
     }
 
     /**
@@ -463,7 +506,7 @@ final class Aut017Publication
         $archive = $this->packages->day($directory, $context, $input['support'], $entries);
         $publication = [
             'zip_original' => $archive, 'zip_base' => $input['zip_base'], 'queue_base' => $input['queue_base'],
-            'support' => $input['support'], 'frozen_at' => gmdate('Y-m-d\TH:i:s\Z'),
+            'support' => $input['support'], 'frozen_at' => Aut017Jobs::utcTimestamp($this->now()),
         ];
         foreach ($fixed as $id => &$conditions) {
             $conditions['day_sha256'] = $archive['sha256Checksum'];
@@ -520,7 +563,7 @@ final class Aut017Publication
                         'size' => $file['size'], 'sha256' => $file['sha256Checksum'],
                     ],
                 ] + $this->context());
-                $publication['queue_prepared_at'] = gmdate('Y-m-d\TH:i:s\Z');
+                $publication['queue_prepared_at'] = Aut017Jobs::utcTimestamp($this->now());
                 $issue['publication'] = $publication;
                 $this->db->transactional(function () use ($leader, $issue): void {
                     $this->jobs->system();
@@ -528,9 +571,8 @@ final class Aut017Publication
                 });
             }
             $file = $publication['zip_file'];
-            $checkZip = function () use ($client, $file, $verify): void {
-                $observed = $client->inspectFixed('aut017-requests', $verify, $file);
-                QueueDocument::check($observed['version'] === $file['version'], 'changed');
+            $checkZip = function () use ($client, &$file, $verify): void {
+                $file = $client->inspectFixed('aut017-requests', $verify, $file, stage: 'queue-zip-check');
             };
             $checkZip();
             $queue = $this->send(
@@ -553,14 +595,15 @@ final class Aut017Publication
             });
             throw $failure;
         }
+        $confirmedAt = Aut017Jobs::utcTimestamp($this->now());
         $readyAt = $publication['queue_prepared_at'] ?? $publication['frozen_at'];
-        $this->db->transactional(function () use ($fixed, $leader, $issue, $queue, $readyAt): void {
+        $this->db->transactional(function () use ($fixed, $leader, $issue, $queue, $readyAt, $confirmedAt): void {
             $this->jobs->system();
             foreach ($fixed as $id => $conditions) {
                 $conditions = $id === $leader ? $issue : $conditions;
                 unset($conditions['job_status'], $conditions['delivery_error'], $conditions['recovery_check']);
                 $conditions['queue_file'] = $queue;
-                $conditions['confirmed_at'] = gmdate('Y-m-d\TH:i:s\Z');
+                $conditions['confirmed_at'] = $confirmedAt;
                 $conditions['issuance_not_before'] = $readyAt;
                 $this->jobs->save($id, $conditions, ['status' => 'ISSUED']);
             }
@@ -585,17 +628,13 @@ final class Aut017Publication
     ): array {
         $name = $this->packages->requireOriginal($original, $extension);
         $current = $client->inspectFixed($role, static function (): void {
-        });
-        QueueDocument::check($current['id'] === $base['id'] && $current['mimeType'] === $base['mimeType'], 'changed');
+        }, stage: 'delivery-read');
         if ($current['size'] === $original['size'] && $current['sha256Checksum'] === $original['sha256Checksum']) {
-            QueueDocument::check(QueuePublication::newer($current['version'], $base['version']), 'changed');
+            $this->requireTransferred($original, $base, $current, 'delivery-read', $role);
 
             return $current;
         }
-        QueueDocument::check(
-            DriveClient::matches($base, $current) && $current['version'] === $base['version'],
-            'changed',
-        );
+        Aut017DriveCheck::requireMatch('delivery-write-base', $role, $base, $current, exactVersion: true);
         $updated = $client->update(
             $role,
             localName: $name,
@@ -603,7 +642,7 @@ final class Aut017Publication
             expectedSource: $original,
             beforeWrite: $beforeWrite,
         )['file'];
-        QueueDocument::check(QueuePublication::newer($updated['version'], $base['version']), 'changed');
+        $this->requireTransferred($original, $base, $updated, 'delivery-readback', $role);
 
         return $updated;
     }
@@ -625,8 +664,13 @@ final class Aut017Publication
     /** Resolve the date independent of the server's timezone. */
     private function today(): string
     {
-        return ($this->clock === null ? new DateTimeImmutable() : ($this->clock)())
-            ->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d');
+        return $this->now()->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d');
+    }
+
+    /** Read the clock used for the production date and persisted publication events. */
+    private function now(): DateTimeImmutable
+    {
+        return $this->clock === null ? new DateTimeImmutable() : ($this->clock)();
     }
 
     /** Resolve the current verified deployment independently of system settings. */

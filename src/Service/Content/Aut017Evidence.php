@@ -5,6 +5,7 @@ namespace App\Service\Content;
 
 use App\Service\Admin\AdminDenied;
 use App\Service\Content\Queue\QueueDocument;
+use App\Service\Drive\Aut017DriveCheck;
 use App\Service\Drive\DriveFailure;
 use Closure;
 use TypeError;
@@ -292,24 +293,71 @@ final class Aut017Evidence
                 is_array($observed) && array_is_list($observed) && count($observed) === 2,
                 'aut017_inputs',
             );
-            $versions = [];
+            $base = $kind === 'queue' ? ($issue['queue_base_version'] ?? null) : null;
+            $last = null;
             foreach ($observed as $file) {
-                QueueDocument::check(
-                    ($file['id'] ?? null) === $fixed['file_id'] && ($file['name'] ?? null) === $name
-                    && ($file['mimeType'] ?? null) === $mime && ($file['parents'] ?? null) === [$issue['source_folder']]
-                    && ($file['trashed'] ?? false) === false
-                    && ($file['properties']['workbooks_environment'] ?? $environment) === $environment
-                    && (!isset($file['size']) || (string)$file['size'] === (string)$fixed['size'])
-                    && (!isset($file['sha256Checksum']) || $file['sha256Checksum'] === $fixed['sha256'])
-                    && (!isset($file['version']) || $file['version'] === $version),
-                    'aut017_inputs',
-                );
-                if (isset($file['version'])) {
-                    $versions[] = $file['version'];
+                $fields = [
+                    'id' => ($file['id'] ?? null) === $fixed['file_id'],
+                    'name' => ($file['name'] ?? null) === $name,
+                    'mimeType' => ($file['mimeType'] ?? null) === $mime,
+                    'parents' => ($file['parents'] ?? null) === [$issue['source_folder']],
+                    'trashed' => ($file['trashed'] ?? false) === false,
+                    'environment' => ($file['properties']['workbooks_environment'] ?? $environment) === $environment,
+                    'size' => !isset($file['size']) || (string)$file['size'] === (string)$fixed['size'],
+                    'sha256Checksum' => !isset($file['sha256Checksum']) || $file['sha256Checksum'] === $fixed['sha256'],
+                ];
+                $current = $file['version'] ?? null;
+                if ($base !== null) {
+                    $fields['version'] = $current !== $base;
+                }
+                $mismatches = array_keys(array_filter($fields, static fn(bool $matches): bool => !$matches));
+                if ($mismatches !== []) {
+                    Aut017DriveCheck::reject(
+                        'receipt-observations',
+                        $key,
+                        $last ?? $base ?? $version,
+                        $current,
+                        $mismatches,
+                        'aut017_inputs',
+                    );
+                }
+                if ($current !== null) {
+                    Aut017DriveCheck::requireMatch(
+                        'receipt-observations',
+                        $key,
+                        ['id' => $fixed['file_id'], 'version' => $last ?? $base ?? $version],
+                        ['id' => $file['id'], 'version' => $current],
+                        'aut017_inputs',
+                    );
+                    if ($last !== null && $last !== $current) {
+                        foreach (['size', 'sha256Checksum'] as $field) {
+                            if (!isset($observed[0][$field], $observed[1][$field])) {
+                                $mismatches[] = $field;
+                            }
+                        }
+                        if ($mismatches !== []) {
+                            Aut017DriveCheck::reject(
+                                'receipt-observations',
+                                $key,
+                                $last,
+                                $current,
+                                $mismatches,
+                                'aut017_inputs',
+                            );
+                        }
+                    }
+                    $last = $current;
                 }
             }
-            if ($kind === 'queue') {
-                QueueDocument::check(($versions[0] ?? null) === $fixed['version'], 'aut017_inputs');
+            if ($kind === 'queue' && $last !== $fixed['version']) {
+                Aut017DriveCheck::reject(
+                    'receipt-binding',
+                    'queue',
+                    $fixed['version'],
+                    $last,
+                    ['version'],
+                    'aut017_inputs',
+                );
             }
         }
     }
