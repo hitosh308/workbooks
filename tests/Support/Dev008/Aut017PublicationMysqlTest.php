@@ -80,7 +80,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
     {
         $db = $this->database();
         $date = '2031-01-06';
-        $clock = new DateTimeImmutable('2031-01-05T14:59:59Z');
+        $clock = new DateTimeImmutable('2031-01-05T14:59:59.252162Z');
         $clockRead = static function () use (&$clock): DateTimeImmutable {
             return $clock;
         };
@@ -266,6 +266,8 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                 if ($failureMode === 'queue-not-sent') {
                     $conditions = json_decode($job($dayA)['issued_conditions'], true, flags: JSON_THROW_ON_ERROR);
                     $fixedQueue = $conditions['publication']['queue_original'];
+                    self::assertSame('2031-01-05T15:00:00.252162Z', $conditions['publication']['frozen_at']);
+                    self::assertSame('2031-01-05T15:00:00.252162Z', $conditions['publication']['queue_prepared_at']);
                     self::assertSame('6', $conditions['publication']['zip_file']['version']);
                     self::assertSame(7, $versions['aut017-requests-file']);
                     self::assertSame($conditions['day_sha256'], hash('sha256', $remote['aut017-requests-file']));
@@ -342,6 +344,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                     'check',JSON_EXTRACT(issued_conditions,'$.recovery_check')))
                 WHERE id IN (?,?)", [$dayA, $dayZ]);
             $mode = 'readback';
+            $clock = $clock->modify('+548 milliseconds');
             $versions['aut017-requests-file']++;
             $versions['aut017-queue-file']++;
             $remoteVersions = $versions;
@@ -356,6 +359,8 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             self::assertSame($remoteVersions, $versions);
             $recovered = json_decode($job($dayZ)['issued_conditions'], true, flags: JSON_THROW_ON_ERROR);
             self::assertSame($priorPublication['queue_prepared_at'], $recovered['issuance_not_before']);
+            self::assertSame('2031-01-06T15:00:00.800162Z', $recovered['confirmed_at']);
+            self::assertSame($recovered['confirmed_at'], $recovered['recovery_check']['at']);
             self::assertSame('UNCONFIRMED', $recovered['closed']['check']['state']);
             $clock = $sameDay;
             self::assertSame('ALREADY_ISSUED', $publish()['state']);
@@ -905,12 +910,14 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         $conditions = json_decode($job['issued_conditions'], true, flags: JSON_THROW_ON_ERROR);
         self::assertSame('6', $binding['originals']['queue']['version']);
         self::assertSame('7', $conditions['queue_file']['version']);
+        self::assertMatchesRegularExpression('/\.\d{6}Z$/', $conditions['confirmed_at']);
         self::assertLessThan(
             new DateTimeImmutable($conditions['confirmed_at']),
             new DateTimeImmutable($binding['started_at']),
         );
         $issue = Aut017IssueOriginal::read($this->work, $settings, $db, $job, $binding);
         self::assertSame('5', $issue['queue_base_version']);
+        $this->verifyIssueTimePrecision($db, $settings, $job, $conditions, $binding);
 
         $postConfirmation = ['started_at' => $conditions['confirmed_at']] + $binding;
         $previousGeneration = $differentOriginal = $binding;
@@ -1048,6 +1055,53 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             self::assertSame(0, $plan->counts['errors'], json_encode($plan->issues));
             $plan->apply();
         });
+    }
+
+    /**
+     * @param array<string,mixed> $job Issued job.
+     * @param array<string,mixed> $conditions Persisted issue conditions.
+     * @param array<string,mixed> $binding Verified producer binding.
+     */
+    private function verifyIssueTimePrecision(
+        Connection $db,
+        DriveSettings $settings,
+        array $job,
+        array $conditions,
+        array $binding,
+    ): void {
+        $midnight = new DateTimeImmutable($job['scheduled_on'] . 'T00:00:00+09:00');
+        $second = $midnight->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d\TH:i:s');
+        $read = function (
+            array $timeline,
+            string $started,
+            string $queueVersion = '6',
+        ) use (
+            $db,
+            $settings,
+            $job,
+            $conditions,
+            $binding,
+        ): array {
+            $testJob = ['issued_conditions' => json_encode($timeline + $conditions, JSON_THROW_ON_ERROR)] + $job;
+            $binding['started_at'] = $started;
+            $binding['originals']['queue']['version'] = $queueVersion;
+
+            return Aut017IssueOriginal::read($this->work, $settings, $db, $testJob, $binding);
+        };
+
+        $precise = ['issuance_not_before' => "$second.100000Z", 'confirmed_at' => "$second.800000Z"];
+        self::assertSame('5', $read($precise, "$second.252162Z")['queue_base_version']);
+        foreach (["$second.099999Z", "$second.800000Z", "$second.800001Z"] as $outOfWindow) {
+            $this->failure('aut017_issue_mismatch', fn() => $read($precise, $outOfWindow));
+        }
+        self::assertNull($read($precise, "$second.800001Z", '7')['queue_base_version']);
+
+        $secondsOnly = ['issuance_not_before' => $second . 'Z', 'confirmed_at' => $second . 'Z'];
+        self::assertNull($read($secondsOnly, "$second.252162Z", '7')['queue_base_version']);
+        $this->failure('aut017_issue_mismatch', fn() => $read($secondsOnly, "$second.252162Z"));
+        $secondsOnly['confirmed_at'] = $midnight->modify('+1 second')->setTimezone(new DateTimeZone('UTC'))
+            ->format('Y-m-d\TH:i:s\Z');
+        self::assertSame('5', $read($secondsOnly, "$second.252162Z")['queue_base_version']);
     }
 
     /** @param array<string,string> $remote Verified mock files. */

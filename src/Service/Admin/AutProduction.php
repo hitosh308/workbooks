@@ -249,7 +249,7 @@ final class AutProduction
             throw new AdminDenied('理由を1〜255文字で入力してください。', 422);
         }
         $reason = trim($reason);
-        $event = ['actor' => $actor, 'at' => gmdate('Y-m-d\TH:i:s\Z'), 'reason' => $reason];
+        $event = ['actor' => $actor, 'at' => Aut017Jobs::utcTimestamp(), 'reason' => $reason];
         if ($operation === 'close') {
             $ids = $this->closeExecution($job, $conditions, $event);
         } else {

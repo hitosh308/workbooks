@@ -215,7 +215,9 @@ final class Aut017Publication
             $state = 'UNCONFIRMED';
             $reason = $failure->category;
         }
-        $check = ['state' => $state, 'at' => gmdate('Y-m-d\TH:i:s\Z'), 'reason' => $reason, 'remote' => $remote];
+        $check = [
+            'state' => $state, 'at' => Aut017Jobs::utcTimestamp($this->now()), 'reason' => $reason, 'remote' => $remote,
+        ];
         $saved = $this->db->transactional(function () use ($date, $fixed, $check, $state, $remote, $readyAt): bool {
             $this->run->admitQueue();
             $this->jobs->system();
@@ -504,7 +506,7 @@ final class Aut017Publication
         $archive = $this->packages->day($directory, $context, $input['support'], $entries);
         $publication = [
             'zip_original' => $archive, 'zip_base' => $input['zip_base'], 'queue_base' => $input['queue_base'],
-            'support' => $input['support'], 'frozen_at' => gmdate('Y-m-d\TH:i:s\Z'),
+            'support' => $input['support'], 'frozen_at' => Aut017Jobs::utcTimestamp($this->now()),
         ];
         foreach ($fixed as $id => &$conditions) {
             $conditions['day_sha256'] = $archive['sha256Checksum'];
@@ -561,7 +563,7 @@ final class Aut017Publication
                         'size' => $file['size'], 'sha256' => $file['sha256Checksum'],
                     ],
                 ] + $this->context());
-                $publication['queue_prepared_at'] = gmdate('Y-m-d\TH:i:s\Z');
+                $publication['queue_prepared_at'] = Aut017Jobs::utcTimestamp($this->now());
                 $issue['publication'] = $publication;
                 $this->db->transactional(function () use ($leader, $issue): void {
                     $this->jobs->system();
@@ -593,14 +595,15 @@ final class Aut017Publication
             });
             throw $failure;
         }
+        $confirmedAt = Aut017Jobs::utcTimestamp($this->now());
         $readyAt = $publication['queue_prepared_at'] ?? $publication['frozen_at'];
-        $this->db->transactional(function () use ($fixed, $leader, $issue, $queue, $readyAt): void {
+        $this->db->transactional(function () use ($fixed, $leader, $issue, $queue, $readyAt, $confirmedAt): void {
             $this->jobs->system();
             foreach ($fixed as $id => $conditions) {
                 $conditions = $id === $leader ? $issue : $conditions;
                 unset($conditions['job_status'], $conditions['delivery_error'], $conditions['recovery_check']);
                 $conditions['queue_file'] = $queue;
-                $conditions['confirmed_at'] = gmdate('Y-m-d\TH:i:s\Z');
+                $conditions['confirmed_at'] = $confirmedAt;
                 $conditions['issuance_not_before'] = $readyAt;
                 $this->jobs->save($id, $conditions, ['status' => 'ISSUED']);
             }
@@ -661,8 +664,13 @@ final class Aut017Publication
     /** Resolve the date independent of the server's timezone. */
     private function today(): string
     {
-        return ($this->clock === null ? new DateTimeImmutable() : ($this->clock)())
-            ->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d');
+        return $this->now()->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d');
+    }
+
+    /** Read the clock used for the production date and persisted publication events. */
+    private function now(): DateTimeImmutable
+    {
+        return $this->clock === null ? new DateTimeImmutable() : ($this->clock)();
     }
 
     /** Resolve the current verified deployment independently of system settings. */

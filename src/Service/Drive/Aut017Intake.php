@@ -155,7 +155,7 @@ final readonly class Aut017Intake
                     'reason' => $observed ? 'aut017_receipt_present' : ($previous ? 'aut017_receipt_missing' : null),
                 ];
                 if (!Aut017Quality::same($check, array_intersect_key($conditions['recovery_check'] ?? [], $check))) {
-                    $conditions['recovery_check'] = $check + ['at' => gmdate('Y-m-d\TH:i:s\Z')];
+                    $conditions['recovery_check'] = $check + ['at' => Aut017Jobs::utcTimestamp()];
                     $this->jobs->save((int)$row['id'], $conditions);
                 }
             }
@@ -476,7 +476,7 @@ final readonly class Aut017Intake
                 QueueDocument::check($locked !== null && $job['status'] === $locked['status']
                     && $job['registration_result_id'] === $locked['registration_result_id'], 'aut017_issue_mismatch');
                 $conditions = Aut017Jobs::conditions($locked);
-                $conditions['comparison_recovery'] = $record + ['checked_at' => gmdate('Y-m-d\TH:i:s\Z')];
+                $conditions['comparison_recovery'] = $record + ['checked_at' => Aut017Jobs::utcTimestamp()];
                 $this->jobs->save((int)$job['id'], $conditions);
             });
         }
