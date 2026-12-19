@@ -8,6 +8,7 @@ use App\Service\Content\AutQualityRule;
 use App\Service\Content\ImportPackage;
 use App\Service\Content\Queue\Aut017Plan;
 use App\Service\Content\Queue\QueueDocument;
+use Cake\Database\Connection;
 use DateTimeImmutable;
 use DateTimeZone;
 
@@ -18,8 +19,13 @@ final class Aut017IssueOriginal
      * @param array<string,mixed> $binding Evidence identity.
      * @return array<string,mixed>
      */
-    public static function read(string $work, DriveSettings $settings, array $job, array $binding): array
-    {
+    public static function read(
+        string $work,
+        DriveSettings $settings,
+        Connection $db,
+        array $job,
+        array $binding,
+    ): array {
         $conditions = Aut017Jobs::conditions($job);
         $entry = $conditions['entry'] ?? [];
         $queueFile = $conditions['queue_file'] ?? [];
@@ -44,24 +50,40 @@ final class Aut017IssueOriginal
             'aut017_issue_mismatch',
         );
         $started = new DateTimeImmutable($binding['started_at']);
+        $confirmedAt = new DateTimeImmutable($conditions['confirmed_at']);
         $readyAt = new DateTimeImmutable($conditions['issuance_not_before'] ?? $conditions['confirmed_at']);
         QueueDocument::check(
             $started->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d') === $date
-            && $readyAt <= new DateTimeImmutable($conditions['confirmed_at'])
+            && $readyAt <= $confirmedAt
             && $started >= $readyAt && $started <= new DateTimeImmutable(),
             'aut017_issue_mismatch',
         );
         $packages = new Aut017Package($work, $settings->maxBytes());
         $queueRef = $binding['originals']['queue'];
         QueueDocument::check($queueFile['id'] === $settings->id('aut017_queue_file_id'), 'aut017_issue_mismatch');
-        Aut017DriveCheck::requireMatch('receipt-issued-original', 'aut017-queue', $queueFile, [
-            'id' => $queueRef['file_id'], 'size' => $queueRef['size'], 'sha256Checksum' => $queueRef['sha256'],
-            'version' => $queueRef['version'] ?? $queueFile['version'], 'mimeType' => DriveSettings::JSON,
-        ], 'aut017_issue_mismatch');
         $queue = Aut017Archive::document(
             QueueDocument::readBytes($work . '/' . $packages->requireOriginal($queueFile, 'json'), 8 * $mib),
             'queue',
         );
+        // The server may first read back the queue after production has already started.
+        $baseVersion = $started < $confirmedAt && $queueRef['version'] !== null
+            ? self::queueBaseVersion($db, $queue, $queueFile) : null;
+        if ($baseVersion !== null && $queueRef['version'] === $baseVersion) {
+            Aut017DriveCheck::reject(
+                'receipt-issued-original',
+                'aut017-queue',
+                $baseVersion,
+                $queueRef['version'],
+                ['version'],
+                'aut017_issue_mismatch',
+            );
+        }
+        Aut017DriveCheck::requireMatch('receipt-issued-original', 'aut017-queue', [
+            'version' => $baseVersion ?? $queueFile['version'],
+        ] + $queueFile, [
+            'id' => $queueRef['file_id'], 'size' => $queueRef['size'], 'sha256Checksum' => $queueRef['sha256'],
+            'version' => $queueRef['version'] ?? $queueFile['version'], 'mimeType' => DriveSettings::JSON,
+        ], 'aut017_issue_mismatch');
         $dayRef = $queue['day_zip'];
         QueueDocument::check(
             $queue['environment'] === $environment && $queue['production_date'] === $date
@@ -121,6 +143,7 @@ final class Aut017IssueOriginal
             'request' => $request,
             'source_folder' => $settings->id('support_folder_id'),
             'queue_version' => $queueFile['version'],
+            'queue_base_version' => $baseVersion,
             'support' => array_intersect_key($proof, array_flip([
                 'snapshot_id', 'acquired_at', 'generated_at', 'files', 'counts', 'projection',
             ])),
@@ -128,6 +151,42 @@ final class Aut017IssueOriginal
             'comparison' => Aut017Archive::document($support[SupportArchive::COMPARISON]),
             'earlier' => array_column(array_slice($queue['requests'], 0, $entry['order'] - 1), 'request_uuid'),
         ];
+    }
+
+    /**
+     * Only the day's first request retains the pre-upload Drive record. Bind it to this exact queue.
+     *
+     * @param array<string,mixed> $queue Retained queue.
+     * @param array<string,mixed> $queueFile Confirmed Drive record.
+     */
+    private static function queueBaseVersion(Connection $db, array $queue, array $queueFile): ?string
+    {
+        $row = $db->execute(
+            'SELECT issued_conditions FROM aut_jobs WHERE request_uuid=? AND scheduled_on=?',
+            [$queue['requests'][0]['request_uuid'], $queue['production_date']],
+        )->fetch('assoc');
+        if ($row === false) {
+            return null;
+        }
+        $leader = Aut017Jobs::conditions($row);
+        $publication = $leader['publication'] ?? [];
+        $original = $publication['queue_original'] ?? [];
+        $base = $publication['queue_base'] ?? [];
+        $version = $base['version'] ?? null;
+        if (
+            ($leader['format'] ?? null) !== Aut017Package::DAY
+            || ($leader['environment'] ?? null) !== $queue['environment']
+            || ($leader['day_sha256'] ?? null) !== $queue['day_zip']['sha256']
+            || ($original['size'] ?? null) !== $queueFile['size']
+            || ($original['sha256Checksum'] ?? null) !== $queueFile['sha256Checksum']
+            || ($base['id'] ?? null) !== $queueFile['id'] || ($base['mimeType'] ?? null) !== $queueFile['mimeType']
+            || !is_string($version) || preg_match('/\A[1-9][0-9]{0,19}\z/', $version) !== 1
+            || !QueuePublication::newer($queueFile['version'], $version)
+        ) {
+            return null;
+        }
+
+        return $version;
     }
 
     /**

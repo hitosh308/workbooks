@@ -293,6 +293,7 @@ final class Aut017Evidence
                 is_array($observed) && array_is_list($observed) && count($observed) === 2,
                 'aut017_inputs',
             );
+            $base = $kind === 'queue' ? ($issue['queue_base_version'] ?? null) : null;
             $last = null;
             foreach ($observed as $file) {
                 $fields = [
@@ -306,12 +307,15 @@ final class Aut017Evidence
                     'sha256Checksum' => !isset($file['sha256Checksum']) || $file['sha256Checksum'] === $fixed['sha256'],
                 ];
                 $current = $file['version'] ?? null;
+                if ($base !== null) {
+                    $fields['version'] = $current !== $base;
+                }
                 $mismatches = array_keys(array_filter($fields, static fn(bool $matches): bool => !$matches));
                 if ($mismatches !== []) {
                     Aut017DriveCheck::reject(
                         'receipt-observations',
                         $key,
-                        $last ?? $version,
+                        $last ?? $base ?? $version,
                         $current,
                         $mismatches,
                         'aut017_inputs',
@@ -321,7 +325,7 @@ final class Aut017Evidence
                     Aut017DriveCheck::requireMatch(
                         'receipt-observations',
                         $key,
-                        ['id' => $fixed['file_id'], 'version' => $last ?? $version],
+                        ['id' => $fixed['file_id'], 'version' => $last ?? $base ?? $version],
                         ['id' => $file['id'], 'version' => $current],
                         'aut017_inputs',
                     );

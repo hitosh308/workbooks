@@ -680,16 +680,15 @@ def write_fixtures(directory):
             (target / "altered-completion.zip").write_bytes(damaged)
 
 
-def intake_fixtures(queue_path, day_path, output, mode):
+def intake_fixtures(queue_path, day_path, output, mode, queue_version):
     """Exercise 08E with server-issued bytes and in-process doubles for AI and Drive."""
     queue, raw = queue_path.read_bytes(), day_path.read_bytes()
     header = c.parse(queue)
     target = header["requests"][0]
     observe = {"queue": [metadata("support-folder", "aut017-queue-file", "aut017-queue.json",
-                                   "application/json", queue, "2")] * 2,
+                                   "application/json", queue, queue_version)] * 2,
                "day": [metadata("support-folder", header["day_zip"]["file_id"], "aut017-requests.zip",
                                  "application/zip", raw, header["day_zip"]["version"])] * 2}
-    observe["queue"][1] = observe["queue"][1] | {"version": "3"}
     observe["day"][1] = observe["day"][1] | {"version": str(int(header["day_zip"]["version"]) + 1)}
     trust = TRUST | {"queue_id": "aut017-queue-file", "day_id": header["day_zip"]["file_id"],
                      "parent_id": "support-folder", "skill_sha": target["skill_sha"],
@@ -715,8 +714,8 @@ def intake_fixtures(queue_path, day_path, output, mode):
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "fixtures":
         write_fixtures(Path(sys.argv[2]))
-    elif len(sys.argv) == 6 and sys.argv[1] == "intake":
-        intake_fixtures(*(Path(arg) for arg in sys.argv[2:5]), sys.argv[5])
+    elif len(sys.argv) == 7 and sys.argv[1] == "intake":
+        intake_fixtures(*(Path(arg) for arg in sys.argv[2:5]), *sys.argv[5:7])
     elif len(sys.argv) == 5 and sys.argv[1] == "publication":
         queue, raw = [Path(arg).read_bytes() for arg in sys.argv[2:4]]
         header = c.parse(queue)

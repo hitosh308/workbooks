@@ -224,7 +224,7 @@ final readonly class Aut017Intake
             $claimed = $manifest['binding'];
             QueueDocument::check($claimed['request_uuid'] === $uuid, 'aut017_binding');
             // The exact namespace and issue revision have to match before associating an attempt.
-            $issue = Aut017IssueOriginal::read($this->work, $this->settings, $job, $claimed);
+            $issue = Aut017IssueOriginal::read($this->work, $this->settings, $this->db, $job, $claimed);
             $binding = $claimed;
             QueueDocument::check($binding['verification'] === 'AI_WORK_PROCESS', 'aut017_simulated');
             $reference = $manifest['completion'];
@@ -443,7 +443,7 @@ final readonly class Aut017Intake
                     && (($receipt['package_id'] ?? null) === null || $receipt['package_id'] === $binding['attempt_id']),
                     'aut017_binding',
                 );
-                $issue = Aut017IssueOriginal::read($this->work, $this->settings, $job, $binding);
+                $issue = Aut017IssueOriginal::read($this->work, $this->settings, $this->db, $job, $binding);
                 $proof = Aut017Evidence::verify($evidence, null, $issue, [], comparisonOnly: true);
                 $attempt = $binding['attempt_id'];
                 $artifacts['production'] = $history->retain(
