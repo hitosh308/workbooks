@@ -214,7 +214,8 @@ def scopes(request, authoring, coverage):
         c.require(source and source["source_type"] == "OFFICIAL" and batch.allowed_source_url(source["url"])
                   and any(row[0] == ref["source_code"] for row in links), "official source outside fixed masters")
     media = any(fmt.get("media") == PNG_REQUIRED for fmt in formats.values())
-    c.require(request["quality_rule"] == (MEDIA_RULE if media else RULE), "fixed quality rule")
+    c.require(request["quality_rule"] == (MEDIA_RULE if media else RULE)
+              and ("media_comparison" not in request or media), "fixed quality rule")
     c.require(len(request["plan"]) == request["question_count"], "plan quantity")
     for number, slot in enumerate(request["plan"], 1):
         index, fmt = slot["allocation"], slot["format_code"]

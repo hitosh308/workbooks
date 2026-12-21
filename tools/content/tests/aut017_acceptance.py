@@ -1,5 +1,6 @@
 """AUT-017 mechanical acceptance. All model calls here are simulated."""
 
+import base64
 import copy
 import os
 import subprocess
@@ -15,6 +16,7 @@ sys.path.insert(0, str(SKILL))
 
 import aut017
 import aut017_media
+import aut017_comparison_media as comparison_media
 import batch
 import contract as c
 from aut017_input import Capacity, Day, LIMIT, MEDIA_RULE, NO_MEDIA, PNG_REQUIRED, RESOURCES, members, schema
@@ -57,13 +59,15 @@ def specs(counts):
     return units
 
 
-def support(requests, registered=(), prior=(), incomplete=()):
+def support(requests, registered=(), prior=(), incomplete=(), media_assets=(), registered_images=None):
     fmt = "support-2"
     counts = {key: 0 for key in ("logical_questions", "inclusions", "published_active_inclusions")}
     totals = counts | {"versions": len(registered)}
     coverage = {"format": "coverage-1", "totals": totals, "certifications": [], "exam_versions": [], "exam_domains": [],
                 "knowledge_items": [], "exam_knowledge": [], "domain_knowledge": []}
     authoring = {"format": "authoring-1", "questions": list(registered), "sources": [], "exam_sources": []}
+    if media_assets:
+        authoring["media_assets"] = list(media_assets)
     for request in requests:
         cert, exam = request["certification"], request["settings"]["exam_version_code"]
         pair = {"certification": cert, "exam": exam}
@@ -89,6 +93,8 @@ def support(requests, registered=(), prior=(), incomplete=()):
                   "counts": dict(aut017.collections.Counter(row["state"] for row in prior)), "mapped_count": 0}
     comparison = projection | {"rows": list(prior), "incomplete": list(incomplete), "registered_originals": [],
                                "registered": {"count": len(registered), "sha256": c.sha(author)}}
+    if registered_images:
+        comparison["registered_images"] = registered_images
     docs = {c.AUTHORING: author, c.COVERAGE: coverage_raw, "comparison-content.json": c.json_bytes(comparison)}
     manifest = {"format": fmt, "environment": "staging", "snapshot_id": "0" * 32,
                 "acquired_at": projection["cutoff"], "generated_at": "2031-01-05T23:40:00.000000Z",
@@ -103,8 +109,9 @@ def metadata(folder, ident, name, mime, raw, version="1"):
             "size": len(raw), "sha256Checksum": c.sha(raw), "properties": {"workbooks_environment": "staging"}}
 
 
-def publication(requests, *, override=None, registered=(), prior=(), incomplete=()):
-    files = {"support.zip": support(requests, registered, prior, incomplete)}
+def publication(requests, *, override=None, registered=(), prior=(), incomplete=(),
+                media_assets=(), registered_images=None):
+    files = {"support.zip": support(requests, registered, prior, incomplete, media_assets, registered_images)}
     descriptor = c.file_record(files["support.zip"]) | {"path": "support.zip"}
     context = c.fields(requests[0], ("environment", "production_date"))
     entries = []
@@ -182,9 +189,11 @@ def figure(slot):
             "rights_notes": "隔離試験で作成したオリジナルの図表"}
 
 
-def media_specs(count=5, mixed=False):
+def media_specs(count=5, mixed=False, strict=True):
     [request] = specs([count])
     request["quality_rule"] = MEDIA_RULE
+    if strict:
+        request["media_comparison"] = comparison_media.VERSION
     for fmt in request["settings"]["formats"]:
         fmt["media"] = NO_MEDIA if mixed and fmt["code"] == "three" else PNG_REQUIRED
     formats = {fmt["code"]: fmt["media"] for fmt in request["settings"]["formats"]}
@@ -210,6 +219,10 @@ class AI:
         self.unviewable = False
         self.correct_figure = False
         self.image_alignment_failure = None
+        self.unreadable_candidate = None
+        self.corrupt_candidate = None
+        self.unreadable_recheck = False
+        self.duplicate_candidate = None
 
     def __call__(self, role, delivery, group, revision):
         data = delivery["input"]
@@ -286,7 +299,7 @@ class AI:
                     }
         else:
             for key, row in data["items"].items():
-                comparison = self.comparison(row, data, opened, observations)
+                comparison = self.comparison(row, data, opened, observations, role)
                 output[key] = {"comparison": comparison}
                 if role == "review":
                     output[key]["quality"] = self.review(row["quality"], opened)
@@ -322,9 +335,16 @@ class AI:
                                      for key in ("blind", "disclosure") for image in data[key]["images"]}
         return output
 
-    def comparison(self, row, data, opened, observations):
+    def comparison(self, row, data, opened, observations, role):
         semantic = {key: {"result": "CLEAR", "goal": "fixture", "conditions": "fixture",
                           "basis": "fixture", "distractors": "fixture"} for key in row["candidate_ids"]}
+        for ident, proof in row.get("media_evidence", {}).items():
+            if proof is None or ident == self.unreadable_candidate or (role == "recheck" and self.unreadable_recheck):
+                semantic[ident]["result"] = "NOT_CHECKED"
+            else:
+                semantic[ident]["media_evidence"] = proof
+                if ident == self.duplicate_candidate:
+                    semantic[ident]["result"] = "FOUND"
         official = {}
         for key, ref in data["official"].items():
             url = ref["source"]["url"]
@@ -408,11 +428,16 @@ def run_work(root, vector, drive, ai, cli=False, *, trust=TRUST, started=STARTED
                 inputs = aut017.p.load(Path(step["groups"][group]))["input"]
                 expected = ([image for row in inputs.values() for image in row.get("images", [])] if phase == "solve"
                             else [image for row in inputs["items"].values() for section in ("blind", "disclosure")
-                                  for image in row["quality"][section].get("images", [])])
-                assert set(attachments) == {row["code"] for row in expected}
-                for image in expected:
-                    raw = Path(attachments[image["code"]]).read_bytes()
+                                  for image in row.get("quality", {}).get(section, {}).get("images", [])])
+                files = {row["code"]: row for row in expected}
+                if phase in ("review", "recheck"):
+                    files.update(comparison_media.attachments(inputs))
+                assert set(attachments) == files.keys()
+                for code, image in files.items():
+                    raw = Path(attachments[code]).read_bytes()
                     assert raw.startswith(b"\x89PNG\r\n\x1a\n") and c.file_record(raw) == c.fields(image, ("size", "sha256"))
+                    if code == ai.corrupt_candidate:
+                        Path(attachments[code]).write_bytes(b"altered comparison attachment")
             events = {group: ai(phase, aut017.p.load(Path(path)), group, revision) for group, path in step["groups"].items()}
             try:
                 if cli:
@@ -575,9 +600,123 @@ class Acceptance(unittest.TestCase):
         population = Population({"1": base, "2": duplicate, "3": other}, with_media=True)
         self.assertEqual(population.candidates("1", population), {"2": "EXACT", "3": "SIMILAR"})
 
+    def test_visual_registered_duplicate_and_distinct_questions(self):
+        [request] = media_specs(1)
+        knowledge = request["settings"]["allocations"][0]["knowledge_code"]
+        source = figure(1)
+        php = os.environ.get("PHP_CLI", "php")
+        original = subprocess.check_output([php, SKILL / "aut017_s050.php", "figure"],
+                                           input=c.json_bytes(source["data"]))
+        recolored = subprocess.check_output([php, "-r", """
+            $png = imagecreatefromstring(stream_get_contents(STDIN));
+            for ($y = 0; $y < imagesy($png); $y++) {
+                for ($x = 0; $x < imagesx($png); $x++) {
+                    imagesetpixel($png, $x, $y, imagecolorat($png, $x, $y) ^ 0x123456);
+                }
+            }
+            imagepng($png);
+        """], input=original)
+        different = subprocess.check_output([php, SKILL / "aut017_s050.php", "figure"],
+                                            input=c.json_bytes(source["data"] | {"points": [["Apr", 6], ["May", 8]]}))
+        second_chart = subprocess.check_output([php, SKILL / "aut017_s050.php", "figure"],
+                                               input=c.json_bytes(figure(2)["data"]))
+        self.assertNotEqual(c.sha(original), c.sha(recolored))
+        for mode, png, should in (("recolored", recolored, "FAIL"), ("same-image", original, "PASS"),
+                                  ("new-conditions", different, "PASS"), ("unavailable", different, "HELD"),
+                                  ("unviewed", different, "HELD"), ("local-change", different, "HELD"),
+                                  ("unapproved-code", different, "HELD")):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
+                sha = c.sha(png)
+                assets = [{"code": code, "sha256": c.sha(raw), "mime_type": "image/png"}
+                          for code, raw in (("registered-chart", png), ("registered-other", second_chart))]
+                images = {c.sha(raw): {"size": len(raw), "mime": "image/png",
+                                       "base64": base64.b64encode(raw).decode(), "codes": [asset["code"]]}
+                          for asset, raw in zip(assets, (png, second_chart))}
+                if mode == "unavailable":
+                    del images[sha]
+                if mode == "unapproved-code":
+                    images[sha]["codes"] = ["different-authorized-code"]
+                stem = ("登録図から異なる観測期間を判断する。" if mode == "same-image"
+                        else f"{request['certification']}の問題文1")
+                row = {"code": "registered-question", "version_no": 2, "content_hash": "a" * 64,
+                       "body": stem + "\n\n![](media:registered-chart)", "knowledge": knowledge,
+                       "choices": [{"body": "選択肢1"}, {"body": "選択肢2\n\n![](media:registered-other)"}],
+                       "media": [asset["code"] for asset in assets], "sources": []}
+                vector = publication([copy.deepcopy(request)], registered=[row], media_assets=assets,
+                                     registered_images=images)
+                ai, drive = AI(), DriveFixture()
+                ai.duplicate_candidate = "registered/1" if mode == "recolored" else None
+                ai.unreadable_candidate = "registered/1" if mode == "unviewed" else None
+                ai.corrupt_candidate = sha if mode == "local-change" else None
+                [outcome] = run_work(Path(root), vector, drive, ai)
+                archives, result = inspect_archives(drive, outcome)
+                self.assertEqual(result["counts"][should], 1, result)
+                comparison = archives["evidence"][1]["slots/1/1.json"]["comparison"]
+                self.assertIn("registered/1", comparison["matches"])
+                if mode in ("unavailable", "unapproved-code"):
+                    self.assertIsNone(comparison["media_evidence"]["registered/1"])
+                else:
+                    prompts = [data for role, data in ai.roles if role == "review"]
+                    candidate = prompts[0]["candidate_rows"]["registered/1"]
+                    self.assertEqual(candidate["comparison_version"]["version_no"], 2)
+                    self.assertEqual(candidate["comparison_media"][0]["sha256"], sha)
+                    self.assertIn(sha, comparison_media.attachments(prompts[0]))
+
+    def test_visual_exact_needs_same_image_at_same_position(self):
+        base = {"body": "最大値はどれか。 ![](media:chart)", "choices": [{"body": "8"}, {"body": "12"}],
+                "comparison_media": [{"code": "chart", "sha256": "a" * 64}]}
+        same = base | {"body": "最大値はどれか。 ![](media:copy)",
+                       "comparison_media": [{"code": "copy", "sha256": "a" * 64}]}
+        different = base | {"comparison_media": [{"code": "chart", "sha256": "b" * 64}]}
+        population = Population({"1": base, "2": same, "3": different}, with_media=True, visual=True)
+        self.assertEqual(population.candidates("1", population), {"2": "EXACT", "3": "SIMILAR"})
+
+    def test_visual_recheck_requires_corrected_comparison_source(self):
+        self.ai.mismatch = self.ai.mismatch_first_only = self.ai.correct_figure = True
+        [outcome] = self.produce(media_specs(2))
+        archives, result = inspect_archives(self.drive, outcome)
+        self.assertEqual(result["counts"]["PASS"], 2, result)
+        slot = archives["evidence"][1]["slots/2/1.json"]
+        self.assertNotEqual(slot["initial_comparison"]["media_evidence"]["1"], slot["comparison"]["media_evidence"]["1"])
+        [prompt] = [data for role, data in self.ai.roles if role == "recheck"]
+        self.assertEqual(prompt["candidate_rows"]["1"]["comparison_version"]["revision"], 2)
+        self.assertEqual(prompt["candidate_rows"]["1"]["comparison_media"][0]["data"]["points"][0][1], 9)
+
+    def test_visual_unviewable_recheck_is_held(self):
+        self.ai.mismatch = self.ai.mismatch_first_only = self.ai.correct_figure = self.ai.unreadable_recheck = True
+        [outcome] = self.produce(media_specs(2))
+        archives, result = inspect_archives(self.drive, outcome)
+        self.assertEqual(result["counts"]["HELD"], 1, result)
+        self.assertEqual(result["counts"]["PASS"], 1, result)
+        self.assertEqual(archives["completion"][1]["manifest.json"]["passed_slots"], [1])
+
+    def test_visual_uses_prior_and_same_day_structured_sources(self):
+        [first] = media_specs(1)
+        second = copy.deepcopy(first)
+        second.update(order=2, request_uuid=str(uuid.UUID(int=2)), certification="other-2", exam="edition-2")
+        second["settings"]["exam_version_code"] = second["exam"]
+        knowledge = first["settings"]["allocations"][0]["knowledge_code"]
+        source = figure(1)["data"]
+        prior = {
+            "environment": "staging", "state": "HELD", "request_id": "previous", "run_id": "previous",
+            "attempt_id": "prior-attempt", "production_id": "P0001", "revision": 2, "sha256": "b" * 64,
+            "original": {"sha256": "c" * 64, "object": "b" * 64}, "body": "観測件数を問う過去問題。 ![](media:old)",
+            "knowledge": knowledge, "choices": [{"body": "A"}, {"body": "B"}], "media": ["old"],
+            "comparison_media": [{"sha256": "d" * 64, "data": source}],
+            "comparison_version": {"local_id": "P0001", "revision": 2, "sha256": "e" * 64},
+        }
+        results = self.produce([first, second], prior=[prior])
+        self.assertEqual([result["counts"]["PASS"] for result in results], [1, 1], results)
+        prompt = [data for role, data in self.ai.roles if role == "review"][-1]
+        earlier = f"same-day/{first['request_uuid']}/1"
+        self.assertEqual(prompt["candidate_rows"]["prior/1"]["comparison_media"][0]["data"], source)
+        self.assertEqual(prompt["candidate_rows"][earlier]["comparison_media"][0]["data"], source)
+        self.assertIsNotNone(prompt["items"]["1"]["media_evidence"]["prior/1"])
+        self.assertIsNotNone(prompt["items"]["1"]["media_evidence"][earlier])
+
     def test_media_alignment_failure_cannot_enter_completion(self):
         self.ai.image_alignment_failure = 1
-        [outcome] = self.produce(media_specs())
+        [outcome] = self.produce(media_specs(strict=False))
         archives, result = inspect_archives(self.drive, outcome)
         self.assertEqual(result["counts"]["FAIL"], 1, result)
         self.assertEqual(result["counts"]["PASS"], 4)
@@ -586,7 +725,7 @@ class Acceptance(unittest.TestCase):
     def test_media_failures_and_text_mixed(self):
         self.ai.unviewable = True
         self.ai.figure_failure = 1
-        [outcome] = self.produce(media_specs(mixed=True))
+        [outcome] = self.produce(media_specs(mixed=True, strict=False))
         archives, result = inspect_archives(self.drive, outcome)
         self.assertEqual(result["counts"], {"PASS": 1, "FAIL": 1, "HELD": 3, "UNPRODUCED": 0}, result)
         self.assertEqual(archives["completion"][1]["content.json"]["questions"][0]["media"], [])

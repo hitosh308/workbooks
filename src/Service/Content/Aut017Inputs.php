@@ -67,7 +67,7 @@ final readonly class Aut017Inputs
      * @param array<int,array<string,mixed>> $first First-round comparison rows.
      * @param array<int,array<string,mixed>> $final Final comparison rows.
      * @param array<int,mixed> $official Verified published official scopes.
-     * @return array<int,array{matches:array<int|string,string>,fingerprints:array<int,string>}>
+     * @return array<int,array{matches:array<int|string,string>,fingerprints:array<int,string>,media_evidence?:array<int|string,string|null>}>
      */
     public function verifyReviews(array $shared, array $first, array $final, array $official, bool $complete): array
     {
@@ -77,7 +77,8 @@ final readonly class Aut017Inputs
             ['reference' => true, 'observed' => true],
         ), $official);
         $media = $this->binding['quality_rule'] === Aut017Media::RULE;
-        $featuresFor = static fn(array $row): array => Aut017Comparison::features($row, $media);
+        $visual = ($this->request['media_comparison'] ?? null) === Aut017ComparisonMedia::VERSION;
+        $featuresFor = static fn(array $row): array => Aut017Comparison::features($row, $media, $visual);
         $sharedFeatures = array_map($featuresFor, $shared);
         $populations = [1 => $first, 2 => $final];
         $declarations = $features = $hashes = [];
@@ -118,6 +119,12 @@ final readonly class Aut017Inputs
                     'matches' => $matches,
                     'fingerprints' => [$number => $localHashes[$number]] + array_intersect_key($localHashes, $matches),
                 ];
+                if ($visual && !in_array('EXACT', $matches, true)) {
+                    $proofs = Aut017ComparisonMedia::proofs($matches, $local[$number], $pool);
+                    if ($proofs !== []) {
+                        $declaration['media_evidence'] = $proofs;
+                    }
+                }
                 if (!$review) {
                     if (Aut017Quality::same($declarations[$number] ?? null, $declaration)) {
                         QueueDocument::check(!isset($row['initial_comparison']), 'aut017_input_hash');
@@ -143,6 +150,10 @@ final readonly class Aut017Inputs
                 }
                 if ($exact) {
                     $item['mechanical_duplicate'] = true;
+                }
+                if (isset($declaration['media_evidence'])) {
+                    $item['media_evidence'] = $declaration['media_evidence'];
+                    $item['target'] = $local[$number];
                 }
                 $groups[$group] ??= ['items' => [], 'candidate_rows' => [], 'official' => $published];
                 $groups[$group]['items'][$number] = $item;

@@ -175,8 +175,9 @@ final class Aut017Registration
      */
     private static function currentCandidates(Connection $db, array $originals, bool $withMedia): array
     {
-        $rows = $db->execute('SELECT v.id,q.code,v.version_no FROM question_versions v
-            JOIN questions q ON q.id=v.question_id ORDER BY v.id FOR SHARE')->fetchAll('assoc');
+        $rows = $db->execute('SELECT v.id,q.code,v.version_no,LOWER(HEX(v.content_hash)) AS version_hash
+            FROM question_versions v JOIN questions q ON q.id=v.question_id
+            ORDER BY v.id FOR SHARE')->fetchAll('assoc');
         $pool = [];
         $hashes = $withMedia ? array_column($db->execute('SELECT code,LOWER(HEX(content_hash)) AS sha256
             FROM media_assets WHERE content_hash IS NOT NULL FOR SHARE')->fetchAll('assoc'), 'sha256', 'code') : [];
@@ -184,7 +185,8 @@ final class Aut017Registration
             $content = QuestionContent::read($db, (int)$row['id'], true);
             $projection = Aut017Comparison::projection($content);
             $id = $row['code'] . '/' . $row['version_no'];
-            if (($originals[$id] ?? null) !== ImportPackage::digest($projection)) {
+            $original = $originals[$id] ?? null;
+            if ($original !== ImportPackage::digest($projection) && $original !== 'version:' . $row['version_hash']) {
                 $pool[] = Aut017Comparison::features(Aut017Comparison::addImageHashes($content, $hashes), $withMedia);
             }
         }

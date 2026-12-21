@@ -31,6 +31,11 @@ final class Aut017Media
     public static function verifyPlan(array $request): void
     {
         $extended = $request['quality_rule'] === self::RULE;
+        QueueDocument::check(
+            !isset($request['media_comparison'])
+            || ($extended && $request['media_comparison'] === Aut017ComparisonMedia::VERSION),
+            'aut017_media_plan',
+        );
         $formats = array_column($request['settings']['formats'], null, 'code');
         foreach ($request['plan'] as $slot) {
             QueueDocument::check(

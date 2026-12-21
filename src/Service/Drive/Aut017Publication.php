@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Drive;
 
 use App\Service\Admin\AutProduction;
+use App\Service\Content\Aut017ComparisonMedia;
 use App\Service\Content\Aut017Media;
 use App\Service\Content\Aut017Quality;
 use App\Service\Content\Aut017Skill;
@@ -98,7 +99,14 @@ final class Aut017Publication
         QueueDocument::check(@mkdir($directory, 0700), 'local_io');
         try {
             $client = ($this->drive)();
-            $input = $this->prepare($directory, $client);
+            $knowledge = [];
+            foreach ($selection['eligible'] as $row) {
+                $settings = $row['verified_settings'];
+                if (Aut017Media::rule($settings) === Aut017Media::RULE) {
+                    $knowledge = [...$knowledge, ...array_column($settings['allocations'], 'knowledge_code')];
+                }
+            }
+            $input = $this->prepare($directory, $client, array_values(array_unique($knowledge)));
             $ready = $this->db->transactional(fn(): array => $this->freeze($directory, $input));
         } catch (DriveFailure $failure) {
             if (
@@ -310,8 +318,11 @@ final class Aut017Publication
         }
     }
 
-    /** @return array<string,mixed> */
-    private function prepare(string $directory, DriveClient $client): array
+    /**
+     * @param list<string> $comparisonKnowledge
+     * @return array<string,mixed>
+     */
+    private function prepare(string $directory, DriveClient $client, array $comparisonKnowledge): array
     {
         $this->requireComparisonScope();
         $legacy = $batch = null;
@@ -347,6 +358,7 @@ final class Aut017Publication
             static function (string $coverage, array $sources) use (&$planning): void {
                 $planning = ['coverage' => QueueDocument::decode($coverage), 'sources' => $sources];
             },
+            $comparisonKnowledge,
         );
         $support = $this->packages->record($directory . '/' . Aut017Package::SUPPORT);
         $queue = $client->inspectFixed('aut017-queue', function (StreamInterface $body): void {
@@ -479,10 +491,12 @@ final class Aut017Publication
                 'submission' => ['folder_id' => $this->settings->id('pending_folder_id')],
             ];
             $plan = Aut017Plan::generate($entry['question_count'], $settings, $counts);
+            $comparison = $entry['quality_rule'] === Aut017Media::RULE
+                ? ['media_comparison' => Aut017ComparisonMedia::VERSION] : [];
             try {
                 $entry['request'] = $this->packages->request(
                     $directory,
-                    $entry + $context,
+                    $entry + $context + $comparison,
                     $settings,
                     $plan,
                     $input['support'],

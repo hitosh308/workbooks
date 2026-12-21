@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Drive;
 
+use App\Service\Content\Aut017ComparisonMedia;
 use App\Service\Content\QuestionContent;
 use App\Service\Content\Queue\QueueDocument;
 use App\Service\Content\SupportSnapshot;
@@ -32,6 +33,7 @@ final class SupportArchive
     /**
      * @param array<string,mixed>|null $projection Verified unregistered originals at the cutoff.
      * @param (\Closure(string,array<string,mixed>):void)|null $planning Capture plan inputs in the same read view.
+     * @param list<string> $comparisonKnowledge Knowledge items in the planned media requests.
      * @return array<string,mixed>
      */
     public static function create(
@@ -41,6 +43,7 @@ final class SupportArchive
         int $limit,
         ?array $projection = null,
         ?Closure $planning = null,
+        array $comparisonKnowledge = [],
     ): array {
         WorkbooksPrivateJson::directory($directory);
         $mask = umask(0077);
@@ -49,8 +52,21 @@ final class SupportArchive
         } finally {
             umask($mask);
         }
+        $images = [];
+        $readView = $comparisonKnowledge === [] ? $planning : static function (
+            string $coverage,
+            array $sources,
+        ) use (
+            $db,
+            $comparisonKnowledge,
+            $planning,
+            &$images,
+): void {
+            $planning?->__invoke($coverage, $sources);
+            $images = Aut017ComparisonMedia::capture($db, $comparisonKnowledge);
+        };
         try {
-            $snapshot = SupportSnapshot::capture($db, $authoring, $limit, $planning);
+            $snapshot = SupportSnapshot::capture($db, $authoring, $limit, $readView);
             $size = $authoring->getSize();
         } catch (LengthException) {
             throw new DriveFailure('capacity');
@@ -87,6 +103,23 @@ final class SupportArchive
                 array_flip(['format', 'cutoff', 'counts', 'mapped_count']),
             );
             $extra = json_encode($projection, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+            // Keep space for the day manifest and the individual requests, and degrade to unavailable evidence.
+            $remaining = max(0, $limit - $size - strlen($coverage) - strlen($extra) - 4 * 1048576);
+            $selected = [];
+            foreach ($images as $digest => $image) {
+                $cost = Aut017ComparisonMedia::snapshotCost($image);
+                if ($cost <= $remaining) {
+                    $selected[$digest] = $image;
+                    $remaining -= $cost;
+                }
+            }
+            if ($selected !== []) {
+                $projection['registered_images'] = $selected;
+                $extra = json_encode(
+                    $projection,
+                    JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES,
+                );
+            }
             $manifest['files'][self::COMPARISON] = ['size' => strlen($extra), 'sha256' => hash('sha256', $extra)];
         }
         $manifestBytes = json_encode($manifest, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);

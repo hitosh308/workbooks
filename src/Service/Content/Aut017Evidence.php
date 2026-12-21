@@ -40,6 +40,7 @@ final class Aut017Evidence
         $inputs = Aut017Archive::document($files['inputs.json']);
         self::driveObservations($inputs, $binding, $issue);
         $request = $issue['request'];
+        $visual = ($request['media_comparison'] ?? null) === Aut017ComparisonMedia::VERSION;
         $started = $binding['started_at'];
         $sources = array_column($issue['authoring']['sources'], null, 'code');
         QueueDocument::check(
@@ -167,8 +168,17 @@ final class Aut017Evidence
                 }
                 $producedRevisions[$number] = $revision;
                 $comparisonDraft = $draft;
+                if ($visual) {
+                    unset($comparisonDraft['comparison_media'], $comparisonDraft['comparison_version']);
+                }
                 if (isset($record['figures'])) {
                     $comparisonDraft = $record['question'];
+                    if ($visual) {
+                        $comparisonDraft['comparison_version'] = [
+                            'local_id' => $comparisonDraft['local_id'], 'revision' => $revision,
+                            'sha256' => $record['question_sha256'],
+                        ];
+                    }
                     foreach ($record['figures'] as $index => $figure) {
                         $comparisonDraft['comparison_media'][] = [
                             'sha256' => $figure['bytes']['sha256'], 'data' => $draft['figures'][$index]['data'],
@@ -233,7 +243,10 @@ final class Aut017Evidence
             );
             $prior = $earlier instanceof Closure ? $earlier() : $earlier;
             [$shared, $originals] = self::population($issue, $inputs, $prior);
-            $project = static fn(array $row): array => Aut017Comparison::projection($row, $version === 2);
+            $project = static fn(array $row): array => Aut017Comparison::projection(
+                $visual ? Aut017ComparisonMedia::produced($row) : $row,
+                $version === 2,
+            );
             $local = array_map($project, $produced);
             $first = array_map($project, $firstProduced);
             $declarations = $stageInputs->verifyReviews(
@@ -295,6 +308,7 @@ final class Aut017Evidence
                         $declaration['matches'],
                         $declaration['fingerprints'],
                         $official,
+                        $declaration['media_evidence'] ?? [],
                     );
                     $slotAssets = array_column($row['figures'] ?? [], 'asset');
                     $slotImages = array_intersect_key(
@@ -415,7 +429,11 @@ final class Aut017Evidence
     {
         $shared = $originals = [];
         $withMedia = $issue['request']['quality_rule'] === Aut017Media::RULE;
-        $hashes = $withMedia ? array_column($issue['authoring']['media_assets'] ?? [], 'sha256', 'code') : [];
+        $visual = ($issue['request']['media_comparison'] ?? null) === Aut017ComparisonMedia::VERSION;
+        $assets = $issue['authoring']['media_assets'] ?? [];
+        $hashes = $withMedia && !$visual ? array_column($assets, 'sha256', 'code') : [];
+        $catalog = $visual ? array_column($assets, null, 'code') : [];
+        $registry = $visual ? Aut017ComparisonMedia::registry($issue['comparison']['registered_images'] ?? []) : [];
         $issuedRows = ['registered' => $issue['authoring']['questions'], 'prior' => $issue['comparison']['rows']];
         foreach ($issuedRows as $kind => $rows) {
             foreach ($rows as $i => $row) {
@@ -423,17 +441,27 @@ final class Aut017Evidence
                 if ($kind === 'registered') {
                     $originals[$row['code'] . '/' . $row['version_no']] =
                         ImportPackage::digest(Aut017Comparison::projection($row));
-                    $row = Aut017Comparison::addImageHashes($row, $hashes);
+                    if ($visual && !empty($row['media']) && QueueDocument::digest($row['content_hash'])) {
+                        $originals[$row['code'] . '/' . $row['version_no']] = 'version:' . $row['content_hash'];
+                    }
+                    $row = $visual ? Aut017ComparisonMedia::registered($row, $catalog, $registry)
+                        : Aut017Comparison::addImageHashes($row, $hashes);
+                } elseif ($visual) {
+                    $row = Aut017ComparisonMedia::produced($row);
                 }
                 $shared[$identity] = Aut017Comparison::projection($row, $withMedia);
             }
         }
         $prior = count($issue['comparison']['rows']);
         foreach ($earlier as $id => $row) {
-            $shared[$id] = Aut017Comparison::projection($row, $withMedia);
+            $shared[$id] = Aut017Comparison::projection(
+                $visual ? Aut017ComparisonMedia::produced($row) : $row,
+                $withMedia,
+            );
         }
         QueueDocument::check(Aut017Quality::same($inputs['population'] ?? null, [
-            'method' => $withMedia ? Aut017Comparison::MEDIA_METHOD : Aut017Comparison::METHOD,
+            'method' => $visual ? Aut017ComparisonMedia::METHOD
+                : ($withMedia ? Aut017Comparison::MEDIA_METHOD : Aut017Comparison::METHOD),
             'count' => count($shared),
             'sha256' => ImportPackage::digest(array_map(ImportPackage::digest(...), $shared)),
             'registered' => count($issue['authoring']['questions']),

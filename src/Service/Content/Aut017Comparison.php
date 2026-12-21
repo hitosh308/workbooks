@@ -18,7 +18,7 @@ final class Aut017Comparison
     {
         $fields = ['body', 'knowledge', 'learning_goal'];
         if ($withMedia) {
-            $fields[] = 'comparison_media';
+            $fields = [...$fields, 'comparison_media', 'comparison_version'];
         }
 
         return array_intersect_key($row, array_flip($fields)) + [
@@ -30,8 +30,9 @@ final class Aut017Comparison
      * @param array<string,mixed> $row
      * @return array<string,mixed>
      */
-    public static function features(array $row, bool $withMedia = false): array
+    public static function features(array $row, bool $withMedia = false, bool $visual = false): array
     {
+        $exact = $visual && isset($row['comparison_media']) ? self::exactVisual($row) : null;
         if ($withMedia) {
             $row['body'] = self::neutralImage($row['body']);
             foreach ($row['choices'] as &$choice) {
@@ -43,11 +44,12 @@ final class Aut017Comparison
 
         return [
             'normalized' => $normalized,
+            'exact' => $exact ?? ($visual && isset($row['comparison_media']) ? null : $normalized),
             'body' => self::grams($normalized[0]),
             'choices' => self::grams(implode(' ', $normalized[1])),
             'knowledge' => $row['knowledge'] ?? null,
             'learning_goal' => $row['learning_goal'] ?? null,
-            'images' => $withMedia ? array_column($row['comparison_media'] ?? [], 'sha256') : [],
+            'images' => $withMedia ? array_filter(array_column($row['comparison_media'] ?? [], 'sha256')) : [],
         ];
     }
 
@@ -57,10 +59,10 @@ final class Aut017Comparison
      */
     public static function candidate(array $first, array $second): ?string
     {
-        if ($first['normalized'] === $second['normalized']) {
+        if ($first['exact'] !== null && $first['exact'] === $second['exact']) {
             return 'EXACT';
         }
-        if (array_intersect($first['images'], $second['images'])) {
+        if ($first['normalized'] === $second['normalized'] || array_intersect($first['images'], $second['images'])) {
             return 'SIMILAR';
         }
         foreach (['body', 'choices'] as $field) {
@@ -76,6 +78,33 @@ final class Aut017Comparison
         }
 
         return null;
+    }
+
+    /**
+     * Bind images to their actual placement for exact matches. Equal words with different images go to review.
+     *
+     * @param array<string,mixed> $row
+     * @return array{string,list<string>}|null
+     */
+    private static function exactVisual(array $row): ?array
+    {
+        $images = array_column($row['comparison_media'], 'sha256', 'code');
+        if ($images === [] || in_array(null, $images, true)) {
+            return null;
+        }
+        $replace = static fn(string $text): string => preg_replace_callback(
+            '~(!\[[^\]\n]*\]\(media:)([A-Za-z0-9_-]{1,64})\)~',
+            static fn(array $part): string => isset($images[$part[2]])
+                ? '![](sha:' . $images[$part[2]] . ')' : $part[0],
+            $text,
+        ) ?? $text;
+        $row['body'] = $replace($row['body']);
+        foreach ($row['choices'] as &$choice) {
+            $choice['body'] = $replace($choice['body']);
+        }
+        unset($choice);
+
+        return AutEvidenceVerification::duplicateKey($row);
     }
 
     /** Normalize the Markdown image destination and its alt label for duplicate detection. */
@@ -143,9 +172,15 @@ final class Aut017Comparison
      * @param array<int|string,string> $expected
      * @param array<int|string,string> $fingerprints
      * @param array<int,mixed> $official
+     * @param array<int|string,string|null> $proofs
      */
-    public static function verify(array $record, array $expected, array $fingerprints, array $official): void
-    {
+    public static function verify(
+        array $record,
+        array $expected,
+        array $fingerprints,
+        array $official,
+        array $proofs = [],
+    ): void {
         $reported = $record['matches'] ?? null;
         $response = $record['event']['output'] ?? [];
         $semantic = $response['semantic'] ?? null;
@@ -156,7 +191,17 @@ final class Aut017Comparison
             && count($semantic) === count($expected) && !array_diff_key($expected, $semantic),
             'aut017_duplicate',
         );
-        foreach ($semantic as $verdict) {
+        QueueDocument::check(
+            Aut017Quality::same($record['media_evidence'] ?? [], $proofs),
+            'aut017_comparison_media',
+        );
+        foreach ($semantic as $id => $verdict) {
+            if (array_key_exists($id, $proofs)) {
+                QueueDocument::check(
+                    $proofs[$id] !== null && ($verdict['media_evidence'] ?? null) === $proofs[$id],
+                    'aut017_comparison_media',
+                );
+            }
             QueueDocument::check($verdict['result'] === 'CLEAR'
                 && Aut017Quality::texts($verdict, ['goal', 'conditions', 'basis', 'distractors']), 'aut017_duplicate');
         }

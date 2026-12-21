@@ -235,11 +235,14 @@ def evaluate_review(record, event, catalog):
 
 
 class Population:
-    def __init__(self, rows, with_media=False):
+    def __init__(self, rows, with_media=False, visual=False):
         self.with_media = with_media
+        self.visual = visual
         fields = ("body", "knowledge", "learning_goal", "comparison_media") if with_media else (
             "body", "knowledge", "learning_goal",
         )
+        if visual:
+            fields += ("comparison_version",)
         self.rows = {
             key: c.fields(row, fields) | {
                 "choices": [c.fields(choice, ("body",)) for choice in row["choices"]]
@@ -252,16 +255,31 @@ class Population:
         self.keys = {key: c.normalized(neutral_image(row["body"]), [
             {"body": neutral_image(choice["body"])} for choice in row["choices"]
         ]) for key, row in self.rows.items()}
+        self.exact = {key: self.exact_visual(row) if visual and "comparison_media" in row else self.keys[key]
+                      for key, row in self.rows.items()}
         self.features = {key: (batch.grams(body), batch.grams(" ".join(choices)))
                          for key, (body, choices) in self.keys.items()}
-        self.images = {key: {figure["sha256"] for figure in row.get("comparison_media", [])}
+        self.images = {key: {figure["sha256"] for figure in row.get("comparison_media", []) if figure.get("sha256")}
                        for key, row in self.rows.items()}
         self.hashes = {key: c.digest(row) for key, row in self.rows.items()}
 
+    @staticmethod
+    def exact_visual(row):
+        images = {figure["code"]: figure["sha256"] for figure in row["comparison_media"]}
+        if not images or None in images.values():
+            return None
+
+        def replace(text):
+            return re.sub(r"(!\[[^\]\n]*\]\(media:)([A-Za-z0-9_-]{1,64})\)",
+                          lambda match: "![](sha:" + images[match[2]] + ")" if match[2] in images else match[0], text)
+
+        return c.normalized(replace(row["body"]), [{"body": replace(choice["body"])} for choice in row["choices"]])
+
     def extend(self, rows):
-        added = Population(rows, self.with_media)
+        added = Population(rows, self.with_media, self.visual)
         self.rows.update(added.rows)
         self.keys.update(added.keys)
+        self.exact.update(added.exact)
         self.features.update(added.features)
         self.hashes.update(added.hashes)
         self.images.update(added.images)
@@ -274,8 +292,8 @@ class Population:
             for ident, (other_body, other_choices) in population.features.items():
                 if key == ident:
                     continue
-                exact = local.keys[key] == population.keys[ident]
-                if (exact or local.images[key] & population.images[ident]
+                exact = local.exact[key] is not None and local.exact[key] == population.exact[ident]
+                if (local.keys[key] == population.keys[ident] or exact or local.images[key] & population.images[ident]
                         or batch.similar(body, other_body) or batch.similar(choices, other_choices) or any(
                             row.get(field) is not None and row[field] == population.rows[ident].get(field)
                             for field in ("knowledge", "learning_goal")
@@ -284,7 +302,8 @@ class Population:
         return matches
 
 
-def evaluate_comparison(matches, published, event):
+def evaluate_comparison(matches, published, event, proofs=None):
+    proofs = proofs or {}
     record = {"matches": matches, "event": event}
     if "EXACT" in matches.values():
         return record | {"state": "FAIL", "reason": "mechanical duplicate"}
@@ -293,11 +312,17 @@ def evaluate_comparison(matches, published, event):
         check_shape(output, ("semantic", "official"), "comparison fields")
         c.require(output["semantic"].keys() == matches.keys(), "semantic candidate coverage")
         verdicts = []
-        for item in output["semantic"].values():
-            check_shape(item, ("result", "goal", "conditions", "basis", "distractors"), "semantic verdict fields")
+        for ident, item in output["semantic"].items():
+            fields = ("result", "goal", "conditions", "basis", "distractors")
+            if ident in proofs and "media_evidence" in item:
+                fields += ("media_evidence",)
+            check_shape(item, fields, "semantic verdict fields")
             c.require(all(c.text(item[key]) for key in ("goal", "conditions", "basis", "distractors")),
                       "semantic comparison rationale")
-            verdicts.append(item["result"])
+            verdict = item["result"]
+            if ident in proofs and (proofs[ident] is None or item.get("media_evidence") != proofs[ident]):
+                verdict = "NOT_CHECKED"
+            verdicts.append(verdict)
         c.require(output["official"].keys() == published.keys(), "official reference coverage")
         for ident, ref in published.items():
             official_check(ref, output["official"][ident], event, verdicts)

@@ -9,10 +9,13 @@ use App\Service\Admin\AdminPassword;
 use App\Service\Admin\AutProduction;
 use App\Service\Admin\CatalogImport;
 use App\Service\Content\Aut017Archive;
+use App\Service\Content\Aut017ComparisonMedia;
 use App\Service\Content\Aut017Evidence;
+use App\Service\Content\Aut017Figure;
 use App\Service\Content\Aut017Media;
 use App\Service\Content\AutPublication;
 use App\Service\Content\AutQualityRule;
+use App\Service\Content\ImportFiles;
 use App\Service\Content\ImportPackage;
 use App\Service\Content\ImportPlan;
 use App\Service\Content\Publication;
@@ -531,6 +534,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         $mediaRoot = $this->private . '/intake-test-media';
         putenv('QUESTION_MEDIA_ROOT=' . $mediaRoot);
         try {
+            $comparisonImage = $this->seedRegisteredComparisonImage($db, $template);
             $publication = new Aut017Publication(
                 $this->private,
                 $settings,
@@ -636,13 +640,13 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             self::assertSame($lostCommit, $receive()[0]);
             self::assertSame(1, (int)$db->execute('SELECT COUNT(*) FROM aut_job_attempts')->fetchColumn(0));
             $mediaUuid = (string)array_search('m017-', $jobs, true);
-            $this->rejectAlteredMedia($db, $settings, $output, $mediaUuid);
+            $this->rejectAlteredMedia($db, $settings, $output, $mediaUuid, $comparisonImage);
             $listing = array_filter($metadata, static fn(array $file): bool => str_contains($file['name'], $mediaUuid));
             $mediaBefore = (int)$db->execute('SELECT COUNT(*) FROM media_assets')->fetchColumn(0);
             $db->interruption = 'before';
             self::assertSame('database_retry', $receive()[0]['error']);
             self::assertSame($mediaBefore, (int)$db->execute('SELECT COUNT(*) FROM media_assets')->fetchColumn(0));
-            self::assertSame([], glob($mediaRoot . '/images/import-*'));
+            self::assertSame(["$mediaRoot/images/import-$comparisonImage.png"], glob($mediaRoot . '/images/import-*'));
             $listing = $metadata;
             $results = $receive();
             self::assertSame([11, 4, 0, 0, 0, 0], array_column(array_column($results, 'counts'), 'registered'), json_encode($results));
@@ -800,9 +804,60 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         }
     }
 
-    /** Verify media members, format and bound reviewer input independently of the transport fixture. */
-    private function rejectAlteredMedia(Connection $db, DriveSettings $settings, string $output, string $uuid): void
+    /** Register a pre-existing S050 image in the planned knowledge scope. */
+    private function seedRegisteredComparisonImage(Connection $db, string $template): string
     {
+        $settings = json_decode(str_replace('example-', 'm017-', $template), true, flags: JSON_THROW_ON_ERROR);
+        $knowledge = $settings['aut_production'][0]['allocations'][0]['knowledge_code'];
+        $image = Aut017Figure::render([
+            'kind' => 'bar', 'title' => 'Annual observations', 'x_label' => 'Year', 'y_label' => 'Count',
+            'points' => [['2023', 1], ['2024', 2]],
+        ]);
+        $file = 'images/prior-chart.png';
+        $data = [
+            'manifest' => ['package_id' => Text::uuid(), 'schema_version' => '1.0',
+                'created_at' => gmdate('Y-m-d\TH:i:s\Z'), 'created_by' => 'fixture',
+                'files' => ['content.json', $file],
+                'expected_counts' => ['questions' => 1, 'media_assets' => 1]],
+            'media_assets' => [['code' => 'prior-chart', 'file' => $file,
+                'alt_text' => '年ごとの観測件数', 'rights_notes' => '隔離試験のオリジナル図表']],
+            'questions' => [[
+                'local_id' => 'prior-chart-question', 'version_no' => 1, 'certification' => 'm017-sky-observation',
+                'body' => '観測年ごとの件数が増えている年を選ぶ。 ![](media:prior-chart)',
+                'explanation' => '年別の値を照合する。', 'question_type' => 'SINGLE', 'difficulty' => 'BASIC',
+                'required_selection_count' => null, 'shuffle_enabled' => false, 'knowledge' => $knowledge,
+                'media' => ['prior-chart'], 'sources' => [],
+                'choices' => [
+                    ['code' => 'A', 'body' => '2023', 'is_correct' => false, 'explanation' => '1件。'],
+                    ['code' => 'B', 'body' => '2024', 'is_correct' => true, 'explanation' => '2件。'],
+                ],
+            ]],
+        ];
+        $package = ImportPackage::validateFiles(['content.json' => json_encode($data, JSON_THROW_ON_ERROR), $file => $image]);
+        $storage = new ImportFiles($db);
+        $storage->acquire();
+        try {
+            $db->transactional(static function () use ($db, $package, $storage): void {
+                $plan = new ImportPlan($db, $package);
+                self::assertSame(0, $plan->counts['errors'], json_encode($plan->issues));
+                $storage->putImages($package);
+                $plan->apply();
+            });
+        } finally {
+            $storage->release();
+        }
+
+        return hash('sha256', $image);
+    }
+
+    /** Verify media members, format and bound reviewer input independently of the transport fixture. */
+    private function rejectAlteredMedia(
+        Connection $db,
+        DriveSettings $settings,
+        string $output,
+        string $uuid,
+        string $comparisonImage,
+    ): void {
         $path = "$output/aut017-$uuid-evidence.zip";
         $evidence = Aut017Archive::submission($path, true);
         $job = $db->execute(
@@ -815,6 +870,10 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         $binding = $evidence['manifest']['binding'];
         $issue = Aut017IssueOriginal::read($this->work, $settings, $db, $job, $binding);
         self::assertSame(Aut017Media::RULE, $binding['quality_rule']);
+        self::assertSame(Aut017ComparisonMedia::VERSION, $issue['request']['media_comparison']);
+        $registered = $issue['comparison']['registered_images'];
+        self::assertSame([$comparisonImage], array_keys($registered));
+        self::assertSame($comparisonImage, hash('sha256', base64_decode($registered[$comparisonImage]['base64'])));
         self::assertSame(
             ['PNG_REQUIRED', 'PNG_REQUIRED', 'PNG_REQUIRED', 'PNG_REQUIRED', 'NONE'],
             array_column($issue['request']['plan'], 'media'),
@@ -851,6 +910,47 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         $record['review']['output']['images_seen'] = [];
         $changed['files']['slots/2/1.json'] = json_encode($record, JSON_THROW_ON_ERROR);
         $this->failure('aut017_media_evidence', fn() => $assert($changed));
+
+        $earlier = (new Aut017History($this->work))->earlier($db, $issue['earlier'])['rows'];
+        $completion = Aut017Archive::submission("$output/aut017-$uuid-completion.zip", false);
+        $verified = Aut017Evidence::verify($evidence, $completion, $issue, $earlier);
+        self::assertCount(4, $verified['verified']);
+        $changedIssue = $issue;
+        $changedIssue['comparison']['registered_images'][$comparisonImage]['base64'][6] = 'Z';
+        $this->failure('aut017_comparison_media', fn() => Aut017Evidence::verify(
+            $evidence,
+            $completion,
+            $changedIssue,
+            $earlier,
+        ));
+        $changedIssue = $issue;
+        foreach ($changedIssue['authoring']['questions'] as &$candidate) {
+            if (in_array('prior-chart', $candidate['media'], true)) {
+                $candidate['version_no']++;
+            }
+        }
+        unset($candidate);
+        $this->failure('aut017_population', fn() => Aut017Evidence::verify(
+            $evidence,
+            $completion,
+            $changedIssue,
+            $earlier,
+        ));
+        $changed = $evidence;
+        $record = $verified['verified'][2]['row'];
+        $registeredId = array_find_key(
+            $record['comparison']['media_evidence'],
+            static fn(?string $proof, int|string $id): bool => str_starts_with((string)$id, 'registered/') && $proof !== null,
+        );
+        self::assertNotNull($registeredId);
+        $record['comparison']['event']['output']['semantic'][$registeredId]['media_evidence'] = str_repeat('e', 64);
+        $changed['files']['slots/2/1.json'] = json_encode($record, JSON_THROW_ON_ERROR);
+        self::assertSame('aut017_comparison_media', Aut017Evidence::verify(
+            $changed,
+            $completion,
+            $issue,
+            $earlier,
+        )['errors'][2]);
 
         $changed = $evidence;
         $changed['files']['images/m-' . str_repeat('0', 32) . '.png'] = $evidence['files'][$name];
