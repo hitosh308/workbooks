@@ -419,7 +419,8 @@ final class AutPublication
             && (int)$job['revision_no'] === $binding['profile_revision']
             && $job['settings_hash'] === $binding['profile_sha256']
             && Aut017Quality::same(array_intersect_key($binding, $entry), array_diff_key($entry, ['request' => true]))
-            && $binding['quality_rule'] === AutQualityRule::BATCH && $binding['verification'] === 'AI_WORK_PROCESS'
+            && in_array($binding['quality_rule'], [AutQualityRule::BATCH, Aut017Media::RULE], true)
+            && $binding['verification'] === 'AI_WORK_PROCESS'
             && $conditions['day_sha256'] === $binding['originals']['day_zip']['sha256']
             && $conditions['queue_file']['sha256Checksum'] === $binding['originals']['queue']['sha256']
             && $entry['request']['sha256'] === $binding['request_zip_sha256']
@@ -644,6 +645,9 @@ final class AutPublication
         ) {
             throw new AdminDenied('重大な公開停止の後は再レビューが必要です。', 409);
         }
+        $media = $claim['media_hashes'] ?? [];
+        $mediaAllowed = $receipt['format'] === Aut017Registration::FORMAT
+            && $receipt['rule_version'] === Aut017Media::RULE;
         $lastEdit = max($target['modified'], $target['inclusion_modified']);
         AutContentPackage::require(
             (int)$target['id'] === $version && (int)$target['inclusion'] === (int)$member['exam_question_id']
@@ -653,7 +657,9 @@ final class AutPublication
                 && QuestionContent::hash($this->db, $version, $lock) === $member['version_hash']
                 && $target['content']['knowledge'] === $claim['knowledge']
                 && in_array($target['knowledge_status'], ['DRAFT', 'PUBLISHED'], true)
-                && !$target['has_media'] && $reviewed <= $registered
+                && $target['has_media'] === ($media !== [])
+                && ($media === [] || $mediaAllowed && Aut017Quality::same($target['media_hashes'] ?? [], $media))
+                && $reviewed <= $registered
                 && $target['scope_changed_at'] <= $receipt['registered_at']
                 && ($adopted !== null || $lastEdit <= $receipt['registered_at']),
             '問題内容・分野・知識項目・根拠資料または登録後の変更を確認してください。'
@@ -666,16 +672,17 @@ final class AutPublication
                 && in_array($claim['knowledge'], array_column($target['domains'], 'knowledge'), true),
             '出題分野と知識項目が登録前レビューの対象に一致しません。',
         );
-        $batch = $receipt['rule_version'] === AutQualityRule::BATCH;
+        $batch = $receipt['rule_version'] === AutQualityRule::BATCH || $mediaAllowed;
+        $required = Aut017Media::checks($media !== []);
         if ($receipt['format'] === Aut017Registration::FORMAT) {
             $checks = array_column($review['checks'], 'result', 'check_code');
             AutContentPackage::require(
-                count($checks) === count(AutQualityRule::REQUIRED)
-                && !array_diff(AutQualityRule::REQUIRED, array_keys($checks))
+                count($checks) === count($required)
+                && !array_diff($required, array_keys($checks))
                 && array_unique($checks) === [array_key_first($checks) => 'PASS']
                 && $review['major_defects'] === [] && $review['decision'] === 'PASS'
                 && $receipt['quality_summary']['residual_major_defects']['passed'] === 0,
-                '採用試行の必須8項目と重大不備を確認してください。',
+                '採用試行の必須項目と重大不備を確認してください。',
             );
         } else {
             PreregistrationReview::verify(
@@ -702,12 +709,12 @@ final class AutPublication
             'registration_actor' => AutRegistrationResults::ACTOR, 'production_id' => $production,
             'production_revision' => $claim['production_revision'], 'documents' => $receipt['documents'],
             ...($batch ? [
-                'required_checks' => AutQualityRule::REQUIRED,
+                'required_checks' => $required,
                 'detected_major_defects' => $receipt['quality_summary']['detected_major_defects'],
                 'residual_major_defects' => ['passed' => 0, 'registration' => 0, 'publication' => 0],
             ] : ['score' => $review['score']]),
             'major_defects' => $review['major_defects'],
-        ];
+        ] + ($media === [] ? [] : ['media_hashes' => $media]);
         $basis['revision'] = ImportPackage::digest([$basis, $target]);
 
         return [$target, $basis];

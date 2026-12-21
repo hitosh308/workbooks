@@ -1,10 +1,12 @@
 """08D authoring, blind answer, evidence, and final duplicate checks."""
 
+import re
 import uuid
 
 import batch
 import contract as c
-from aut017_input import Capacity, schema, validate_markdown
+from aut017_input import Capacity, PNG_REQUIRED, schema, validate_markdown
+import aut017_media as media
 
 STATUSES = {"PASS", "FAIL", "NOT_CHECKED"}
 
@@ -23,7 +25,7 @@ def project(request, slot, draft):
     number = slot["number"]
     question = draft | {"local_id": f"P{number:04}", "version_no": 1, "certification": request["certification"]}
     schema("content/import.schema.json#/$defs/question", question)
-    c.require(draft["question_type"] == fmt["question_type"] and draft["media"] == []
+    c.require(draft["question_type"] == fmt["question_type"] and bool(draft["media"]) == (fmt.get("media") == PNG_REQUIRED)
               and draft["knowledge"] == allocation["knowledge_code"] and draft["difficulty"] == allocation["difficulty"]
               and draft["required_selection_count"] == fmt["required_selection_count"], "question outside fixed plan")
     choices = draft["choices"]
@@ -53,7 +55,8 @@ def blind_input(question):
 
 def seal(blind, envelope):
     answer = envelope["output"]
-    check_shape(answer, ("question_id", "ids", "concerns"), "independent answer fields")
+    fields = ("question_id", "ids", "concerns", "images_seen") if "images" in blind else ("question_id", "ids", "concerns")
+    check_shape(answer, fields, "independent answer fields")
     ids = answer["ids"]
     c.require(answer["question_id"] == blind["question_id"] and isinstance(ids, list)
               and all(isinstance(ident, str) for ident in ids) and len(ids) == len(set(ids))
@@ -63,14 +66,16 @@ def seal(blind, envelope):
     return {"input": blind, "response": envelope, "sha256": c.digest(envelope), "fixed_at": c.now()}
 
 
-def valid_review(review):
-    check_shape(review, (*batch.REVIEW_FIELDS, "rights"), "quality response fields")
+def valid_review(review, has_images=False):
+    extra_fields = ("images_seen",) if has_images else ()
+    check_shape(review, (*batch.REVIEW_FIELDS, "rights", *extra_fields), "quality response fields")
+    required = batch.CHECKS | media.CHECKS if has_images else batch.CHECKS
     rows = review["checks"]
-    c.require(isinstance(rows, list) and len(rows) == len(batch.CHECKS), "eight required quality checks")
+    c.require(isinstance(rows, list) and len(rows) == len(required), "required quality checks")
     for row in rows:
         check_shape(row, ("check_code", "result", "findings", "evidence"), "quality check fields")
         c.require(row["result"] in STATUSES, "unknown quality check status")
-    c.require({row["check_code"] for row in rows} == batch.CHECKS and batch.review_text_valid(review), "quality evidence")
+    c.require({row["check_code"] for row in rows} == required and batch.review_text_valid(review), "quality evidence")
     c.require(isinstance(review["major_defects"], list) and len(review["major_defects"]) <= 100,
               "major defects shape")
     for issue in review["major_defects"]:
@@ -139,28 +144,49 @@ def author_input(request, slot, catalog, previous):
     return data
 
 
-def freeze(request, slot, revision, event, previous):
+def freeze(request, slot, revision, event, previous, attempt=None, store=None):
     record = {"revision": revision, "author": event}
     try:
-        question, inclusion = project(request, slot, event["output"])
+        authored = event["output"]
+        figures = []
+        if slot["format"].get("media") == PNG_REQUIRED:
+            check_shape(authored, (*c.CONTENT_FIELDS, "figures"), "S050 draft and figures shape")
+            draft, figures, images = media.freeze(authored, attempt, slot["number"], revision)
+        else:
+            draft = authored
+        question, inclusion = project(request, slot, draft)
+        if figures:
+            visible, _ = media.presentation(question, figures)
+            for name, png in images.items():
+                store(name, png)
     except Capacity as error:
         return record | {"state": "HELD", "reason": str(error)}
-    except (KeyError, TypeError, ValueError) as error:
+    except (KeyError, TypeError, ValueError, OSError) as error:
         return record | {"state": "FAIL", "reason": str(error)}
     record.update(question=question, inclusion=inclusion, question_sha256=c.digest(question), fixed_at=c.now())
-    if previous and previous.get("question_sha256") == record["question_sha256"]:
-        return record | {"state": "FAIL", "reason": "revision did not change the question"}
+    if figures:
+        record["figures"] = figures
     record["blind"], record["mapping"] = blind_input(question)
+    if figures:
+        record["blind"]["images"] = visible
+    if previous and (previous.get("question_sha256") == record["question_sha256"]
+                     or figures and previous["author"]["output"] == authored):
+        record.pop("blind")
+        record.pop("mapping")
+        return record | {"state": "FAIL", "reason": "revision did not change the question"}
     return record
 
 
 def disclose(record):
     question, sealed = record["question"], record["answer"]
-    return {
+    disclosure = {
         "answer_sha256": sealed["sha256"], "disclosed_at": c.now(), "explanation": question["explanation"],
         "choices": [{"id": ident["id"]} | c.fields(row, ("is_correct", "explanation"))
                     for ident, row in zip(record["mapping"], question["choices"])],
     }
+    if "figures" in record:
+        _, disclosure["images"] = media.presentation(question, record["figures"])
+    return disclosure
 
 
 def review_input(record, request, slot, catalog):
@@ -169,14 +195,18 @@ def review_input(record, request, slot, catalog):
         "blind": record["blind"], "answer": record["answer"]["response"]["output"],
         "disclosure": record["disclosure"], "slot": slot, "sources": question["sources"],
         "source_catalog": [catalog[key] for key in dict.fromkeys(row["code"] for row in question["sources"])],
-        "checks": sorted(batch.CHECKS),
-    }
+        "checks": sorted(batch.CHECKS | media.CHECKS) if question["media"] else sorted(batch.CHECKS),
+    } | ({"figures": record["author"]["output"]["figures"],
+          "media_assets": [figure["asset"] for figure in record["figures"]]} if question["media"] else {})
 
 
 def evaluate_review(record, event, catalog):
     record["review"] = event
     review = event["output"]
-    valid_review(review)
+    has_images = bool(record["question"]["media"])
+    valid_review(review, has_images)
+    if has_images and not media.seen([*record["blind"]["images"], *record["disclosure"]["images"]], review):
+        return record | {"state": "HELD", "reason": "quality reviewer could not view every fixed image"}
     rights = batch.source_issues(record["question"], review["rights"], record["fixed_at"], event["received_at"],
                                  {key: row["url"] for key, row in catalog.items()})
     observed = {(row["url"], row["location"], row["opened_at"]) for row in observed_accesses(event)}
@@ -205,23 +235,36 @@ def evaluate_review(record, event, catalog):
 
 
 class Population:
-    def __init__(self, rows):
+    def __init__(self, rows, with_media=False):
+        self.with_media = with_media
+        fields = ("body", "knowledge", "learning_goal", "comparison_media") if with_media else (
+            "body", "knowledge", "learning_goal",
+        )
         self.rows = {
-            key: c.fields(row, ("body", "knowledge", "learning_goal")) | {
+            key: c.fields(row, fields) | {
                 "choices": [c.fields(choice, ("body",)) for choice in row["choices"]]
             } for key, row in rows.items()
         }
-        self.keys = {key: c.normalized(row["body"], row["choices"]) for key, row in self.rows.items()}
+
+        def neutral_image(text):
+            return re.sub(r"!\[[^\]\n]*\]\(media:[A-Za-z0-9_-]{1,64}\)", "![](image)", text) if with_media else text
+
+        self.keys = {key: c.normalized(neutral_image(row["body"]), [
+            {"body": neutral_image(choice["body"])} for choice in row["choices"]
+        ]) for key, row in self.rows.items()}
         self.features = {key: (batch.grams(body), batch.grams(" ".join(choices)))
                          for key, (body, choices) in self.keys.items()}
+        self.images = {key: {figure["sha256"] for figure in row.get("comparison_media", [])}
+                       for key, row in self.rows.items()}
         self.hashes = {key: c.digest(row) for key, row in self.rows.items()}
 
     def extend(self, rows):
-        added = Population(rows)
+        added = Population(rows, self.with_media)
         self.rows.update(added.rows)
         self.keys.update(added.keys)
         self.features.update(added.features)
         self.hashes.update(added.hashes)
+        self.images.update(added.images)
 
     def candidates(self, key, local):
         body, choices = local.features[key]
@@ -232,10 +275,11 @@ class Population:
                 if key == ident:
                     continue
                 exact = local.keys[key] == population.keys[ident]
-                if exact or batch.similar(body, other_body) or batch.similar(choices, other_choices) or any(
-                    row.get(field) is not None and row[field] == population.rows[ident].get(field)
-                    for field in ("knowledge", "learning_goal")
-                ):
+                if (exact or local.images[key] & population.images[ident]
+                        or batch.similar(body, other_body) or batch.similar(choices, other_choices) or any(
+                            row.get(field) is not None and row[field] == population.rows[ident].get(field)
+                            for field in ("knowledge", "learning_goal")
+                        )):
                     matches[ident] = "EXACT" if exact else "SIMILAR"
         return matches
 

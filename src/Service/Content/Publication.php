@@ -120,7 +120,7 @@ final class Publication
         }
         $row['record'] = json_decode($row['assessment'], true, flags: JSON_THROW_ON_ERROR);
         if ($aut) {
-            $expected = $row['rule_version'] === AutQualityRule::BATCH
+            $expected = in_array($row['rule_version'], [AutQualityRule::BATCH, Aut017Media::RULE], true)
                 ? AutPublication::BATCH : AutPublication::CONTRACT;
             AutContentPackage::require(($row['record']['contract'] ?? null) === $expected, '採用契約が一致しません。');
         }
@@ -688,7 +688,9 @@ final class Publication
         $t = $aut
             ? ($this->aut ?? new AutPublication($this->db))->recheck($r, $resuming)
             : ReviewTarget::inspect($this->db, $record);
-        $required = $aut ? ($batch ? AutQualityRule::REQUIRED : Cnt122QualityRule::CHECKS) : self::requiredChecks($r);
+        $required = $aut
+            ? ($batch ? Aut017Media::checks(!empty($record['media_hashes'])) : Cnt122QualityRule::CHECKS)
+            : self::requiredChecks($r);
         if (!$required) {
             throw new AdminDenied('承認済みの評価基準・必須項目が未設定です。', 409);
         }

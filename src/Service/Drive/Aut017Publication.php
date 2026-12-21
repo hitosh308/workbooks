@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Drive;
 
 use App\Service\Admin\AutProduction;
+use App\Service\Content\Aut017Media;
 use App\Service\Content\Aut017Quality;
 use App\Service\Content\Aut017Skill;
 use App\Service\Content\Queue\Aut017Plan;
@@ -474,7 +475,7 @@ final class Aut017Publication
                 'certification' => $row['cert_code'], 'exam' => $row['exam_code'],
                 'question_count' => (int)$row['question_count'],
                 'profile_revision' => (int)$row['active_revision_no'], 'profile_sha256' => $row['settings_hash'],
-                'quality_rule' => $system['quality_rule_version'], 'skill_sha' => $system['skill_version'],
+                'quality_rule' => Aut017Media::rule($settings), 'skill_sha' => $system['skill_version'],
                 'submission' => ['folder_id' => $this->settings->id('pending_folder_id')],
             ];
             $plan = Aut017Plan::generate($entry['question_count'], $settings, $counts);

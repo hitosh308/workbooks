@@ -113,6 +113,10 @@
             "MULTIPLE"
           ]
         },
+        "media": {
+          "description": "省略時は画像なし。PNG_REQUIRED は本文または選択肢に回答に必要なオリジナルPNGを要求する。",
+          "enum": ["NONE", "PNG_REQUIRED"]
+        },
         "choice_count": {
           "type": "integer",
           "minimum": 2,

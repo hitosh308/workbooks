@@ -76,13 +76,15 @@ final readonly class Aut017Inputs
             $row,
             ['reference' => true, 'observed' => true],
         ), $official);
-        $sharedFeatures = array_map(Aut017Comparison::features(...), $shared);
+        $media = $this->binding['quality_rule'] === Aut017Media::RULE;
+        $featuresFor = static fn(array $row): array => Aut017Comparison::features($row, $media);
+        $sharedFeatures = array_map($featuresFor, $shared);
         $populations = [1 => $first, 2 => $final];
         $declarations = $features = $hashes = [];
         foreach ([['review', 1], ['review', 2], ['recheck', 2]] as [$stage, $revision]) {
             $local = $populations[$revision];
             $pool = $shared + $local;
-            $features[$revision] ??= $sharedFeatures + array_map(Aut017Comparison::features(...), $local);
+            $features[$revision] ??= $sharedFeatures + array_map($featuresFor, $local);
             $hashes[$revision] ??= array_map(ImportPackage::digest(...), $local);
             $localFeatures = $features[$revision];
             $localHashes = $hashes[$revision];
@@ -164,14 +166,15 @@ final readonly class Aut017Inputs
     private function qualityInput(array $row, array $slot): array
     {
         $references = $row['question']['sources'];
-        $checks = AutQualityRule::REQUIRED;
+        $checks = Aut017Media::checks($row['question']['media'] !== []);
         sort($checks, SORT_STRING);
 
         return array_intersect_key($this->request, ['certification' => true, 'exam' => true]) + [
             'blind' => $row['blind'], 'answer' => $row['answer']['response']['output'],
             'disclosure' => $row['disclosure'], 'slot' => $slot, 'sources' => $references,
             'source_catalog' => $this->catalog(array_column($references, 'code')), 'checks' => $checks,
-        ];
+        ] + (isset($row['figures']) ? ['figures' => $row['author']['output']['figures'],
+            'media_assets' => array_column($row['figures'], 'asset')] : []);
     }
 
     /**

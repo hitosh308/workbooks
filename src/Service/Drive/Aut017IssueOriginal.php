@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Drive;
 
 use App\Service\Content\Aut017Archive;
+use App\Service\Content\Aut017Media;
 use App\Service\Content\AutQualityRule;
 use App\Service\Content\ImportPackage;
 use App\Service\Content\Queue\Aut017Plan;
@@ -43,7 +44,8 @@ final class Aut017IssueOriginal
             && $entry['exam'] === $job['exam_code'] && $entry['question_count'] === (int)$job['question_count']
             && $entry['profile_revision'] === (int)$job['revision_no']
             && $entry['profile_sha256'] === $job['settings_hash']
-            && $entry['quality_rule'] === AutQualityRule::BATCH && AutQualityRule::validSkillCommit($entry['skill_sha'])
+            && $entry['quality_rule'] === Aut017Media::rule($approved)
+            && AutQualityRule::validSkillCommit($entry['skill_sha'])
             && $entry['submission']['folder_id'] === $settings->id('pending_folder_id')
             && ImportPackage::digest(array_intersect_key($binding, $entry))
                 === ImportPackage::digest(array_diff_key($entry, ['request' => true])),
@@ -127,6 +129,7 @@ final class Aut017IssueOriginal
             && count($request['plan']) === $entry['question_count'],
             'aut017_issue_mismatch',
         );
+        Aut017Media::verifyPlan($request);
         $support = self::nested($supportBytes, [
             'manifest.json', SupportArchive::AUTHORING, SupportArchive::COVERAGE, SupportArchive::COMPARISON,
         ], $settings->maxBytes());

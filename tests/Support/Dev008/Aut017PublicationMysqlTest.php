@@ -10,6 +10,7 @@ use App\Service\Admin\AutProduction;
 use App\Service\Admin\CatalogImport;
 use App\Service\Content\Aut017Archive;
 use App\Service\Content\Aut017Evidence;
+use App\Service\Content\Aut017Media;
 use App\Service\Content\AutPublication;
 use App\Service\Content\AutQualityRule;
 use App\Service\Content\ImportPackage;
@@ -25,6 +26,8 @@ use App\Service\Drive\DriveFailure;
 use App\Service\Drive\DriveRun;
 use App\Service\Drive\DriveSettings;
 use App\Service\Drive\SupportArchive;
+use App\Service\Question\ExplanationService;
+use App\Service\Question\QuestionMedia;
 use App\Test\TestCase\Service\Drive\DriveClientTest;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
@@ -442,9 +445,12 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             $catalog->confirm($token, $json, $preview['confirmation'], $password, 'correction');
         };
         $jobs = [];
-        foreach (['k017-' => 11, 'm017-' => 2, 'n017-' => 1, 'p017-' => 1, 'q017-' => 1, 'r017-' => 3] as $prefix => $n) {
+        foreach (['k017-' => 11, 'm017-' => 5, 'n017-' => 1, 'p017-' => 1, 'q017-' => 1, 'r017-' => 3] as $prefix => $n) {
             $doc = json_decode(str_replace('example-', $prefix, $template), true, flags: JSON_THROW_ON_ERROR);
             if ($prefix === 'm017-') {
+                for ($format = 0; $format < 4; $format++) {
+                    $doc['aut_production'][0]['formats'][$format]['media'] = Aut017Media::REQUIRED;
+                }
                 $doc['aut_production'][0]['official_references'][0] = array_replace(
                     $doc['aut_production'][0]['official_references'][0],
                     ['status' => 'PUBLISHED', 'verification_mode' => 'ALL', 'usage_terms' => '隔離試験の公式問題参照'],
@@ -521,6 +527,9 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                 'properties' => ['workbooks_environment' => 'staging'],
             ]];
         };
+        $priorMediaRoot = getenv('QUESTION_MEDIA_ROOT');
+        $mediaRoot = $this->private . '/intake-test-media';
+        putenv('QUESTION_MEDIA_ROOT=' . $mediaRoot);
         try {
             $publication = new Aut017Publication(
                 $this->private,
@@ -626,9 +635,17 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             $listing['fixture-1']['version'] = '3';
             self::assertSame($lostCommit, $receive()[0]);
             self::assertSame(1, (int)$db->execute('SELECT COUNT(*) FROM aut_job_attempts')->fetchColumn(0));
+            $mediaUuid = (string)array_search('m017-', $jobs, true);
+            $this->rejectAlteredMedia($db, $settings, $output, $mediaUuid);
+            $listing = array_filter($metadata, static fn(array $file): bool => str_contains($file['name'], $mediaUuid));
+            $mediaBefore = (int)$db->execute('SELECT COUNT(*) FROM media_assets')->fetchColumn(0);
+            $db->interruption = 'before';
+            self::assertSame('database_retry', $receive()[0]['error']);
+            self::assertSame($mediaBefore, (int)$db->execute('SELECT COUNT(*) FROM media_assets')->fetchColumn(0));
+            self::assertSame([], glob($mediaRoot . '/images/import-*'));
             $listing = $metadata;
             $results = $receive();
-            self::assertSame([11, 1, 0, 0, 0, 0], array_column(array_column($results, 'counts'), 'registered'), json_encode($results));
+            self::assertSame([11, 4, 0, 0, 0, 0], array_column(array_column($results, 'counts'), 'registered'), json_encode($results));
             self::assertSame(
                 ['COMPLETED', 'PARTIALLY_COMPLETED', 'COMPLETED_ZERO', 'COMPLETED_ZERO', 'COMPLETED_ZERO', 'FAILED'],
                 array_column($results, 'job_state'),
@@ -670,7 +687,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                 $clock->modify('+1 day')->format('Y-m-d'),
                 'staging',
             );
-            self::assertCount(12, $projection['registered_originals']);
+            self::assertCount(15, $projection['registered_originals']);
             self::assertCount(4, $projection['rows']);
             $dashboard = (new AutPublication($db))->dashboard((int)$results[0]['result_id'], PHP_INT_MAX, 1, true);
             self::assertEqualsCanonicalizing(
@@ -756,6 +773,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                 [$version],
             )->fetchColumn(0));
             $decision('release', $password, '残りの問題を確認済み');
+            $this->checkMediaPublication($db, $token, $password, $results[1], $mediaRoot);
 
             foreach ([1, 2, 5] as $index) {
                 $source = $db->execute('SELECT id,profile_id,status FROM aut_jobs WHERE registration_result_id=?', [
@@ -776,9 +794,135 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             }
             $this->checkTerminalRecovery($db, $results[3], $results[4], $metadata, $listing, $receive, $date);
         } finally {
+            putenv($priorMediaRoot === false ? 'QUESTION_MEDIA_ROOT' : 'QUESTION_MEDIA_ROOT=' . $priorMediaRoot);
             putenv('APP_ENV=dev004-isolated');
             $system(['enabled' => 0, 'skill_version' => null, 'quality_rule_version' => null]);
         }
+    }
+
+    /** Verify media members, format and bound reviewer input independently of the transport fixture. */
+    private function rejectAlteredMedia(Connection $db, DriveSettings $settings, string $output, string $uuid): void
+    {
+        $path = "$output/aut017-$uuid-evidence.zip";
+        $evidence = Aut017Archive::submission($path, true);
+        $job = $db->execute(
+            'SELECT j.*,e.code AS exam_code,c.code AS cert_code,r.revision_no,r.approval_status,r.settings,
+                LOWER(HEX(r.settings_hash)) AS settings_hash FROM aut_jobs j JOIN aut_profiles p ON p.id=j.profile_id
+                JOIN aut_profile_revisions r ON r.id=j.issued_revision_id JOIN exam_versions e ON e.id=p.exam_version_id
+                JOIN certifications c ON c.id=e.certification_id WHERE j.request_uuid=?',
+            [$uuid],
+        )->fetch('assoc');
+        $binding = $evidence['manifest']['binding'];
+        $issue = Aut017IssueOriginal::read($this->work, $settings, $db, $job, $binding);
+        self::assertSame(Aut017Media::RULE, $binding['quality_rule']);
+        self::assertSame(
+            ['PNG_REQUIRED', 'PNG_REQUIRED', 'PNG_REQUIRED', 'PNG_REQUIRED', 'NONE'],
+            array_column($issue['request']['plan'], 'media'),
+        );
+        $original = json_decode($evidence['files']['slots/1/1.json'], true, flags: JSON_THROW_ON_ERROR);
+        $name = $original['figures'][0]['asset']['file'];
+        $assert = fn(array $changed) => Aut017Evidence::verify($changed, null, $issue, [], comparisonOnly: true);
+
+        $changed = $evidence;
+        unset($changed['files'][$name]);
+        $this->failure('aut017_media_reference', fn() => $assert($changed));
+
+        $changed = $evidence;
+        $changed['files'][$name] = 'Not a PNG';
+        $original['figures'][0]['bytes'] = ['size' => strlen($changed['files'][$name]),
+            'sha256' => hash('sha256', $changed['files'][$name])];
+        $changed['files']['slots/1/1.json'] = json_encode($original, JSON_THROW_ON_ERROR);
+        $this->failure('aut017_media_image', fn() => $assert($changed));
+
+        $changed = $evidence;
+        $record = json_decode($changed['files']['slots/1/1.json'], true, flags: JSON_THROW_ON_ERROR);
+        $record['author']['output']['figures'][0]['data']['points'][0][1] += 1;
+        $changed['files']['slots/1/1.json'] = json_encode($record, JSON_THROW_ON_ERROR);
+        $this->failure('aut017_media_image', fn() => $assert($changed));
+
+        $changed = $evidence;
+        $record = json_decode($changed['files']['slots/2/1.json'], true, flags: JSON_THROW_ON_ERROR);
+        $record['answer']['response']['output']['images_seen'] = [];
+        $changed['files']['slots/2/1.json'] = json_encode($record, JSON_THROW_ON_ERROR);
+        $this->failure('aut017_media_evidence', fn() => $assert($changed));
+
+        $changed = $evidence;
+        $record = json_decode($changed['files']['slots/2/1.json'], true, flags: JSON_THROW_ON_ERROR);
+        $record['review']['output']['images_seen'] = [];
+        $changed['files']['slots/2/1.json'] = json_encode($record, JSON_THROW_ON_ERROR);
+        $this->failure('aut017_media_evidence', fn() => $assert($changed));
+
+        $changed = $evidence;
+        $changed['files']['images/m-' . str_repeat('0', 32) . '.png'] = $evidence['files'][$name];
+        $this->failure('aut017_media_reference', fn() => $assert($changed));
+
+        $testZip = new ZipArchive();
+        $testPath = $this->work . '/edited-evidence.zip';
+        self::assertTrue(copy($path, $testPath));
+        self::assertTrue($testZip->open($testPath));
+        self::assertTrue($testZip->addFromString($name, $evidence['files'][$name] . 'X'));
+        self::assertTrue($testZip->close());
+        $this->failure('aut017_member_hash', fn() => Aut017Archive::submission($testPath, true));
+        self::assertTrue($testZip->open($testPath));
+        self::assertTrue($testZip->addFromString($name, str_repeat('X', 2 * Aut017Archive::MIB + 1)));
+        self::assertTrue($testZip->close());
+        $this->failure('aut017_zip', fn() => Aut017Archive::submission($testPath, true));
+    }
+
+    /** @param array<string,mixed> $result Registered mixed-media request. */
+    private function checkMediaPublication(
+        Connection $db,
+        string $token,
+        string $password,
+        array $result,
+        string $mediaRoot,
+    ): void {
+        $dashboard = (new AutPublication($db))->dashboard((int)$result['result_id'], PHP_INT_MAX, 1, true);
+        $images = array_values(array_filter($dashboard['rows'], static fn(array $row): bool => $row['content']['media'] !== []));
+        self::assertCount(3, $images);
+        $row = $images[0];
+        $version = (int)$row['question_version_id'];
+        $payload = ['result' => $result['result_id'], 'selected' => [$version . ':' . $row['basis']['revision']],
+            'parents' => [$version => '1']];
+        $approve = static fn() => (new AdminAuth($db))->importOperation(
+            $token,
+            'quality-aut-publish',
+            static fn(int $admin) => (new Publication($db))->approveAut($payload, $admin),
+            password: $password,
+            targetType: 'publication_event',
+            ownerOnly: true,
+        );
+        $image = $db->execute('SELECT m.* FROM media_assets m JOIN question_version_media l ON l.media_asset_id=m.id
+            WHERE l.question_version_id=? ORDER BY m.id LIMIT 1', [$version])->fetch('assoc');
+        $path = $mediaRoot . '/' . $image['storage_path'];
+        $bytes = (string)file_get_contents($path);
+        self::assertSame(bin2hex($image['content_hash']), hash('sha256', $bytes));
+        file_put_contents($path, $bytes . 'altered');
+        try {
+            $approve();
+            self::fail('An altered image must not publish.');
+        } catch (AdminDenied $error) {
+            self::assertSame(409, $error->getCode());
+        } finally {
+            file_put_contents($path, $bytes);
+        }
+        $evidence = $result['artifacts']['evidence'];
+        $inventory = Aut017Preservation::inspect($db, $this->work, 'staging', forDeployment: true);
+        self::assertEquals($evidence, $inventory['submissions'][$evidence['id']]);
+        self::assertNotEmpty($approve()['group']);
+        (new ExplanationService($db))->requireReady($version);
+        self::assertSame(Aut017Media::RULE, $db->execute(
+            'SELECT r.rule_version FROM quality_reviews r JOIN question_versions v ON r.id=v.approved_quality_review_id
+            WHERE v.id=?',
+            [$version],
+        )->fetchColumn(0));
+        $media = new QuestionMedia($db);
+        $body = [$row['content']['body'], ...array_column($row['content']['choices'], 'body')];
+        $explanation = [$row['content']['explanation']];
+        self::assertCount(2, $media->visible($version, $body, []));
+        self::assertCount(3, $media->visible($version, $body, $explanation));
+        $db->update('media_assets', ['status' => 'SUSPENDED'], ['id' => $image['id']]);
+        self::assertArrayNotHasKey($image['code'], $media->visible($version, $body, $explanation));
     }
 
     /**

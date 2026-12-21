@@ -30,6 +30,7 @@ $issuanceError = static function (?string $json): ?string {
         'aut017_quality' => '発行に対応した品質ルール版を設定してください。',
         'aut017_edition_disabled' => '試験版の作問が無効です。',
         'aut017_settings', 'aut017_master' => '承認済み設定と根拠資料・知識項目の関連を確認してください。',
+        'aut017_media_limit' => '画像必須形式を含む設定は、1回の依頼を5問以内にしてください。',
         'aut017_request_capacity' => '制作依頼が配布上限を超えています。',
         'aut017_duplicate', 'aut017_limit' => '当日の予約と日次制作上限を確認してください。',
         'aut017_prior_pending' => '先行依頼の受信・終了処置を実行履歴で確認してください。',

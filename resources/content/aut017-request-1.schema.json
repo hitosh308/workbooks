@@ -105,6 +105,9 @@
             "type": "string",
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
           },
+          "media": {
+            "enum": ["NONE", "PNG_REQUIRED"]
+          },
           "allocation": {
             "type": "integer",
             "minimum": 1,

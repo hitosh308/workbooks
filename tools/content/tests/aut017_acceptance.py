@@ -14,10 +14,11 @@ SKILL = HERE.parent / "skills" / "shikakumo-preregistration"
 sys.path.insert(0, str(SKILL))
 
 import aut017
+import aut017_media
 import batch
 import contract as c
-from aut017_input import Capacity, Day, LIMIT, RESOURCES, members, schema
-from aut017_quality import project
+from aut017_input import Capacity, Day, LIMIT, MEDIA_RULE, NO_MEDIA, PNG_REQUIRED, RESOURCES, members, schema
+from aut017_quality import Population, project
 
 SHA = "b" * 40
 STARTED = "2031-01-06T00:00:00.000000Z"
@@ -165,6 +166,33 @@ def draft(slot, title):
                          "is_correct": index < fmt["correct_count"]["min"]} for index in range(fmt["choice_count"])]}
 
 
+def figure(slot):
+    data = [
+        {"kind": "bar", "title": "Monthly totals", "x_label": "Month", "y_label": "Items",
+         "points": [["Apr", 4], ["May", 8], ["Jun", 12]]},
+        {"kind": "scatter", "title": "Distance and duration", "x_label": "Distance (km)", "y_label": "Duration (min)",
+         "points": [[2, 4], [4, 4], [6, 8], [8, 12]]},
+        {"kind": "diagram", "title": "Input and storage",
+         "nodes": [{"id": "A", "label": "Input", "column": 0, "row": 0},
+                   {"id": "B", "label": "Process", "column": 1, "row": 1},
+                   {"id": "C", "label": "Storage", "column": 2, "row": 2}],
+         "edges": [["A", "B"], ["B", "C"]]},
+    ][(slot - 1) % 3]
+    return {"data": data, "origin": "ORIGINAL", "alt_text": "試験用の図表",
+            "rights_notes": "隔離試験で作成したオリジナルの図表"}
+
+
+def media_specs(count=5, mixed=False):
+    [request] = specs([count])
+    request["quality_rule"] = MEDIA_RULE
+    for fmt in request["settings"]["formats"]:
+        fmt["media"] = NO_MEDIA if mixed and fmt["code"] == "three" else PNG_REQUIRED
+    formats = {fmt["code"]: fmt["media"] for fmt in request["settings"]["formats"]}
+    for slot in request["plan"]:
+        slot["media"] = formats[slot["format_code"]]
+    return [request]
+
+
 class AI:
     def __init__(self):
         self.roles = []
@@ -178,6 +206,10 @@ class AI:
         self.nominal = False
         self.work_modes = {}
         self.correction_certification = None
+        self.figure_failure = None
+        self.unviewable = False
+        self.correct_figure = False
+        self.image_alignment_failure = None
 
     def __call__(self, role, delivery, group, revision):
         data = delivery["input"]
@@ -226,17 +258,32 @@ class AI:
                         item["body"] += "・修正済み" if row.get("revision") else "・要修正"
                     for index, choice in enumerate(item["choices"]):
                         choice["body"] = c.sha(f"fixture-choice-{identity}-{index}".encode())
+                if row["slot"]["format"].get("media") == PNG_REQUIRED:
+                    item["media"] = ["figure-1", "figure-2", "figure-3"]
+                    item["figures"] = [figure(number), figure(number + 1), figure(number + 2)]
+                    item["body"] += "\n\n![](media:figure-1)"
+                    item["choices"][-1]["body"] += "\n\n![](media:figure-2)"
+                    item["explanation"] += "\n\n![](media:figure-3)"
+                    if self.figure_failure == number:
+                        item["figures"][0]["data"]["kind"] = "unsupported"
+                    if self.correct_figure and number == 1 and revision == 2:
+                        item["figures"][0]["data"]["points"][0][1] = 9
                 output[key] = item
         elif role == "solve":
             self.contexts[(revision, group)] = context
             for key, row in data.items():
-                assert set(row) == {"question_id", "body", "question_type", "required_selection_count", "choices"}
+                assert set(row) - {"images"} == {"question_id", "body", "question_type", "required_selection_count", "choices"}
                 assert key == row["question_id"] and key.startswith("Q-")
                 assert all(choice.keys() == {"id", "body"} for choice in row["choices"])
                 count = row["required_selection_count"] or 1
-                wrong = self.mismatch and (not self.mismatch_first_only or row["body"].endswith("問題文1"))
+                wrong = self.mismatch and (not self.mismatch_first_only or row["body"].split("\n")[0].endswith("問題文1"))
                 start = int((wrong and "改訂" not in row["body"]) or row["body"].endswith("・要修正"))
                 output[key] = {"question_id": key, "ids": [x["id"] for x in row["choices"][start:start+count]], "concerns": []}
+                if "images" in row:
+                    assert len(row["images"]) == 2
+                    output[key]["images_seen"] = {} if self.unviewable else {
+                        image["code"]: image["sha256"] for image in row["images"]
+                    }
         else:
             for key, row in data["items"].items():
                 comparison = self.comparison(row, data, opened, observations)
@@ -253,8 +300,10 @@ class AI:
         assert data["disclosure"]["answer_sha256"]
         rights = {"status": "PERMITTED", "terms": "fixture", "basis": "fixture"}
         checks = [{"check_code": code, "result": "PASS", "findings": "fixture", "evidence": ["fixture"]}
-                  for code in sorted(batch.CHECKS)]
+                  for code in data["checks"]]
         defects = []
+        if data["slot"]["number"] == self.image_alignment_failure and "images" in data["blind"]:
+            next(check for check in checks if check["check_code"] == "MEDIA_QUESTION_ALIGNMENT")["result"] = "FAIL"
         mode = self.work_modes.get(data["certification"], self.review_mode)
         if mode == "all-held" or mode == "item" and data["slot"]["number"] == 1:
             checks[0]["result"] = "NOT_CHECKED"
@@ -266,8 +315,12 @@ class AI:
             url = catalog[row["code"]]
             checked = opened(url, row["reference_location"])
             sources.append(row | {"url": url, "basis": "fixture", "checked_at": checked, "rights": rights})
-        return {"checks": checks, "recommendations": ["参考改善"], "suitability_evidence": "fixture",
-                "major_defects": defects, "rights": {"authorship_rights": rights, "rights_checked_at": c.now(), "sources": sources}}
+        output = {"checks": checks, "recommendations": ["参考改善"], "suitability_evidence": "fixture",
+                  "major_defects": defects, "rights": {"authorship_rights": rights, "rights_checked_at": c.now(), "sources": sources}}
+        if "images" in data["blind"]:
+            output["images_seen"] = {image["code"]: image["sha256"]
+                                     for key in ("blind", "disclosure") for image in data[key]["images"]}
+        return output
 
     def comparison(self, row, data, opened, observations):
         semantic = {key: {"result": "CLEAR", "goal": "fixture", "conditions": "fixture",
@@ -351,6 +404,15 @@ def run_work(root, vector, drive, ai, cli=False, *, trust=TRUST, started=STARTED
                     completed = aut017.p.load(work.state_file("completion-receipt"))
                 continue
             revision = step["revision"]
+            for group, attachments in step.get("attachments", {}).items():
+                inputs = aut017.p.load(Path(step["groups"][group]))["input"]
+                expected = ([image for row in inputs.values() for image in row.get("images", [])] if phase == "solve"
+                            else [image for row in inputs["items"].values() for section in ("blind", "disclosure")
+                                  for image in row["quality"][section].get("images", [])])
+                assert set(attachments) == {row["code"] for row in expected}
+                for image in expected:
+                    raw = Path(attachments[image["code"]]).read_bytes()
+                    assert raw.startswith(b"\x89PNG\r\n\x1a\n") and c.file_record(raw) == c.fields(image, ("size", "sha256"))
             events = {group: ai(phase, aut017.p.load(Path(path)), group, revision) for group, path in step["groups"].items()}
             try:
                 if cli:
@@ -375,22 +437,23 @@ def inspect_archives(drive, outcome):
             continue
         kind = meta["name"].rsplit("-", 1)[1][:-4]
         with aut017.zipfile.ZipFile(aut017.io.BytesIO(raw)) as archive:
-            archives[kind] = (raw, {name: c.parse(archive.read(name)) for name in archive.namelist()})
+            archives[kind] = (raw, {name: archive.read(name) if aut017_media.IMAGE_PATH.fullmatch(name)
+                                     else c.parse(archive.read(name)) for name in archive.namelist()})
     ev = archives["evidence"][1]
     header = ev["manifest.json"]
     result = ev["result.json"]
-    schema("content/aut017-evidence-1.schema.json", header)
-    schema("content/aut017-evidence-1.schema.json#/$defs/result", result)
+    schema(f"content/{header['format']}.schema.json", header)
+    schema(f"content/{header['format']}.schema.json#/$defs/result", result)
     assert header["binding"] == result["binding"]
     assert result["binding"]["verification"] == "SIMULATED"
     assert {r["number"] for r in result["slots"]} == set(range(1, result["binding"]["question_count"] + 1))
     for key, value in header["files"].items():
         # These JSON members retain the exact serialized bytes.
-        assert c.file_record(c.json_bytes(ev[key])) == value
+        assert c.file_record(ev[key] if isinstance(ev[key], bytes) else c.json_bytes(ev[key])) == value
     if "completion" in archives:
         raw, completed = archives["completion"]
         complete_header = completed["manifest.json"]
-        schema("content/aut017-completion-1.schema.json", complete_header)
+        schema(f"content/{complete_header['format']}.schema.json", complete_header)
         assert complete_header["binding"] == header["binding"]
         assert c.fields(header["completion"], ("size", "sha256")) == c.file_record(raw)
         assert header["completion"]["readback"] == outcome["completion"]
@@ -398,6 +461,8 @@ def inspect_archives(drive, outcome):
         assert len(questions) == result["counts"]["PASS"]
         assert [int(row["local_id"][1:]) for row in questions] == complete_header["passed_slots"]
         assert c.file_record(c.json_bytes(completed["content.json"])) == complete_header["files"]["content.json"]
+        for file in complete_header["files"].keys() - {"content.json"}:
+            assert ev[file] == completed[file] and c.file_record(completed[file]) == complete_header["files"][file]
     else:
         assert header["completion"] is None
     return archives, result
@@ -485,6 +550,50 @@ class Acceptance(unittest.TestCase):
         question["body"] = "![画像](https://example.org/image.png)"
         with self.assertRaisesRegex(ValueError, "Markdown or media"):
             project(request, slot, question)
+
+    def test_media_generation_blind_delivery_and_correction(self):
+        self.ai.mismatch = self.ai.mismatch_first_only = self.ai.correct_figure = True
+        [outcome] = self.produce(media_specs())
+        archives, result = inspect_archives(self.drive, outcome)
+        self.assertEqual(result["counts"]["PASS"], 5, result)
+        evidence = archives["evidence"][1]
+        first, second = [evidence[f"slots/1/{revision}.json"] for revision in (1, 2)]
+        self.assertEqual(first["state"], "FAIL")
+        self.assertNotEqual(first["figures"][0]["bytes"]["sha256"], second["figures"][0]["bytes"]["sha256"])
+        self.assertNotEqual(first["answer"]["response"]["context_id"], second["answer"]["response"]["context_id"])
+        self.assertEqual(evidence["manifest.json"]["format"], "aut017-evidence-2")
+        self.assertEqual(len(archives["completion"][1]["content.json"]["media_assets"]), 15)
+        self.assertEqual(len([key for key in evidence if aut017_media.IMAGE_PATH.fullmatch(key)]), 18)
+
+    def test_media_comparison_ignores_codes_but_compares_question_intent(self):
+        base = {"body": "Read the maximum value. ![](media:first)",
+                "choices": [{"body": "8"}, {"body": "12"}], "comparison_media": [{"sha256": "a" * 64}]}
+        duplicate = base | {"body": "Read the maximum value. ![](media:recolored)",
+                            "comparison_media": [{"sha256": "b" * 64}]}
+        other = base | {"body": "Find the month with a total of eight. ![](media:third)",
+                        "choices": [{"body": "April"}, {"body": "May"}]}
+        population = Population({"1": base, "2": duplicate, "3": other}, with_media=True)
+        self.assertEqual(population.candidates("1", population), {"2": "EXACT", "3": "SIMILAR"})
+
+    def test_media_alignment_failure_cannot_enter_completion(self):
+        self.ai.image_alignment_failure = 1
+        [outcome] = self.produce(media_specs())
+        archives, result = inspect_archives(self.drive, outcome)
+        self.assertEqual(result["counts"]["FAIL"], 1, result)
+        self.assertEqual(result["counts"]["PASS"], 4)
+        self.assertEqual(archives["completion"][1]["manifest.json"]["passed_slots"], [2, 3, 4, 5])
+
+    def test_media_failures_and_text_mixed(self):
+        self.ai.unviewable = True
+        self.ai.figure_failure = 1
+        [outcome] = self.produce(media_specs(mixed=True))
+        archives, result = inspect_archives(self.drive, outcome)
+        self.assertEqual(result["counts"], {"PASS": 1, "FAIL": 1, "HELD": 3, "UNPRODUCED": 0}, result)
+        self.assertEqual(archives["completion"][1]["content.json"]["questions"][0]["media"], [])
+        unavailable = archives["evidence"][1]["slots/3/1.json"]
+        self.assertNotIn("disclosure", unavailable)
+        self.assertNotIn("answer", unavailable)
+        self.assertIn("unavailable_answer", unavailable)
 
     def test_official_modes_and_incomplete_ranges(self):
         for mode in ("ALL", "RELATED_CANDIDATES", "skip-one", "move", "outstanding"):

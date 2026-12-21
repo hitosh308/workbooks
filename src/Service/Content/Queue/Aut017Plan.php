@@ -5,6 +5,7 @@ namespace App\Service\Content\Queue;
 
 use App\Service\Admin\CatalogImportInput;
 use App\Service\Admin\CatalogImportProduction;
+use App\Service\Content\Aut017Media;
 use App\Service\Content\ImportPackage;
 
 final class Aut017Plan
@@ -93,7 +94,7 @@ final class Aut017Plan
      *
      * @param array<string,mixed> $settings Verified settings.
      * @param array<string,int> $counts Active inclusions by knowledge item.
-     * @return list<array{number:int,format_code:string,allocation:int}>
+     * @return list<array{number:int,format_code:string,allocation:int,media?:string}>
      */
     public static function generate(int $count, array $settings, array $counts): array
     {
@@ -114,12 +115,14 @@ final class Aut017Plan
             $weights[$index] = new WeightedAllocation($eligible);
         }
         $plan = [];
+        $media = Aut017Media::rule($settings) === Aut017Media::RULE;
         for ($number = 1; $number <= $count; $number++) {
             $format = $formatWeights->next();
             $countsForFormat = array_map(static fn(string $item): int => $counts[$item], $knowledge[$format]);
             $slot = $weights[$format]->next($countsForFormat);
             $counts[$knowledge[$format][$slot]]++;
-            $plan[] = ['number' => $number, 'format_code' => $formats[$format]['code'], 'allocation' => $slot + 1];
+            $target = ['number' => $number, 'format_code' => $formats[$format]['code'], 'allocation' => $slot + 1];
+            $plan[] = $media ? $target + ['media' => $formats[$format]['media'] ?? Aut017Media::NONE] : $target;
         }
 
         return $plan;

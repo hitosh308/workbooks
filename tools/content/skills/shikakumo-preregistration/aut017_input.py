@@ -22,6 +22,9 @@ LIMIT = 32 * c.MIB
 JSON_LIMIT = 8 * c.MIB
 JST = timezone(timedelta(hours=9))
 RULE = "AUT012-PRE-1.0"
+MEDIA_RULE = "AUT012-PRE-MEDIA-1.0"
+PNG_REQUIRED = "PNG_REQUIRED"
+NO_MEDIA = "NONE"
 CONTEXT = ("environment", "production_date")
 IDENTITY = ("order", "request_uuid", "certification", "exam", "question_count", "profile_revision",
             "profile_sha256", "quality_rule", "skill_sha", "submission")
@@ -71,17 +74,24 @@ def markdown_parser():
 
 
 def validate_markdown(question):
-    fields = [question["body"], question["explanation"]] + [
-        row[key] for row in question["choices"] for key in ("body", "explanation")
-    ]
     parser = markdown_parser()
-    for field in fields:
-        tokens = parser.parse(field)
-        for item in tokens:
-            for token in [item, *(item.children or [])]:
-                if token.type == "link_open":
-                    c.require(batch.allowed_source_url(token.attrGet("href")), "S050 Markdown or media violation")
-                c.require(token.type not in ("html_block", "html_inline", "image"), "S050 Markdown or media violation")
+    codes = {"body": set(), "explanation": set()}
+    for field, references in codes.items():
+        for markdown in [question[field], *(row[field] for row in question["choices"])]:
+            tokens = parser.parse(markdown)
+            for item in tokens:
+                for token in [item, *(item.children or [])]:
+                    if token.type == "link_open":
+                        c.require(batch.allowed_source_url(token.attrGet("href")), "S050 Markdown or media violation")
+                    if token.type == "image":
+                        src = token.attrGet("src")
+                        c.require(src.startswith("media:") and not token.content and token.attrGet("title") is None
+                                  and f"![]({src})" in markdown and src[6:] in question["media"],
+                                  "S050 Markdown or media violation")
+                        references.add(src[6:])
+                    c.require(token.type not in ("html_block", "html_inline"), "S050 Markdown or media violation")
+    c.require(codes["body"] | codes["explanation"] == set(question["media"]), "unreferenced image")
+    return codes
 
 
 def members(raw, names, limit, member_limits=None):
@@ -203,11 +213,15 @@ def scopes(request, authoring, coverage):
         source = sources.get(ref.get("source_code"))
         c.require(source and source["source_type"] == "OFFICIAL" and batch.allowed_source_url(source["url"])
                   and any(row[0] == ref["source_code"] for row in links), "official source outside fixed masters")
+    media = any(fmt.get("media") == PNG_REQUIRED for fmt in formats.values())
+    c.require(request["quality_rule"] == (MEDIA_RULE if media else RULE), "fixed quality rule")
     c.require(len(request["plan"]) == request["question_count"], "plan quantity")
     for number, slot in enumerate(request["plan"], 1):
         index, fmt = slot["allocation"], slot["format_code"]
         c.require(slot["number"] == number and index <= len(allocations) and fmt in formats
-                  and fmt in allocations[index - 1].get("format_codes", formats), "plan format or allocation")
+                  and fmt in allocations[index - 1].get("format_codes", formats)
+                  and slot.get("media") == (formats[fmt].get("media", NO_MEDIA) if media else None),
+                  "plan format, allocation or media")
     return sources
 
 
@@ -240,7 +254,7 @@ class Day:
         c.require(sum(row["question_count"] for row in entries) <= 500
                   and len({row["request_uuid"] for row in entries}) == len(entries), "day reservation bounds")
         for order, row in enumerate(entries, 1):
-            c.require(row["order"] == order and row["skill_sha"] == trust["skill_sha"] and row["quality_rule"] == RULE
+            c.require(row["order"] == order and row["skill_sha"] == trust["skill_sha"] and row["quality_rule"] in (RULE, MEDIA_RULE)
                       and row["submission"]["folder_id"] == trust["folder_id"]
                       and row["request"]["path"] == f"requests/{row['request_uuid']}.zip", "queue request identity")
         day_names = {"manifest.json", "support.zip"} | {row["request"]["path"] for row in entries}
@@ -271,6 +285,12 @@ class Day:
         self.rows = {f"{kind}/{i}": row for kind, rows in (
             ("registered", authoring["questions"]), ("prior", projection["rows"])
         ) for i, row in enumerate(rows, 1)}
+        hashes = {row["code"]: row["sha256"] for row in authoring.get("media_assets", []) if row.get("sha256")}
+        for key, row in self.rows.items():
+            if key.startswith("registered/"):
+                images = [{"sha256": hashes[code]} for code in row["media"] if code in hashes]
+                if images:
+                    self.rows[key] = row | {"comparison_media": images}
         # Nested members count against the same expansion budget used when issuing the day.
         expanded = len(day_manifest)
         with zipfile.ZipFile(io.BytesIO(support)) as archive:

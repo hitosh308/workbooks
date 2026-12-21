@@ -12,12 +12,12 @@ import batch
 import contract as c
 import produce as p
 from aut017_input import (
-    Capacity, Day, IDENTITY, JSON_LIMIT, JST, LIMIT, RESOURCES, connector_file, drive_check, observed_file, schema, within,
+    Capacity, Day, IDENTITY, JSON_LIMIT, JST, LIMIT, MEDIA_RULE, RESOURCES,
+    connector_file, drive_check, observed_file, schema, within,
 )
 import aut017_quality as quality
+import aut017_media as media
 
-COMPLETION = "aut017-completion-1"
-EVIDENCE = "aut017-evidence-1"
 ZIP_MIME = "application/zip"
 ARCHIVE_LIMIT = 32 * c.MIB
 OUTCOMES = ("PASS", "HELD", "FAIL", "UNPRODUCED")
@@ -27,16 +27,19 @@ class Pending(ValueError):
     pass
 
 
-def zip_bytes(payloads, limit):
-    within(sum(map(len, payloads.values())) <= limit, "evidence expansion exceeds capacity")
-    within(len(payloads) <= 20000, "evidence members exceed capacity")
+def zip_bytes(payloads, limit, expanded=None, count=1003):
+    within(sum(map(len, payloads.values())) <= (expanded or limit), "ZIP expansion exceeds capacity")
+    within(len(payloads) <= count, "ZIP member count exceeds capacity")
     with io.BytesIO() as output:
         with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
             for name, raw in payloads.items():
-                bounded_json(raw)
-                archive.writestr(zipfile.ZipInfo(name), raw, compress_type=zipfile.ZIP_DEFLATED)
+                image = media.IMAGE_PATH.fullmatch(name)
+                if not image:
+                    bounded_json(raw)
+                archive.writestr(zipfile.ZipInfo(name), raw,
+                                 compress_type=zipfile.ZIP_STORED if image else zipfile.ZIP_DEFLATED)
         result = output.getvalue()
-    within(len(result) <= limit, "evidence transfer exceeds capacity")
+    within(len(result) <= limit, "ZIP transfer exceeds capacity")
     return result
 
 
@@ -54,24 +57,37 @@ def outcome(slot, history):
     return {"number": slot, "state": latest["state"], "reason": latest["reason"]}
 
 
-def completion(binding, slots, history):
+def completion(binding, slots, history, load_image=None):
     accepted = [history[row["number"]][-1] for row in slots if row["state"] == "PASS"]
     if not accepted:
         return None
     count = len(accepted)
-    within(count * 2 <= 1000, "S050 row limit")
+    version = 2 if binding["quality_rule"] == MEDIA_RULE else 1
+    figures = [figure for row in accepted for figure in row.get("figures", [])]
+    images = {figure["asset"]["file"]: load_image(figure) for figure in figures}
+    within(count * 2 + len(figures) <= 1000 and len(images) <= 100, "S050 row or image limit")
     document = {"manifest": {"package_id": binding["attempt_id"], "schema_version": "1.0",
                             "created_at": binding["started_at"], "created_by": "shikakumo-preregistration",
                             "files": ["content.json"], "expected_counts": {"questions": count, "exam_questions": count}},
                 "questions": [row["question"] for row in accepted], "exam_questions": [row["inclusion"] for row in accepted]}
+    if figures:
+        document["media_assets"] = [figure["asset"] for figure in figures]
+        document["manifest"]["files"].extend(images)
+        document["manifest"]["expected_counts"]["media_assets"] = len(figures)
     schema("content/import.schema.json", document)
     raw = c.json_bytes(document)
     within(len(raw) <= 2 * c.MIB, "S050 JSON exceeds 2 MiB")
     bounded_json(raw)
-    manifest = {"format": COMPLETION, "binding": binding, "files": {"content.json": c.file_record(raw)},
+    payloads = {"content.json": raw} | images
+    manifest = {"format": f"aut017-completion-{version}", "binding": binding,
+                "files": {name: c.file_record(data) for name, data in payloads.items()},
                 "passed_slots": [row["number"] for row in slots if row["state"] == "PASS"]}
-    schema("content/aut017-completion-1.schema.json", manifest)
-    return p.completion_zip({"manifest.json": manifest, "content.json": document})
+    schema(f"content/aut017-completion-{version}.schema.json", manifest)
+    if version == 1:
+        return p.completion_zip({"manifest.json": manifest, "content.json": document})
+    index = c.json_bytes(manifest)
+    within(len(index) <= 2 * c.MIB, "completion manifest exceeds capacity")
+    return zip_bytes({"manifest.json": index} | payloads, 8 * c.MIB, expanded=16 * c.MIB, count=102)
 
 
 def bounded_json(raw):
@@ -94,6 +110,11 @@ def produced_rows(history, slots):
                 c.normalized(draft.get("body"), draft.get("choices"))
             except ValueError:
                 continue
+            if "figures" in record:
+                draft = record["question"] | {"comparison_media": [
+                    {"sha256": figure["bytes"]["sha256"], "data": authored["data"]}
+                    for figure, authored in zip(record["figures"], draft["figures"])
+                ]}
             rows[number] = draft | {"learning_goal": slots[number]["allocation"]["learning_goal"]}
             break
     return rows
@@ -127,15 +148,17 @@ def hold_slots(slots, history):
 
 
 def evidence(binding, result, documents, completed, receipt):
-    summary = {"format": "aut017-result-1", "binding": binding} | result
+    version = 2 if binding["quality_rule"] == MEDIA_RULE else 1
+    schema_name = f"content/aut017-evidence-{version}.schema.json"
+    summary = {"format": f"aut017-result-{version}", "binding": binding} | result
     summary_raw = c.json_bytes(summary)
     bounded_json(summary_raw)
-    schema("content/aut017-evidence-1.schema.json#/$defs/result", summary)
+    schema(schema_name + "#/$defs/result", summary)
     payloads = {"result.json": summary_raw} | documents
-    manifest = {"format": EVIDENCE, "binding": binding, "method": c.WORK_PROCESS,
+    manifest = {"format": f"aut017-evidence-{version}", "binding": binding, "method": c.WORK_PROCESS,
                 "completion": None if completed is None else c.file_record(completed) | {"readback": receipt},
                 "files": {name: c.file_record(raw) for name, raw in payloads.items()}}
-    schema("content/aut017-evidence-1.schema.json", manifest)
+    schema(schema_name, manifest)
     raw = c.json_bytes(manifest)
     within(len(raw) <= 4 * c.MIB, "evidence index exceeds capacity")
     return zip_bytes({"manifest.json": raw} | payloads, ARCHIVE_LIMIT)
@@ -248,9 +271,15 @@ class Work:
         self.files = names(self.binding)
         settings = self.request["settings"]
         formats = {row["code"]: row for row in settings["formats"]}
-        self.slots = {str(row["number"]): {"number": row["number"], "format": formats[row["format_code"]],
-                                          "allocation": settings["allocations"][row["allocation"] - 1]}
-                      for row in self.request["plan"]}
+        self.slots = {}
+        for row in self.request["plan"]:
+            fmt = formats[row["format_code"]]
+            if "media" in row:
+                fmt = fmt | {"media": row["media"]}
+            self.slots[str(row["number"])] = {
+                "number": row["number"], "format": fmt,
+                "allocation": settings["allocations"][row["allocation"] - 1],
+            }
 
     def state_file(self, name):
         return self.home / (name + ".json")
@@ -287,7 +316,39 @@ class Work:
             write(folder / f"{group}.json", {"prepared_at": c.now()} | payload)
             deliveries[group] = str(folder / f"{group}.json")
         write(self.state_file(f"{revision}-{stage}-groups"), list(deliveries))
-        return {"phase": stage, "revision": revision, "groups": deliveries}
+        response = {"phase": stage, "revision": revision, "groups": deliveries}
+        if stage in ("solve", "review"):
+            attachments = {group: self.attachments(stage, data) for group, data in groups.items()}
+            if any(attachments.values()):
+                response["attachments"] = attachments
+        return response
+
+    def attachments(self, stage, data):
+        images = {}
+        if stage == "solve":
+            figures = (image for item in data.values() for image in item.get("images", []))
+        else:
+            figures = (image for item in data["items"].values()
+                       for key in ("blind", "disclosure") for image in item["quality"][key].get("images", []))
+        for image in figures:
+            self.read_image(image["file"], c.fields(image, ("size", "sha256")))
+            images[image["code"]] = str(self.home / image["file"])
+        return images
+
+    def store_image(self, name, png):
+        c.require(media.IMAGE_PATH.fullmatch(name), "invalid image path")
+        path = self.home / name
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        p.atomic(path, png)
+
+    def read_image(self, name, expected):
+        c.require(media.IMAGE_PATH.fullmatch(name), "invalid image path")
+        raw = read(self.home / name, media.IMAGE_MAX)
+        c.require(c.file_record(raw) == expected, "fixed image changed")
+        return raw
+
+    def figure_bytes(self, figure):
+        return self.read_image(figure["asset"]["file"], figure["bytes"])
 
     def deliveries(self, phase, revision, events):
         groups = p.load(self.state_file(f"{revision}-{phase}-groups"))
@@ -318,6 +379,7 @@ class Work:
         authors = {}
         previous = self.records(1, "reviewed") if revision == 2 else {}
         preceding = p.load(self.state_file("author-contexts-1")) if revision == 2 else []
+        attempt = p.load(self.state_file("attempt"))["attempt_id"]
         for group, delivery, event in self.deliveries("author", revision, events):
             response = {} if event is None else event["output"]
             if event is not None:
@@ -329,14 +391,16 @@ class Work:
                     drafts[number] = {"revision": revision, "state": "UNPRODUCED", "reason": "author output missing"}
                     continue
                 drafts[number] = quality.freeze(self.request, self.slots[number], revision,
-                                                 event_item(event, response[number], target=item), previous.get(number))
+                                                 event_item(event, response[number], target=item),
+                                                 previous.get(number), attempt, self.store_image)
         review_contexts = p.load(self.state_file("review-contexts-1")) if revision == 2 else []
         c.require(not set(authors.values()) & set(review_contexts), "author reused an independent review context")
         write(self.state_file(f"author-contexts-{revision}"), sorted(set(authors.values()) | set(preceding)))
         self.save_records(revision, "frozen", drafts)
+        blind = {number: row["blind"] for number, row in drafts.items()
+                 if "blind" in row and row.get("state") != "FAIL"}
         return self.deliver("solve", revision, {
-            group: {row["question_id"]: row for row in entries.values()}
-            for group, entries in grouped({number: row["blind"] for number, row in drafts.items() if "blind" in row}).items()
+            group: {row["question_id"]: row for row in entries.values()} for group, entries in grouped(blind).items()
         })
 
     def seal(self, revision, events):
@@ -360,6 +424,13 @@ class Work:
                 if ident not in responses:
                     row.update(state="HELD", reason="independent answer missing")
                     continue
+                images = row["blind"].get("images", [])
+                if images and not media.seen(images, responses[ident]):
+                    row.update(state="HELD", reason="independent reviewer could not view every fixed image",
+                               unavailable_answer=event_item(event, responses[ident]))
+                    continue
+                for image in images:
+                    self.read_image(image["file"], c.fields(image, ("size", "sha256")))
                 row["answer"] = quality.seal(row["blind"], event_item(event, responses[ident]))
         # The whole round's blind answers are immutable before any disclosure file is created.
         self.save_records(revision, "sealed", frozen)
@@ -374,7 +445,7 @@ class Work:
 
     def shared(self):
         base = c.parse(read(self.root / "population.json", 100 * c.MIB), bounded=False)
-        shared = quality.Population(base)
+        shared = quality.Population(base, self.binding["quality_rule"] == MEDIA_RULE)
         for ident in self.day["requests"][:self.request["order"] - 1]:
             home = self.root / ident
             confirmed = p.load(home / "confirmed.json")
@@ -388,7 +459,7 @@ class Work:
         slots = {int(k): v for k, v in self.slots.items()}
         existing = produced_rows({int(k): v for k, v in history.items()}, slots)
         shared = self.shared()
-        local = quality.Population({str(k): v for k, v in existing.items()})
+        local = quality.Population({str(k): v for k, v in existing.items()}, shared.with_media)
         official = p.load(self.state_file("official"))["scope"]
         published = {key: row for key, row in official.items() if row["scope"]["status"] == "PUBLISHED"}
         declarations, prompts = {}, {}
@@ -514,7 +585,7 @@ class Work:
         if reason:
             hold_slots(statuses, rows)
         try:
-            completed = completion(binding, statuses, rows)
+            completed = completion(binding, statuses, rows, self.figure_bytes)
         except (Capacity, RuntimeError) as error:
             reason = str(error)
             hold_slots(statuses, rows)
@@ -540,6 +611,8 @@ class Work:
         for number, revisions in rows.items():
             for row in revisions:
                 documents[f"slots/{number}/{row['revision']}.json"] = c.json_bytes(row)
+                for figure in row.get("figures", []):
+                    documents[figure["asset"]["file"]] = self.figure_bytes(figure)
         result = quality_summary(statuses, rows, reason)
         try:
             receipt = {"file_id": "x" * 128, "version": "9" * 20, "name": self.files["completion"], "folder_id": self.folder}
@@ -615,7 +688,8 @@ class Work:
 
 
 def population_evidence(shared, day):
-    return {"method": batch.METHOD, "count": len(shared.rows), "sha256": c.digest(shared.hashes),
+    method = "nfkc-casefold-bigram-jaccard-55-media-v1" if shared.with_media else batch.METHOD
+    return {"method": method, "count": len(shared.rows), "sha256": c.digest(shared.hashes),
             "registered": day["support"]["counts"]["questions"],
             "prior": sum(key.startswith("prior/") for key in shared.rows),
             "earlier_same_day": sum(key.startswith("same-day/") for key in shared.rows)}

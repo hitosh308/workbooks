@@ -15,7 +15,7 @@ final class ImportFiles
     /**
      * @var resource|null
      */
-    private $lock;
+    private $lock = null;
 
     /** Resolve the private media root and prepare its import-owned directories. */
     public function __construct(private Connection $db)
@@ -43,14 +43,16 @@ final class ImportFiles
     }
 
     /** A disconnected writer releases flock automatically. Recover its files on the next authorized visit. */
-    public function release(): void
+    public function release(bool $collect = true): void
     {
         $lock = $this->lock;
         if ($lock === null) {
             return;
         }
         try {
-            $this->collect();
+            if ($collect) {
+                $this->collect();
+            }
         } finally {
             fclose($lock);
             $this->lock = null;
@@ -67,6 +69,15 @@ final class ImportFiles
         $upload->moveTo($temp);
 
         return $temp;
+    }
+
+    /** Place the validated S050 images in content-addressed private storage. */
+    public function putImages(ImportPackage $package): void
+    {
+        foreach ($package->images as $name => $bytes) {
+            $relative = 'images/import-' . hash('sha256', $bytes) . '.' . pathinfo($name, PATHINFO_EXTENSION);
+            $this->put($relative, $bytes);
+        }
     }
 
     /** Write completely before advertising the path. Interrupted writers leave only a private temporary file. */

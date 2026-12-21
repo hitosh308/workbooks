@@ -32,6 +32,7 @@ final class Aut017Registration
         ?array $issue,
         ?string $error,
         int $started,
+        ?ImportFiles $files = null,
     ): array {
         $attempt = $binding['attempt_id'] ?? null;
         if ($attempt !== null) {
@@ -60,11 +61,12 @@ final class Aut017Registration
         if ($verified !== null && $verified['verified']) {
             QueueDocument::check($issue !== null, 'aut017_original');
             SupportSnapshot::lockForRegistration($db);
-            $pool = self::currentCandidates($db, $verified['originals']);
+            $withMedia = $binding['quality_rule'] === Aut017Media::RULE;
+            $pool = self::currentCandidates($db, $verified['originals'], $withMedia);
             foreach ($verified['verified'] as $number => $member) {
                 $db->createSavePoint('aut017_slot');
                 try {
-                    $new = self::insert($db, $job, $binding, $issue, $member, $pool);
+                    $new = self::insert($db, $job, $binding, $issue, $member, $pool, $files);
                     $production = $member['question']['local_id'];
                     $registrations[] = $new['mapping'];
                     $reviews[$production] = $new['review'];
@@ -171,16 +173,19 @@ final class Aut017Registration
      * @param array<string,string> $originals
      * @return list<array<string,mixed>>
      */
-    private static function currentCandidates(Connection $db, array $originals): array
+    private static function currentCandidates(Connection $db, array $originals, bool $withMedia): array
     {
         $rows = $db->execute('SELECT v.id,q.code,v.version_no FROM question_versions v
             JOIN questions q ON q.id=v.question_id ORDER BY v.id FOR SHARE')->fetchAll('assoc');
         $pool = [];
+        $hashes = $withMedia ? array_column($db->execute('SELECT code,LOWER(HEX(content_hash)) AS sha256
+            FROM media_assets WHERE content_hash IS NOT NULL FOR SHARE')->fetchAll('assoc'), 'sha256', 'code') : [];
         foreach ($rows as $row) {
-            $projection = Aut017Comparison::projection(QuestionContent::read($db, (int)$row['id'], true));
+            $content = QuestionContent::read($db, (int)$row['id'], true);
+            $projection = Aut017Comparison::projection($content);
             $id = $row['code'] . '/' . $row['version_no'];
             if (($originals[$id] ?? null) !== ImportPackage::digest($projection)) {
-                $pool[] = Aut017Comparison::features($projection);
+                $pool[] = Aut017Comparison::features(Aut017Comparison::addImageHashes($content, $hashes), $withMedia);
             }
         }
 
@@ -202,6 +207,7 @@ final class Aut017Registration
         array $issue,
         array $member,
         array $pool,
+        ?ImportFiles $files,
     ): array {
         $question = $member['question'];
         $inclusion = $member['inclusion'];
@@ -232,7 +238,10 @@ final class Aut017Registration
         foreach ($request['settings']['official_references'] as $official) {
             $master->productionSource($exam, $official['source_code']);
         }
-        $features = Aut017Comparison::features($question);
+        $withMedia = $binding['quality_rule'] === Aut017Media::RULE;
+        $mediaHashes = array_column(array_column($row['figures'] ?? [], 'bytes'), 'sha256');
+        $hashesByCode = array_combine($question['media'], $mediaHashes);
+        $features = Aut017Comparison::features(Aut017Comparison::addImageHashes($question, $hashesByCode), $withMedia);
         foreach ($pool as $candidate) {
             QueueDocument::check(
                 Aut017Comparison::candidate($features, $candidate) === null,
@@ -240,16 +249,23 @@ final class Aut017Registration
             );
         }
         $id = $binding['attempt_id'];
-        $package = ImportPackage::readJson(self::encode([
+        $assets = $member['slotAssets'];
+        $images = $member['slotImages'];
+        $package = ImportPackage::validateFiles(['content.json' => self::encode([
             'manifest' => [
                 'package_id' => $id, 'schema_version' => '1.0', 'created_at' => $binding['started_at'],
-                'created_by' => 'shikakumo-preregistration', 'files' => ['content.json'],
-                'expected_counts' => ['questions' => 1, 'exam_questions' => 1],
+                'created_by' => 'shikakumo-preregistration', 'files' => ['content.json', ...array_keys($images)],
+                'expected_counts' => ['questions' => 1, 'exam_questions' => 1]
+                    + ($assets === [] ? [] : ['media_assets' => count($assets)]),
             ],
             'questions' => [$question], 'exam_questions' => [$inclusion],
-        ]));
-        $plan = new ImportPlan($db, $package, draftRegistration: true);
+        ] + ($assets === [] ? [] : ['media_assets' => $assets]))] + $images);
+        $plan = new ImportPlan($db, $package, draftRegistration: true, allowNewImages: $assets !== []);
         QueueDocument::check(!$plan->counts['errors'] && !$plan->counts['warnings'], 'draft_conflict');
+        if ($images !== []) {
+            QueueDocument::check($files !== null, 'aut017_media_storage');
+            $files->putImages($package);
+        }
         $hashes = $plan->apply();
         $local = $question['local_id'];
         $code = $plan->questionCode($local);
@@ -262,7 +278,9 @@ final class Aut017Registration
         $expectedDomains = $inclusion['domains'];
         sort($expectedDomains, SORT_STRING);
         QueueDocument::check(
-            ($hashes[$code . '/1'] ?? null) === $target['digest'] && !$target['similar'] && !$target['has_media']
+            ($hashes[$code . '/1'] ?? null) === $target['digest'] && !$target['similar']
+            && $target['has_media'] === ($assets !== [])
+            && Aut017Quality::same($target['media_hashes'] ?? [], $hashesByCode)
             && $target['registration_digest'] === QuestionContent::registrationDigest($question)
             && $domains === $expectedDomains
             && in_array($question['knowledge'], array_column($target['domains'], 'knowledge'), true),
@@ -284,7 +302,7 @@ final class Aut017Registration
             'import_version_no' => 1, 'content_hash' => $target['registration_digest'],
             'knowledge' => $question['knowledge'],
             'domains' => $domains,
-        ];
+        ] + ($assets === [] ? [] : ['media_hashes' => $hashesByCode]);
         $fields = ['checks', 'recommendations', 'major_defects', 'suitability_evidence'];
         $review = array_intersect_key($output, array_flip($fields)) + [
             'target' => $claim, 'decision' => 'PASS', 'reviewed_at' => $row['review']['received_at'],

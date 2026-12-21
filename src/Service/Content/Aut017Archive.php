@@ -71,16 +71,20 @@ final class Aut017Archive
         $files = self::members(
             $path,
             ($evidence ? 32 : 16) * self::MIB,
-            $evidence ? 1003 : 2,
+            $evidence ? 1003 : 102,
             static fn(string $name): int => match (true) {
                 $name === 'manifest.json' => ($evidence ? 4 : 2) * self::MIB,
                 !$evidence && $name === 'content.json' => 2 * self::MIB,
                 $evidence && preg_match('~\A(?:result\.json|inputs\.json|slots/[1-9][0-9]{0,2}/[12]\.json)\z~', $name)
                     === 1 => 32 * self::MIB,
+                Aut017Media::path($name) => 2 * self::MIB,
                 default => 0,
             },
         );
-        $manifest = self::document($files['manifest.json'] ?? '', $evidence ? 'evidence' : 'completion');
+        $raw = $files['manifest.json'] ?? '';
+        $base = $evidence ? 'evidence' : 'completion';
+        $version = (self::document($raw)['format'] ?? null) === "aut017-$base-2" ? 2 : 1;
+        $manifest = self::document($raw, $base, version: $version);
         unset($files['manifest.json']);
         QueueDocument::check(count($files) === count($manifest['files']), 'aut017_zip_members');
         foreach ($manifest['files'] as $name => $reference) {
@@ -91,8 +95,12 @@ final class Aut017Archive
     }
 
     /** @return array<string,mixed> */
-    public static function document(string $bytes, ?string $schema = null, string $fragment = ''): array
-    {
+    public static function document(
+        string $bytes,
+        ?string $schema = null,
+        string $fragment = '',
+        int $version = 1,
+    ): array {
         try {
             $value = AutContentArchive::decode($bytes);
             if ($schema !== null) {
@@ -105,12 +113,18 @@ final class Aut017Archive
                         dirname(__DIR__, 3) . "/resources/content/aut017-$name-1.schema.json",
                     );
                 }
+                foreach (['completion', 'evidence'] as $name) {
+                    $resolver->registerFile(
+                        "https://schemas.workbooks.invalid/content/aut017-$name-2.schema.json",
+                        dirname(__DIR__, 3) . "/resources/content/aut017-$name-2.schema.json",
+                    );
+                }
                 $resolver->registerFile(
                     'https://schemas.workbooks.invalid/content/import.schema.json',
                     dirname(__DIR__, 3) . '/resources/content/import.schema.json',
                 );
-                foreach ([1, 2] as $version) {
-                    $name = "certification-catalog-$version.schema.json";
+                foreach ([1, 2] as $catalogVersion) {
+                    $name = "certification-catalog-$catalogVersion.schema.json";
                     $resolver->registerFile(
                         "https://schemas.workbooks.invalid/catalog/$name",
                         dirname(__DIR__, 3) . "/resources/catalog/$name",
@@ -118,7 +132,7 @@ final class Aut017Archive
                 }
                 QueueDocument::check($validator->validate(
                     $value,
-                    "https://schemas.workbooks.invalid/content/aut017-$schema-1.schema.json$fragment",
+                    "https://schemas.workbooks.invalid/content/aut017-$schema-$version.schema.json$fragment",
                 )->isValid(), 'aut017_schema');
             }
 
@@ -137,12 +151,12 @@ final class Aut017Archive
             && hash('sha256', $bytes) === $reference['sha256'], 'aut017_member_hash');
     }
 
-    /** Parse S050 under the same bounds and schema as the ordinary import. */
-    public static function content(string $bytes): ImportPackage
+    /** @param array<string,string> $images PNG members already read from a bounded archive. */
+    public static function content(string $bytes, array $images = []): ImportPackage
     {
         self::document($bytes);
         try {
-            return ImportPackage::readJson($bytes);
+            return ImportPackage::validateFiles(['content.json' => $bytes] + $images);
         } catch (AdminDenied) {
             throw new DriveFailure('aut017_content');
         }

@@ -8,14 +8,20 @@ use App\Service\Content\Queue\QueueDocument;
 final class Aut017Comparison
 {
     public const METHOD = 'nfkc-casefold-bigram-jaccard-55-v1';
+    public const MEDIA_METHOD = 'nfkc-casefold-bigram-jaccard-55-media-v1';
 
     /**
      * @param array<string,mixed> $row
      * @return array<string,mixed>
      */
-    public static function projection(array $row): array
+    public static function projection(array $row, bool $withMedia = false): array
     {
-        return array_intersect_key($row, array_flip(['body', 'knowledge', 'learning_goal'])) + [
+        $fields = ['body', 'knowledge', 'learning_goal'];
+        if ($withMedia) {
+            $fields[] = 'comparison_media';
+        }
+
+        return array_intersect_key($row, array_flip($fields)) + [
             'choices' => array_map(static fn(array $choice): array => ['body' => $choice['body']], $row['choices']),
         ];
     }
@@ -24,8 +30,15 @@ final class Aut017Comparison
      * @param array<string,mixed> $row
      * @return array<string,mixed>
      */
-    public static function features(array $row): array
+    public static function features(array $row, bool $withMedia = false): array
     {
+        if ($withMedia) {
+            $row['body'] = self::neutralImage($row['body']);
+            foreach ($row['choices'] as &$choice) {
+                $choice['body'] = self::neutralImage($choice['body']);
+            }
+            unset($choice);
+        }
         $normalized = AutEvidenceVerification::duplicateKey($row);
 
         return [
@@ -34,6 +47,7 @@ final class Aut017Comparison
             'choices' => self::grams(implode(' ', $normalized[1])),
             'knowledge' => $row['knowledge'] ?? null,
             'learning_goal' => $row['learning_goal'] ?? null,
+            'images' => $withMedia ? array_column($row['comparison_media'] ?? [], 'sha256') : [],
         ];
     }
 
@@ -45,6 +59,9 @@ final class Aut017Comparison
     {
         if ($first['normalized'] === $second['normalized']) {
             return 'EXACT';
+        }
+        if (array_intersect($first['images'], $second['images'])) {
+            return 'SIMILAR';
         }
         foreach (['body', 'choices'] as $field) {
             $common = count(array_intersect_key($first[$field], $second[$field]));
@@ -59,6 +76,29 @@ final class Aut017Comparison
         }
 
         return null;
+    }
+
+    /** Normalize the Markdown image destination and its alt label for duplicate detection. */
+    private static function neutralImage(string $markdown): string
+    {
+        return preg_replace('~!\[[^\]\n]*\]\(media:[A-Za-z0-9_-]{1,64}\)~', '![](image)', $markdown) ?? $markdown;
+    }
+
+    /**
+     * @param array<string,mixed> $row
+     * @param array<string,string> $hashes
+     * @return array<string,mixed>
+     */
+    public static function addImageHashes(array $row, array $hashes): array
+    {
+        $images = [];
+        foreach ($row['media'] ?? [] as $code) {
+            if (isset($hashes[$code])) {
+                $images[] = ['sha256' => $hashes[$code]];
+            }
+        }
+
+        return $images === [] ? $row : $row + ['comparison_media' => $images];
     }
 
     /** @return array<string,true> */
