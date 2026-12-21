@@ -17,7 +17,7 @@ $unanswered = count($available) - $answered;
 ?>
 <?= $this->element('ui/question', [
     'title' => '実力テスト', 'position' => $position, 'total' => count($session['slots']),
-    'prompt' => $question['body'], 'markdown' => $markdown,
+    'prompt' => $question['body'], 'markdown' => $markdown, 'group' => $question['group'] ?? null,
     'questionNavigation' => $questionNavigation,
 ]) ?>
 <p class="practice-tally">回答済み <?= h($answered) ?>問 ／ 未回答 <?= h($unanswered) ?>問</p>

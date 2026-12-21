@@ -119,7 +119,7 @@ def check_figure_modes(page, origin, code, sibling_code):
     rendered(test + f"/explanation/{items[code]}", explanation=True)
 
 
-def verify(origin, container, manager, password, learner, directory, guest_release=False):
+def verify(origin, container, manager, password, learner, directory, guest_release=False, groups_only=False):
     query = lambda statement: sql(container, statement).strip()
     response = manager.goto(origin + "/admin/quality?panel=manual")
     assert response.ok, (response.status, response.text()[-1500:])
@@ -154,6 +154,24 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
 
     sample = json.loads(Path("resources/content/genai-example.json").read_text())
     blank = json.loads(Path("resources/content/review-example.json").read_text())
+    if groups_only:
+        fixture = {
+            "certifications": [{"code": "publication-test", "name": "大問の隔離検証"}],
+            "exam_versions": [{"certification": "publication-test", "code": "first", "name": "架空の試験版"}],
+            "knowledge_items": sample["knowledge_items"],
+            "sources": sample["sources"],
+        }
+        fixture["manifest"] = sample["manifest"] | {"package_id": str(uuid4()),
+            "expected_counts": {key: len(rows) for key, rows in fixture.items()}}
+        prepared = preview("imports", fixture)
+        assert prepared["status"] == "VALIDATED", prepared
+        commit("imports", prepared)
+        public = "http://127.0.0.1:" + os.environ.get("DEV008_HTTP_PORT", "8769")
+        tokens = json.loads((directory / "members.json").read_text())
+        inclusion = sample["exam_questions"][0] | {"certification": "publication-test", "exam": "first", "domains": []}
+        verify_question_groups(origin, public, query, preview, commit, action, manager, learner, sample["manifest"],
+                               sample["questions"][0], inclusion, blank, tokens)
+        return
     package_id = str(uuid4())
     manifest = sample["manifest"] | {"package_id": package_id, "expected_counts": {"questions": 1, "exam_questions": 1}}
     question = sample["questions"][0] | {"certification": "publication-test", "body": "隔離試験で訓練に使うデータは？"}
@@ -629,6 +647,404 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
     print("PASS IMP-QST-001 S050 figure ZIP, shared reference and pinned history at 1280/390px")
     print("PASS REV01-AC07 replacement, MINOR/SCORING history and stopped publication")
     print("PASS DEV-018 isolated review, gate, atomic approval/publication, replay, replacement and pinned exercise")
+
+
+    verify_question_groups(origin, public, query, preview, commit, action, manager, learner, manifest,
+                           sample["questions"][0], inclusion, blank, tokens)
+
+
+def verify_question_groups(admin_origin, origin, query, preview, commit, action, manager, learner, manifest,
+                           question, inclusion, blank, tokens):
+    group_names = {"training-group": ("child-a", "child-b"),
+                   "practice-group": ("child-c", "child-d", "child-e")}
+    locals_ = [child for members in group_names.values() for child in members]
+    image_bytes = training_chart(learner, "#56418c")
+    image_file = "images/question-group.png"
+    image = {"code": "group-chart", "file": image_file, "rights_notes": "架空の自作資料", "alt_text": "大問の棒グラフ"}
+    cert_exam = {"certification": "publication-test", "exam": "first"}
+    query("INSERT INTO exam_domains (exam_version_id,code,name,status,sort_order,created,modified) "
+          "SELECT e.id,d.code,d.name,'PUBLISHED',d.sort_order,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6) "
+          "FROM exam_versions e JOIN certifications c ON c.id=e.certification_id CROSS JOIN "
+          "(SELECT 'group-domain' code,'大問の対象分野' name,1 sort_order UNION ALL "
+          "SELECT 'group-order-domain','小問順の対象分野',2) d "
+          "WHERE e.code='first' AND c.code='publication-test'")
+    query("UPDATE certifications c JOIN exam_versions e ON e.certification_id=c.id AND e.code='first' "
+          "SET c.default_exam_version_id=e.id,e.test_enabled=1 WHERE c.code='publication-test'")
+
+    def package(number, ids):
+        shared = (f"演習用の共通資料 第{number}版\n\n| 項目 | 値 |\n|---|---:|\n| A | 10 |"
+                  "\n\n数式 `math: 1+2`\n\n```text\n出力 10\n```")
+        groups = {name: members for name, members in group_names.items() if all(child in ids for child in members)}
+        questions = []
+        for child, code in ids.items():
+            row = question | {"certification": "publication-test", "version_no": number,
+                              "body": f"共通資料を読む設問 {child}、第{number}版。", "media": []}
+            if number == 1:
+                row["local_id"] = child
+            else:
+                del row["local_id"]
+                row |= {"code": code, "update": True, "change_type": "SCORING", "change_reason": "数値を改訂"}
+            questions.append(row)
+        return {"manifest": manifest | {"package_id": str(uuid4()), "schema_version": "1.1",
+            "files": ["content.json", image_file] if number == 1 else ["content.json"],
+            "expected_counts": {"questions": len(ids), "exam_questions": len(ids), "question_groups": len(groups),
+                                "group_members": len(ids), "media_assets": int(number == 1)}},
+            "questions": questions, "media_assets": [image] if number == 1 else [],
+            "exam_questions": [inclusion | {"question": code, "version_no": number,
+                "sort_order": 20 + {"child-a": 2, "child-b": 0, "child-c": 1}.get(child, index),
+                "domains": (["group-domain"] if child == "child-b" else [])
+                           + (["group-order-domain"] if child in {"child-a", "child-b", "child-c"} else [])}
+                               for index, (child, code) in enumerate(ids.items())],
+            "question_groups": [cert_exam | {"code": name, "version_no": number,
+                "body": shared + ("\n\n![棒グラフ](media:group-chart)" if name == "training-group" else ""),
+                "media": ["group-chart"] if name == "training-group" else [],
+                "members": [{"question": ids[child], "version_no": number, "position": index}
+                            for index, child in enumerate(members, 1)]}
+                | ({"change_type": "SCORING"} if number > 1 else {}) for name, members in groups.items()]}
+
+    original = package(1, dict(zip(locals_, locals_)))
+    images = {image_file: image_bytes}
+    for mutation in ("order", "duplicated", "missing", "foreign", "image"):
+        bad = copy.deepcopy(original)
+        bad["manifest"]["package_id"] = str(uuid4())
+        group = bad["question_groups"][0]
+        if mutation == "order":
+            group["members"][1]["position"] = 1
+        elif mutation == "duplicated":
+            group["members"][1]["question"] = group["members"][0]["question"]
+        elif mutation == "missing":
+            group["members"][0]["version_no"] = 42
+        elif mutation == "foreign":
+            group["certification"] = "sample-ai"
+        else:
+            group["media"] = []
+        assert preview("imports", bad, images)["status"] == "INVALID", mutation
+
+    def register(data, attachments=None):
+        batch = preview("imports", data, attachments)
+        assert batch["status"] == "VALIDATED", batch
+        assert batch["counts"]["group_members"] == len(data["questions"]), batch
+        token = str(uuid4())
+        commit("imports", batch, token)
+        commit("imports", batch, token)
+        return data["manifest"]["package_id"]
+
+    registration = register(original, images)
+    codes = {child: "Q-" + hashlib.sha256(f"{registration}/{child}".encode()).hexdigest()[:32] for child in locals_}
+
+    def review(number, registration, children, unchecked=None, extra_codes=None):
+        at = datetime.now(timezone.utc).isoformat()
+        reviews = []
+        for child in children:
+            code = (codes | (extra_codes or {}))[child]
+            digest = query(f"SELECT LOWER(HEX(v.content_hash)) FROM question_versions v JOIN questions q "
+                           f"ON q.id=v.question_id WHERE q.code='{code}' AND v.version_no={number}")
+            checks = [{"check_code": key, "result": "PASS", "findings": "架空資料で確認", "evidence": ["fixture"]}
+                      for key in ("ANSWER", "SCOPE", "SHARED_MATERIAL") if unchecked != child or key != "SHARED_MATERIAL"]
+            reviews.append(blank["reviews"][0] | cert_exam | {"question_code": code, "version_no": number,
+                "content_hash": digest, "reviewed_at": at, "blind_answered_at": at,
+                "registration_package_id": registration, "score": 95, "suitability_evidence": "隔離試験",
+                "blind_answer_ids": ["A"], "checks": checks})
+        upload = blank | {"package_id": str(uuid4()), "rule_version": "ISOLATED-TEST", "reviews": reviews}
+        result = preview("reviews", upload)
+        assert result["status"] == "VALIDATED", result
+        commit("reviews", result)
+        return query(f"SELECT r.id FROM quality_reviews r JOIN import_batches b ON b.id=r.import_batch_id "
+                     f"WHERE b.package_uuid='{upload['package_id']}' ORDER BY r.id").split()
+
+    def selected(review_ids):
+        assert manager.goto(admin_origin + "/admin/quality?panel=manual").ok
+        result = {"selected": review_ids, "revision": {}}
+        for rid in review_ids:
+            result["revision"][rid] = manager.locator(f'input[name="revision[{rid}]"]').input_value()
+        return result
+
+    def approval(review_ids, prior, change, inherit="0"):
+        return selected(review_ids) | {"prior": dict(zip(review_ids, prior)),
+            "change": dict.fromkeys(review_ids, change), "inherit": dict.fromkeys(review_ids, inherit),
+            "parents": dict.fromkeys(review_ids, "1")}
+
+    incomplete = review(1, registration, ["child-a"], unchecked="child-a")
+    action("verify", selected(incomplete), 409)
+    reviews = review(1, registration, locals_)
+    action("verify", selected(reviews))
+    action("approve", approval(reviews[:1], ["0"], "INITIAL"), 409)
+    approved = action("approve", approval(reviews, ["0"] * len(reviews), "INITIAL"))
+    approval_set = parse_qs(urlsplit(approved.headers["location"]).query)["group"][0]
+    group_id = query("SELECT id FROM question_group_versions WHERE code='training-group' AND version_no=1")
+    # A changed common-material field invalidates the exact approved hashes of every member.
+    query(f"UPDATE question_group_versions SET body=CONCAT(body,'変') WHERE id={group_id}")
+    action("publish", {"group": approval_set}, 409)
+    query(f"UPDATE question_group_versions SET body=LEFT(body,CHAR_LENGTH(body)-1) WHERE id={group_id}")
+    action("publish", {"group": approval_set})
+    action("publish", {"group": approval_set}, 409)
+    assert manager.goto(admin_origin + f"/admin/questions/groups/{group_id}").ok
+    expect(manager.get_by_role("heading", name="共通資料")).to_be_visible()
+    expect(manager.get_by_role("img", name=image["alt_text"])).to_be_visible()
+    assert len(manager.locator("h2").filter(has_text="小問").all()) == 2
+    exported = manager.request.get(admin_origin + "/admin/imports/export?format=authoring-2")
+    assert exported.ok and exported.json()["format"] == "authoring-2"
+    group = next(g for g in exported.json()["question_groups"] if g["code"] == "training-group")
+    assert [member["question"] for member in group["members"]] == [codes["child-a"], codes["child-b"]]
+
+    def settings(page):
+        assert page.goto(origin + "/practice/setup?certification_code=sample-ai").ok
+        return page.locator("input[name=actor]").input_value()
+
+    def start(page, actor, mode, count, **fields):
+        payload = {"operation_id": str(uuid4()), "mode": mode, "question_count": count,
+                   "certification_code": "publication-test", "exam_version_code": "first"} | fields
+        response = api_request(page.context, origin, "/learning-sessions", "POST", payload, actor)
+        if response.status == 409:
+            available = response.json()["error"]["details"]["available_count"]
+            assert 0 < available < count
+            response = api_request(page.context, origin, "/learning-sessions", "POST",
+                                   payload | {"accept_adjusted_count": True}, actor)
+        assert response.ok, response.text()
+        session = response.json()["data"]
+        return session, "/learning-sessions/" + session["session_id"]
+
+    def item(page, actor, path, position):
+        response = api_request(page.context, origin, path + f"/items/{position}", actor=actor)
+        assert response.ok, response.text()
+        return response.json()["data"]
+
+    def single(page, actor):
+        return start(page, actor, "SINGLE_QUESTION", 1, question_code=codes["child-a"])
+
+    def render(page, url):
+        assert page.goto(origin + url).ok
+        expect(page.locator(".question-group table")).to_be_visible()
+        expect(page.locator(".question-group math")).to_be_visible()
+        expect(page.locator(".question-group pre")).to_be_visible()
+        image_node = page.get_by_role("img", name=image["alt_text"])
+        expect(image_node).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+        return image_node.get_attribute("src")
+
+    for width, member in ((390, None), (1280, "other")):
+        with learner.context.browser.new_context(viewport={"width": width, "height": 844}) as context:
+            if member:
+                context.add_cookies([{"url": origin, "name": "cw_member", "value": tokens[member]}])
+            page = context.new_page()
+            assert page.goto(origin + "/certifications/publication-test").ok
+            page.get_by_role("button", name="クイック演習（全分野から5問）").click()
+            assert "/practice/" in page.url, page.url
+            actor = settings(page)
+            session, path = start(page, actor, "MOCK_TEST", 10)
+            visible = [item(page, actor, path, n) for n in range(1, session["question_count"] + 1)]
+            assert all(entry["explanation"] is None for entry in visible)
+            for members in group_names.values():
+                positions = [entry["item"]["position"] for entry in visible
+                             if entry["item"]["question_code"] in [codes[child] for child in members]]
+                assert positions == list(range(positions[0], positions[0] + len(members))), visible
+                assert [visible[pos - 1]["item"]["group"]["position"] for pos in positions] == list(range(1, len(members) + 1))
+            mock_url = "/mock-test/" + session["session_id"]
+            assert page.goto(origin + mock_url).ok
+            training = next(entry["item"] for entry in visible if entry["item"]["question_code"] == codes["child-a"])
+            if training["position"] != 1:
+                page.get_by_role("button", name=f"{training['position']}問目 未回答", exact=True).click()
+            expect(page.locator(".question-group math")).to_be_visible()
+            assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+            training = item(page, actor, path, training["position"])["item"]
+            drafted = api_request(page.context, origin, path + f"/drafts/{training['position']}", "PUT", {
+                "operation_id": str(uuid4()), "revision": training["revision"], "confidence": None,
+                "selected_choice_ids": [next(choice["id"] for choice in training["choices"]
+                                             if choice["body"] == question["choices"][0]["body"])],
+            }, actor)
+            assert drafted.ok, drafted.text()
+            submitted = api_request(page.context, origin, path + "/submit", "POST", {
+                "operation_id": str(uuid4()), "revision": drafted.json()["data"]["revision"],
+                "confirmed_unanswered": True,
+            }, actor)
+            assert submitted.ok and submitted.json()["data"]["answered_count"] == 1, submitted.text()
+            assert item(page, actor, path, training["position"])["explanation"]["is_correct"]
+            actor = settings(page)
+            registered, registered_path = start(page, actor, "PRACTICE", 5, order="REGISTERED", shuffle_choices=False)
+            assert registered["question_count"] == 5
+            first = item(page, actor, registered_path, 1)["item"]
+            assert first["position"] == 1
+            domain, domain_path = start(page, actor, "PRACTICE", 5, domain_codes=["group-domain"])
+            assert domain["question_count"] == 1
+            domain_item = item(page, actor, domain_path, 1)["item"]
+            assert domain_item["question_code"] == codes["child-b"] and domain_item["group"]["position"] == 2
+            if member:
+                for order in ("REGISTERED", "RANDOM"):
+                    scoped, scoped_path = start(page, actor, "PRACTICE", 5, order=order, domain_codes=["group-order-domain"])
+                    assert scoped["question_count"] == 3
+                    chosen = query("SELECT q.code FROM learning_session_items i "
+                                   "JOIN question_versions v ON v.id=i.question_version_id "
+                                   "JOIN questions q ON q.id=v.question_id "
+                                   f"WHERE i.learning_session_id='{scoped['session_id']}' ORDER BY i.position").split()
+                    valid = [[codes[child] for child in ("child-a", "child-b", "child-c")]]
+                    if order == "RANDOM":
+                        valid.append([codes[child] for child in ("child-c", "child-a", "child-b")])
+                    assert chosen in valid, (order, chosen, valid)
+                    assert item(page, actor, scoped_path, 1)["item"]["question_code"] == chosen[0]
+            render(page, "/questions/" + codes["child-a"])
+            session, path = single(page, actor)
+            first = item(page, actor, path, 1)["item"]
+            assert first["group"]["position"] == 1 and first["group"]["total"] == 2
+            url = f"/practice/{session['session_id']}"
+            image_url = render(page, url)
+            assert page.request.get(origin + image_url).body() == image_bytes
+            expect(page.locator(".question-group")).to_contain_text("小問 1 / 2")
+            if member is None:
+                wrong = next(choice["id"] for choice in first["choices"]
+                             if choice["body"] != question["choices"][0]["body"])
+                response = api_request(page.context, origin, path + "/answers", "POST", {
+                    "answer_id": str(uuid4()), "revision": first["revision"], "position": 1,
+                    "selected_choice_ids": [wrong], "confidence": None,
+                }, actor)
+                assert response.ok and response.json()["data"]["explanation"]["is_correct"] is False, response.text()
+                incorrect, incorrect_path = start(page, actor, "REVIEW_INCORRECT", 5)
+                assert incorrect["question_count"] == 1
+                assert item(page, actor, incorrect_path, 1)["item"]["group"]["total"] == 2
+                context.add_cookies([{"url": origin, "name": "cw_member", "value": tokens["owner"]}])
+                assert page.goto(origin + "/account/history-migration").ok
+                page.get_by_role("button", name="学習履歴を引き継ぐ").click()
+                assert "/account/history-migration/" in page.url
+                render(page, "/mypage/history?session=" + session["session_id"])
+
+    learner.context.add_cookies([{"url": origin, "name": "cw_member", "value": tokens["other"]}])
+    actor = settings(learner)
+    session, path = single(learner, actor)
+    first = item(learner, actor, path, 1)["item"]
+    correct = next(choice["id"] for choice in first["choices"] if choice["body"] == question["choices"][0]["body"])
+    payload = {"answer_id": str(uuid4()), "revision": first["revision"], "position": 1,
+               "selected_choice_ids": [correct], "confidence": None}
+    grade = api_request(learner.context, origin, path + "/answers", "POST", payload, actor)
+    assert grade.ok and grade.json()["data"]["explanation"]["is_correct"], grade.text()
+    replay = api_request(learner.context, origin, path + "/answers", "POST", payload, actor)
+    assert replay.ok and replay.json()["data"]["answer_id"] == payload["answer_id"]
+    result_url = origin + f"/practice/{session['session_id']}/result"
+    assert learner.goto(result_url).ok
+    learner.get_by_role("button", name="もう一度演習").click()
+    assert learner.url != result_url, learner.url
+    expect(learner.locator(".question-group")).to_contain_text("小問 1 / 2")
+    assert learner.goto(result_url).ok
+    learner.get_by_role("button", name="別問題で演習").click()
+    confirm = learner.get_by_role("button", name="問で開始", exact=False)
+    if confirm.count():
+        confirm.click()
+    different_path = "/learning-sessions/" + learner.url.rsplit("/", 1)[-1]
+    different = item(learner, actor, different_path, 1)["item"]
+    assert different["question_code"] not in [codes[child] for child in group_names["training-group"]]
+    bookmark = api_request(learner.context, origin, "/bookmarks/" + codes["child-a"], "PUT", {"operation_id": str(uuid4())}, actor)
+    assert bookmark.ok, bookmark.text()
+    review_session, review_path = start(learner, actor, "REVIEW_BOOKMARK", 5)
+    assert review_session["question_count"] == 1
+    assert item(learner, actor, review_path, 1)["item"]["group"]["total"] == 2
+
+    pinned, pinned_path = single(learner, actor)
+    paused = api_request(learner.context, origin, pinned_path + "/pause", "POST", {
+        "revision": pinned["revision"], "operation_id": str(uuid4()),
+    }, actor)
+    assert paused.ok and paused.json()["data"]["status"] == "PAUSED", paused.text()
+    children = group_names["training-group"]
+    newest = package(2, {child: codes[child] for child in children})
+    registration2 = register(newest)
+    new_reviews = review(2, registration2, children)
+    action("verify", selected(new_reviews))
+    preceding = [query(f"SELECT v.id FROM question_versions v JOIN questions q ON q.id=v.question_id "
+                       f"WHERE v.version_no=1 AND q.code='{codes[child]}'") for child in children]
+    action("approve", approval(new_reviews, preceding, "MINOR", "1"), 409)
+    approved2 = action("approve", approval(new_reviews, preceding, "SCORING"))
+    group2 = parse_qs(urlsplit(approved2.headers["location"]).query)["group"][0]
+    action("publish", {"group": group2})
+    resumed = api_request(learner.context, origin, pinned_path + "/resume", "POST", {
+        "revision": paused.json()["data"]["revision"], "operation_id": str(uuid4()),
+    }, actor)
+    assert resumed.ok and resumed.json()["data"]["status"] == "IN_PROGRESS", resumed.text()
+    assert item(learner, actor, pinned_path, 1)["item"]["group"]["version_no"] == 1
+    current, current_path = single(learner, actor)
+    assert item(learner, actor, current_path, 1)["item"]["group"]["version_no"] == 2
+    history = "/mypage/history?session=" + session["session_id"]
+    old_image = render(learner, history)
+    assert learner.request.get(origin + old_image).body() == image_bytes
+    assert learner.locator(".question-group").inner_text().find("第1版") != -1
+
+    old_modified = query(f"SELECT modified FROM question_group_versions WHERE id={group_id}")
+    action("stop-shared-material", {"group_id": group_id, "group_modified": old_modified})
+    assert learner.request.get(origin + old_image).status == 404
+    assert not api_request(learner.context, origin, pinned_path + "/items/1", actor=actor).ok
+    assert query(f"SELECT is_correct FROM answers WHERE id='{payload['answer_id']}'") == "1"
+    assert query(f"SELECT COUNT(*) FROM question_versions WHERE id IN ({','.join(preceding)}) "
+                 "AND score_invalidated_at IS NOT NULL") == "0"
+    current_id, modified = query("SELECT id,modified FROM question_group_versions "
+                                 "WHERE code='training-group' AND version_no=2").split("\t")
+    current_image = render(learner, "/practice/" + current["session_id"])
+    action("stop-shared-image", {"group_id": current_id, "group_modified": modified, "media_code": image["code"]})
+    assert not learner.request.get(origin + current_image).ok
+    assert learner.request.get(origin + f"/questions/{codes['child-a']}/media/{image['code']}").status == 404
+    assert not api_request(learner.context, origin, current_path + "/items/1", actor=actor).ok
+    print("PASS IMP-QST-003-A S050, complete approval, grouped practice/test, single review, revision, history and stops")
+    verify_group_duplicates(preview, register, commit, review, query, question, inclusion, manifest,
+                            learner, cert_exam, image, image_bytes)
+
+
+def verify_group_duplicates(preview, register, commit, review, query, question, inclusion, manifest,
+                            learner, cert_exam, image, image_bytes):
+    children = ("duplicate-a", "duplicate-b")
+    image_file = image["file"]
+    rows = [question | {"certification": cert_exam["certification"], "local_id": child, "version_no": 1,
+                        "body": f"共通資料の値を読む完全一致試験 {child}", "media": []} for child in children]
+    inclusions = [inclusion | {"question": child, "version_no": 1} for child in children]
+
+    def bundle(group_code, material="入力値 18", image_code=None):
+        imported_image = [] if image_code is None else [image | {"code": image_code}]
+        used_images = ["duplicate-chart"] if image_code is None else [image_code]
+        files = ["content.json"] + ([image_file] if imported_image else [])
+        return {"manifest": manifest | {"package_id": str(uuid4()), "schema_version": "1.1", "files": files,
+            "expected_counts": {"questions": 2, "exam_questions": 2, "question_groups": 1, "group_members": 2,
+                                "media_assets": len(imported_image)}},
+            "questions": rows, "exam_questions": inclusions, "media_assets": imported_image,
+            "question_groups": [cert_exam | {"code": group_code, "version_no": 1,
+                "body": material + f"\n\n![計測結果](media:{used_images[0]})", "media": used_images,
+                "members": [{"question": child, "version_no": 1, "position": i}
+                            for i, child in enumerate(children, 1)]}]}
+
+    def rejected(data, attachments=None):
+        batch = preview("imports", data, attachments)
+        assert batch["status"] == "INVALID", batch
+        assert any("完全に重複" in issue["message"] for issue in batch["issues"]), batch
+
+    original = bundle("duplicate-original", image_code="duplicate-chart")
+    register(original, {image_file: image_bytes})
+    rejected(bundle("duplicate-code-only"))
+    rejected(bundle("duplicate-media-alias", image_code="duplicate-chart-alias"), {image_file: image_bytes})
+    different_image = training_chart(learner, "#20725a")
+    assert different_image != image_bytes
+    different = bundle("duplicate-different-image", image_code="duplicate-chart-new")
+    assert preview("imports", different, {image_file: different_image})["status"] == "VALIDATED"
+    different_text = bundle("duplicate-different-text", material="入力値 29")
+    package_id = register(different_text)
+    child = children[0]
+    code = "Q-" + hashlib.sha256(f"{package_id}/{child}".encode()).hexdigest()[:32]
+    # S051 accepts the distinct material and keeps the matching question body as a review warning.
+    review_id, = review(1, package_id, [child], extra_codes={child: code})
+    assert query(f"SELECT result FROM quality_review_items WHERE quality_review_id={review_id} "
+                 "AND check_code='SYSTEM_BODY_MATCH'") == "WARN"
+
+    same_package = bundle("duplicate-within-one-package", material="同じパッケージ内の共通資料")
+    same_package["manifest"]["expected_counts"].update(questions=4, exam_questions=4, question_groups=2, group_members=4)
+    aliases = {child: child + "-alias" for child in children}
+    same_package["questions"] = rows + [row | {"local_id": aliases[row["local_id"]]} for row in rows]
+    same_package["exam_questions"] = inclusions + [row | {"question": aliases[row["question"]]} for row in inclusions]
+    group = same_package["question_groups"][0]
+    same_package["question_groups"].append(group | {"code": "duplicate-within-one-package-alias",
+        "members": [member | {"question": aliases[member["question"]]} for member in group["members"]]})
+    rejected(same_package)
+
+    independent = {"manifest": manifest | {"package_id": str(uuid4()), "schema_version": "1.0",
+        "files": ["content.json"], "expected_counts": {"questions": 1, "exam_questions": 1}},
+        "questions": [rows[0] | {"body": "独立問題同士の完全一致試験"}], "exam_questions": [inclusions[0]]}
+    imported = preview("imports", independent)
+    assert imported["status"] == "VALIDATED", imported
+    commit("imports", imported)
+    independent["manifest"]["package_id"] = str(uuid4())
+    rejected(independent)
+    print("PASS IMP-QST-003-A-REV01 exact duplicates with shared text and image SHA-256, manual review and legacy 1.0")
 
 
 def verify_revised_first_publication(origin, query, preview, commit, action, selection, review_doc, ingest,

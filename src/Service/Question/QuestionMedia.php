@@ -34,11 +34,55 @@ final class QuestionMedia
         $public = array_merge(...array_map($parser->mediaCodes(...), $questionFields));
         $revealed = array_merge(...array_map($parser->mediaCodes(...), $explanationFields));
         $codes = array_values(array_unique(array_merge($public, $revealed)));
-        if (!$codes) {
-            return [];
+        $rows = [];
+        if ($codes) {
+            $rows = $this->referenced($version, $codes, $preview);
         }
+        $visible = [];
+        $group = QuestionGroups::forVersion($this->db, $version);
+        if ($group !== null) {
+            $allowed = $preview ? ['DRAFT', 'APPROVED', 'PUBLISHED', 'SUPERSEDED'] : ['PUBLISHED', 'SUPERSEDED'];
+            if (!in_array($group['status'], $allowed, true)) {
+                return [];
+            }
+            $sharedCodes = $parser->mediaCodes($group['body']);
+            if ($sharedCodes) {
+                foreach (QuestionGroups::media($this->db, (int)$group['id']) as $asset) {
+                    if (
+                        !in_array($asset['status'], $preview ? ['DRAFT', 'PUBLISHED'] : ['PUBLISHED'], true)
+                        || $asset['media_type'] !== 'IMAGE'
+                        || trim((string)$asset['alt_text']) === '' || trim((string)$asset['rights_notes']) === ''
+                    ) {
+                        return [];
+                    }
+                    if (in_array($asset['code'], $sharedCodes, true)) {
+                        $visible[$asset['code']] = self::asset($asset);
+                    }
+                }
+            }
+        }
+        foreach ($rows as $row) {
+            $code = $row['code'];
+            $asset = self::asset($row);
+            if ($asset['media_type'] === 'IMAGE' && trim((string)$asset['alt_text']) !== '') {
+                $visible[$code] = $asset;
+            } elseif ($asset['media_type'] === 'VIDEO' && in_array($code, $revealed, true) && $this->video($asset)) {
+                $visible[$code] = $asset;
+            }
+        }
+
+        return $visible;
+    }
+
+    /**
+     * @param list<string> $codes Image and video codes actually used by the authorized fields.
+     * @return list<array<string,mixed>>
+     */
+    private function referenced(int $version, array $codes, bool $preview): array
+    {
         $marks = implode(',', array_fill(0, count($codes), '?'));
-        $rows = $this->db->execute(
+
+        return array_values($this->db->execute(
             "SELECT asset.code, asset.media_type, asset.storage_path, asset.alt_text, asset.mime_type,
                     asset.content_hash, asset.external_provider, asset.external_media_id
              FROM question_version_media link JOIN media_assets asset ON asset.id = link.media_asset_id
@@ -46,20 +90,24 @@ final class QuestionMedia
                 AND (asset.status = 'PUBLISHED' OR (?=1 AND asset.status = 'DRAFT'))
                 AND TRIM(asset.rights_notes) <> ''",
             [$version, ...$codes, (int)$preview],
-        )->fetchAll('assoc');
-        $visible = [];
-        foreach ($rows as $row) {
-            $code = $row['code'];
-            if ($row['media_type'] === 'IMAGE' && trim((string)$row['alt_text']) !== '') {
-                $visible[$code] = $row;
-            } elseif (
-                $row['media_type'] === 'VIDEO' && in_array($code, $revealed, true) && $this->video($row) !== null
-            ) {
-                $visible[$code] = $row;
-            }
-        }
+        )->fetchAll('assoc'));
+    }
 
-        return $visible;
+    /**
+     * @param array<string,mixed> $row Authorized catalog row.
+     * @return Asset
+     */
+    private static function asset(array $row): array
+    {
+        return [
+            'media_type' => (string)$row['media_type'],
+            'storage_path' => $row['storage_path'],
+            'alt_text' => $row['alt_text'],
+            'mime_type' => $row['mime_type'],
+            'content_hash' => $row['content_hash'],
+            'external_provider' => $row['external_provider'],
+            'external_media_id' => $row['external_media_id'],
+        ];
     }
 
     /**

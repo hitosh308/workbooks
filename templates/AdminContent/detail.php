@@ -22,6 +22,12 @@ $form = fn($action, $target, $label, $exam = 0) => $this->element('admin_content
         <?php if ($v['predecessor_version_id']) : ?>
         <p>前版ID <?= (int)$v['predecessor_version_id'] ?> · <?= h($v['change_type']) ?> · <?= h($v['change_reason']) ?> · <?= $v['inherits_history'] ? '履歴継承あり' : '履歴継承なし' ?></p>
         <?php endif; ?>
+        <?php if ($v['group'] !== null) : ?>
+            <p><?= $this->Html->link(
+                '大問 ' . $v['group']['code'] . ' 第' . $v['group']['version_no'] . '版の全体プレビュー',
+                '/admin/questions/groups/' . $v['group']['id'],
+            ) ?> · 小問 <?= h($v['group']['position']) ?> / <?= h($v['group']['member_count']) ?></p>
+        <?php endif; ?>
         <?= $preview['prompt']->render($v['body'])['html'] ?>
         <ol><?php foreach ($v['choices'] as $choice) : ?>
             <li><?= $preview['prompt']->render($choice['body'])['html'] ?><?= $choice['is_correct'] ? '正解' : '不正解' ?>
@@ -38,7 +44,7 @@ $form = fn($action, $target, $label, $exam = 0) => $this->element('admin_content
                 ? $this->Ui->externalLink($s['title'], $s['url'], 'noopener noreferrer')
                 : h($s['title']) ?> · <?= h($s['purpose']) ?> · <?= h($s['reference_location']) ?></p>
         <?php endforeach; ?>
-        <?php if ($v['status'] === 'DRAFT') : ?><?= $form('edit-draft', $v['id'], '下書きを保存') ?><?php endif; ?>
+        <?php if ($v['status'] === 'DRAFT' && $v['group'] === null) : ?><?= $form('edit-draft', $v['id'], '下書きを保存') ?><?php endif; ?>
         <?php if ($v['status'] === 'PUBLISHED') : ?>
             <?= $form('stop-version', $v['id'], 'この問題版を停止') ?>
         <?php elseif ($v['status'] === 'SUSPENDED' && \App\Service\Admin\ContentChanges::stoppedVersionReasons($v)) : ?>
@@ -49,7 +55,7 @@ $form = fn($action, $target, $label, $exam = 0) => $this->element('admin_content
     <h2>試験版への収録</h2>
     <?php foreach ($detail['inclusions'] as $i) : ?>
         <p><?= h($i['name']) ?> · 第<?= (int)$detail['versions'][$i['question_version_id']]['version_no'] ?>版 · <?= $this->element('admin_status', ['status' => $i['status']]) ?></p>
-        <?php if ($i['status'] === 'ACTIVE' && in_array($detail['versions'][$i['question_version_id']]['status'], ['PUBLISHED', 'SUSPENDED'], true)) : ?>
+        <?php if ($i['status'] === 'ACTIVE' && $detail['versions'][$i['question_version_id']]['group'] === null && in_array($detail['versions'][$i['question_version_id']]['status'], ['PUBLISHED', 'SUSPENDED'], true)) : ?>
             <?= $form('new-version', $i['id'], 'この収録版から新版を作成', $i['exam_version_id']) ?>
         <?php endif; ?>
         <?php if (in_array($i['status'], ['ACTIVE', 'SUPERSEDED'], true)) : ?>

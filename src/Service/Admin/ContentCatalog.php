@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Admin;
 
 use App\Service\PublicQuestions;
+use App\Service\Question\QuestionGroups;
 use App\Service\Question\QuestionMarkdown;
 use App\Service\Question\QuestionMedia;
 use Cake\Database\Connection;
@@ -244,6 +245,7 @@ final class ContentCatalog
                     r.verification_notes,r.verified_at FROM question_version_sources r
                     JOIN sources s ON s.id=r.source_id
                     WHERE r.question_version_id=? ORDER BY r.id', [$version]);
+                $v['group'] = QuestionGroups::forVersion($this->db, (int)$version, $lock);
                 $v['media'] = array_column($read('SELECT media_asset_id FROM question_version_media
                     WHERE question_version_id=? ORDER BY media_asset_id', [$version]), 'media_asset_id');
                 $data['versions'][$version] = $v;
@@ -289,6 +291,45 @@ final class ContentCatalog
             'feedback' => new QuestionMarkdown($images, array_map('strval', array_keys($videos))),
             'videos' => $videos,
         ];
+    }
+
+    /** @return array<string,mixed> Authorized group and its current review/presentation state. */
+    public function groupPreview(int $id): array
+    {
+        $group = $this->db->execute(
+            'SELECT g.*,e.code AS exam,c.code AS certification,c.id AS certification_id FROM question_group_versions g
+            JOIN exam_versions e ON e.id=g.exam_version_id
+            JOIN certifications c ON c.id=e.certification_id WHERE g.id=?',
+            [$id],
+        )->fetch('assoc');
+        if (!$group) {
+            throw new AdminDenied('大問版が見つかりません。', 404);
+        }
+        $members = QuestionGroups::members($this->db, $id);
+        $assets = QuestionGroups::media($this->db, $id);
+        $markdown = new QuestionMarkdown();
+        foreach ($members as &$member) {
+            $version = (int)$member['question_version_id'];
+            $v = $this->db->execute(
+                'SELECT id,body,explanation,content_hidden FROM question_versions WHERE id=?',
+                [$version],
+            )->fetch('assoc');
+            if (!$v || $v['content_hidden']) {
+                continue;
+            }
+            $choices = $this->db->execute('SELECT body,is_correct,explanation FROM question_choices
+                WHERE question_version_id=? ORDER BY sort_order', [$version])->fetchAll('assoc');
+            $member['question'] = $v + ['choices' => $choices];
+            $member['preview'] = $this->preview(
+                $v,
+                [$v['body'], ...array_column($choices, 'body')],
+                [$v['explanation'], ...array_column($choices, 'explanation')],
+            );
+            $markdown = $member['preview']['prompt'];
+        }
+        unset($member);
+
+        return compact('group', 'members', 'assets', 'markdown');
     }
 
     /** Serve a preview asset only when referenced in this version and currently visible. */

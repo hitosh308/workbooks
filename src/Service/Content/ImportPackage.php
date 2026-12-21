@@ -13,7 +13,7 @@ final class ImportPackage
     public const MAX_UPLOAD = 8388608;
     public const MAX_JSON = 2097152;
     public const SECTIONS = ['categories', 'certifications', 'sources', 'knowledge_items', 'exam_versions',
-        'exam_domains', 'media_assets', 'questions', 'exam_questions'];
+        'exam_domains', 'media_assets', 'questions', 'exam_questions', 'question_groups'];
 
     /**
      * @param array<string,mixed> $data Validated JSON.
@@ -92,23 +92,29 @@ final class ImportPackage
             return self::readJson(file_get_contents($path) ?: '');
         }
 
-        return self::validateFiles($files);
+        return self::validateFiles($files, allowGroups: true);
     }
 
     /** Validate an ordinary S050 content.json already read from a bounded container. */
     public static function readJson(string $json): self
     {
-        return self::validateFiles(['content.json' => $json]);
+        return self::validateFiles(['content.json' => $json], allowGroups: true);
     }
 
-    /** @param array<string,string> $files Archive member bytes. */
-    public static function validateFiles(array $files): self
+    /**
+     * @param array<string,string> $files Archive member bytes.
+     * @param bool $allowGroups Whether this is the manual S050 entry point.
+     */
+    public static function validateFiles(array $files, bool $allowGroups = false): self
     {
         $json = $files['content.json'] ?? '';
         if (strlen($json) > self::MAX_JSON) {
             throw new AdminDenied('JSONは2 MiB以下にしてください。', 413);
         }
         $value = json_decode($json, false, 64);
+        if (!$allowGroups && ($value->manifest->schema_version ?? null) === '1.1') {
+            throw new AdminDenied('この経路では大問を含む登録契約を使用できません。', 422);
+        }
         $schemaJson = file_get_contents(dirname(__DIR__, 3) . '/resources/content/import.schema.json');
         $schema = json_decode($schemaJson ?: '', flags: JSON_THROW_ON_ERROR);
         $error = (new Validator())->validate($value, $schema)->error();
@@ -134,7 +140,14 @@ final class ImportPackage
             }
             $n += $count;
         }
-        if (!$n || $n > 1000) {
+        $members = array_sum(array_map(
+            static fn(array $group): int => count($group['members']),
+            $data['question_groups'] ?? [],
+        ));
+        if (($counts['group_members'] ?? 0) !== $members) {
+            throw new AdminDenied('小問の期待件数が一致しません。', 422);
+        }
+        if (!$n || $n + $members > 1000) {
             throw new AdminDenied('1パッケージは1〜1000件です。', 422);
         }
         $images = array_unique(array_column($data['media_assets'] ?? [], 'file'));

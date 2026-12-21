@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace App\Service\Content;
 
+use App\Service\Question\QuestionGroups;
+use App\Service\Question\QuestionMarkdown;
 use Cake\Database\Connection;
 
 /** Portable review target shared by bulk registration and individual draft editing. */
@@ -56,6 +58,43 @@ final class QuestionContent
         return ImportPackage::digest($fields);
     }
 
+    /**
+     * Compare the displayed material, including image bytes and alternative text, independently of registration IDs.
+     *
+     * @param string $body Shared Markdown.
+     * @param array<array<string,mixed>> $assets Registered image rows with binary hashes.
+     */
+    public static function materialDigest(string $body, array $assets): string
+    {
+        $images = [];
+        foreach ($assets as $asset) {
+            $sha = bin2hex((string)$asset['content_hash']);
+            $images[$asset['code']] = [
+                'url' => '/questions/shared-material/media/' . $sha,
+                'alt' => (string)$asset['alt_text'],
+            ];
+        }
+
+        return ImportPackage::digest((new QuestionMarkdown($images))->render($body)['html']);
+    }
+
+    /** Read the shared part of a stored question for exact duplicate detection. */
+    public static function storedMaterialDigest(Connection $db, int $version, bool $lock): ?string
+    {
+        $group = QuestionGroups::forVersion($db, $version, $lock);
+
+        return $group === null ? null : self::materialDigest(
+            $group['body'],
+            QuestionGroups::media($db, (int)$group['id'], $lock),
+        );
+    }
+
+    /** Keep independent question comparisons on the existing registration digest. */
+    public static function exactDuplicateDigest(string $registration, ?string $material): string
+    {
+        return $material === null ? $registration : ImportPackage::digest([$registration, $material]);
+    }
+
     /** Calculate version 1 of the digest under the caller's transaction without changing its approval target. */
     public static function hash(Connection $db, int $id, bool $lock = true): string
     {
@@ -66,7 +105,28 @@ final class QuestionContent
             ORDER BY BINARY m.code' . ($lock ? ' FOR SHARE' : ''), [$id])
             ->fetchAll('assoc');
 
-        return ImportPackage::digest(['version' => 1, 'content' => $content]);
+        $group = QuestionGroups::forVersion($db, $id, $lock);
+        if ($group === null) {
+            return ImportPackage::digest(['version' => 1, 'content' => $content]);
+        }
+
+        $members = QuestionGroups::members($db, (int)$group['id'], $lock);
+        $assets = QuestionGroups::media($db, (int)$group['id'], $lock);
+        $content['group'] = [
+            'definition' => array_intersect_key($group, array_flip([
+                'id', 'exam_version_id', 'code', 'version_no', 'body', 'change_type', 'member_count',
+            ])),
+            'members' => array_map(static fn(array $row): array => array_intersect_key($row, array_flip([
+                'position', 'exam_question_id', 'question_id', 'question_version_id',
+            ])), $members),
+            'media' => array_map(static function (array $row): array {
+                return ['sha256' => bin2hex((string)$row['content_hash'])] + array_intersect_key($row, array_flip([
+                    'id', 'code', 'media_type', 'mime_type', 'storage_path', 'file_size', 'alt_text', 'rights_notes',
+                ]));
+            }, $assets),
+        ];
+
+        return ImportPackage::digest(['version' => 2, 'content' => $content]);
     }
 
     /** Called only on a new or locked unapproved draft in the writer transaction. */

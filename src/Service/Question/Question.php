@@ -10,6 +10,7 @@ use LogicException;
 /**
  * Server-only question snapshot. Use beforeAnswer() for learner-facing data.
  *
+ * @phpstan-type GroupPrompt array{code:string,version_no:int,body:string,position:int,total:int}
  * @phpstan-type Choice array{id:int, body:string, is_correct:bool, explanation:string}
  * @phpstan-type QuestionData array{id:int, version_id:int, version_no:int, exam_id:int, inclusion_id:int, exam:string,
  *     certification_id:int, certification:string, code:string, type:string, body:string, explanation:string,
@@ -28,9 +29,13 @@ final class Question
     /**
      * @param QuestionData $data Version metadata.
      * @param list<Choice> $choices Choices in canonical order.
+     * @param GroupPrompt|null $group Shared material for this fixed version.
      */
-    public function __construct(private readonly array $data, private readonly array $choices)
-    {
+    public function __construct(
+        private readonly array $data,
+        private readonly array $choices,
+        private readonly ?array $group = null,
+    ) {
         $ids = array_column($choices, 'id');
         $correctChoices = array_filter($choices, fn(array $choice): bool => $choice['is_correct']);
         $this->correctIds = array_column($correctChoices, 'id');
@@ -89,7 +94,7 @@ final class Question
      * @param list<int> $order Server-held choice order.
      * @return array{id:int, version_id:int, version_no:int, exam_id:int, inclusion_id:int, exam:string, certification_id:int, certification:string,
      *     code:string, type:string, body:string, difficulty:string, required:?int, shuffle:bool, status:string,
-     *     choices:list<array{id:int, body:string}>}
+     *     choices:list<array{id:int, body:string}>,group?:GroupPrompt}
      */
     public function beforeAnswer(array $order): array
     {
@@ -113,7 +118,7 @@ final class Question
                 fn(array $choice): array => ['id' => $choice['id'], 'body' => $choice['body']],
                 $this->ordered($order),
             ),
-        ];
+        ] + ($this->group === null ? [] : ['group' => $this->group]);
     }
 
     /**

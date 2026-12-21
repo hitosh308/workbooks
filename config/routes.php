@@ -147,7 +147,7 @@ return function (RouteBuilder $routes): void {
 
         $builder->get('/admin/quality', ['controller' => 'AdminImports', 'action' => 'index', 'reviews' => true]);
         $builder->post('/admin/quality/actions/{operation}', 'AdminImports::qualityChange')
-            ->setPatterns(['operation' => 'verify|resolve|accept-warn|approve|publish|draft|archive|republish'])->setPass(['operation']);
+            ->setPatterns(['operation' => 'verify|resolve|accept-warn|approve|publish|draft|archive|republish|stop-group|stop-shared-material|stop-shared-image'])->setPass(['operation']);
         $builder->post('/admin/quality/aut/{operation}', 'AdminImports::autQualityChange')
             ->setPatterns(['operation' => 'publish|republish|archive'])->setPass(['operation']);
         foreach (['/admin/quality', '/admin/api/v1/reviews'] as $base) {
@@ -169,6 +169,8 @@ return function (RouteBuilder $routes): void {
             $builder->get($base . '/{id}', 'AdminImports::result')->setPass(['id']);
         }
 
+        $builder->get('/admin/questions/groups/{id}', 'AdminContent::group')
+            ->setPatterns(['id' => '[1-9][0-9]{0,17}'])->setPass(['id']);
         $builder->get('/admin/questions/media/{version}/{code}', 'AdminContent::media')
             ->setPatterns(['version' => '[1-9][0-9]*', 'code' => '[A-Za-z0-9_-]{1,64}'])->setPass(['version', 'code']);
         $builder->connect('/admin/catalog/integrated-imports', 'AdminCatalogImport::index')

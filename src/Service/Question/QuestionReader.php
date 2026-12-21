@@ -92,6 +92,12 @@ final class QuestionReader
             ];
         }
 
+        $db = $query->getConnection();
+        $group = QuestionGroups::forVersion($db, (int)$row->get('version_id'), $lock);
+        if ($group !== null && QuestionGroups::brokenMedia($db, [(int)$group['id']])) {
+            return null;
+        }
+
         return new Question([
             'id' => (int)$row->get('question_id'),
             'version_id' => (int)$row->get('version_id'),
@@ -109,6 +115,6 @@ final class QuestionReader
             'required' => $row->get('required') === null ? null : (int)$row->get('required'),
             'shuffle' => (bool)$row->get('shuffle'),
             'status' => (string)$row->get('status'),
-        ], $choices);
+        ], $choices, $group === null ? null : QuestionGroups::prompt($group));
     }
 }

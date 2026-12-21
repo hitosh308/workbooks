@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service;
 
 use App\Service\Question\ExplanationService;
+use App\Service\Question\QuestionGroups;
 use Cake\Database\Driver\Mysql;
 use Cake\ORM\Locator\LocatorInterface;
 use Cake\ORM\Query\SelectQuery;
@@ -76,7 +77,7 @@ final class PublicQuestions
      */
     public function forStartedExams(array $examIds, array $inclusionIds): SelectQuery
     {
-        return $this->published($examIds)->where([
+        return $this->published($examIds, started: true)->where([
             'ExamQuestions.id IN' => $inclusionIds,
             'ExamQuestions.status IN' => ['ACTIVE', 'SUPERSEDED'],
             'qv.score_invalidated_at IS' => null,
@@ -85,9 +86,10 @@ final class PublicQuestions
 
     /**
      * @param list<int>|null $versionIds Selected exam version IDs, or null for a question-scoped query.
+     * @param bool $started Allow an older group for fixed inclusions.
      * @return \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface>
      */
-    private function published(?array $versionIds = null): SelectQuery
+    private function published(?array $versionIds = null, bool $started = false): SelectQuery
     {
         if ($versionIds === []) {
             throw new InvalidArgumentException('At least one exam version is required.');
@@ -108,6 +110,8 @@ final class PublicQuestions
                 'qv.status' => 'PUBLISHED',
                 'qv.content_hidden' => 0,
             ]);
+
+        QuestionGroups::constrain($query, $started);
 
         return $versionIds === null ? $query : $query->where(['ExamQuestions.exam_version_id IN' => $versionIds]);
     }
@@ -148,10 +152,16 @@ final class PublicQuestions
         if ($lock && $query->getConnection()->getDriver() instanceof Mysql) {
             $query->epilog('FOR SHARE');
         }
+        $db = $query->getConnection();
+        $query->select(['visibility_group' => 'qgv.id']);
         $rows = $query->where(['qv.score_invalidated_at IS' => null])->disableHydration()->all()->toList();
+        $broken = QuestionGroups::brokenMedia($db, array_map('intval', array_filter(
+            array_column($rows, 'visibility_group'),
+        )));
         $ready = (new ExplanationService($query->getConnection()))
             ->ready(array_map('intval', array_column($rows, 'version')), $lock);
 
-        return array_values(array_filter($rows, static fn(array $row): bool => isset($ready[(int)$row['version']])));
+        return array_values(array_filter($rows, static fn(array $row): bool => isset($ready[(int)$row['version']])
+            && !isset($broken[(int)($row['visibility_group'] ?? 0)])));
     }
 }

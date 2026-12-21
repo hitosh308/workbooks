@@ -31,7 +31,7 @@ def run(origin, container, executable, fixtures):
 
     schema_size = query("SELECT COUNT(DISTINCT table_name), COUNT(*) FROM information_schema.columns "
                         "WHERE table_schema=DATABASE() AND table_name NOT IN ('cake_migrations','cake_seeds')")
-    assert schema_size == "61\t571", schema_size
+    assert schema_size == "64\t588", schema_size
     member, generation = query(
         "SELECT id, incarnation_uuid FROM members WHERE email='changed@example.invalid'"
     ).split("\t")
@@ -50,7 +50,7 @@ def run(origin, container, executable, fixtures):
               "exam_questions,exam_question_domains,question_version_sources,quality_reviews,quality_review_items,"
               "exam_domain_knowledge_items,exam_version_sources,media_assets,question_version_media,policy_versions,admins,admin_sessions,import_batches,publication_events,"
               "materials,material_exam_versions,material_links,"
-              "aut_system_settings,aut_profiles,aut_profile_revisions,aut_jobs,aut_job_attempts,announcements EXTENDED")
+              "aut_system_settings,aut_profiles,aut_profile_revisions,aut_jobs,aut_job_attempts,announcements,question_group_versions,question_group_members,question_group_media EXTENDED")
 
     # A member and an administrator may have the same numeric ID in separate identity domains.
     query(f"""

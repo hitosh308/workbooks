@@ -26,6 +26,12 @@ final class QuestionReaderTest extends TestCase
                 . 'question_version_id INTEGER, status TEXT, suitability_verified_at TEXT)',
             'CREATE TABLE question_choices (id INTEGER PRIMARY KEY, question_version_id INTEGER, body TEXT, '
                 . 'is_correct INTEGER, explanation TEXT, sort_order INTEGER)',
+            'CREATE TABLE question_group_versions (id INTEGER PRIMARY KEY, exam_version_id INTEGER, status TEXT)',
+            'CREATE TABLE question_group_members (question_group_version_id INTEGER, question_version_id INTEGER, '
+                . 'exam_question_id INTEGER, question_id INTEGER, position INTEGER)',
+            'CREATE TABLE question_group_media (question_group_version_id INTEGER, media_asset_id INTEGER)',
+            'CREATE TABLE media_assets (id INTEGER PRIMARY KEY, status TEXT, media_type TEXT, rights_notes TEXT, '
+                . 'alt_text TEXT, content_hash BLOB)',
             "INSERT INTO certifications VALUES (1, '資格', 'PUBLISHED')",
             "INSERT INTO exam_versions VALUES (7, 1, '標準版', 'PUBLISHED'), (8, 1, '別試験版', 'PUBLISHED')",
             "INSERT INTO questions VALUES (9, 1, 'demo-question', 'PUBLISHED')",

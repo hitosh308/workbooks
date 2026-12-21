@@ -157,6 +157,9 @@ final class IsolatedBackupMedia
             if ($driver instanceof Mysql && GuestDataInventory::announcementsInstalled($driver)) {
                 $expected = [61, 571];
             }
+            if ($driver instanceof Mysql && GuestDataInventory::questionGroupsInstalled($driver)) {
+                $expected = [64, 588];
+            }
         }
         $oldGeneration = match ($expected) {
             [47, 411] => 16,

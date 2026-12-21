@@ -252,9 +252,18 @@ final class Practice
                 if (!$eligible) {
                     throw new ConflictException('出題可能な問題がありません。');
                 }
-                $available = count($eligible);
-                $confirmed = isset($input['confirmed_count']) ? self::number($input['confirmed_count']) : null;
                 $requested = $settings['question_count'];
+                $random = $settings['order'] === 'RANDOM' && ($repeat === null || $review);
+                if (!$review && $question === null && !$settings['domain_codes']) {
+                    $eligible = PracticeSelection::select($eligible, $requested, $random);
+                } elseif ($random) {
+                    shuffle($eligible);
+                }
+                $available = count($eligible);
+                if ($available === 0) {
+                    return ['available' => 0];
+                }
+                $confirmed = isset($input['confirmed_count']) ? self::number($input['confirmed_count']) : null;
                 if ($available < $requested) {
                     $offer = $data['shortage_offers'][$idempotency] ?? null;
                     $accepted = $offer === [$fingerprint, $available]
@@ -266,15 +275,15 @@ final class Practice
                         return ['available' => $available];
                     }
                 }
-                if ($settings['order'] === 'RANDOM' && ($repeat === null || $review)) {
-                    shuffle($eligible);
-                }
-
                 if ($mode === self::MOCK_TEST) {
                     $this->catalog->requireMockEnabled((int)$examRow['id']);
                 }
+                $selected = array_slice($eligible, 0, $requested);
+                if ($settings['domain_codes']) {
+                    $selected = PracticeSelection::orderSelected($selected);
+                }
                 $slots = [];
-                foreach (array_slice($eligible, 0, $requested) as $candidate) {
+                foreach ($selected as $candidate) {
                     if (!$review) {
                         if (!$this->eligible($examId, $candidate, true, starting: true)) {
                             throw new ConflictException('出題可能な問題が変更されました。もう一度確認してください。');
@@ -285,6 +294,8 @@ final class Practice
                     if ($item === null) {
                         throw new ConflictException('出題可能な問題が変更されました。');
                     }
+                    // The immutable inclusion already pins the group, material and member position.
+                    unset($candidate['group_id'], $candidate['group_size'], $candidate['group_position']);
                     $slots[count($slots) + 1] = $candidate + [
                         'id' => Text::uuid(), 'choices' => $item->newOrder($settings['shuffle_choices']),
                         'excluded' => false,
@@ -1548,10 +1559,7 @@ final class Practice
      */
     private function eligible(int $exam, array $slot, bool $lock, bool $starting = false): bool
     {
-        $query = $this->catalog->eligibility($exam, $slot);
-        if ($starting) {
-            $query->where(['ExamQuestions.status' => 'ACTIVE']);
-        }
+        $query = $this->catalog->eligibility($exam, $slot, $starting);
         if ($lock && $query->getConnection()->getDriver() instanceof Mysql) {
             $query->epilog('FOR SHARE');
         }

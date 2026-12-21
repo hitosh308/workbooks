@@ -10,6 +10,7 @@ $this->Html->script(['/vendor/katex-0.19.1/katex.min.js', 'question-content'], [
     <p class="small text-body-secondary"><?= h($question['certification']) ?> ／ <?= h($question['exam']) ?></p>
     <?= $this->element('ui/question', [
         'title' => '個別問題', 'position' => 1, 'total' => 1, 'prompt' => $question['body'], 'markdown' => $markdown,
+        'group' => $question['group'] ?? null,
     ]) ?>
     <ol class="practice-choice-notes">
         <?php foreach ($question['choices'] as $choice) : ?>

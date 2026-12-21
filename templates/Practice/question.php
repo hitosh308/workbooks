@@ -32,6 +32,7 @@ $this->end();
 <?= $this->element('ui/question', [
     'title' => $explaining ? '正解・解説' : '問題演習', 'position' => $position,
     'total' => $exercise['total'], 'prompt' => $question['body'], 'markdown' => $markdown,
+    'group' => $question['group'] ?? null,
     'questionNavigation' => $questionNavigation,
     'bookmark' => ['code' => $question['code'], 'bookmarked' => $bookmarked, 'actor' => $actor,
         'sessionId' => $session['id'], 'position' => $position,

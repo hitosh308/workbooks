@@ -112,6 +112,9 @@ final class ContentToolkitTest extends TestCase
                 $statement->method('fetchAll')->willReturn($rows);
                 $statements[] = $statement;
             }
+            $group = $this->createStub(StatementInterface::class);
+            $group->method('fetch')->willReturn(false);
+            $statements[] = $group;
             $db = $this->createStub(Connection::class);
             $db->method('execute')->willReturnOnConsecutiveCalls(...$statements);
             $this->assertSame(QuestionContent::hash($db, 731), prediction($q, $assets));

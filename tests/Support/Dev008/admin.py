@@ -176,6 +176,10 @@ def verify(origin, container, executable, directory, pin):
         assert login(owner, "root", root_pw) == 303
         assert show(owner, "/admin") == 200
         assert owner.url.endswith("/admin")
+        if os.environ.get("DEV018_PUBLICATION_ONLY") == "groups":
+            verify_publication(origin, container, owner, root_pw, page(), directory, groups_only=True)
+            browser.close()
+            return
         owner.get_by_role("link", name="管理者アカウント管理").click()
         assert owner.locator("html").evaluate("el => el.scrollWidth <= innerWidth")
         cookies = owner.context.cookies()
@@ -242,6 +246,11 @@ def verify(origin, container, executable, directory, pin):
                    "WHERE login_id='worker'").strip() == "1"
         worker, worker_pw = page(), token_hex(24)
         activate(worker, "worker", temp, worker_pw)
+        if os.environ.get("DEV018_PUBLICATION_ONLY") == "1":
+            verify_import(origin, container, directory, worker, owner)
+            verify_publication(origin, container, worker, worker_pw, page(), directory)
+            browser.close()
+            return
         expect(worker.locator('[data-admin-reauth]')).to_have_count(0)
         failed_script = owner.context.new_page()
         failed_script.route("**/js/admin-reauth.js*", lambda route: route.abort())
@@ -696,7 +705,7 @@ if __name__ == "__main__":
     fixture_headers = ("x-aut006-fixture",) if os.environ.get("AUT006_PUBLICATION") == "1" else (
         "x-catalog-fixture-revoked",
     )
-    web, pin = proxy.tls_proxy(directory, int(backend), fixture_headers)
+    web, pin = proxy.tls_proxy(directory, int(backend), fixture_headers, backend_timeout=30)
     threading.Thread(target=web.serve_forever, daemon=True).start()
     try:
         if os.environ.get("AUT006_PUBLICATION") == "1":

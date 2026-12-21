@@ -8,13 +8,15 @@ use RuntimeException;
 
 final class GuestDataInventory
 {
-    private const SCHEMA = 'f6505d449937108c5391f7f2bb6bbfc91fb98dfb365db500916abecca92202a6';
+    private const SCHEMA = '285507fe93fa41fbf92d3bce59916d540a9985b09f5982077835c7535eb3431c';
     public const CATALOG_MIGRATION = '20261213000001';
     public const CATALOG_RECEIPT_MIGRATION = '20261215000001';
     public const CATEGORY_ICON_MIGRATION = '20261216000001';
     public const AUT_PRODUCTION_MIGRATION = '20261217000001';
     public const ANNOUNCEMENTS_MIGRATION = '20261217000002';
-    public const LATEST_GENERATION = 23;
+    public const QUESTION_GROUPS_MIGRATION = '20261221000001';
+    public const QUESTION_GROUP_TABLES = ['question_group_versions', 'question_group_members', 'question_group_media'];
+    public const LATEST_GENERATION = 24;
     public const CATALOG_COLUMNS = [
         'catalog_import_batches' => 8, 'catalog_import_items' => 13, 'certification_profiles' => 8,
         'exam_occurrences' => 19, 'exam_version_profiles' => 25, 'material_images' => 11,
@@ -66,6 +68,7 @@ final class GuestDataInventory
         self::CATEGORY_ICON_MIGRATION => 'AddCategoryIcon',
         self::AUT_PRODUCTION_MIGRATION => 'CreateAutProduction',
         self::ANNOUNCEMENTS_MIGRATION => 'CreateAnnouncements',
+        self::QUESTION_GROUPS_MIGRATION => 'CreateQuestionGroups',
     ];
 
     /** Hash schema metadata only. View replacement, unknown tables and column drift fail closed. */
@@ -87,7 +90,7 @@ final class GuestDataInventory
             IS_NULLABLE, COLUMN_KEY, EXTRA, COLLATION_NAME FROM information_schema.COLUMNS
             WHERE TABLE_SCHEMA=DATABASE() ORDER BY BINARY TABLE_NAME, ORDINAL_POSITION')->fetchAll('num');
         $digest = hash('sha256', serialize($columns));
-        if (count($columns) !== 571 + 7 || $digest !== self::SCHEMA) {
+        if (count($columns) !== 588 + 7 || $digest !== self::SCHEMA) {
             throw new RuntimeException('Guest database column inventory mismatch.');
         }
 
@@ -102,10 +105,10 @@ final class GuestDataInventory
     public static function history(Mysql $writer, bool $baseline = false, ?int $expectedGeneration = null): array
     {
         $rows = $writer->execute('SELECT /*+ MAX_EXECUTION_TIME(2000) */ version,migration_name,plugin,breakpoint
-            FROM cake_migrations ORDER BY version LIMIT 24')->fetchAll('num');
+            FROM cake_migrations ORDER BY version LIMIT 25')->fetchAll('num');
         $count = count($rows);
         $generation = $expectedGeneration ?? ($baseline ? $count : self::LATEST_GENERATION);
-        $expected = in_array($generation, [16, 17, 18, 19, 20, 21, 22, self::LATEST_GENERATION], true)
+        $expected = in_array($generation, [16, 17, 18, 19, 20, 21, 22, 23, self::LATEST_GENERATION], true)
             ? array_slice(self::MIGRATIONS, 0, $generation, true) : [];
         if (
             $count !== $generation || array_column($rows, 1, 0) !== $expected || count($rows) !== count($expected)
@@ -142,7 +145,8 @@ final class GuestDataInventory
                 ...$base, ...self::REGISTRATION_TABLES, ...array_keys(self::CATALOG_COLUMNS),
             ],
             22 => [...self::tables(21), ...array_keys(self::AUT_PRODUCTION_COLUMNS)],
-            self::LATEST_GENERATION => [...self::tables(22), 'announcements'],
+            23 => [...self::tables(22), 'announcements'],
+            self::LATEST_GENERATION => [...self::tables(23), ...self::QUESTION_GROUP_TABLES],
             default => throw new RuntimeException('Guest migration generation is unapproved.'),
         };
     }
@@ -165,6 +169,13 @@ final class GuestDataInventory
     public static function announcementsInstalled(Mysql $db): bool
     {
         return $db->execute('SELECT 1 FROM cake_migrations WHERE version=?', [self::ANNOUNCEMENTS_MIGRATION])
+            ->fetchColumn(0) !== false;
+    }
+
+    /** Check whether the grouping migration is recorded. */
+    public static function questionGroupsInstalled(Mysql $db): bool
+    {
+        return $db->execute('SELECT 1 FROM cake_migrations WHERE version=?', [self::QUESTION_GROUPS_MIGRATION])
             ->fetchColumn(0) !== false;
     }
 
@@ -198,7 +209,8 @@ final class GuestDataInventory
                     OR BINARY target_type='publication_event' AND target_id IS NOT NULL)
                     AND BINARY action IN ('quality-verify','quality-resolve','quality-accept-warn','quality-approve',
                         'quality-publish','quality-draft','quality-archive','quality-republish',
-                        'quality-aut-publish','quality-aut-republish','quality-aut-archive')
+                        'quality-aut-publish','quality-aut-republish','quality-aut-archive','quality-stop-group',
+                        'quality-stop-shared-material','quality-stop-shared-image')
                 OR (target_type IS NULL AND target_id IS NULL
                     OR BINARY target_type IN ('certifications','exam_versions',
                     'questions','question_versions','exam_questions','materials','material_links')
@@ -246,7 +258,7 @@ final class GuestDataInventory
                          'materials','material_images')
                 )), 0))";
         $checks[] = "EXISTS (SELECT 1 FROM import_batches WHERE admin_id IS NULL
-            OR BINARY schema_version NOT IN ('1.0','review-1.0'))";
+            OR BINARY schema_version NOT IN ('1.0','1.1','review-1.0'))";
         $checks[] = "EXISTS (SELECT 1 FROM publication_events WHERE
             NOT (BINARY target_type IN
                     ('certifications','exam_versions','questions','question_versions','exam_questions')
@@ -254,7 +266,10 @@ final class GuestDataInventory
                     'adopt-preregistration',
                     'republish','switch-inclusion','verify-scope','resolve-scope','accept-warn-scope','approve-scope',
                     'publish-scope','draft-scope','archive-scope','republish-scope',
-                    'stop-certification','stop-exam','stop-question','stop-version','stop-inclusion')))";
+                    'stop-certification','stop-exam','stop-question','stop-version','stop-inclusion')
+                OR BINARY target_type='question_group_versions' AND BINARY action IN
+                    ('approve-group','publish-group','supersede-group','stop-group','stop-shared-material')
+                OR BINARY target_type='media_assets' AND BINARY action='stop-shared-image'))";
         $checks[] = "EXISTS (SELECT 1 FROM policy_versions WHERE BINARY policy_type NOT IN ('TERMS','PRIVACY'))";
         $checks[] = 'EXISTS (SELECT 1 FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE())';
         $checks[] = 'EXISTS (SELECT 1 FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE())';

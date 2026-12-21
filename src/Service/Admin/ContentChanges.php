@@ -109,6 +109,10 @@ final class ContentChanges
                     throw new AdminDenied('新版の前版を確認してください。', 409);
                 }
 
+                if ($source['group'] !== null) {
+                    throw new AdminDenied('大問の新版はS050で全小問と共通資料をまとめて登録してください。', 409);
+                }
+
                 return $this->copy($source, (int)reset($state['versions'])['version_no'] + 1, $input);
             case 'edit-draft':
                 $this->edit($row, $input);
@@ -266,6 +270,9 @@ final class ContentChanges
      */
     private function edit(array $v, array $input): void
     {
+        if ($v['group'] !== null) {
+            throw new AdminDenied('大問の新版はS050で全小問と共通資料をまとめて登録してください。', 409);
+        }
         if ($v['status'] !== 'DRAFT' || $v['approved_quality_review_id'] !== null) {
             throw new AdminDenied('編集できるのは下書きだけです。', 409);
         }
