@@ -227,6 +227,7 @@ return function (RouteBuilder $routes): void {
             ])->setMethods(['GET', 'HEAD'])->setPatterns(['material' => '[1-9][0-9]*'])->setPass(['id', 'material']);
         }
         $builder->get('/questions/{code}', 'Practice::individual')->setPass(['code']);
+        $builder->get('/questions/{code}/media/{media}', 'Practice::individualMedia')->setPass(['code', 'media']);
         $builder->post('/learning', 'Practice::start');
         $builder->post('/learning/{id}/{operation}', 'Practice::action')
             ->setPatterns(['operation' => 'answer|pause|resume|terminate|navigate|draft|submit'])->setPass(['id', 'operation']);
@@ -301,6 +302,8 @@ return function (RouteBuilder $routes): void {
                 $builder->post('/api/v1/' . $kind, $route)->setPass(['kind']);
             }
             $builder->get('/mypage/history', 'Practice::history');
+            $builder->get('/mypage/history/{id}/media/{position}/{code}', 'Practice::historyMedia')
+                ->setPass(['id', 'position', 'code']);
             $builder->get('/mypage/statistics/{certification}/{version}', 'Practice::statistics')
                 ->setPass(['certification', 'version']);
             $builder->scope('/api/v1', function (RouteBuilder $api): void {

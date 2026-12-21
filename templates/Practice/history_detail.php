@@ -1,5 +1,6 @@
 <?php
 $this->assign('title', '学習履歴詳細');
+$this->Html->script(['/vendor/katex-0.19.1/katex.min.js', 'question-content'], ['block' => true, 'defer' => true]);
 $timezone = new \DateTimeZone('Asia/Tokyo');
 $prefix = $session['mode'] === 'MOCK_TEST' ? '/mock-test/' : '/practice/';
 $confidence = ['LOW' => '低い', 'NORMAL' => '普通', 'HIGH' => '高い'];
@@ -23,6 +24,7 @@ $back = array_intersect_key($this->getRequest()->getQueryParams(), array_flip([
     <h2 class="h4 mt-4">問題ごとの履歴</h2>
     <?php foreach ($session['slots'] as $position => $slot) :
         $question = $questions[$position] ?? null;
+        $markdown = $renderers[$position] ?? null;
         $answer = $session['answers'][$position] ?? null;
         ?>
         <section class="dashboard-panel">

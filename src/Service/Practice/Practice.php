@@ -818,6 +818,41 @@ final class Practice
     }
 
     /**
+     * Recheck a single history slot for a request to read its media.
+     *
+     * @param string $id Exercise UUID.
+     * @param int $position One-based exercise position.
+     * @return array{question:array{version_id:int,body:string,choices:array<int,string>},selected:list<int>}
+     */
+    public function historyMediaQuestion(string $id, int $position): array
+    {
+        $store = $this->store;
+        if (!$store instanceof MemberStore) {
+            throw new ForbiddenException('学習履歴の閲覧には会員ログインが必要です。');
+        }
+        $data = $store->open(expire: false, scope: ['ids' => [$id], 'snapshot' => true]);
+        try {
+            $session = $this->owned($data, $id);
+            $slot = $session['slots'][$position] ?? null;
+            if ($slot === null || $slot['excluded']) {
+                throw new NotFoundException();
+            }
+            $exam = $session['exam_id'];
+            $visible = $this->catalog->visibleVersionsForExams([$exam], [$slot['inclusion']]);
+            $questions = $this->catalog->historyQuestions($exam, [$position => $slot], $visible[$exam] ?? []);
+            if (!isset($questions[$position])) {
+                throw new NotFoundException();
+            }
+
+            return [
+                'question' => $questions[$position], 'selected' => $session['answers'][$position]['selected'] ?? [],
+            ];
+        } finally {
+            $store->abort();
+        }
+    }
+
+    /**
      * @param array<string,mixed> $session Original exercise state.
      * @param array<int,array<int,int>> $visible Pinned versions visible by exam.
      * @return array<string,mixed>

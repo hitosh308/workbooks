@@ -543,7 +543,8 @@ final class ImportPlan
                     }
                     $this->checkedImages[$mediaCode] = true;
                 }
-                $images[$mediaCode] = ['url' => '/preview', 'alt' => $asset['alt_text']];
+                // The validation HTML is discarded. Use a URL accepted by the shared Markdown renderer.
+                $images[$mediaCode] = ['url' => '/img/questions/preview.png', 'alt' => $asset['alt_text']];
             } elseif (
                 $asset['media_type'] === 'VIDEO' && (new QuestionMarkdown())->videoUrl(
                     (string)$asset['external_provider'],

@@ -1,5 +1,6 @@
 # Codex引継ぎ
 ## 現在の作業状況
+- IMP-QST-STEP1（`feature/imp-qst-step1`、基準main `0918543`）は、S050の画像付きMarkdown登録と、S017・S023の画像およびS023の数式表示を修正。次回はPR最新HEADの全回帰・実測時間とオーナーレビューを確認し、図表付き自動作問と共通資料・大問小問の契約判断に進む。[検証・後続工程](imp-qst-step1.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-qst-step1)
 - AUT-017-ERR01-FIX03（`fix/aut-017-err01-fix01`、基準main `fe212ea`）で発行・配布・復旧のUTC時刻をマイクロ秒精度に統一し、AI観測版6とサーバー確認版7の同一秒内の順序、既存の秒単位データとの互換性を検証。次回は最新HEADの全回帰とレビューを確認し、別承認後にstagingで前日までに予約した枠を日中に受け入れる。[PR #166](https://github.com/hitosh308/workbooks/pull/166) · [障害復旧と受入](aut-017.md#aut-017-err01-fix01の配布照合と復旧) · [先行PR #156](https://github.com/hitosh308/workbooks/pull/156)
 - DEV-021-DEPLOY-AUTO02-FIX02（`feature/dev-021-deploy-auto02-fix02`、基準main `9b55bb0`）はSTGコマンドを `deploy-shikakumo-stg` に変更し、日付付きJST進捗と実機Composerの固定PATHを追加。機械用記録はUTC、現地承認と監査主体は `deploy-stg` を維持。初回STG自動配備はオーナー報告で4分59秒・14工程成功、途中承認・手動介入なし。隔離MySQL 8.4.13のarchive回帰は既定UTCで56.027秒、サーバー既定JSTで53.954秒、AUTO01/AUTO02の隔離HTTPS試験は3分34.286秒で成功。STG全体試験は基準mainと同じ `data-load` の `FAIL fixtures` で停止。次回はPRのCI・実測時間とPMレビューを確認し、マージ後に私有ランナー更新、新コマンド確認、旧入口の退避を行う。商用はAUTO03で扱う。[既設環境の切替手順](deployment.md#既設環境のコマンド切替auto02-fix02) · [AUTO02統合PR #160](https://github.com/hitosh308/workbooks/pull/160)
 - IMP-UI-011（`feature/imp-ui-011`、基準main `4666b18`）はヘッダーのお知らせ一覧・詳細と、共通再認証付きの管理画面を追加。第23世代の追加マイグレーションを隔離環境で検証。次回はPR最新HEADの全回帰CI・実測時間とオーナーレビューを確認する。[操作・検証](imp-ui-011.md) · [対象PR](https://github.com/hitosh308/workbooks/pulls?q=is%3Apr+head%3Afeature%2Fimp-ui-011)
@@ -87,7 +88,6 @@
 D21-01でさくらのレンタルサーバ スタンダードをMVPの正式な本番として承認。D21-02P（2026年12月8日）でゲスト先行・会員第2段階とする。PR #74でGUEST01の設計レビュー合格。GUEST02で公開モード・会員経路遮断と隔離入場を実装。GUEST03で本番ゲスト運用のコードと隔離試験を追加。GUEST04は二重閉鎖と初回記録の照合、専用DB・上位制御の実機受入から再開する。本番の閉鎖を維持し、公開判断はDEV-024で行う。[実機受入手順](dev-021-guest04-runbook.md) · [設計・受入・依存関係](dev-021-guest-release.md)
 
 GUEST03-REV01は専用復元DBの厳密な共有MySQL例外、復元CI、bootstrapの既存制約と再実行拒否、手動障害復旧を整備。GUEST04でGRANTの採否、FreeBSDの排出、実機mysqldump 8.0.35とサーバー8.0.46の互換性、静的込みの性能、接続権限、RPO/RTOを確認する。[レビュー対応](dev-021-guest-release.md#dev-021-guest03-rev01のレビュー対応) · [手動復旧](dev-021-guest04-runbook.md#障害時の手動復旧)
-
 DEV-021-BKP01で、D21-02Aに基づく同一サーバー内の日次バックアップCLIを実装。検証実機のスモーク `2c816de3` は取得・ファイル読戻し成功。検証の日次cron登録と専用DBへのSQL復元はオーナー報告で成功。cron初回実行と詳細証跡の照合が残る。本番は運用条件達成まで保留。[日次バックアップ運用](deployment.md#日次バックアップ)
 
 認証ログは一部確認済み・最終判定保留。12月8日の検査で診断用アクセスに対応する記録が取れなかった。同日にオーナーがホスト名の記録とエラーログ保存を有効化した。12月9日以降に使い捨て認証情報・診断用Cookie等で診断アクセスと対応ログを照合する。[認証ログの確認記録](deployment.md#認証ログの確認記録)

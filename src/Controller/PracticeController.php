@@ -131,8 +131,19 @@ final class PracticeController extends AppController
 
         $session = $this->request->getQuery('session');
         if ($session !== null) {
-            $this->set($this->practice->historyDetail(Practice::uuid($session)));
-            $this->set('markdown', new QuestionMarkdown());
+            $id = Practice::uuid($session);
+            $detail = $this->practice->historyDetail($id);
+            $media = new QuestionMedia($this->practice->catalog->connection());
+            $renderers = [];
+            $plainMarkdown = new QuestionMarkdown();
+            foreach ($detail['questions'] as $position => $question) {
+                $selected = $detail['session']['answers'][$position]['selected'] ?? [];
+                $assets = $this->historyMediaAssets($media, $question, $selected);
+                $renderers[$position] = $assets
+                    ? $this->imageMarkdown("/mypage/history/$id/media/$position/", $assets)
+                    : $plainMarkdown;
+            }
+            $this->set($detail + ['renderers' => $renderers]);
 
             return $this->render('history_detail');
         }
@@ -153,6 +164,55 @@ final class PracticeController extends AppController
         $this->set(compact('filters'));
 
         return $this->render('history');
+    }
+
+    /**
+     * Serve an image from the learner's own visible history slot.
+     *
+     * @param string $id Exercise UUID.
+     * @param string $position One-based exercise position.
+     * @param string $code Media reference code.
+     * @return \Cake\Http\Response
+     */
+    public function historyMedia(string $id, string $position, string $code): Response
+    {
+        $this->request->allowMethod(['get', 'head']);
+        $this->actor->requireMember();
+        $item = $this->practice->historyMediaQuestion(Practice::uuid($id), Practice::number($position));
+        $media = new QuestionMedia($this->practice->catalog->connection());
+        $asset = $this->historyMediaAssets($media, $item['question'], $item['selected'])[$code] ?? null;
+        if ($asset === null) {
+            throw new NotFoundException();
+        }
+
+        return $media->respond($this->response, $asset);
+    }
+
+    /**
+     * @param \App\Service\Question\QuestionMedia $media Media resolver.
+     * @param array{version_id:int,body:string,choices:array<int,string>} $question History question.
+     * @param list<int> $selected Saved choice IDs.
+     * @return array<string,Asset>
+     */
+    private function historyMediaAssets(QuestionMedia $media, array $question, array $selected): array
+    {
+        $choices = array_intersect_key($question['choices'], array_fill_keys($selected, true));
+
+        return $media->visible($question['version_id'], [$question['body'], ...array_values($choices)], []);
+    }
+
+    /**
+     * @param string $prefix Media URL prefix for an already authorized view.
+     * @param array<string,Asset> $assets Visible image assets.
+     */
+    private function imageMarkdown(string $prefix, array $assets): QuestionMarkdown
+    {
+        $images = [];
+        foreach ($assets as $code => $asset) {
+            $images[$code] = ['url' => $prefix . $code, 'alt' => (string)$asset['alt_text']];
+        }
+
+        return new QuestionMarkdown($images);
     }
 
     /**
@@ -306,13 +366,39 @@ final class PracticeController extends AppController
         $this->request->allowMethod(['get', 'head']);
         [$version, $question] = $this->practice->catalog->individual(Practice::code($code));
         $item = $question->beforeAnswer($question->newOrder(false));
+        $media = new QuestionMedia($this->practice->catalog->connection());
         $this->set([
             'question' => $item, 'bookmarked' => $this->practice->isBookmarked($item['id']),
             'actor' => $this->actor->forForm(), 'version' => $version,
-            'markdown' => new QuestionMarkdown(),
+            'markdown' => $this->imageMarkdown('/questions/' . rawurlencode($code) . '/media/', $this->visibleMedia(
+                $media,
+                $item,
+                null,
+            )),
         ]);
 
         return $this->render('individual');
+    }
+
+    /**
+     * Serve a prompt or choice image for the currently public individual question.
+     *
+     * @param string $code Public question code.
+     * @param string $mediaCode Media reference code.
+     * @return \Cake\Http\Response
+     */
+    public function individualMedia(string $code, string $mediaCode): Response
+    {
+        $this->request->allowMethod(['get', 'head']);
+        [, $question] = $this->practice->catalog->individual(Practice::code($code));
+        $media = new QuestionMedia($this->practice->catalog->connection());
+        $item = $question->beforeAnswer($question->newOrder(false));
+        $asset = $this->visibleMedia($media, $item, null)[$mediaCode] ?? null;
+        if ($asset === null) {
+            throw new NotFoundException();
+        }
+
+        return $media->respond($this->response, $asset);
     }
 
     /**

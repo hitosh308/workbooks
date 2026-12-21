@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
@@ -16,6 +17,108 @@ from browser import api_request, sql
 from required_badges import check as check_badge
 
 
+def question_figure(page, drawing):
+    page.set_content(f'<svg width="480" height="180" viewBox="0 0 480 180" '
+                     f'style="background:white" aria-hidden="true">{drawing}</svg>')
+    return page.locator("svg").screenshot(animations="disabled")
+
+
+def training_chart(page, color):
+    return question_figure(page, '<path d="M40 25V144H445" fill="none" stroke="#222"/>'
+                           f'<path d="M95 105h65v39H95z M205 68h65v76h-65z M315 30h65v114h-65z" fill="{color}"/>'
+                           '<text x="120" y="164">A</text><text x="230" y="164">B</text><text x="340" y="164">C</text>')
+
+
+def content_file(data, images=None):
+    content = json.dumps(data).encode()
+    if not images:
+        return {"name": "payload.json", "mimeType": "application/json", "buffer": content}
+    archive = BytesIO()
+    with ZipFile(archive, "w") as bundle:
+        bundle.writestr("content.json", content)
+        for path, image in images.items():
+            bundle.writestr(path, image)
+    return {"name": "figures.zip", "mimeType": "application/zip", "buffer": archive.getvalue()}
+
+
+def check_figure_modes(page, origin, code, sibling_code):
+    assert page.goto(origin + "/practice/setup?certification_code=sample-ai").ok
+    actor = page.locator("input[name=actor]").input_value()
+
+    def api(path, method="GET", data=None):
+        response = api_request(page.context, origin, path, method, data, actor)
+        assert response.ok, (path, response.status, response.text()[:500])
+        return response.json()["data"]
+
+    def start(mode, count, **settings):
+        data = {"operation_id": str(uuid4()), "mode": mode, "certification_code": "publication-test",
+                "exam_version_code": "first", "question_count": count} | settings
+        offer = api_request(page.context, origin, "/learning-sessions", "POST", data, actor)
+        assert offer.status == 409 and offer.json()["error"]["code"] == "INSUFFICIENT_QUESTIONS", offer.text()
+        started = api("/learning-sessions", "POST", data | {"accept_adjusted_count": True})
+        return started, "/learning-sessions/" + started["session_id"]
+
+    def answer(path, item):
+        correct = next(choice["id"] for choice in item["choices"] if choice["body"].startswith("訓練データ"))
+        result = api(path + "/answers", "POST", {"answer_id": str(uuid4()), "position": item["position"],
+                     "revision": item["revision"], "selected_choice_ids": [correct], "confidence": "HIGH"})
+        assert result["explanation"]["is_correct"]
+
+    def rendered(url, explanation=False):
+        assert page.goto(origin + url).ok
+        expect(page.locator(".question-markdown table").first).to_be_visible()
+        expect(page.locator(".question-markdown math").first).to_be_visible()
+        expect(page.locator(".question-markdown code.language-python").first).to_be_visible()
+        expect(page.locator(".question-markdown code.language-text").first).to_be_visible()
+        expect(page.get_by_role("img", name="データ量の棒グラフ").first).to_be_visible()
+        if explanation:
+            expect(page.get_by_role("img", name="学習処理の模式図").first).to_be_visible()
+        else:
+            expect(page.get_by_role("img", name="学習処理の模式図")).to_have_count(0)
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+
+    session, path = start("PRACTICE", 5, order="REGISTERED", shuffle_choices=False)
+    regular = "/practice/" + session["session_id"]
+    assert session["question_count"] >= 2
+    item = api(path + "/items/1")["item"]
+    assert item["question_code"] == code
+    rendered(regular)
+    assert page.request.get(origin + regular + "/media/1/step1-flow").status == 404
+    answer(path, item)
+    rendered(regular + "/explanation/1", explanation=True)
+
+    api("/bookmarks/" + code, "PUT", {"operation_id": str(uuid4())})
+    session, path = start("REVIEW_BOOKMARK", 5)
+    review = "/practice/" + session["session_id"]
+    item = api(path + "/items/1")["item"]
+    assert item["question_code"] == code
+    rendered(review)
+    answer(path, item)
+    rendered(review + "/explanation/1", explanation=True)
+
+    session, path = start("MOCK_TEST", 10)
+    test = "/mock-test/" + session["session_id"]
+    items = {item["question_code"]: item["position"] for item in
+             (api(path + f"/items/{pos}")["item"] for pos in range(1, session["question_count"] + 1))}
+    assert code in items and sibling_code in items
+    public_media = f"/practice/{session['session_id']}/media/{items[code]}/"
+    sibling_media = f"/practice/{session['session_id']}/media/{items[sibling_code]}/"
+    primary_response = page.request.get(origin + public_media + "step1-chart")
+    sibling_response = page.request.get(origin + sibling_media + "step1-chart")
+    assert primary_response.ok and sibling_response.ok and primary_response.body() == sibling_response.body()
+    assert page.request.get(origin + public_media + "step1-flow").status == 404
+    assert page.goto(origin + test).ok
+    if items[code] != 1:
+        page.get_by_role("button", name=f"{items[code]}問目 未回答", exact=True).click()
+    expect(page.locator(".question-markdown math").first).to_be_visible()
+    expect(page.get_by_role("img", name="データ量の棒グラフ").first).to_be_visible()
+    state = api(path)
+    result = api(path + "/submit", "POST", {"operation_id": str(uuid4()), "revision": state["revision"],
+                 "confirmed_unanswered": True})
+    assert result["answered_count"] == 0
+    rendered(test + f"/explanation/{items[code]}", explanation=True)
+
+
 def verify(origin, container, manager, password, learner, directory, guest_release=False):
     query = lambda statement: sql(container, statement).strip()
     response = manager.goto(origin + "/admin/quality?panel=manual")
@@ -24,9 +127,9 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
     headers = {"X-CSRF-Token": csrf}
     api = origin + "/admin/api/v1/"
 
-    def preview(kind, data):
+    def preview(kind, data, images=None):
         response = manager.request.post(api + kind + "/validate", headers=headers, multipart={
-            "file": {"name": "payload.json", "mimeType": "application/json", "buffer": json.dumps(data).encode()}})
+            "file": content_file(data, images)})
         assert response.ok, response.text()
         return response.json()["data"]
 
@@ -67,9 +170,47 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
     doc["certifications"] = [sample["certifications"][0] | {"code": "publication-test"}]
     doc["exam_versions"] = [sample["exam_versions"][0] | {"certification": "publication-test", "code": "first"}]
     doc["manifest"]["expected_counts"].update(certifications=1, exam_versions=1)
-    content = preview("imports", doc)
+    images = None
+    if not guest_release:
+        learner.set_viewport_size({"width": 800, "height": 600})
+        chart = training_chart(learner, "#2767a7")
+        diagram = question_figure(learner, '<rect x="30" y="55" width="160" height="60" fill="#d7e9ff"/>'
+                                  '<rect x="290" y="55" width="160" height="60" fill="#e0f0dc"/>'
+                                  '<path d="M194 85h86l-12-8m12 8-12 8" fill="none" stroke="#222"/>'
+                                  '<text x="75" y="92">Input</text><text x="340" y="92">Model</text>')
+        images = {"images/training-chart.png": chart, "images/training-flow.png": diagram}
+        doc["manifest"]["files"] = ["content.json", *images]
+        doc["manifest"]["expected_counts"]["media_assets"] = len(images)
+        doc["media_assets"] = [
+            {"code": key, "file": path, "alt_text": alt, "rights_notes": "隔離検証用の自作図"}
+            for key, path, alt in zip(["step1-chart", "step1-flow"], images, ["データ量の棒グラフ", "学習処理の模式図"])
+        ]
+        shared = ("![データ量](media:step1-chart)\n\n|区分|件数|\n|---|---:|\n|A|10|\n|B|20|\n|C|30|")
+        rich = ("\n\n" + shared + "\n\n`math: 10+20+30=60`\n\n"
+                "```python\ntotal = sum([10, 20, 30])\n```\n\n```text\n各区分の件数を合計へ加える\n```")
+        question.update(body="図表のデータをモデルの学習に使用します。何と呼びますか？" + rich,
+                        explanation="学習に使用するので訓練データです。\n\n![処理](media:step1-flow)" + rich,
+                        media=["step1-chart", "step1-flow", "import-figure"],
+                        choices=[sample["questions"][0]["choices"][0] | {"body": "訓練データ" + rich,
+                                 "explanation": "モデルへの入力です。\n\n![処理](media:step1-flow)" + rich},
+                                 *sample["questions"][0]["choices"][1:]])
+        sibling.update(body="図表の件数で最も少ない区分はどれですか？\n\n" + shared,
+                       explanation="区分Aは10件で最小です。", media=["step1-chart", "import-figure"],
+                       choices=[row | {"body": value, "explanation": f"比較した区分は{value}です。"}
+                                for row, value in zip(sibling["choices"], ["A", "B", "C", "全区分が同数"])])
+        edited.update(question | {"local_id": "edited", "body": edited["body"]})
+    content = preview("imports", doc, images)
     assert content["status"] == "VALIDATED", content
-    commit("imports", content)
+    if images:
+        assert manager.goto(origin + "/admin/imports").ok
+        manager.locator('input[type=file]').set_input_files(content_file(doc, images))
+        manager.get_by_role("button", name="Dry Run", exact=True).click()
+        manager.get_by_role("button", name="再検証して全件登録").click()
+        expect(manager.get_by_role("heading", name="検証・登録結果")).to_be_visible()
+        result = manager.request.get(api + "imports/" + content["batch_id"]).json()["data"]
+        assert result["status"] == "COMMITTED", result
+    else:
+        commit("imports", content)
     version, digest = query(f"SELECT v.id,LOWER(HEX(content_hash)) FROM question_versions v JOIN questions q "
                             f"ON q.id=v.question_id WHERE q.code='{code}'").split("\t")
     def review_doc(version_no, digest, registration):
@@ -285,8 +426,26 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
         print("PASS REV01-AC08 guest exercise uses only the adopted revision")
         print("GUEST02 PASS: quality review, approval, publication and guest visibility")
         return
-    learner.context.add_cookies([{"url": public, "name": "cw_member",
-                                 "value": json.loads((directory / "members.json").read_text())["other"]}])
+    assert query("SELECT COUNT(*) FROM question_version_media r JOIN media_assets m ON m.id=r.media_asset_id "
+                 "JOIN question_versions v ON v.id=r.question_version_id "
+                 "WHERE m.code='step1-chart' AND v.status='PUBLISHED'") == "2"
+    individual = public + "/questions/" + code
+    assert learner.goto(individual).ok
+    expect(learner.get_by_role("img", name="データ量の棒グラフ")).to_have_count(2)
+    individual_image = learner.get_by_role("img", name="データ量の棒グラフ").first.get_attribute("src")
+    assert learner.request.get(public + individual_image).body() == chart
+    assert learner.request.get(public + individual_image.replace("step1-chart", "step1-flow")).status == 404
+
+    tokens = json.loads((directory / "members.json").read_text())
+    sibling_code = "Q-" + hashlib.sha256((package_id + "/sibling").encode()).hexdigest()[:32]
+    query("UPDATE exam_versions SET test_enabled=1 WHERE id=(SELECT exam_version_id FROM exam_questions "
+          f"WHERE question_version_id={version})")
+    for member, width in [(None, 390), ("owner", 1280)]:
+        with learner.context.browser.new_context(viewport={"width": width, "height": 844}) as context:
+            if member:
+                context.add_cookies([{"url": public, "name": "cw_member", "value": tokens[member]}])
+            check_figure_modes(context.new_page(), public, code, sibling_code)
+    learner.context.add_cookies([{"url": public, "name": "cw_member", "value": tokens["other"]}])
     assert learner.goto(public + "/practice/setup?certification_code=sample-ai").ok
     actor = learner.locator("input[name=actor]").input_value()
     def start():
@@ -327,10 +486,19 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
     # Register a real replacement and retain the original inclusion for the pinned exercise.
     new_package = str(uuid4())
     updated = question | {"code": code, "version_no": 2, "update": True, "change_type": "MINOR",
-                          "change_reason": "表記修正", "body": question["body"] + "（修正版）"}
+                          "change_reason": "表記修正", "body": "（図の配色を変えた修正版）\n\n" + question["body"]}
     del updated["local_id"]
-    new = preview("imports", {"manifest": manifest | {"package_id": new_package}, "questions": [updated],
-        "exam_questions": [inclusion | {"version_no": 2, "question": code}]})
+    new_chart = training_chart(learner, "#7d4685")
+    chart_v2 = doc["media_assets"][0] | {"code": "step1-chart-v2"}
+    for name in ("body", "explanation"):
+        updated[name] = updated[name].replace("media:step1-chart", "media:step1-chart-v2")
+    updated["choices"] = [row | {name: row[name].replace("media:step1-chart", "media:step1-chart-v2")
+                                  for name in ("body", "explanation")} for row in updated["choices"]]
+    updated["media"] = ["step1-chart-v2", "step1-flow", "import-figure"]
+    new = preview("imports", {"manifest": manifest | {"package_id": new_package,
+        "files": ["content.json", chart_v2["file"]], "expected_counts": {"questions": 1, "exam_questions": 1, "media_assets": 1}},
+        "questions": [updated], "media_assets": [chart_v2],
+        "exam_questions": [inclusion | {"version_no": 2, "question": code}]}, {chart_v2["file"]: new_chart})
     commit("imports", new)
     version2, digest2 = query(f"SELECT v.id,LOWER(HEX(content_hash)) FROM question_versions v JOIN questions q ON "
                               f"q.id=v.question_id WHERE q.code='{code}' AND version_no=2").split("\t")
@@ -345,7 +513,11 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
     action("publish", {"group": group}, 409)
     query(f"UPDATE exam_questions SET question_version_id={version} WHERE id={scope_slot}")
     action("publish", {"group": group})
-    assert item(pinned)["question_version"] == 1 and item(start())["question_version"] == 2
+    current = start()
+    assert item(pinned)["question_version"] == 1 and item(current)["question_version"] == 2
+    for path, media_code, image_bytes in [(pinned, "step1-chart", chart), (current, "step1-chart-v2", new_chart)]:
+        image = learner.request.get(public + f"/practice/{path.split('/')[2]}/media/1/{media_code}")
+        assert image.ok and image.body() == image_bytes
     assert query(f"SELECT inherits_history,predecessor_version_id FROM question_versions WHERE id={version2}") == "1\t" + version
     old_item = item(pinned)
     correct = next(c["id"] for c in old_item["choices"] if c["body"] == question["choices"][0]["body"])
@@ -356,6 +528,32 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
     assert graded.ok, graded.text()
     explanation = graded.json()["data"]["explanation"]
     assert explanation["is_correct"] and explanation["verified_at"] == review["reviews"][0]["reviewed_at"].replace("+00:00", "Z")
+
+    session_id = pinned.split("/")[2]
+    history = public + "/mypage/history?session=" + session_id
+    for width in (1280, 390):
+        learner.set_viewport_size({"width": width, "height": 844})
+        assert learner.goto(history).ok
+        expect(learner.get_by_text("第1問（問題版 1）")).to_be_visible()
+        expect(learner.locator(".question-markdown table")).to_have_count(2)
+        expect(learner.locator(".question-markdown math")).to_have_count(2)
+        expect(learner.locator(".question-markdown pre code")).to_have_count(4)
+        expect(learner.get_by_role("img", name="データ量の棒グラフ")).to_have_count(2)
+        expect(learner.get_by_role("img", name="学習処理の模式図")).to_have_count(0)
+        assert learner.evaluate("document.documentElement.scrollWidth === innerWidth")
+    history_image = learner.get_by_role("img", name="データ量の棒グラフ").first.get_attribute("src")
+    image_response = learner.request.get(public + history_image)
+    assert image_response.ok and image_response.body() == chart and "no-store" in image_response.headers["cache-control"]
+    assert learner.request.get(public + history_image.replace("step1-chart", "step1-flow")).status == 404
+    for member in (None, "owner"):
+        context = learner.context.browser.new_context()
+        try:
+            if member:
+                context.add_cookies([{"url": public, "name": "cw_member",
+                                      "value": tokens[member]}])
+            assert context.request.get(public + history_image).status == (404 if member else 401)
+        finally:
+            context.close()
 
     def stop(target, reason, action="stop-version"):
         cert, question_id = query(f"SELECT certification_id,id FROM questions WHERE code='{code}'").split("\t")
@@ -381,7 +579,7 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
     assert total() == "1 件"
     third_package = str(uuid4())
     scoring = updated | {"version_no": 3, "change_type": "SCORING", "change_reason": "採点条件の修正",
-                         "body": question["body"] + "（採点修正の隔離例）"}
+                         "body": "（採点修正の隔離例）\n\n" + updated["body"]}
     third_content = preview("imports", {"manifest": manifest | {"package_id": third_package},
         "questions": [scoring], "exam_questions": [inclusion | {"version_no": 3, "question": code}]})
     commit("imports", third_content)
@@ -422,6 +620,13 @@ def verify(origin, container, manager, password, learner, directory, guest_relea
     action("republish", selection(scope_id), 409)
     stop(version, "rights")
     assert not api_request(learner.context, public, pinned, actor=actor).ok
+    assert learner.goto(history).ok
+    expect(learner.get_by_text("現在、この問題の本文・選択肢・解説は表示できません。")).to_be_visible()
+    assert learner.request.get(public + history_image).status == 404
+    assert learner.request.get(public + individual_image).status == 404
+    shared_image = learner.request.get(public + f"/questions/{sibling_code}/media/step1-chart")
+    assert shared_image.ok and shared_image.body() == chart
+    print("PASS IMP-QST-001 S050 figure ZIP, shared reference and pinned history at 1280/390px")
     print("PASS REV01-AC07 replacement, MINOR/SCORING history and stopped publication")
     print("PASS DEV-018 isolated review, gate, atomic approval/publication, replay, replacement and pinned exercise")
 
