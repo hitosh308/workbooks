@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Drive;
 
 use App\Poc07\AtomicFile;
+use App\Service\Content\Aut017Groups;
 use App\Service\Content\ImportPackage;
 use App\Service\Content\Queue\QueueDocument;
 use Psr\Http\Message\StreamInterface;
@@ -138,7 +139,8 @@ final readonly class Aut017Package
         );
         $path = $directory . '/' . $uuid . '.zip';
         $this->zip($path, 'request.json', [
-            'format' => self::REQUEST, 'support' => $support, 'settings' => $settings, 'plan' => $plan,
+            'format' => $entry['quality_rule'] === Aut017Groups::RULE ? Aut017Groups::REQUEST : self::REQUEST,
+            'support' => $support, 'settings' => $settings, 'plan' => $plan,
         ] + $entry, []);
         $record = $this->record($path);
 

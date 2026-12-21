@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Drive;
 
 use App\Service\Content\Aut017Archive;
+use App\Service\Content\Aut017Groups;
 use App\Service\Content\Aut017Media;
 use App\Service\Content\AutQualityRule;
 use App\Service\Content\ImportPackage;
@@ -44,7 +45,7 @@ final class Aut017IssueOriginal
             && $entry['exam'] === $job['exam_code'] && $entry['question_count'] === (int)$job['question_count']
             && $entry['profile_revision'] === (int)$job['revision_no']
             && $entry['profile_sha256'] === $job['settings_hash']
-            && $entry['quality_rule'] === Aut017Media::rule($approved)
+            && in_array($entry['quality_rule'], [Aut017Media::rule($approved), Aut017Groups::RULE], true)
             && AutQualityRule::validSkillCommit($entry['skill_sha'])
             && $entry['submission']['folder_id'] === $settings->id('pending_folder_id')
             && ImportPackage::digest(array_intersect_key($binding, $entry))
@@ -120,7 +121,12 @@ final class Aut017IssueOriginal
         Aut017Archive::match($requestBytes, $entry['request']);
         Aut017Archive::match($supportBytes, $queue['support']);
         $requestFile = self::nested($requestBytes, ['request.json'], 8 * $mib);
-        $request = Aut017Archive::document($requestFile['request.json'] ?? '', 'request');
+        $groupContract = $entry['quality_rule'] === Aut017Groups::RULE;
+        $request = Aut017Archive::document(
+            $requestFile['request.json'] ?? '',
+            'request',
+            version: $groupContract ? 3 : 1,
+        );
         QueueDocument::check(
             ImportPackage::digest($request['settings']) === ImportPackage::digest($approved)
             && ImportPackage::digest(array_intersect_key($request, $binding))
@@ -129,6 +135,15 @@ final class Aut017IssueOriginal
             && count($request['plan']) === $entry['question_count'],
             'aut017_issue_mismatch',
         );
+        if ($groupContract) {
+            Aut017Plan::verifyGroups($request);
+            QueueDocument::check(
+                ($conditions['has_question_groups'] ?? false) === (Aut017Groups::membership($request['plan']) !== []),
+                'aut017_group_plan',
+            );
+        } else {
+            QueueDocument::check(!isset($request['settings']['question_groups']), 'aut017_group_plan');
+        }
         Aut017Media::verifyPlan($request);
         $support = self::nested($supportBytes, [
             'manifest.json', SupportArchive::AUTHORING, SupportArchive::COVERAGE, SupportArchive::COMPARISON,
@@ -141,6 +156,9 @@ final class Aut017IssueOriginal
         foreach ([SupportArchive::AUTHORING, SupportArchive::COVERAGE, SupportArchive::COMPARISON] as $name) {
             Aut017Archive::match($support[$name] ?? '', $proof['files'][$name]);
         }
+        $authoring = Aut017Archive::document($support[SupportArchive::AUTHORING]);
+        QueueDocument::check($authoring['format'] === ($groupContract ? 'authoring-2' : 'authoring-1')
+            && (!$groupContract || is_array($authoring['question_groups'] ?? null)), 'aut017_issue_mismatch');
 
         return [
             'request' => $request,
@@ -150,7 +168,7 @@ final class Aut017IssueOriginal
             'support' => array_intersect_key($proof, array_flip([
                 'snapshot_id', 'acquired_at', 'generated_at', 'files', 'counts', 'projection',
             ])),
-            'authoring' => Aut017Archive::document($support[SupportArchive::AUTHORING]),
+            'authoring' => $authoring,
             'comparison' => Aut017Archive::document($support[SupportArchive::COMPARISON]),
             'earlier' => array_column(array_slice($queue['requests'], 0, $entry['order'] - 1), 'request_uuid'),
         ];

@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.workbooks.invalid/content/aut017-evidence-3.schema.json",
+  "title": "aut017-evidence-3",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "binding",
+    "method",
+    "completion",
+    "files"
+  ],
+  "properties": {
+    "format": {
+      "const": "aut017-evidence-3"
+    },
+    "binding": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-completion-3.schema.json#/$defs/binding"
+    },
+    "method": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-evidence-2.schema.json#/properties/method"
+    },
+    "completion": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-evidence-2.schema.json#/properties/completion"
+    },
+    "files": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-evidence-2.schema.json#/properties/files"
+    }
+  },
+  "$defs": {
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "format",
+        "binding",
+        "slots",
+        "counts",
+        "batch_hold",
+        "quality_summary"
+      ],
+      "properties": {
+        "format": {
+          "const": "aut017-result-3"
+        },
+        "binding": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-completion-3.schema.json#/$defs/binding"
+        },
+        "slots": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-evidence-2.schema.json#/$defs/result/properties/slots"
+        },
+        "counts": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-evidence-2.schema.json#/$defs/result/properties/counts"
+        },
+        "batch_hold": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-evidence-2.schema.json#/$defs/result/properties/batch_hold"
+        },
+        "quality_summary": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-evidence-2.schema.json#/$defs/result/properties/quality_summary"
+        },
+        "local_only": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-evidence-2.schema.json#/$defs/result/properties/local_only"
+        }
+      }
+    }
+  }
+}

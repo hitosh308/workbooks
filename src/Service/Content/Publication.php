@@ -139,7 +139,8 @@ final class Publication
         }
         $row['record'] = json_decode($row['assessment'], true, flags: JSON_THROW_ON_ERROR);
         if ($aut) {
-            $expected = in_array($row['rule_version'], [AutQualityRule::BATCH, Aut017Media::RULE], true)
+            $batchRules = [AutQualityRule::BATCH, Aut017Media::RULE, Aut017Groups::RULE];
+            $expected = in_array($row['rule_version'], $batchRules, true)
                 ? AutPublication::BATCH : AutPublication::CONTRACT;
             AutContentPackage::require(($row['record']['contract'] ?? null) === $expected, '採用契約が一致しません。');
         }
@@ -343,7 +344,9 @@ final class Publication
         $aut = $this->aut ??= new AutPublication($this->db);
         $aut->reset();
         $targets = $aut->select($input, $scope);
+        $selected = [];
         foreach ($targets as $version => [$target]) {
+            $selected[] = ['question_version_id' => $version, 'record' => ['inclusion_id' => $target['inclusion']]];
             if (
                 in_array('DRAFT', [$target['cert_status'], $target['exam_status']], true)
                 && ($input['parents'][$version] ?? null) !== '1'
@@ -351,6 +354,7 @@ final class Publication
                 throw new AdminDenied('下書きの資格・試験版を初公開するか確認してください。', 409);
             }
         }
+        $questionGroups = $this->completeGroups($selected, 'DRAFT');
         $group = Text::uuid();
         foreach ($targets as $version => [$target, $basis, $review]) {
             $prior = $target['active']['question_version_id'] ?? null;
@@ -400,6 +404,9 @@ final class Publication
                 'prior' => [$id => (string)($prior ?? 0)], 'change' => [$id => $change],
                 'inherit' => [$id => $inherit], 'parents' => [$id => $parents],
             ], $admin, $group, $meta);
+        }
+        foreach ($questionGroups as $questionGroup) {
+            $this->setGroupStatus($questionGroup, 'APPROVED', 'approve-group', $admin, $group, AutPublication::REASON);
         }
         $this->publishGroup($group, $admin, AutPublication::REASON, true);
 
@@ -892,7 +899,9 @@ final class Publication
             if (!in_array($shared, ['PASS', 'WARN'], true)) {
                 throw new AdminDenied('全小問について共通資料の品質・権利を検証してください。', 409);
             }
-            $required = array_values(array_unique([...$required, 'SHARED_MATERIAL']));
+            $groupChecks = ($record['rule_version'] ?? null) === Aut017Groups::RULE
+                ? Aut017Groups::CHECKS : [Aut017Groups::CHECK];
+            $required = array_values(array_unique([...$required, ...$groupChecks]));
         }
         if ($record['scope_only']) {
             $ready = (new ExplanationService($this->db))->ready([(int)$t['id']], true);

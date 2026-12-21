@@ -222,6 +222,10 @@ $this->Html->script('aut-publication', ['block' => true, 'defer' => true]);
                     </td>
                 <?php endif; ?>
                 <td class="text-break"><span class="aut-question-excerpt"><?= h($excerpt) ?></span>
+                    <?php if (isset($row['review']['target']['group'])) : ?>
+                        <small class="d-block">大問 <?= h($row['review']['target']['group']['code']) ?>
+                            · 小問 <?= h($row['review']['target']['group']['position']) ?></small>
+                    <?php endif; ?>
                     <small class="d-block text-truncate text-body-secondary"><?= h($row['knowledge_name']) ?></small></td>
                 <td><?= ($row['review']['decision'] ?? null) === 'PASS' ? '合格' : h($row['review']['decision'] ?? '—') ?></td>
                 <td><?= h($stateLabels[$row['state']]) ?></td>

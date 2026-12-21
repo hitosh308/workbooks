@@ -8,7 +8,6 @@ use App\Service\Admin\AutProduction;
 use App\Service\Admin\CatalogImportInputError;
 use App\Service\Admin\CatalogImportMaster;
 use App\Service\Admin\CatalogImportPlan;
-use App\Service\Content\Aut017Media;
 use App\Service\Content\AutQualityRule;
 use App\Service\Content\Queue\Aut017Plan;
 use App\Service\Content\Queue\QueueDocument;
@@ -94,10 +93,8 @@ final readonly class Aut017Jobs
             }
             try {
                 $settings = Aut017Plan::settings($row);
-                QueueDocument::check(
-                    Aut017Media::rule($settings) !== Aut017Media::RULE || $count <= Aut017Media::PILOT_LIMIT,
-                    'aut017_media_limit',
-                );
+                $problem = Aut017Plan::reservationError($count, $settings);
+                QueueDocument::check($problem === null, $problem ?? 'aut017_settings');
                 $this->validateMasters((int)$row['exam_id'], $settings);
             } catch (AdminDenied | CatalogImportInputError | JsonException) {
                 $this->reject($id, 'aut017_settings');

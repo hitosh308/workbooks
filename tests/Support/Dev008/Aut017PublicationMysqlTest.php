@@ -12,6 +12,7 @@ use App\Service\Content\Aut017Archive;
 use App\Service\Content\Aut017ComparisonMedia;
 use App\Service\Content\Aut017Evidence;
 use App\Service\Content\Aut017Figure;
+use App\Service\Content\Aut017Groups;
 use App\Service\Content\Aut017Media;
 use App\Service\Content\AutPublication;
 use App\Service\Content\AutQualityRule;
@@ -38,6 +39,7 @@ use Cake\Utility\Text;
 use Closure;
 use DateTimeImmutable;
 use DateTimeZone;
+use PHPUnit\Framework\Attributes\TestWith;
 use Psr\Http\Message\RequestInterface;
 use RuntimeException;
 use ZipArchive;
@@ -417,7 +419,9 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         }
     }
 
-    public function testAut017ReceivesDraftsWithTheIssuedRevision(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testAut017ReceivesDraftsWithTheIssuedRevision(bool $grouped): void
     {
         $db = $this->database(interruptCommit: true);
         $clock = new DateTimeImmutable('now');
@@ -448,8 +452,18 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             $catalog->confirm($token, $json, $preview['confirmation'], $password, 'correction');
         };
         $jobs = [];
-        foreach (['k017-' => 11, 'm017-' => 5, 'n017-' => 1, 'p017-' => 1, 'q017-' => 1, 'r017-' => 3] as $prefix => $n) {
+        $cases = $grouped ? ['g017-' => 3] : [
+            'k017-' => 11, 'm017-' => 5, 'n017-' => 1, 'p017-' => 1, 'q017-' => 1, 'r017-' => 3,
+        ];
+        foreach ($cases as $prefix => $n) {
             $doc = json_decode(str_replace('example-', $prefix, $template), true, flags: JSON_THROW_ON_ERROR);
+            if ($grouped) {
+                $doc['aut_production'][0]['question_groups'] = ['percentage' => 67, 'sizes' => [2]];
+                foreach ($doc['aut_production'][0]['formats'] as &$format) {
+                    $format['media'] = Aut017Media::REQUIRED;
+                }
+                unset($format);
+            }
             if ($prefix === 'm017-') {
                 for ($format = 0; $format < 4; $format++) {
                     $doc['aut_production'][0]['formats'][$format]['media'] = Aut017Media::REQUIRED;
@@ -533,8 +547,17 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         $priorMediaRoot = getenv('QUESTION_MEDIA_ROOT');
         $mediaRoot = $this->private . '/intake-test-media';
         putenv('QUESTION_MEDIA_ROOT=' . $mediaRoot);
+        // Each dataset has its own mock fixed files and therefore its own logical day.
+        $excluded = $grouped ? array_column($db->execute(
+            'SELECT id FROM aut_jobs WHERE scheduled_on=? AND request_uuid<>?',
+            [$date, array_key_first($jobs)],
+        )->fetchAll('assoc'), 'id') : [];
+        $fixtureDay = (new DateTimeImmutable($date))->modify('+366 days')->format('Y-m-d');
         try {
-            $comparisonImage = $this->seedRegisteredComparisonImage($db, $template);
+            foreach ($excluded as $id) {
+                $db->update('aut_jobs', ['scheduled_on' => $fixtureDay], ['id' => $id]);
+            }
+            $comparisonImage = $grouped ? null : $this->seedRegisteredComparisonImage($db, $template);
             $publication = new Aut017Publication(
                 $this->private,
                 $settings,
@@ -555,11 +578,25 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             $output = $this->work . '/intake';
             $this->write($queuePath, $remote['aut017-queue-file']);
             $this->write($dayPath, $remote['aut017-requests-file']);
-            $this->runProducer(['intake', $queuePath, $dayPath, $output, 'mixed', $queueVersion]);
+            $mode = $grouped ? 'grouped' : 'mixed';
+            $this->runProducer(['intake', $queuePath, $dayPath, $output, $mode, $queueVersion]);
             $queueVersion = '7';
             self::assertSame('ISSUED', $run->exclusive(fn(): array => $publication->publish(retryOnly: true))['state']);
             self::assertSame(file_get_contents($queuePath), $remote['aut017-queue-file']);
             $first = array_key_first($jobs);
+            if ($grouped) {
+                foreach (json_decode((string)file_get_contents($output . '/metadata.json'), true) as $file) {
+                    $id = $file['id'];
+                    $file['size'] = (string)$file['size'];
+                    $metadata[$id] = $file + ['owners' => [['emailAddress' => $worker]],
+                        'lastModifyingUser' => ['emailAddress' => $worker]];
+                    $submissions[$id] = (string)file_get_contents($output . '/' . $file['name']);
+                }
+                $listing = $metadata;
+                $this->checkGroupedIntake($db, $settings, $run, $output, $first, $token, $password, $mediaRoot);
+
+                return;
+            }
             $this->rejectAlteredOriginals($db, $settings, $output, $first);
             $this->addNewComparisonCandidate($db, $output, (string)array_search('q017-', $jobs, true));
             $db->execute("UPDATE sources SET url='https://example.com/changed' WHERE code='p017-sky-syllabus'");
@@ -798,9 +835,113 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             }
             $this->checkTerminalRecovery($db, $results[3], $results[4], $metadata, $listing, $receive, $date);
         } finally {
+            foreach ($excluded as $id) {
+                $db->update('aut_jobs', ['scheduled_on' => $date], ['id' => $id]);
+            }
             putenv($priorMediaRoot === false ? 'QUESTION_MEDIA_ROOT' : 'QUESTION_MEDIA_ROOT=' . $priorMediaRoot);
             putenv('APP_ENV=dev004-isolated');
             $system(['enabled' => 0, 'skill_version' => null, 'quality_rule_version' => null]);
+        }
+    }
+
+    /** Exercise actual issuance, byte-bound receipt, atomic group registration and S051 publication. */
+    private function checkGroupedIntake(
+        Connection $db,
+        DriveSettings $settings,
+        DriveRun $run,
+        string $output,
+        string $uuid,
+        string $token,
+        string $password,
+        string $mediaRoot,
+    ): void {
+        putenv('APP_ENV=staging');
+        $evidence = Aut017Archive::submission("$output/aut017-$uuid-evidence.zip", true);
+        self::assertNotNull($evidence['manifest']['completion'], $evidence['files']['result.json']);
+        $complete = Aut017Archive::submission("$output/aut017-$uuid-completion.zip", false);
+        $binding = $evidence['manifest']['binding'];
+        self::assertSame(Aut017Groups::RULE, $binding['quality_rule']);
+        $job = $db->execute(
+            'SELECT j.*,e.code AS exam_code,c.code AS cert_code,r.revision_no,r.approval_status,r.settings,
+                LOWER(HEX(r.settings_hash)) AS settings_hash FROM aut_jobs j JOIN aut_profiles p ON p.id=j.profile_id
+                JOIN aut_profile_revisions r ON r.id=j.issued_revision_id JOIN exam_versions e ON e.id=p.exam_version_id
+                JOIN certifications c ON c.id=e.certification_id WHERE j.request_uuid=?',
+            [$uuid],
+        )->fetch('assoc');
+        $issue = Aut017IssueOriginal::read($this->work, $settings, $db, $job, $binding);
+        $verified = Aut017Evidence::verify($evidence, $complete, $issue, []);
+        self::assertCount(3, $verified['verified'], json_encode($verified['errors']));
+        $tampered = $complete;
+        $content = json_decode($complete['files']['content.json'], true, flags: JSON_THROW_ON_ERROR);
+        $content['question_groups'][0]['members'] = array_reverse($content['question_groups'][0]['members']);
+        $tampered['files']['content.json'] = json_encode($content, JSON_THROW_ON_ERROR);
+        $this->failure('aut017_completion', fn() => Aut017Evidence::verify($evidence, $tampered, $issue, []));
+        $tampered = $evidence;
+        $member = json_decode($evidence['files']['slots/2/1.json'], true, flags: JSON_THROW_ON_ERROR);
+        $member['shared_material']['body'] .= '改変';
+        $tampered['files']['slots/2/1.json'] = json_encode($member, JSON_THROW_ON_ERROR);
+        $this->failure('aut017_shared_material', fn() => Aut017Evidence::verify($tampered, $complete, $issue, []));
+        $image = $member['shared_material']['figures'][0]['asset']['file'];
+        $tampered = $evidence;
+        unset($tampered['files'][$image]);
+        $this->failure('aut017_media_reference', fn() => Aut017Evidence::verify($tampered, $complete, $issue, []));
+        $tampered = $evidence;
+        $path = 'slots/2/2.json';
+        $memberReview = json_decode($evidence['files'][$path], true, flags: JSON_THROW_ON_ERROR);
+        $memberReview['review']['output']['checks'] = array_values(array_filter(
+            $memberReview['review']['output']['checks'],
+            static fn(array $check): bool => $check['check_code'] !== Aut017Groups::CHECK,
+        ));
+        $tampered['files'][$path] = json_encode($memberReview, JSON_THROW_ON_ERROR);
+        $partial = Aut017Evidence::verify($tampered, $complete, $issue, []);
+        self::assertSame([3], array_keys($partial['verified']));
+        self::assertSame('aut017_group_held', $partial['errors'][1]);
+
+        $receive = fn(): array => $run->exclusive(fn(): array => (
+            new Aut017Intake($this->private, $settings, $run, $db, $this->client())
+        )->receive()['results']);
+        $db->interruption = 'before';
+        self::assertSame('database_retry', $receive()[0]['error']);
+        self::assertSame([], glob($mediaRoot . '/images/import-*'));
+        self::assertSame(0, (int)$db->execute('SELECT COUNT(*) FROM question_group_versions')->fetchColumn(0));
+        $result = $receive()[0];
+        self::assertSame(3, $result['counts']['registered'], json_encode($result));
+        self::assertTrue($result['groups']['g-1']['registered']);
+        self::assertSame($result, $receive()[0]);
+        $publication = new AutPublication($db);
+        $dashboard = $publication->dashboard((int)$result['result_id'], PHP_INT_MAX, 1, true);
+        self::assertCount(3, $dashboard['candidates'], json_encode(array_column($dashboard['rows'], 'blocked')));
+        $groupRows = array_values(array_filter(
+            $dashboard['rows'],
+            static fn(array $row): bool => isset($row['review']['target']['group']),
+        ));
+        self::assertCount(2, $groupRows);
+        $selected = array_map(
+            static fn(array $row): string => $row['question_version_id'] . ':' . $row['basis']['revision'],
+            $groupRows,
+        );
+        $parents = array_fill_keys(array_column($groupRows, 'question_version_id'), '1');
+        $approve = fn(array $selection): array => (new AdminAuth($db))->importOperation(
+            $token,
+            'aut-approve',
+            fn(int $admin): array => (new Publication($db))->approveAut([
+                'result' => (string)$result['result_id'], 'selected' => $selection, 'parents' => $parents,
+            ], $admin),
+            password: $password,
+            targetType: 'question_versions',
+            ownerOnly: true,
+            reauthenticateOwner: true,
+        );
+        try {
+            $approve([$selected[0]]);
+            self::fail('A partial group cannot be published.');
+        } catch (AdminDenied $error) {
+            self::assertSame(409, $error->getCode());
+        }
+        self::assertNotEmpty($approve($selected)['group']);
+        self::assertSame('PUBLISHED', $db->execute('SELECT status FROM question_group_versions')->fetchColumn(0));
+        foreach ($groupRows as $row) {
+            (new ExplanationService($db))->requireReady((int)$row['question_version_id']);
         }
     }
 

@@ -100,6 +100,7 @@ final class ContentExport
         StreamInterface $stream,
         int $limit = PHP_INT_MAX,
         bool $groups = false,
+        bool $comparison = false,
     ): array {
         $bytes = 0;
         $write = static function (string $part) use ($stream, $limit, &$bytes): void {
@@ -156,7 +157,11 @@ final class ContentExport
                     'question' => $member['code'], 'version_no' => (int)$member['version_no'],
                     'position' => (int)$member['position'],
                 ], QuestionGroups::members($db, $id));
-                $row['media'] = array_column(QuestionGroups::media($db, $id), 'code');
+                $assets = QuestionGroups::media($db, $id);
+                $row['media'] = array_column($assets, 'code');
+                if ($comparison) {
+                    $row['material_sha256'] = QuestionContent::materialDigest($row['body'], $assets);
+                }
                 $write(($count === 0 ? '' : ',') . json_encode($row, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
                 $count++;
             }

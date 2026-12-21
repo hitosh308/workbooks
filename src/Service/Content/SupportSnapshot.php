@@ -17,6 +17,7 @@ final class SupportSnapshot
         'sources', 'exam_version_sources', 'media_assets', 'exam_questions', 'exam_question_domains',
         'questions', 'question_versions', 'question_choices', 'question_version_sources', 'question_version_media',
     ];
+    private const GROUP_TABLES = ['question_group_versions', 'question_group_members', 'question_group_media'];
 
     /**
      * Write authoring-1 and derive its coverage in one MySQL read view.
@@ -29,19 +30,27 @@ final class SupportSnapshot
         StreamInterface $authoring,
         int $limit,
         ?Closure $planning = null,
+        bool $groups = false,
     ): array {
         $driver = $db->getWriteDriver();
         if (!$driver instanceof Mysql || $db->inTransaction() || $driver->inTransaction()) {
             throw new RuntimeException('A standalone MySQL transaction is required.');
         }
 
-        self::requireInnoDb($db);
+        self::requireInnoDb($db, $groups);
 
         // Cake tracks the transaction and disables its reconnect/retry inside it.
         $connectionId = $driver->execute('SELECT CONNECTION_ID()')->fetch('num');
         $driver->execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')->closeCursor();
 
-        return $db->transactional(static function () use ($db, $connectionId, $authoring, $limit, $planning): array {
+        return $db->transactional(static function () use (
+            $db,
+            $connectionId,
+            $authoring,
+            $limit,
+            $planning,
+            $groups,
+        ): array {
             // The first InnoDB table read establishes the view. Use its statement time as evidence.
             $anchor = $db->execute("SELECT DATE_FORMAT(UTC_TIMESTAMP(6), '%Y-%m-%dT%H:%i:%s.%fZ') AS acquired_at,
                 COUNT(*) AS categories, CONNECTION_ID() AS connection_id FROM categories")->fetch('assoc');
@@ -52,7 +61,7 @@ final class SupportSnapshot
                 throw new RuntimeException('Snapshot time unavailable.');
             }
 
-            $snapshot = self::read($db, $authoring, $limit);
+            $snapshot = self::read($db, $authoring, $limit, $groups);
             if ($snapshot['counts']['categories'] !== (int)$anchor['categories']) {
                 throw new RuntimeException('Incomplete snapshot.');
             }
@@ -70,21 +79,23 @@ final class SupportSnapshot
      * Full primary-index scans under REPEATABLE READ lock every record and insertion gap,
      * including an empty table. This covers writers outside the admin UI as well.
      */
-    public static function lockForRegistration(Connection $db): void
+    public static function lockForRegistration(Connection $db, bool $groups = false): void
     {
-        foreach (self::TABLES as $table) {
+        $tables = $groups ? [...self::TABLES, ...self::GROUP_TABLES] : self::TABLES;
+        foreach ($tables as $table) {
             $db->execute("SELECT 1 FROM $table FORCE INDEX (PRIMARY) FOR UPDATE")->closeCursor();
         }
     }
 
     /** Verify the engine assumption before acquiring the snapshot or starting a writer transaction. */
-    public static function requireInnoDb(Connection $db): void
+    public static function requireInnoDb(Connection $db, bool $groups = false): void
     {
-        $placeholders = implode(',', array_fill(0, count(self::TABLES), '?'));
+        $tables = $groups ? [...self::TABLES, ...self::GROUP_TABLES] : self::TABLES;
+        $placeholders = implode(',', array_fill(0, count($tables), '?'));
         $engineCount = $db->getWriteDriver()->execute("SELECT COUNT(*) FROM information_schema.TABLES
-            WHERE TABLE_SCHEMA=DATABASE() AND ENGINE='InnoDB' AND TABLE_NAME IN ($placeholders)", self::TABLES)
+            WHERE TABLE_SCHEMA=DATABASE() AND ENGINE='InnoDB' AND TABLE_NAME IN ($placeholders)", $tables)
             ->fetchColumn(0);
-        if ((int)$engineCount !== count(self::TABLES)) {
+        if ((int)$engineCount !== count($tables)) {
             throw new RuntimeException('The snapshot requires all content tables to use InnoDB.');
         }
     }
@@ -94,9 +105,9 @@ final class SupportSnapshot
      *
      * @return array{coverage:string,counts:array<string,int>}
      */
-    private static function read(Connection $db, StreamInterface $authoring, int $limit): array
+    private static function read(Connection $db, StreamInterface $authoring, int $limit, bool $groups): array
     {
-        $counts = ContentExport::write($db, $authoring, $limit);
+        $counts = ContentExport::write($db, $authoring, $limit, groups: $groups, comparison: $groups);
         $coverage = SupportCoverage::collect($db);
         $totals = $coverage['totals'];
         if ($counts['questions'] !== $totals['versions']) {

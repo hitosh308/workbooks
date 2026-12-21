@@ -625,12 +625,17 @@ sql(f"""
         'Fixture bar chart','Original fixture','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
 """.encode())
 figure_member = f"images/{figure_code}.png"
+shared_review = json.dumps({"revision": 1, "shared_material": {"image_sha256": figure_hash},
+                            "checks": [{"check_code": "SHARED_MATERIAL", "result": "PASS"}]}).encode()
+review_member = "slots/1/1.json"
 with BytesIO() as buffer:
     with ZipFile(buffer, "w") as archive:
-        archive.writestr("manifest.json", json.dumps({"format": "aut017-evidence-2", "files": {
+        archive.writestr("manifest.json", json.dumps({"format": "aut017-evidence-3", "files": {
             figure_member: {"size": len(figure), "sha256": figure_hash},
+            review_member: {"size": len(shared_review), "sha256": hashlib.sha256(shared_review).hexdigest()},
         }}))
         archive.writestr(figure_member, figure)
+        archive.writestr(review_member, shared_review)
     figure_evidence = buffer.getvalue()
 figure_evidence_hash = hashlib.sha256(figure_evidence).hexdigest()
 drive_work = private / "drive-work"
@@ -716,6 +721,7 @@ restored_evidence = restored_catalog / figure_evidence_path.relative_to(sandbox)
 assert restored_evidence.read_bytes() == figure_evidence
 with ZipFile(restored_evidence) as archive:
     assert archive.read(figure_member) == figure
+    assert archive.read(review_member) == shared_review
 sql((restored_catalog / private.name / "backup-archive-work/database.sql").read_bytes(),
     name=restore_db, client="restore")
 assert sql(b"SELECT COUNT(*) FROM cake_migrations;"

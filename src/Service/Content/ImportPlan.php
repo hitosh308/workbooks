@@ -94,6 +94,7 @@ final class ImportPlan
         'questions', 'question_versions', 'question_choices', 'question_version_sources',
         'exam_questions', 'exam_question_domains',
     ];
+    private const GROUP_INSERTS = ['question_group_versions', 'question_group_members', 'question_group_media'];
 
     /** Build the same plan under locks for validation and commit. */
     public function __construct(
@@ -101,6 +102,7 @@ final class ImportPlan
         private ImportPackage $package,
         private bool $draftRegistration = false,
         private bool $allowNewImages = false,
+        private bool $allowNewGroups = false,
     ) {
         if (isset($package->data['question_groups'])) {
             $this->counts['question_groups'] = count($package->data['question_groups']);
@@ -263,7 +265,11 @@ final class ImportPlan
         $newImage = $this->allowNewImages
             && (($table === 'media_assets' && ($values['mime_type'] ?? null) === 'image/png')
                 || $table === 'question_version_media');
-        if ($this->draftRegistration && !$newImage && !in_array($table, self::REGISTRATION_INSERTS, true)) {
+        $newGroup = $this->allowNewGroups && in_array($table, self::GROUP_INSERTS, true);
+        if (
+            $this->draftRegistration && !$newImage && !$newGroup
+            && !in_array($table, self::REGISTRATION_INSERTS, true)
+        ) {
             $this->invalid('参照するマスターまたは関連の事前整備が必要です。');
         }
         $id = $identity ? --$this->temporary : 0;
@@ -282,7 +288,7 @@ final class ImportPlan
      */
     private function questionGroup(array $in, int $cert, int $exam): array
     {
-        if ($this->draftRegistration) {
+        if ($this->draftRegistration && !$this->allowNewGroups) {
             $this->invalid('大問を登録できる環境・契約を確認してください。');
         }
         $number = $in['version_no'];

@@ -44,6 +44,7 @@ final class SupportArchive
         ?array $projection = null,
         ?Closure $planning = null,
         array $comparisonKnowledge = [],
+        bool $groups = false,
     ): array {
         WorkbooksPrivateJson::directory($directory);
         $mask = umask(0077);
@@ -60,13 +61,14 @@ final class SupportArchive
             $db,
             $comparisonKnowledge,
             $planning,
+            $groups,
             &$images,
 ): void {
             $planning?->__invoke($coverage, $sources);
-            $images = Aut017ComparisonMedia::capture($db, $comparisonKnowledge);
+            $images = Aut017ComparisonMedia::capture($db, $comparisonKnowledge, $groups);
         };
         try {
-            $snapshot = SupportSnapshot::capture($db, $authoring, $limit, $readView);
+            $snapshot = SupportSnapshot::capture($db, $authoring, $limit, $readView, $groups);
             $size = $authoring->getSize();
         } catch (LengthException) {
             throw new DriveFailure('capacity');

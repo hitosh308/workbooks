@@ -43,6 +43,42 @@ final class Aut017PlanTest extends TestCase
         Aut017Plan::generate($count, [], []);
     }
 
+    #[TestWith([2])]
+    #[TestWith([3])]
+    #[TestWith([4])]
+    #[TestWith([5])]
+    public function testCompleteGroupKeepsItsFormatAllocationAndOrder(int $size): void
+    {
+        $settings = [
+            'question_groups' => ['percentage' => 100, 'sizes' => [$size]],
+            'formats' => [['code' => 'single', 'weight' => 1]],
+            'allocations' => [['knowledge_code' => 'one', 'weight' => 1], ['knowledge_code' => 'two', 'weight' => 1]],
+        ];
+        $plan = Aut017Plan::generate($size, $settings, ['one' => 9, 'two' => 0]);
+        self::assertSame(range(1, $size), array_column(array_column($plan, 'group'), 'position'));
+        self::assertSame(['g-1'], array_values(array_unique(array_column(array_column($plan, 'group'), 'id'))));
+        self::assertSame([2], array_values(array_unique(array_column($plan, 'allocation'))));
+        Aut017Plan::verifyGroups(['question_count' => $size, 'settings' => $settings, 'plan' => $plan]);
+        $plan[0]['group']['position'] = 2;
+        $this->expectExceptionMessage('aut017_group_plan');
+        Aut017Plan::verifyGroups(['question_count' => $size, 'settings' => $settings, 'plan' => $plan]);
+    }
+
+    public function testClosestGroupShareAndReservationLimits(): void
+    {
+        $settings = ['formats' => [['code' => 'single']], 'question_groups' => ['percentage' => 60, 'sizes' => [2, 3]]];
+        self::assertSame([3], Aut017Plan::groupSizes(5, $settings));
+        self::assertSame([], Aut017Plan::groupSizes(1, $settings));
+        self::assertSame('aut017_group_limit', Aut017Plan::reservationError(6, $settings));
+        $settings['question_groups']['percentage'] = 100;
+        $settings['question_groups']['sizes'] = [2];
+        self::assertSame('aut017_group_count', Aut017Plan::reservationError(5, $settings));
+        unset($settings['question_groups']);
+        self::assertNull(Aut017Plan::reservationError(50, $settings));
+        $settings['formats'][0]['media'] = 'PNG_REQUIRED';
+        self::assertSame('aut017_media_limit', Aut017Plan::reservationError(6, $settings));
+    }
+
     public function testExchangeSchemasAcceptExamplesAndRejectForeignFormats(): void
     {
         $uri = 'https://schemas.workbooks.invalid/';

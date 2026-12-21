@@ -5,6 +5,7 @@ namespace App\Service\Admin;
 
 use App\Service\Content\Aut017Skill;
 use App\Service\Content\AutQualityRule;
+use App\Service\Content\Queue\Aut017Plan;
 use App\Service\Drive\Aut017Jobs;
 use Cake\Database\Connection;
 use Cake\Utility\Text;
@@ -28,7 +29,7 @@ final class AutProduction
     private const OCCUPIED = "(j.status='RESERVED' OR " . self::ISSUED . ')';
     private const EDITIONS = "SELECT e.id AS exam_id,e.code AS exam_code,e.name AS exam_name,e.status AS exam_status,
         c.id AS cert_id,c.code AS cert_code,c.name AS cert_name,c.status AS cert_status,
-        p.id AS profile_id,p.enabled,r.revision_no AS active_revision_no
+    p.id AS profile_id,p.enabled,r.revision_no AS active_revision_no,r.settings AS active_settings
         FROM exam_versions e INNER JOIN certifications c ON c.id=e.certification_id
         LEFT JOIN aut_profiles p ON p.exam_version_id=e.id
         LEFT JOIN aut_profile_revisions r ON r.id=p.active_revision_id AND r.profile_id=p.id
@@ -349,8 +350,8 @@ final class AutProduction
         ) {
             throw new AdminDenied('この予約フォームは送信済みです。', 409);
         }
-        $this->requireReady($system, $profile);
         $this->validateCapacity($range, $count, $profile, (int)$system['daily_question_limit']);
+        $this->requireReady($system, $profile, $count);
         $id = null;
         foreach (self::dates(...$range) as $date) {
             $saved = $this->db->insert('aut_jobs', [
@@ -400,8 +401,8 @@ final class AutProduction
             throw new AdminDenied('予約内容が同じです。', 409);
         }
         $profile = (int)$row['profile_id'];
-        $this->requireReady($system, $profile);
         $this->validateCapacity($range, $count, $profile, (int)$system['daily_question_limit'], $id);
+        $this->requireReady($system, $profile, $count);
         $this->db->update('aut_jobs', [
             'scheduled_on' => $date, 'question_count' => $count, 'issued_conditions' => null,
         ], ['id' => $id]);
@@ -442,7 +443,7 @@ final class AutProduction
     }
 
     /** @param array<string,mixed> $system Locked settings row. */
-    private function requireReady(array $system, int $profile): void
+    private function requireReady(array $system, int $profile, int $count): void
     {
         if (!(bool)$system['enabled']) {
             throw new AdminDenied('システム全体の自動作問が停止中です。', 409);
@@ -454,6 +455,11 @@ final class AutProduction
         }
         if (!(bool)$edition['enabled']) {
             throw new AdminDenied('この試験版の自動作問は無効です。', 409);
+        }
+        $settings = json_decode($edition['active_settings'], true, 64, JSON_THROW_ON_ERROR);
+        $problem = Aut017Plan::reservationError($count, $settings);
+        if ($problem !== null) {
+            throw new AdminDenied(Aut017Plan::reservationMessage($problem), 422);
         }
     }
 

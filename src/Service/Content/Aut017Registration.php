@@ -9,6 +9,7 @@ use App\Service\Admin\CatalogImportPlan;
 use App\Service\Content\Queue\QueueDocument;
 use App\Service\Drive\Aut017Jobs;
 use App\Service\Drive\DriveFailure;
+use App\Service\Question\QuestionGroups;
 use Cake\Database\Connection;
 
 final class Aut017Registration
@@ -60,22 +61,43 @@ final class Aut017Registration
         $registrations = $reviews = $items = [];
         if ($verified !== null && $verified['verified']) {
             QueueDocument::check($issue !== null, 'aut017_original');
-            SupportSnapshot::lockForRegistration($db);
-            $withMedia = $binding['quality_rule'] === Aut017Media::RULE;
-            $pool = self::currentCandidates($db, $verified['originals'], $withMedia);
+            $groupContract = $binding['quality_rule'] === Aut017Groups::RULE;
+            SupportSnapshot::lockForRegistration($db, $groupContract);
+            $withMedia = $groupContract || $binding['quality_rule'] === Aut017Media::RULE;
+            $pool = self::currentCandidates($db, $verified['originals'], $withMedia, $groupContract);
+            $units = [];
             foreach ($verified['verified'] as $number => $member) {
-                $db->createSavePoint('aut017_slot');
+                $units[$member['group']['code'] ?? $number][$number] = $member;
+            }
+            foreach ($units as $unit) {
+                $db->createSavePoint('aut017_unit');
                 try {
-                    $new = self::insert($db, $job, $binding, $issue, $member, $pool, $files);
-                    $production = $member['question']['local_id'];
-                    $registrations[] = $new['mapping'];
-                    $reviews[$production] = $new['review'];
-                    $items[$production] = $new['item'];
+                    foreach ($unit as $member) {
+                        self::validateMember($db, $job, $binding, $issue, $member, $pool);
+                    }
+                    [$plan, $hashes] = self::import($db, $binding, array_values($unit), $files);
+                    $adopted = [];
+                    foreach ($unit as $member) {
+                        $adopted[$member['question']['local_id']] = self::registeredMember(
+                            $db,
+                            $binding,
+                            $member,
+                            $plan,
+                            $hashes,
+                        );
+                    }
+                    foreach ($adopted as $production => $new) {
+                        $registrations[] = $new['mapping'];
+                        $reviews[$production] = $new['review'];
+                        $items[$production] = $new['item'];
+                    }
                 } catch (DriveFailure | AdminDenied $failure) {
-                    $db->rollbackSavepoint('aut017_slot');
-                    $errors[$number] = $failure instanceof DriveFailure ? $failure->category : 'aut017_master';
+                    $db->rollbackSavepoint('aut017_unit');
+                    foreach ($unit as $number => $_) {
+                        $errors[$number] = $failure instanceof DriveFailure ? $failure->category : 'aut017_master';
+                    }
                 } finally {
-                    $db->releaseSavePoint('aut017_slot');
+                    $db->releaseSavePoint('aut017_unit');
                 }
             }
         }
@@ -107,6 +129,17 @@ final class Aut017Registration
             'registered' => $rows, 'error' => $error, 'errors' => $errors, 'retryable' => false,
             'artifacts' => $artifacts,
         ];
+        if (!empty($verified['groups'])) {
+            $slots = array_column($verified['result']['slots'], 'state', 'number');
+            foreach ($verified['groups'] as $id => $numbers) {
+                $members = array_fill_keys($numbers, true);
+                $result['groups'][$id] = [
+                    'members' => array_intersect_key($slots, $members),
+                    'registered' => count(array_intersect_key($verified['verified'], $members)) === count($numbers)
+                        && !array_intersect_key($errors, $members),
+                ];
+            }
+        }
         $documents = $n === 0 ? [null, null] : [
             self::encode([
                 'format' => self::FORMAT, 'created_at' => $binding['started_at'],
@@ -173,8 +206,12 @@ final class Aut017Registration
      * @param array<string,string> $originals
      * @return list<array<string,mixed>>
      */
-    private static function currentCandidates(Connection $db, array $originals, bool $withMedia): array
-    {
+    private static function currentCandidates(
+        Connection $db,
+        array $originals,
+        bool $withMedia,
+        bool $groupContract,
+    ): array {
         $rows = $db->execute('SELECT v.id,q.code,v.version_no,LOWER(HEX(v.content_hash)) AS version_hash
             FROM question_versions v JOIN questions q ON q.id=v.question_id
             ORDER BY v.id FOR SHARE')->fetchAll('assoc');
@@ -187,7 +224,19 @@ final class Aut017Registration
             $id = $row['code'] . '/' . $row['version_no'];
             $original = $originals[$id] ?? null;
             if ($original !== ImportPackage::digest($projection) && $original !== 'version:' . $row['version_hash']) {
-                $pool[] = Aut017Comparison::features(Aut017Comparison::addImageHashes($content, $hashes), $withMedia);
+                $candidate = Aut017Comparison::addImageHashes($content, $hashes);
+                if ($groupContract) {
+                    $group = QuestionGroups::forVersion($db, (int)$row['id'], true);
+                    if ($group !== null) {
+                        $candidate['shared_material'] = ['body' => $group['body']];
+                        $candidate['shared_material']['material_sha256'] =
+                            QuestionContent::storedMaterialDigest($db, (int)$row['id'], true);
+                        foreach (QuestionGroups::media($db, (int)$group['id'], true) as $asset) {
+                            $candidate['comparison_media'][] = ['sha256' => bin2hex($asset['content_hash'] ?? '')];
+                        }
+                    }
+                }
+                $pool[] = Aut017Comparison::features($candidate, $withMedia, groups: $groupContract);
             }
         }
 
@@ -200,17 +249,15 @@ final class Aut017Registration
      * @param array<string,mixed> $issue
      * @param array<string,mixed> $member
      * @param list<array<string,mixed>> $pool
-     * @return array<string,mixed>
      */
-    private static function insert(
+    private static function validateMember(
         Connection $db,
         array $job,
         array $binding,
         array $issue,
         array $member,
         array $pool,
-        ?ImportFiles $files,
-    ): array {
+    ): void {
         $question = $member['question'];
         $inclusion = $member['inclusion'];
         $row = $member['row'];
@@ -240,35 +287,103 @@ final class Aut017Registration
         foreach ($request['settings']['official_references'] as $official) {
             $master->productionSource($exam, $official['source_code']);
         }
-        $withMedia = $binding['quality_rule'] === Aut017Media::RULE;
+        $groupContract = $binding['quality_rule'] === Aut017Groups::RULE;
+        $withMedia = $groupContract || $binding['quality_rule'] === Aut017Media::RULE;
         $mediaHashes = array_column(array_column($row['figures'] ?? [], 'bytes'), 'sha256');
         $hashesByCode = array_combine($question['media'], $mediaHashes);
-        $features = Aut017Comparison::features(Aut017Comparison::addImageHashes($question, $hashesByCode), $withMedia);
+        $comparison = Aut017Comparison::addImageHashes($question, $hashesByCode);
+        if (isset($member['group'])) {
+            $shared = $row['shared_material'];
+            $comparison['shared_material'] = array_intersect_key($shared, ['body' => true, 'material_sha256' => true]);
+            foreach ($shared['figures'] as $figure) {
+                $comparison['comparison_media'][] = ['sha256' => $figure['bytes']['sha256']];
+            }
+        }
+        $features = Aut017Comparison::features($comparison, $withMedia, groups: $groupContract);
         foreach ($pool as $candidate) {
             QueueDocument::check(
                 Aut017Comparison::candidate($features, $candidate) === null,
                 'aut017_current_duplicate',
             );
         }
-        $id = $binding['attempt_id'];
-        $assets = $member['slotAssets'];
-        $images = $member['slotImages'];
-        $package = ImportPackage::validateFiles(['content.json' => self::encode([
+    }
+
+    /**
+     * @param array<string,mixed> $binding
+     * @param list<array<string,mixed>> $members
+     * @return array{\App\Service\Content\ImportPlan,array<string,string>}
+     */
+    private static function import(Connection $db, array $binding, array $members, ?ImportFiles $files): array
+    {
+        $assets = $images = [];
+        foreach ($members as $member) {
+            $images += $member['slotImages'];
+            foreach ($member['slotAssets'] as $asset) {
+                $assets[$asset['code']] = $asset;
+            }
+        }
+        $group = $members[0]['group'] ?? null;
+        $counts = ['questions' => count($members), 'exam_questions' => count($members)];
+        if ($group !== null) {
+            QueueDocument::check(array_column($group['members'], 'question') === array_column(
+                array_column($members, 'question'),
+                'local_id',
+            ), 'aut017_group_registration');
+            $counts += ['question_groups' => 1, 'group_members' => count($members)];
+        }
+        $document = [
             'manifest' => [
-                'package_id' => $id, 'schema_version' => '1.0', 'created_at' => $binding['started_at'],
+                'package_id' => $binding['attempt_id'],
+                'schema_version' => $group === null ? '1.0' : '1.1',
+                'created_at' => $binding['started_at'],
                 'created_by' => 'shikakumo-preregistration', 'files' => ['content.json', ...array_keys($images)],
-                'expected_counts' => ['questions' => 1, 'exam_questions' => 1]
-                    + ($assets === [] ? [] : ['media_assets' => count($assets)]),
+                'expected_counts' => $counts + ($assets === [] ? [] : ['media_assets' => count($assets)]),
             ],
-            'questions' => [$question], 'exam_questions' => [$inclusion],
-        ] + ($assets === [] ? [] : ['media_assets' => $assets]))] + $images);
-        $plan = new ImportPlan($db, $package, draftRegistration: true, allowNewImages: $assets !== []);
+            'questions' => array_column($members, 'question'),
+            'exam_questions' => array_column($members, 'inclusion'),
+        ] + ($group === null ? [] : ['question_groups' => [$group]])
+          + ($assets === [] ? [] : ['media_assets' => array_values($assets)]);
+        $package = ImportPackage::validateFiles(
+            ['content.json' => self::encode($document)] + $images,
+            allowGroups: $group !== null,
+        );
+        $plan = new ImportPlan(
+            $db,
+            $package,
+            draftRegistration: true,
+            allowNewImages: $assets !== [],
+            allowNewGroups: $group !== null,
+        );
         QueueDocument::check(!$plan->counts['errors'] && !$plan->counts['warnings'], 'draft_conflict');
         if ($images !== []) {
             QueueDocument::check($files !== null, 'aut017_media_storage');
             $files->putImages($package);
         }
-        $hashes = $plan->apply();
+
+        return [$plan, $plan->apply()];
+    }
+
+    /**
+     * @param array<string,mixed> $binding
+     * @param array<string,mixed> $member
+     * @param array<string,string> $hashes
+     * @return array<string,mixed>
+     */
+    private static function registeredMember(
+        Connection $db,
+        array $binding,
+        array $member,
+        ImportPlan $plan,
+        array $hashes,
+    ): array {
+        $question = $member['question'];
+        $inclusion = $member['inclusion'];
+        $row = $member['row'];
+        $figures = [...($row['figures'] ?? []), ...($row['shared_material']['figures'] ?? [])];
+        $hashesByCode = array_combine(
+            array_column(array_column($figures, 'asset'), 'code'),
+            array_column(array_column($figures, 'bytes'), 'sha256'),
+        );
         $local = $question['local_id'];
         $code = $plan->questionCode($local);
         $target = ReviewTarget::inspectDraft($db, [
@@ -281,7 +396,8 @@ final class Aut017Registration
         sort($expectedDomains, SORT_STRING);
         QueueDocument::check(
             ($hashes[$code . '/1'] ?? null) === $target['digest'] && !$target['similar']
-            && $target['has_media'] === ($assets !== [])
+            && $target['has_media'] === ($figures !== [])
+            && isset($target['group_id']) === isset($member['group'])
             && Aut017Quality::same($target['media_hashes'] ?? [], $hashesByCode)
             && $target['registration_digest'] === QuestionContent::registrationDigest($question)
             && $domains === $expectedDomains
@@ -304,7 +420,11 @@ final class Aut017Registration
             'import_version_no' => 1, 'content_hash' => $target['registration_digest'],
             'knowledge' => $question['knowledge'],
             'domains' => $domains,
-        ] + ($assets === [] ? [] : ['media_hashes' => $hashesByCode]);
+        ] + ($figures === [] ? [] : ['media_hashes' => $hashesByCode])
+            + (isset($member['group']) ? ['group' => [
+                'code' => $member['group']['code'], 'position' => $target['group_position'],
+                'material_sha256' => $row['shared_material']['material_sha256'],
+            ]] : []);
         $fields = ['checks', 'recommendations', 'major_defects', 'suitability_evidence'];
         $review = array_intersect_key($output, array_flip($fields)) + [
             'target' => $claim, 'decision' => 'PASS', 'reviewed_at' => $row['review']['received_at'],
