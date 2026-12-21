@@ -10,6 +10,99 @@ use App\Service\Content\ImportPackage;
 
 final class Aut017Plan
 {
+    public const GROUP_LIMIT = 5;
+
+    /**
+     * Find the closest realizable number of grouped slots. Ties prefer fewer grouped slots,
+     * then the configured size order. Only a 100% setting requires every slot to be grouped.
+     *
+     * @param array<string,mixed> $settings
+     * @return list<int>|null Group sizes, or null when an all-group reservation cannot be made.
+     */
+    public static function groupSizes(int $count, array $settings): ?array
+    {
+        $groups = $settings['question_groups'] ?? [];
+        $percentage = $groups['percentage'] ?? 0;
+        if ($percentage === 0) {
+            return [];
+        }
+        $partitions = [[]];
+        $best = 0;
+        for ($number = 1; $number <= $count; $number++) {
+            foreach ($groups['sizes'] as $size) {
+                if (isset($partitions[$number - $size])) {
+                    $partitions[$number] = [$size, ...$partitions[$number - $size]];
+                    break;
+                }
+            }
+            if (
+                isset($partitions[$number]) && abs($number * 100 - $percentage * $count)
+                < abs($best * 100 - $percentage * $count)
+            ) {
+                $best = $number;
+            }
+        }
+
+        return $percentage === 100 ? ($partitions[$count] ?? null) : $partitions[$best];
+    }
+
+    /** @param array<string,mixed> $settings */
+    public static function reservationError(int $count, array $settings): ?string
+    {
+        $sizes = self::groupSizes($count, $settings);
+
+        return match (true) {
+            $sizes === null => 'aut017_group_count',
+            $sizes !== [] && $count > self::GROUP_LIMIT => 'aut017_group_limit',
+            Aut017Media::rule($settings) === Aut017Media::RULE && $count > Aut017Media::PILOT_LIMIT
+                => 'aut017_media_limit',
+            default => null,
+        };
+    }
+
+    /** Translate reservation constraints for input errors and issue history. */
+    public static function reservationMessage(string $reason): string
+    {
+        return match ($reason) {
+            'aut017_group_count' => '指定問数を承認済みの大問の小問数で構成できません。',
+            'aut017_group_limit' => '大問を含む依頼は、小問と独立問題を合わせて5問以内にしてください。',
+            'aut017_media_limit' => '画像必須形式を含む設定は、1回の依頼を5問以内にしてください。',
+            default => '制作問数を確認してください。',
+        };
+    }
+
+    /** @param array<string,mixed> $request */
+    public static function verifyGroups(array $request): void
+    {
+        $plan = $request['plan'];
+        $settings = $request['settings'];
+        $sizes = self::groupSizes($request['question_count'], $settings);
+        QueueDocument::check(self::reservationError($request['question_count'], $settings) === null
+            && $sizes !== null && count($plan) === $request['question_count'], 'aut017_group_plan');
+        $offset = 0;
+        foreach ($sizes as $index => $size) {
+            $head = $plan[$offset];
+            for ($position = 1; $position <= $size; $position++) {
+                $slot = $plan[$offset++];
+                QueueDocument::check(($slot['group'] ?? null) == [
+                    'id' => 'g-' . ($index + 1), 'size' => $size, 'position' => $position,
+                ] && $slot['format_code'] === $head['format_code']
+                  && $slot['allocation'] === $head['allocation'], 'aut017_group_plan');
+            }
+        }
+        $formats = array_column($settings['formats'], null, 'code');
+        foreach ($plan as $index => $slot) {
+            $allocation = $settings['allocations'][$slot['allocation'] - 1] ?? null;
+            QueueDocument::check(
+                $slot['number'] === $index + 1
+                && ($index < $offset || !isset($slot['group']))
+                && $allocation !== null && isset($formats[$slot['format_code']])
+                && in_array($slot['format_code'], $allocation['format_codes'] ?? array_keys($formats), true),
+                'aut017_group_plan',
+            );
+        }
+    }
+
     /**
      * Recheck the persisted settings with the catalog input contract.
      *
@@ -94,11 +187,15 @@ final class Aut017Plan
      *
      * @param array<string,mixed> $settings Verified settings.
      * @param array<string,int> $counts Active inclusions by knowledge item.
-     * @return list<array{number:int,format_code:string,allocation:int,media?:string}>
+     * @return list<array<string,mixed>>
      */
     public static function generate(int $count, array $settings, array $counts): array
     {
         QueueDocument::check($count >= 1 && $count <= 500, 'aut017_limit');
+        $error = self::reservationError($count, $settings);
+        QueueDocument::check($error === null, $error ?? 'aut017_limit');
+        $groups = self::groupSizes($count, $settings) ?? [];
+        $sizes = [...$groups, ...array_fill(0, $count - array_sum($groups), 1)];
         $formats = $settings['formats'];
         $allocations = $settings['allocations'];
         $formatWeights = new WeightedAllocation(array_column($formats, 'weight'));
@@ -116,13 +213,25 @@ final class Aut017Plan
         }
         $plan = [];
         $media = Aut017Media::rule($settings) === Aut017Media::RULE;
-        for ($number = 1; $number <= $count; $number++) {
-            $format = $formatWeights->next();
+        foreach ($sizes as $index => $size) {
+            $format = $formatWeights->next(size: $size);
             $countsForFormat = array_map(static fn(string $item): int => $counts[$item], $knowledge[$format]);
-            $slot = $weights[$format]->next($countsForFormat);
-            $counts[$knowledge[$format][$slot]]++;
-            $target = ['number' => $number, 'format_code' => $formats[$format]['code'], 'allocation' => $slot + 1];
-            $plan[] = $media ? $target + ['media' => $formats[$format]['media'] ?? Aut017Media::NONE] : $target;
+            $slot = $weights[$format]->next($countsForFormat, $size);
+            $counts[$knowledge[$format][$slot]] += $size;
+            for ($position = 1; $position <= $size; $position++) {
+                $target = [
+                    'number' => count($plan) + 1,
+                    'format_code' => $formats[$format]['code'],
+                    'allocation' => $slot + 1,
+                ];
+                if ($media) {
+                    $target['media'] = $formats[$format]['media'] ?? Aut017Media::NONE;
+                }
+                if ($size > 1) {
+                    $target['group'] = ['id' => 'g-' . ($index + 1), 'size' => $size, 'position' => $position];
+                }
+                $plan[] = $target;
+            }
         }
 
         return $plan;

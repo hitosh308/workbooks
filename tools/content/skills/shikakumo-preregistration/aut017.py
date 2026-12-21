@@ -13,11 +13,13 @@ import batch
 import contract as c
 import produce as p
 from aut017_input import (
-    Capacity, Day, IDENTITY, JSON_LIMIT, JST, LIMIT, MEDIA_RULE, RESOURCES,
+    Capacity, Day, IDENTITY, JSON_LIMIT, JST, LIMIT, GROUP_COMPARISON, MEDIA_RULE, RESOURCES,
+    contract_version,
     connector_file, drive_check, observed_file, schema, within,
 )
 import aut017_quality as quality
 import aut017_media as media
+import aut017_groups as question_groups
 import aut017_comparison_media as visual_media
 
 ZIP_MIME = "application/zip"
@@ -59,21 +61,27 @@ def outcome(slot, history):
     return {"number": slot, "state": latest["state"], "reason": latest["reason"]}
 
 
-def completion(binding, slots, history, load_image=None):
+def completion(binding, slots, history, load_image=None, plan=()):
     accepted = [history[row["number"]][-1] for row in slots if row["state"] == "PASS"]
     if not accepted:
         return None
     count = len(accepted)
-    version = 2 if binding["quality_rule"] == MEDIA_RULE else 1
-    figures = [figure for row in accepted for figure in row.get("figures", [])]
-    images = {figure["asset"]["file"]: load_image(figure) for figure in figures}
-    within(count * 2 + len(figures) <= 1000 and len(images) <= 100, "S050 row or image limit")
+    version = contract_version(binding["quality_rule"])
+    figures = {figure["asset"]["file"]: figure for row in accepted for figure in question_groups.figures(row)}
+    images = {name: load_image(figure) for name, figure in figures.items()}
+    groups = question_groups.projection(binding, plan, accepted)
+    members = sum(len(group["members"]) for group in groups)
+    within(count * 2 + len(figures) + len(groups) + members <= 1000 and len(images) <= 100, "S050 row or image limit")
     document = {"manifest": {"package_id": binding["attempt_id"], "schema_version": "1.0",
                             "created_at": binding["started_at"], "created_by": "shikakumo-preregistration",
                             "files": ["content.json"], "expected_counts": {"questions": count, "exam_questions": count}},
                 "questions": [row["question"] for row in accepted], "exam_questions": [row["inclusion"] for row in accepted]}
+    if version == 3:
+        document["manifest"]["schema_version"] = "1.1"
+        document["question_groups"] = groups
+        document["manifest"]["expected_counts"].update(question_groups=len(groups), group_members=members)
     if figures:
-        document["media_assets"] = [figure["asset"] for figure in figures]
+        document["media_assets"] = [figure["asset"] for figure in figures.values()]
         document["manifest"]["files"].extend(images)
         document["manifest"]["expected_counts"]["media_assets"] = len(figures)
     schema("content/import.schema.json", document)
@@ -122,6 +130,23 @@ def produced_rows(history, slots, visual=False):
                 if visual:
                     draft["comparison_version"] = {"local_id": draft["local_id"], "revision": record["revision"],
                                                    "sha256": record["question_sha256"]}
+            if "group" in slots[number]:
+                if "shared_material" in record:
+                    shared = record["shared_material"]
+                    authored = record["author"]["output"]["shared_material"]
+                    draft = draft | {"shared_material": c.fields(shared, ("body", "media", "material_sha256"))}
+                    if shared["figures"]:
+                        draft["comparison_media"] = draft.get("comparison_media", []) + [
+                            {"sha256": figure["bytes"]["sha256"], "data": spec["data"]}
+                            for figure, spec in zip(shared["figures"], authored["figures"])
+                        ]
+                    draft["comparison_version"] = {"local_id": record["question"]["local_id"],
+                                                   "revision": record["revision"],
+                                                   "sha256": record["question_sha256"]}
+                else:
+                    draft = draft | {"shared_material": {"body": "", "media": []}}
+                    draft.pop("comparison_version", None)
+                    draft.pop("comparison_media", None)
             rows[number] = draft | {"learning_goal": slots[number]["allocation"]["learning_goal"]}
             break
     return rows
@@ -155,7 +180,7 @@ def hold_slots(slots, history):
 
 
 def evidence(binding, result, documents, completed, receipt):
-    version = 2 if binding["quality_rule"] == MEDIA_RULE else 1
+    version = contract_version(binding["quality_rule"])
     schema_name = f"content/aut017-evidence-{version}.schema.json"
     summary = {"format": f"aut017-result-{version}", "binding": binding} | result
     summary_raw = c.json_bytes(summary)
@@ -192,7 +217,8 @@ def publication(root, day, simulated=False):
               "shared support is stale or future-dated")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     rows = day.rows
-    if any(request.get("media_comparison") == visual_media.VERSION for request, _, _ in day.requests):
+    if any(request.get("media_comparison") in (visual_media.VERSION, GROUP_COMPARISON)
+           for request, _, _ in day.requests):
         originals = day.support[3].get("registered_images", {})
         registry = visual_media.registered_images(originals)
         catalog = {row["code"]: row for row in day.support[1].get("media_assets", [])}
@@ -278,7 +304,9 @@ class Work:
         spec = p.load(root / "requests" / f"{ident}.json")
         self.request, self.catalog = spec["request"], spec["catalog"]
         self.folder = self.request["submission"]["folder_id"]
-        self.visual = self.request.get("media_comparison") == visual_media.VERSION
+        self.group_contract = self.request.get("media_comparison") == GROUP_COMPARISON
+        self.visual = self.group_contract or self.request.get("media_comparison") == visual_media.VERSION
+        self.groups = question_groups.membership(self.request["plan"])
         self.prefix = f"aut017-{ident}-"
         self.binding = c.fields(self.request, ("environment", "production_date", *IDENTITY)) | {
             "request_zip_sha256": spec["original"], "originals": day["originals"], "started_at": day["started_at"],
@@ -295,7 +323,7 @@ class Work:
             self.slots[str(row["number"])] = {
                 "number": row["number"], "format": fmt,
                 "allocation": settings["allocations"][row["allocation"] - 1],
-            }
+            } | ({"group": row["group"]} if "group" in row else {})
 
     def state_file(self, name):
         return self.home / (name + ".json")
@@ -344,8 +372,7 @@ class Work:
         if stage == "solve":
             figures = (image for item in data.values() for image in item.get("images", []))
         else:
-            figures = (image for item in data["items"].values()
-                       for key in ("blind", "disclosure") for image in item.get("quality", {}).get(key, {}).get("images", []))
+            figures = (image for item in data["items"].values() for image in quality.review_images(item.get("quality", {})))
             if self.visual:
                 images.update(self.comparison_attachments(data))
         for image in figures:
@@ -438,6 +465,17 @@ class Work:
                 drafts[number] = quality.freeze(self.request, self.slots[number], revision,
                                                  event_item(event, response[number], target=item),
                                                  previous.get(number), attempt, self.store_image)
+        for numbers in self.groups.values():
+            members = [drafts[str(n)] for n in numbers if str(n) in drafts]
+            if members and (len(members) != len(numbers)
+                            or any("shared_material" not in row or row["shared_material"] != members[0].get("shared_material")
+                                   for row in members)):
+                for row in members:
+                    if "author" not in row:
+                        continue
+                    for key in ("shared_material", "question", "inclusion", "question_sha256", "blind", "mapping", "figures"):
+                        row.pop(key, None)
+                    row.update(state="FAIL", reason="group material or member is missing or inconsistent")
         review_contexts = p.load(self.state_file("review-contexts-1")) if revision == 2 else []
         c.require(not set(authors.values()) & set(review_contexts), "author reused an independent review context")
         write(self.state_file(f"author-contexts-{revision}"), sorted(set(authors.values()) | set(preceding)))
@@ -445,7 +483,7 @@ class Work:
         blind = {number: row["blind"] for number, row in drafts.items()
                  if "blind" in row and row.get("state") != "FAIL"}
         return self.deliver("solve", revision, {
-            group: {row["question_id"]: row for row in entries.values()} for group, entries in grouped(blind).items()
+            group: {row["question_id"]: row for row in entries.values()} for group, entries in self.review_groups(blind).items()
         })
 
     def seal(self, revision, events):
@@ -481,19 +519,39 @@ class Work:
         self.save_records(revision, "sealed", frozen)
         write(self.state_file(f"review-contexts-{revision}"), sorted(isolated))
         write(self.state_file(f"reviewers-{revision}"), reviewers)
-        for row in frozen.values():
-            if "answer" in row:
+        blocked = {str(n) for numbers in self.groups.values()
+                   if any("answer" not in frozen.get(str(n), {}) for n in numbers) for n in numbers}
+        for number, row in frozen.items():
+            if "answer" in row and number not in blocked:
                 row["disclosure"] = quality.disclose(row)
+            elif "answer" in row:
+                row.update(state="HELD", reason="another member has no fixed independent answer")
         self.save_records(revision, "disclosed", frozen)
         history = self.history(revision, "disclosed")
-        return self.comparisons("review", revision, history, [n for n, row in frozen.items() if "answer" in row])
+        return self.comparisons("review", revision, history, [n for n, row in frozen.items() if "disclosure" in row])
+
+    def review_groups(self, rows):
+        return {number: {number: row} for number, row in rows.items()} if self.groups else grouped(rows)
+
+    def review_peers(self, key, history):
+        group = self.slots[key].get("group")
+        if not group:
+            return None
+        peers = []
+        for i, number in enumerate(self.groups[group["id"]], 1):
+            row = history[str(number)][-1]
+            peers.append({"position": i, "question": row["question"], "images": [
+                c.fields(figure["asset"], ("file", "code")) | figure["bytes"] for figure in row.get("figures", [])
+            ]})
+        return peers
 
     def shared(self):
         base = c.parse(read(self.root / "population.json", 100 * c.MIB), bounded=False)
         if self.visual:
             base = {ident: (row | row.get("visual_media", {})) if ident.startswith("registered/")
                     else visual_media.produced(row) for ident, row in base.items()}
-        shared = quality.Population(base, self.binding["quality_rule"] == MEDIA_RULE, self.visual)
+        shared = quality.Population(base, self.group_contract or self.binding["quality_rule"] == MEDIA_RULE, self.visual,
+                                    self.group_contract)
         for ident in self.day["requests"][:self.request["order"] - 1]:
             home = self.root / ident
             confirmed = p.load(home / "confirmed.json")
@@ -509,12 +567,12 @@ class Work:
         existing = produced_rows({int(k): v for k, v in history.items()}, slots, self.visual)
         shared = self.shared()
         local = quality.Population({str(k): visual_media.produced(v) if self.visual else v
-                                    for k, v in existing.items()}, shared.with_media, self.visual)
+                                    for k, v in existing.items()}, shared.with_media, self.visual, self.group_contract)
         pool = shared.rows | local.rows
         official = p.load(self.state_file("official"))["scope"]
         published = {key: row for key, row in official.items() if row["scope"]["status"] == "PUBLISHED"}
         declarations, prompts = {}, {}
-        for group, selected in grouped({key: history[key][-1] for key in targets}).items():
+        for group, selected in self.review_groups({key: history[key][-1] for key in targets}).items():
             items, candidates = {}, {}
             for key, row in selected.items():
                 matches = shared.candidates(key, local)
@@ -529,11 +587,13 @@ class Work:
                 declarations[key] = declaration
                 item = {"candidate_ids": list(matches)}
                 if phase == "review":
-                    item["quality"] = quality.review_input(row, self.request, self.slots[key], self.catalog)
+                    item["quality"] = quality.review_input(row, self.request, self.slots[key], self.catalog,
+                                                            self.review_peers(key, history))
                 else:
                     item["target"] = local.rows[key]
                 if "media_evidence" in declaration:
                     item["media_evidence"] = declaration["media_evidence"]
+                if self.group_contract or "media_evidence" in declaration:
                     item["target"] = local.rows[key]
                 if "EXACT" not in matches.values():
                     candidates.update({ident: pool[ident] for ident in matches})
@@ -575,7 +635,9 @@ class Work:
                     refs = claims.get("sources", []) if isinstance(claims, dict) else []
                     refs = {(x.get("url"), x.get("reference_location")) for x in refs if isinstance(x, dict)}
                     access = [obs for obs in event.get("observations", []) if (obs["url"], obs["location"]) in refs]
-                    current[key] = row = quality.evaluate_review(row, event_item(event, output["quality"], access, target=target), self.catalog)
+                    current[key] = row = quality.evaluate_review(
+                        row, event_item(event, output["quality"], access, target=target), self.catalog, target["quality"],
+                    )
                 declaration = declarations[key]
                 if row["state"] == "PASS":
                     official = delivered["official"]
@@ -598,7 +660,16 @@ class Work:
             return self.hold(common)
         if revision == 1:
             failed = {key: row for key, row in current.items() if row["state"] == "FAIL"}
-            return self.authoring(2, failed, current) if failed else self.finish()
+            for numbers in self.groups.values():
+                keys = [str(n) for n in numbers]
+                if any("author" in current.get(key, {}) for key in keys) and any(
+                    current[key]["state"] != "PASS" for key in keys
+                ):
+                    failed.update({key: current[key] for key in keys})
+                else:
+                    for key in keys:
+                        failed.pop(key, None)
+            return self.authoring(2, sorted(failed, key=int), current) if failed else self.finish()
         initial = self.records(1, "reviewed")
         checks = [key for key in initial.keys() - current.keys() if initial[key]["state"] == "PASS"]
         pending = self.comparisons("recheck", 2, history, sorted(checks, key=int))
@@ -648,8 +719,9 @@ class Work:
                     for key, revision in rows.items()]
         if reason:
             hold_slots(statuses, rows)
+        question_groups.status(self.groups, statuses)
         try:
-            completed = completion(binding, statuses, rows, self.figure_bytes)
+            completed = completion(binding, statuses, rows, self.figure_bytes, self.request["plan"])
         except (Capacity, RuntimeError) as error:
             reason = str(error)
             hold_slots(statuses, rows)
@@ -675,7 +747,7 @@ class Work:
         for number, revisions in rows.items():
             for row in revisions:
                 documents[f"slots/{number}/{row['revision']}.json"] = c.json_bytes(row)
-                for figure in row.get("figures", []):
+                for figure in question_groups.figures(row):
                     documents[figure["asset"]["file"]] = self.figure_bytes(figure)
         result = quality_summary(statuses, rows, reason)
         try:
@@ -755,6 +827,8 @@ def population_evidence(shared, day):
     method = "nfkc-casefold-bigram-jaccard-55-media-v1" if shared.with_media else batch.METHOD
     if shared.visual:
         method = visual_media.METHOD
+    if shared.grouped:
+        method = "nfkc-casefold-bigram-jaccard-55-group-v1"
     return {"method": method, "count": len(shared.rows), "sha256": c.digest(shared.hashes),
             "registered": day["support"]["counts"]["questions"],
             "prior": sum(key.startswith("prior/") for key in shared.rows),

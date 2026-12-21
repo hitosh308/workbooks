@@ -140,6 +140,7 @@ final class AutPublication
                         [$target, $basis] = $this->inspect($receipt, $row, false);
                         $this->requireWorkflow($target, false);
                         $row['basis'] = $basis;
+                        $row['group_id'] = $target['group_id'] ?? null;
                         $state = 'pending';
                         if ($owner) {
                             $candidates[$version . ':' . $basis['revision']] = [
@@ -419,7 +420,7 @@ final class AutPublication
             && (int)$job['revision_no'] === $binding['profile_revision']
             && $job['settings_hash'] === $binding['profile_sha256']
             && Aut017Quality::same(array_intersect_key($binding, $entry), array_diff_key($entry, ['request' => true]))
-            && in_array($binding['quality_rule'], [AutQualityRule::BATCH, Aut017Media::RULE], true)
+            && in_array($binding['quality_rule'], [AutQualityRule::BATCH, Aut017Media::RULE, Aut017Groups::RULE], true)
             && $binding['verification'] === 'AI_WORK_PROCESS'
             && $conditions['day_sha256'] === $binding['originals']['day_zip']['sha256']
             && $conditions['queue_file']['sha256Checksum'] === $binding['originals']['queue']['sha256']
@@ -633,7 +634,13 @@ final class AutPublication
             throw new AdminDenied('問題の現在状態は「' . $member['status'] . '」です。下書きを選び直してください。', 409);
         }
         $version = (int)$member['question_version_id'];
-        $target = ReviewTarget::inspectAut($this->db, $identity, $lock);
+        $groupContract = $receipt['format'] === Aut017Registration::FORMAT
+            && $receipt['rule_version'] === Aut017Groups::RULE;
+        $target = ReviewTarget::inspectAut($this->db, $identity, $lock, $groupContract);
+        AutContentPackage::require(
+            Aut017Quality::same($claim['group'] ?? null, $target['group_claim'] ?? null),
+            '大問の共通資料・所属順が登録前レビューと一致しません。',
+        );
         $reviewed = AutContentPackage::instant($review['reviewed_at']);
         $registered = AutContentPackage::instant(str_replace(' ', 'T', $receipt['registered_at']) . 'Z');
         if ($target['similar']) {
@@ -647,7 +654,7 @@ final class AutPublication
         }
         $media = $claim['media_hashes'] ?? [];
         $mediaAllowed = $receipt['format'] === Aut017Registration::FORMAT
-            && $receipt['rule_version'] === Aut017Media::RULE;
+            && in_array($receipt['rule_version'], [Aut017Media::RULE, Aut017Groups::RULE], true);
         $lastEdit = max($target['modified'], $target['inclusion_modified']);
         AutContentPackage::require(
             (int)$target['id'] === $version && (int)$target['inclusion'] === (int)$member['exam_question_id']
@@ -674,6 +681,9 @@ final class AutPublication
         );
         $batch = $receipt['rule_version'] === AutQualityRule::BATCH || $mediaAllowed;
         $required = Aut017Media::checks($media !== []);
+        if (isset($target['group_id'])) {
+            array_push($required, ...Aut017Groups::CHECKS);
+        }
         if ($receipt['format'] === Aut017Registration::FORMAT) {
             $checks = array_column($review['checks'], 'result', 'check_code');
             AutContentPackage::require(
@@ -714,7 +724,8 @@ final class AutPublication
                 'residual_major_defects' => ['passed' => 0, 'registration' => 0, 'publication' => 0],
             ] : ['score' => $review['score']]),
             'major_defects' => $review['major_defects'],
-        ] + ($media === [] ? [] : ['media_hashes' => $media]);
+        ] + ($media === [] ? [] : ['media_hashes' => $media])
+            + (isset($claim['group']) ? ['group' => $claim['group']] : []);
         $basis['revision'] = ImportPackage::digest([$basis, $target]);
 
         return [$target, $basis];

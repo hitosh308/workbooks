@@ -7,6 +7,7 @@ import batch
 import contract as c
 from aut017_input import Capacity, PNG_REQUIRED, schema, validate_markdown
 import aut017_media as media
+import aut017_groups as groups
 
 STATUSES = {"PASS", "FAIL", "NOT_CHECKED"}
 
@@ -19,13 +20,13 @@ def check_shape(value, keys, error):
     c.require(isinstance(value, dict) and value.keys() == set(keys), error)
 
 
-def project(request, slot, draft):
+def project(request, slot, draft, shared=False):
     fmt, allocation = slot["format"], slot["allocation"]
     check_shape(draft, c.CONTENT_FIELDS, "S050 draft shape")
     number = slot["number"]
     question = draft | {"local_id": f"P{number:04}", "version_no": 1, "certification": request["certification"]}
     schema("content/import.schema.json#/$defs/question", question)
-    c.require(draft["question_type"] == fmt["question_type"] and bool(draft["media"]) == (fmt.get("media") == PNG_REQUIRED)
+    c.require(draft["question_type"] == fmt["question_type"] and bool(draft["media"] or shared) == (fmt.get("media") == PNG_REQUIRED)
               and draft["knowledge"] == allocation["knowledge_code"] and draft["difficulty"] == allocation["difficulty"]
               and draft["required_selection_count"] == fmt["required_selection_count"], "question outside fixed plan")
     choices = draft["choices"]
@@ -66,10 +67,12 @@ def seal(blind, envelope):
     return {"input": blind, "response": envelope, "sha256": c.digest(envelope), "fixed_at": c.now()}
 
 
-def valid_review(review, has_images=False):
+def valid_review(review, has_images=False, grouped=False):
     extra_fields = ("images_seen",) if has_images else ()
     check_shape(review, (*batch.REVIEW_FIELDS, "rights", *extra_fields), "quality response fields")
     required = batch.CHECKS | media.CHECKS if has_images else batch.CHECKS
+    if grouped:
+        required = required | groups.CHECKS
     rows = review["checks"]
     c.require(isinstance(rows, list) and len(rows) == len(required), "required quality checks")
     for row in rows:
@@ -139,7 +142,7 @@ def author_input(request, slot, catalog, previous):
     }
     if previous:
         # Keep comparison originals and official materials outside the author's context.
-        data["revision"] = {"draft": previous["author"]["output"], "reason": previous["reason"],
+        data["revision"] = {"draft": previous.get("author", {}).get("output"), "reason": previous["reason"],
                             "findings": previous.get("revision_findings", [])}
     return data
 
@@ -149,14 +152,20 @@ def freeze(request, slot, revision, event, previous, attempt=None, store=None):
     try:
         authored = event["output"]
         figures = []
-        if slot["format"].get("media") == PNG_REQUIRED:
-            check_shape(authored, (*c.CONTENT_FIELDS, "figures"), "S050 draft and figures shape")
-            draft, figures, images = media.freeze(authored, attempt, slot["number"], revision)
+        group = slot.get("group")
+        shared = None
+        question_draft = authored
+        if group:
+            shared = groups.freeze(authored["shared_material"], attempt, group, revision, store)
+            question_draft = {key: value for key, value in authored.items() if key != "shared_material"}
+        if "figures" in question_draft:
+            check_shape(question_draft, (*c.CONTENT_FIELDS, "figures"), "S050 draft and figures shape")
+            draft, figures, images = media.freeze(question_draft, attempt, slot["number"], revision)
         else:
-            draft = authored
-        question, inclusion = project(request, slot, draft)
+            draft = question_draft
+        question, inclusion = project(request, slot, draft, shared and shared["media"])
         if figures:
-            visible, _ = media.presentation(question, figures)
+            visible, _ = media.presentation(question, figures, shared_visible=bool(shared and shared["figures"]))
             for name, png in images.items():
                 store(name, png)
     except Capacity as error:
@@ -169,7 +178,14 @@ def freeze(request, slot, revision, event, previous, attempt=None, store=None):
     record["blind"], record["mapping"] = blind_input(question)
     if figures:
         record["blind"]["images"] = visible
-    if previous and (previous.get("question_sha256") == record["question_sha256"]
+    if shared:
+        record["shared_material"] = shared
+        record["blind"]["shared_material"] = {
+            "body": shared["body"], "sha256": groups.digest(shared),
+        }
+        if shared["figures"]:
+            record["blind"].setdefault("images", []).extend(groups.images(shared))
+    if previous and not shared and (previous.get("question_sha256") == record["question_sha256"]
                      or figures and previous["author"]["output"] == authored):
         record.pop("blind")
         record.pop("mapping")
@@ -185,27 +201,46 @@ def disclose(record):
                     for ident, row in zip(record["mapping"], question["choices"])],
     }
     if "figures" in record:
-        _, disclosure["images"] = media.presentation(question, record["figures"])
+        _, disclosure["images"] = media.presentation(
+            question, record["figures"], shared_visible=bool(record.get("shared_material", {}).get("figures")),
+        )
     return disclosure
 
 
-def review_input(record, request, slot, catalog):
+def review_input(record, request, slot, catalog, peers=None):
     question = record["question"]
+    grouped = "shared_material" in record
+    checks = batch.CHECKS | media.CHECKS if groups.figures(record) else batch.CHECKS
+    if grouped:
+        checks = checks | groups.CHECKS
     return c.fields(request, ("certification", "exam")) | {
         "blind": record["blind"], "answer": record["answer"]["response"]["output"],
         "disclosure": record["disclosure"], "slot": slot, "sources": question["sources"],
         "source_catalog": [catalog[key] for key in dict.fromkeys(row["code"] for row in question["sources"])],
-        "checks": sorted(batch.CHECKS | media.CHECKS) if question["media"] else sorted(batch.CHECKS),
+        "checks": sorted(checks),
     } | ({"figures": record["author"]["output"]["figures"],
-          "media_assets": [figure["asset"] for figure in record["figures"]]} if question["media"] else {})
+          "media_assets": [figure["asset"] for figure in record["figures"]]} if question["media"] else {}) | (
+        {"group_review": peers, "shared_material": record["shared_material"],
+         "shared_source": record["author"]["output"]["shared_material"]} if grouped else {})
 
 
-def evaluate_review(record, event, catalog):
+def review_images(prompt):
+    return [image for key in ("blind", "disclosure") for image in prompt.get(key, {}).get("images", [])] + [
+        image for peer in prompt.get("group_review", []) for image in peer["images"]
+    ]
+
+
+def evaluate_review(record, event, catalog, prompt=None):
     record["review"] = event
     review = event["output"]
-    has_images = bool(record["question"]["media"])
-    valid_review(review, has_images)
-    if has_images and not media.seen([*record["blind"]["images"], *record["disclosure"]["images"]], review):
+    has_images = bool(groups.figures(record))
+    try:
+        valid_review(review, has_images, "shared_material" in record)
+    except (KeyError, TypeError, ValueError) as error:
+        if "shared_material" not in record:
+            raise
+        return record | {"state": "HELD", "reason": str(error)}
+    if has_images and not media.seen(review_images(prompt or record), review):
         return record | {"state": "HELD", "reason": "quality reviewer could not view every fixed image"}
     rights = batch.source_issues(record["question"], review["rights"], record["fixed_at"], event["received_at"],
                                  {key: row["url"] for key, row in catalog.items()})
@@ -235,17 +270,22 @@ def evaluate_review(record, event, catalog):
 
 
 class Population:
-    def __init__(self, rows, with_media=False, visual=False):
+    def __init__(self, rows, with_media=False, visual=False, grouped=False):
         self.with_media = with_media
         self.visual = visual
+        self.grouped = grouped
         fields = ("body", "knowledge", "learning_goal", "comparison_media") if with_media else (
             "body", "knowledge", "learning_goal",
         )
         if visual:
             fields += ("comparison_version",)
+        choice_fields = ("body",)
+        if grouped:
+            fields += ("shared_material", "question_type", "required_selection_count", "explanation", "sources")
+            choice_fields += ("is_correct", "explanation")
         self.rows = {
             key: c.fields(row, fields) | {
-                "choices": [c.fields(choice, ("body",)) for choice in row["choices"]]
+                "choices": [c.fields(choice, choice_fields) for choice in row["choices"]]
             } for key, row in rows.items()
         }
 
@@ -257,6 +297,15 @@ class Population:
         ]) for key, row in self.rows.items()}
         self.exact = {key: self.exact_visual(row) if visual and "comparison_media" in row else self.keys[key]
                       for key, row in self.rows.items()}
+        self.shared_text = {}
+        if grouped:
+            for key, row in self.rows.items():
+                if "shared_material" in row:
+                    shared = row["shared_material"]
+                    digest = shared.get("material_sha256")
+                    exact = self.exact[key]
+                    self.exact[key] = (*exact, digest) if exact is not None and digest else None
+                    self.shared_text[key] = batch.grams(neutral_image(shared["body"]))
         self.features = {key: (batch.grams(body), batch.grams(" ".join(choices)))
                          for key, (body, choices) in self.keys.items()}
         self.images = {key: {figure["sha256"] for figure in row.get("comparison_media", []) if figure.get("sha256")}
@@ -276,13 +325,14 @@ class Population:
         return c.normalized(replace(row["body"]), [{"body": replace(choice["body"])} for choice in row["choices"]])
 
     def extend(self, rows):
-        added = Population(rows, self.with_media, self.visual)
+        added = Population(rows, self.with_media, self.visual, self.grouped)
         self.rows.update(added.rows)
         self.keys.update(added.keys)
         self.exact.update(added.exact)
         self.features.update(added.features)
         self.hashes.update(added.hashes)
         self.images.update(added.images)
+        self.shared_text.update(added.shared_text)
 
     def candidates(self, key, local):
         body, choices = local.features[key]
@@ -294,7 +344,9 @@ class Population:
                     continue
                 exact = local.exact[key] is not None and local.exact[key] == population.exact[ident]
                 if (local.keys[key] == population.keys[ident] or exact or local.images[key] & population.images[ident]
-                        or batch.similar(body, other_body) or batch.similar(choices, other_choices) or any(
+                        or batch.similar(body, other_body) or batch.similar(choices, other_choices)
+                        or (key in local.shared_text and ident in population.shared_text
+                            and batch.similar(local.shared_text[key], population.shared_text[ident])) or any(
                             row.get(field) is not None and row[field] == population.rows[ident].get(field)
                             for field in ("knowledge", "learning_goal")
                         )):

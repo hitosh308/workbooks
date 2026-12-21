@@ -83,8 +83,16 @@ final class Aut017Archive
         );
         $raw = $files['manifest.json'] ?? '';
         $base = $evidence ? 'evidence' : 'completion';
-        $version = (self::document($raw)['format'] ?? null) === "aut017-$base-2" ? 2 : 1;
+        $version = match (self::document($raw)['format'] ?? null) {
+            "aut017-$base-3" => 3,
+            "aut017-$base-2" => 2,
+            default => 1,
+        };
         $manifest = self::document($raw, $base, version: $version);
+        QueueDocument::check(
+            $version === Aut017Groups::version($manifest['binding']['quality_rule']),
+            'aut017_binding',
+        );
         unset($files['manifest.json']);
         QueueDocument::check(count($files) === count($manifest['files']), 'aut017_zip_members');
         foreach ($manifest['files'] as $name => $reference) {
@@ -117,6 +125,12 @@ final class Aut017Archive
                     $resolver->registerFile(
                         "https://schemas.workbooks.invalid/content/aut017-$name-2.schema.json",
                         dirname(__DIR__, 3) . "/resources/content/aut017-$name-2.schema.json",
+                    );
+                }
+                foreach (['completion', 'evidence', 'request'] as $name) {
+                    $resolver->registerFile(
+                        "https://schemas.workbooks.invalid/content/aut017-$name-3.schema.json",
+                        dirname(__DIR__, 3) . "/resources/content/aut017-$name-3.schema.json",
                     );
                 }
                 $resolver->registerFile(
@@ -152,11 +166,11 @@ final class Aut017Archive
     }
 
     /** @param array<string,string> $images PNG members already read from a bounded archive. */
-    public static function content(string $bytes, array $images = []): ImportPackage
+    public static function content(string $bytes, array $images = [], bool $groups = false): ImportPackage
     {
         self::document($bytes);
         try {
-            return ImportPackage::validateFiles(['content.json' => $bytes] + $images);
+            return ImportPackage::validateFiles(['content.json' => $bytes] + $images, allowGroups: $groups);
         } catch (AdminDenied) {
             throw new DriveFailure('aut017_content');
         }

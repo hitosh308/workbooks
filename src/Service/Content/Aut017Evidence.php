@@ -32,7 +32,8 @@ final class Aut017Evidence
         $manifest = $evidence['manifest'];
         $binding = $manifest['binding'];
         $files = $evidence['files'];
-        $version = $binding['quality_rule'] === Aut017Media::RULE ? 2 : 1;
+        $version = Aut017Groups::version($binding['quality_rule']);
+        $groupContract = $version === 3;
         $result = Aut017Archive::document($files['result.json'], 'evidence', '#/$defs/result', $version);
         QueueDocument::check(Aut017Quality::same($result['binding'], $binding), 'aut017_binding');
         QueueDocument::check($binding['verification'] === 'AI_WORK_PROCESS', 'aut017_simulated');
@@ -40,7 +41,8 @@ final class Aut017Evidence
         $inputs = Aut017Archive::document($files['inputs.json']);
         self::driveObservations($inputs, $binding, $issue);
         $request = $issue['request'];
-        $visual = ($request['media_comparison'] ?? null) === Aut017ComparisonMedia::VERSION;
+        $visual = $groupContract || ($request['media_comparison'] ?? null) === Aut017ComparisonMedia::VERSION;
+        $groups = Aut017Groups::membership($request['plan']);
         $started = $binding['started_at'];
         $sources = array_column($issue['authoring']['sources'], null, 'code');
         QueueDocument::check(
@@ -64,6 +66,14 @@ final class Aut017Evidence
                 'aut017_slots',
             );
             $plan = $request['plan'][$number - 1];
+            if (isset($record['shared_material'])) {
+                QueueDocument::check(
+                    $groupContract && isset($plan['group'], $record['question']),
+                    'aut017_shared_material',
+                );
+                $paths = Aut017Groups::verifyMaterial($record, $binding, $plan['group']['id'], $files);
+                array_push($mediaPaths, ...$paths);
+            }
             if (isset($record['figures'])) {
                 QueueDocument::check(($plan['media'] ?? null) === Aut017Media::REQUIRED, 'aut017_media_plan');
                 Aut017Quality::project($record, $request, $plan);
@@ -71,7 +81,8 @@ final class Aut017Evidence
                 $mediaPaths = [...$mediaPaths, ...$paths];
             } else {
                 QueueDocument::check(
-                    !isset($record['question']) || ($plan['media'] ?? null) !== Aut017Media::REQUIRED,
+                    !isset($record['question']) || ($plan['media'] ?? null) !== Aut017Media::REQUIRED
+                        || !empty($record['shared_material']['figures']),
                     'aut017_media_plan',
                 );
             }
@@ -81,7 +92,7 @@ final class Aut017Evidence
                 $authors[Aut017Quality::event($record['author'], $started)] = true;
             }
             if (isset($record['blind']['question_id'])) {
-                $group = intdiv($number - 1, 10);
+                $group = $groups === [] ? intdiv($number - 1, 10) : $number;
                 $ident = $record['blind']['question_id'];
                 QueueDocument::check(!isset($blind[$revision][$group][$ident]), 'aut017_context');
                 $blind[$revision][$group][$ident] = $record['blind'];
@@ -109,17 +120,19 @@ final class Aut017Evidence
                 );
             }
         }
+        Aut017Groups::verifyRounds($groups, $history);
+        $retries = Aut017Groups::retries($groups, $history);
         $imageFiles = array_filter($files, Aut017Media::path(...), ARRAY_FILTER_USE_KEY);
-        QueueDocument::check(count($imageFiles) === count($mediaPaths)
+        QueueDocument::check(count($imageFiles) === count(array_unique($mediaPaths))
             && !array_diff(array_keys($imageFiles), $mediaPaths), 'aut017_media_reference');
         $contexts = [];
         foreach ($reviewers as $number => $revisions) {
             foreach ($revisions as $revision => $context) {
                 $record = $history[$number][$revision] ?? [];
                 $response = $record['answer']['response'];
-                $group = intdiv($number - 1, 10);
+                $group = $groups === [] ? intdiv($number - 1, 10) : $number;
                 $blindHash = ImportPackage::digest($blind[$revision][$group] ?? []);
-                $round = [$revision, $response['input_sha256'], $response['sent_at'], $response['received_at']];
+                $round = [$revision, $group, $response['input_sha256'], $response['sent_at'], $response['received_at']];
                 QueueDocument::check(!isset($authors[$context])
                     && $blindHash === $response['input_sha256']
                     && (!isset($contexts[$context]) || $contexts[$context] === $round), 'aut017_context');
@@ -138,12 +151,35 @@ final class Aut017Evidence
         }
         $counts = array_fill_keys(['PASS', 'HELD', 'FAIL', 'UNPRODUCED'], 0);
         $accepted = $questions = $inclusions = $producedRevisions = $firstProduced = [];
+        $states = [];
+        foreach ($request['plan'] as $plan) {
+            $number = $plan['number'];
+            $revisions = $history[$number] ?? [];
+            $final = $revisions[2] ?? $revisions[1] ?? [];
+            $state = $final['state'] ?? 'UNPRODUCED';
+            $authored = isset($revisions[1]['author']) || isset($final['author']);
+            if ($result['batch_hold'] !== null) {
+                $state = $authored ? 'HELD' : 'UNPRODUCED';
+            } elseif ($state === 'UNPRODUCED' && $authored) {
+                $state = 'HELD';
+            }
+            $states[$number] = $state;
+        }
+        $states = Aut017Groups::states($groups, $states);
         foreach ($result['slots'] as $i => $slot) {
             $number = $i + 1;
             $revisions = $history[$number] ?? [];
             $plan = $request['plan'][$i];
-            QueueDocument::check($slot['number'] === $number && $plan['number'] === $number
-                && (!isset($revisions[2]) || ($revisions[1]['state'] ?? null) === 'FAIL'), 'aut017_slots');
+            QueueDocument::check(
+                $slot['number'] === $number && $plan['number'] === $number
+                && (!isset($revisions[2]) || ($retries[$number] ?? (($revisions[1]['state'] ?? null) === 'FAIL'))),
+                'aut017_slots',
+            );
+            if (isset($retries[$number]) && isset($revisions[2])) {
+                foreach ($groups[$plan['group']['id']] as $member) {
+                    QueueDocument::check(isset($history[$member][2]), 'aut017_slots');
+                }
+            }
             $final = $revisions[2] ?? $revisions[1] ?? [];
             $initial = $revisions[1] ?? [];
             if (isset($revisions[2]['author'])) {
@@ -153,7 +189,7 @@ final class Aut017Evidence
                     $final['author']['sent_at'],
                 );
                 QueueDocument::check(
-                    !isset($initial['question_sha256'], $final['question_sha256'])
+                    isset($plan['group']) || !isset($initial['question_sha256'], $final['question_sha256'])
                     || $initial['question_sha256'] !== $final['question_sha256'] || $slot['state'] === 'FAIL',
                     'aut017_revision',
                 );
@@ -185,6 +221,9 @@ final class Aut017Evidence
                         ];
                     }
                 }
+                if (isset($plan['group'])) {
+                    $comparisonDraft = Aut017Groups::comparisonDraft($comparisonDraft, $record);
+                }
                 $produced[$number] = $comparisonDraft + [
                     'learning_goal' => $request['settings']['allocations'][$plan['allocation'] - 1]['learning_goal'],
                 ];
@@ -195,12 +234,7 @@ final class Aut017Evidence
             if (isset($final['question']) && ($final['state'] ?? null) !== 'PASS') {
                 Aut017Quality::project($final, $request, $plan);
             }
-            $state = $final['state'] ?? 'UNPRODUCED';
-            if ($result['batch_hold'] !== null) {
-                $state = isset($initial['author']) || isset($final['author']) ? 'HELD' : 'UNPRODUCED';
-            } elseif ($state === 'UNPRODUCED' && isset($initial['author'])) {
-                $state = 'HELD';
-            }
+            $state = $states[$number];
             QueueDocument::check($state === $slot['state']
                 && ($state === 'UNPRODUCED' || isset($initial['author']) || isset($final['author'])), 'aut017_slots');
             $counts[$state]++;
@@ -245,7 +279,8 @@ final class Aut017Evidence
             [$shared, $originals] = self::population($issue, $inputs, $prior);
             $project = static fn(array $row): array => Aut017Comparison::projection(
                 $visual ? Aut017ComparisonMedia::produced($row) : $row,
-                $version === 2,
+                $version >= 2,
+                $groupContract,
             );
             $local = array_map($project, $produced);
             $first = array_map($project, $firstProduced);
@@ -261,14 +296,27 @@ final class Aut017Evidence
             QueueDocument::check($completion !== null && $result['batch_hold'] === null
                 && !isset($inputs['unconfirmed_event']), 'aut017_binding');
             $images = array_filter($completion['files'], Aut017Media::path(...), ARRAY_FILTER_USE_KEY);
-            $package = Aut017Archive::content($completion['files']['content.json'], $images);
+            $package = Aut017Archive::content($completion['files']['content.json'], $images, $groupContract);
             $content = $package->data;
-            $assets = [];
+            $assets = $questionGroups = $groupByNumber = [];
             foreach ($accepted as $record) {
-                $assets = [...$assets, ...array_column($record['figures'] ?? [], 'asset')];
+                foreach ([...($record['figures'] ?? []), ...($record['shared_material']['figures'] ?? [])] as $figure) {
+                    $asset = $figure['asset'];
+                    $assets[$asset['file']] = $asset;
+                }
+            }
+            foreach ($groups as $id => $members) {
+                if (isset($accepted[$members[0]])) {
+                    $group = Aut017Groups::projection($binding, $id, $members, $accepted);
+                    $questionGroups[] = $group;
+                    foreach ($members as $number) {
+                        $groupByNumber[$number] = $group;
+                    }
+                }
             }
             QueueDocument::check(
-                Aut017Quality::same($assets, $content['media_assets'] ?? [])
+                Aut017Quality::same(array_values($assets), $content['media_assets'] ?? [])
+                && !array_diff_key($assets, $images) && !array_diff_key($images, $assets)
                 && count(array_intersect_assoc($images, $imageFiles)) === count($images),
                 'aut017_media_completion',
             );
@@ -278,7 +326,9 @@ final class Aut017Evidence
                 && $content['manifest']['package_id'] === $binding['attempt_id']
                 && $content['manifest']['created_at'] === $started
                 && $content['manifest']['created_by'] === 'shikakumo-preregistration'
-                && count($content) === ($assets === [] ? 3 : 4)
+                && $content['manifest']['schema_version'] === ($groupContract ? '1.1' : '1.0')
+                && count($content) === 3 + (int)($assets !== []) + (int)$groupContract
+                && Aut017Quality::same($content['question_groups'] ?? [], $questionGroups)
                 && Aut017Quality::same($content['questions'], $questions)
                 && Aut017Quality::same($content['exam_questions'], $inclusions),
                 'aut017_completion',
@@ -290,7 +340,13 @@ final class Aut017Evidence
                         $row['author']['sent_at'],
                     );
                     [$question, $inclusion] = Aut017Quality::project($row, $request, $request['plan'][$number - 1]);
-                    $context = Aut017Quality::review($row, $question, $sources, $authors, $started);
+                    $plan = $request['plan'][$number - 1];
+                    $peers = Aut017Groups::reviewPeers(
+                        $groups[$plan['group']['id'] ?? ''] ?? [],
+                        $history,
+                        $row['revision'],
+                    );
+                    $context = Aut017Quality::review($row, $question, $sources, $authors, $started, $peers);
                     $comparison = $row['comparison'] ?? [];
                     $event = $comparison['event'] ?? [];
                     QueueDocument::check(Aut017Quality::event($event, $started) === $context, 'aut017_context');
@@ -310,12 +366,18 @@ final class Aut017Evidence
                         $official,
                         $declaration['media_evidence'] ?? [],
                     );
-                    $slotAssets = array_column($row['figures'] ?? [], 'asset');
+                    $slotAssets = array_column(
+                        [...($row['figures'] ?? []), ...($row['shared_material']['figures'] ?? [])],
+                        'asset',
+                    );
                     $slotImages = array_intersect_key(
                         $images,
                         array_fill_keys(array_column($slotAssets, 'file'), true),
                     );
                     $verified[$number] = compact('question', 'inclusion', 'row', 'slotAssets', 'slotImages');
+                    if (isset($groupByNumber[$number])) {
+                        $verified[$number]['group'] = $groupByNumber[$number];
+                    }
                 } catch (DriveFailure | AdminDenied | TypeError | ValueError $error) {
                     $category = $error instanceof DriveFailure ? $error->category : 'aut017_quality';
                     if (in_array($category, ['aut017_context', 'aut017_timeline'], true)) {
@@ -328,7 +390,18 @@ final class Aut017Evidence
             QueueDocument::check($completion === null && $manifest['completion'] === null, 'aut017_completion');
         }
 
-        return compact('result', 'verified', 'counts', 'errors', 'produced', 'producedRevisions', 'originals');
+        foreach ($groups as $members) {
+            $valid = array_intersect_key($verified, array_fill_keys($members, true));
+            if ($valid !== [] && count($valid) < count($members)) {
+                foreach ($valid as $number => $_) {
+                    unset($verified[$number]);
+                    $errors[$number] = 'aut017_group_held';
+                }
+            }
+        }
+
+        return compact('result', 'verified', 'counts', 'errors', 'produced', 'producedRevisions', 'originals')
+            + ['groups' => $groups];
     }
 
     /**
@@ -428,8 +501,10 @@ final class Aut017Evidence
     private static function population(array $issue, array $inputs, array $earlier): array
     {
         $shared = $originals = [];
-        $withMedia = $issue['request']['quality_rule'] === Aut017Media::RULE;
-        $visual = ($issue['request']['media_comparison'] ?? null) === Aut017ComparisonMedia::VERSION;
+        $groupContract = $issue['request']['quality_rule'] === Aut017Groups::RULE;
+        $withMedia = $groupContract || $issue['request']['quality_rule'] === Aut017Media::RULE;
+        $visual = $groupContract || ($issue['request']['media_comparison'] ?? null) === Aut017ComparisonMedia::VERSION;
+        $materials = Aut017Groups::registeredMaterials($groupContract ? $issue['authoring']['question_groups'] : []);
         $assets = $issue['authoring']['media_assets'] ?? [];
         $hashes = $withMedia && !$visual ? array_column($assets, 'sha256', 'code') : [];
         $catalog = $visual ? array_column($assets, null, 'code') : [];
@@ -441,7 +516,15 @@ final class Aut017Evidence
                 if ($kind === 'registered') {
                     $originals[$row['code'] . '/' . $row['version_no']] =
                         ImportPackage::digest(Aut017Comparison::projection($row));
-                    if ($visual && !empty($row['media']) && QueueDocument::digest($row['content_hash'])) {
+                    $materialId = $row['certification'] . '/' . $row['code'] . '/' . $row['version_no'];
+                    if (isset($materials[$materialId])) {
+                        $row['shared_material'] = $materials[$materialId];
+                        unset($materials[$materialId]);
+                    }
+                    if (
+                        $visual && ($groupContract || !empty($row['media']))
+                        && QueueDocument::digest($row['content_hash'])
+                    ) {
                         $originals[$row['code'] . '/' . $row['version_no']] = 'version:' . $row['content_hash'];
                     }
                     $row = $visual ? Aut017ComparisonMedia::registered($row, $catalog, $registry)
@@ -449,19 +532,21 @@ final class Aut017Evidence
                 } elseif ($visual) {
                     $row = Aut017ComparisonMedia::produced($row);
                 }
-                $shared[$identity] = Aut017Comparison::projection($row, $withMedia);
+                $shared[$identity] = Aut017Comparison::projection($row, $withMedia, $groupContract);
             }
         }
+        QueueDocument::check($materials === [], 'aut017_shared_material');
         $prior = count($issue['comparison']['rows']);
         foreach ($earlier as $id => $row) {
             $shared[$id] = Aut017Comparison::projection(
                 $visual ? Aut017ComparisonMedia::produced($row) : $row,
                 $withMedia,
+                $groupContract,
             );
         }
         QueueDocument::check(Aut017Quality::same($inputs['population'] ?? null, [
-            'method' => $visual ? Aut017ComparisonMedia::METHOD
-                : ($withMedia ? Aut017Comparison::MEDIA_METHOD : Aut017Comparison::METHOD),
+            'method' => $groupContract ? Aut017Groups::METHOD : ($visual ? Aut017ComparisonMedia::METHOD
+                : ($withMedia ? Aut017Comparison::MEDIA_METHOD : Aut017Comparison::METHOD)),
             'count' => count($shared),
             'sha256' => ImportPackage::digest(array_map(ImportPackage::digest(...), $shared)),
             'registered' => count($issue['authoring']['questions']),

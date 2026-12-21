@@ -28,12 +28,14 @@ final readonly class Aut017Inputs
     public function verifyAuthors(): void
     {
         $pair = array_intersect_key($this->request, ['certification' => true, 'exam' => true]);
+        $members = Aut017Groups::membership($this->request['plan']);
+        $retry = Aut017Groups::retries($members, $this->history);
         foreach ([1, 2] as $revision) {
             $groups = $events = [];
             foreach ($this->request['plan'] as $plan) {
                 $number = $plan['number'];
                 $initial = $this->history[$number][1] ?? [];
-                if ($revision === 2 && self::initialState($initial) !== 'FAIL') {
+                if ($revision === 2 && !($retry[$number] ?? (self::initialState($initial) === 'FAIL'))) {
                     continue;
                 }
                 $slot = Aut017Quality::slot($this->request, $plan);
@@ -43,9 +45,9 @@ final readonly class Aut017Inputs
                     'sources' => $this->catalog(array_column($slot['allocation']['evidence'], 'source_code')),
                 ];
                 if ($revision === 2) {
-                    QueueDocument::check(isset($initial['author']['output'], $initial['reason']), 'aut017_input_hash');
+                    QueueDocument::check(array_key_exists('reason', $initial), 'aut017_input_hash');
                     $input['revision'] = [
-                        'draft' => $initial['author']['output'], 'reason' => $initial['reason'],
+                        'draft' => $initial['author']['output'] ?? null, 'reason' => $initial['reason'],
                         'findings' => $initial['revision_findings'] ?? [],
                     ];
                 }
@@ -76,9 +78,16 @@ final readonly class Aut017Inputs
             $row,
             ['reference' => true, 'observed' => true],
         ), $official);
-        $media = $this->binding['quality_rule'] === Aut017Media::RULE;
-        $visual = ($this->request['media_comparison'] ?? null) === Aut017ComparisonMedia::VERSION;
-        $featuresFor = static fn(array $row): array => Aut017Comparison::features($row, $media, $visual);
+        $groupContract = $this->binding['quality_rule'] === Aut017Groups::RULE;
+        $members = Aut017Groups::membership($this->request['plan']);
+        $media = $groupContract || $this->binding['quality_rule'] === Aut017Media::RULE;
+        $visual = $groupContract || ($this->request['media_comparison'] ?? null) === Aut017ComparisonMedia::VERSION;
+        $featuresFor = static fn(array $row): array => Aut017Comparison::features(
+            $row,
+            $media,
+            $visual,
+            $groupContract,
+        );
         $sharedFeatures = array_map($featuresFor, $shared);
         $populations = [1 => $first, 2 => $final];
         $declarations = $features = $hashes = [];
@@ -137,11 +146,16 @@ final readonly class Aut017Inputs
                 }
                 $declarations[$number] = $declaration;
 
-                $group = self::group($number);
+                $group = $members === [] ? self::group($number) : $number;
                 $exact = in_array('EXACT', $matches, true);
                 $item = ['candidate_ids' => $exact ? [] : array_map('strval', array_keys($matches))];
                 if ($review) {
-                    $item['quality'] = $this->qualityInput($row, Aut017Quality::slot($this->request, $plan));
+                    $peers = Aut017Groups::reviewPeers(
+                        $members[$plan['group']['id'] ?? ''] ?? [],
+                        $this->history,
+                        $revision,
+                    );
+                    $item['quality'] = $this->qualityInput($row, Aut017Quality::slot($this->request, $plan), $peers);
                     $comparison = $row['initial_comparison'] ?? $row['comparison'] ?? [];
                     $events[$group][$number] = array_filter([$row['review'] ?? null, $comparison['event'] ?? null]);
                 } else {
@@ -153,6 +167,8 @@ final readonly class Aut017Inputs
                 }
                 if (isset($declaration['media_evidence'])) {
                     $item['media_evidence'] = $declaration['media_evidence'];
+                }
+                if ($groupContract || isset($declaration['media_evidence'])) {
                     $item['target'] = $local[$number];
                 }
                 $groups[$group] ??= ['items' => [], 'candidate_rows' => [], 'official' => $published];
@@ -172,12 +188,16 @@ final readonly class Aut017Inputs
     /**
      * @param array<string,mixed> $row
      * @param array<string,mixed> $slot
+     * @param list<array<string,mixed>> $peers
      * @return array<string,mixed>
      */
-    private function qualityInput(array $row, array $slot): array
+    private function qualityInput(array $row, array $slot, array $peers): array
     {
         $references = $row['question']['sources'];
-        $checks = Aut017Media::checks($row['question']['media'] !== []);
+        $checks = Aut017Media::checks(!empty($row['blind']['images']));
+        if (isset($row['shared_material'])) {
+            array_push($checks, ...Aut017Groups::CHECKS);
+        }
         sort($checks, SORT_STRING);
 
         return array_intersect_key($this->request, ['certification' => true, 'exam' => true]) + [
@@ -185,7 +205,10 @@ final readonly class Aut017Inputs
             'disclosure' => $row['disclosure'], 'slot' => $slot, 'sources' => $references,
             'source_catalog' => $this->catalog(array_column($references, 'code')), 'checks' => $checks,
         ] + (isset($row['figures']) ? ['figures' => $row['author']['output']['figures'],
-            'media_assets' => array_column($row['figures'], 'asset')] : []);
+            'media_assets' => array_column($row['figures'], 'asset')] : []) + (isset($row['shared_material']) ? [
+            'group_review' => $peers, 'shared_material' => $row['shared_material'],
+            'shared_source' => $row['author']['output']['shared_material'],
+        ] : []);
     }
 
     /**

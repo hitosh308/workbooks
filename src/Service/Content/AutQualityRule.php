@@ -27,6 +27,7 @@ final class AutQualityRule
     public const EXAM = '2027-02';
     public const NON_MANUAL_VERSIONS = [
         Cnt122QualityRule::CANDIDATE, AutContentPackage::RULE_VERSION, self::VERSION, self::BATCH, Aut017Media::RULE,
+        Aut017Groups::RULE,
     ];
 
     /** @param array<string,mixed> $identity Completion or committed receipt identity. */

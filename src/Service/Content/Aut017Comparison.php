@@ -14,15 +14,26 @@ final class Aut017Comparison
      * @param array<string,mixed> $row
      * @return array<string,mixed>
      */
-    public static function projection(array $row, bool $withMedia = false): array
+    public static function projection(array $row, bool $withMedia = false, bool $groups = false): array
     {
         $fields = ['body', 'knowledge', 'learning_goal'];
         if ($withMedia) {
             $fields = [...$fields, 'comparison_media', 'comparison_version'];
         }
 
+        $choices = ['body' => true];
+        if ($groups) {
+            $fields = [
+                ...$fields, 'shared_material', 'question_type', 'required_selection_count', 'explanation', 'sources',
+            ];
+            $choices += ['is_correct' => true, 'explanation' => true];
+        }
+
         return array_intersect_key($row, array_flip($fields)) + [
-            'choices' => array_map(static fn(array $choice): array => ['body' => $choice['body']], $row['choices']),
+            'choices' => array_map(
+                static fn(array $choice): array => array_intersect_key($choice, $choices),
+                $row['choices'],
+            ),
         ];
     }
 
@@ -30,8 +41,12 @@ final class Aut017Comparison
      * @param array<string,mixed> $row
      * @return array<string,mixed>
      */
-    public static function features(array $row, bool $withMedia = false, bool $visual = false): array
-    {
+    public static function features(
+        array $row,
+        bool $withMedia = false,
+        bool $visual = false,
+        bool $groups = false,
+    ): array {
         $exact = $visual && isset($row['comparison_media']) ? self::exactVisual($row) : null;
         if ($withMedia) {
             $row['body'] = self::neutralImage($row['body']);
@@ -41,15 +56,22 @@ final class Aut017Comparison
             unset($choice);
         }
         $normalized = AutEvidenceVerification::duplicateKey($row);
+        $exact = $exact ?? ($visual && isset($row['comparison_media']) ? null : $normalized);
+        $shared = $groups ? ($row['shared_material'] ?? null) : null;
+        if ($shared !== null) {
+            $digest = $shared['material_sha256'] ?? null;
+            $exact = $exact !== null && QueueDocument::digest($digest) ? [...$exact, $digest] : null;
+        }
 
         return [
             'normalized' => $normalized,
-            'exact' => $exact ?? ($visual && isset($row['comparison_media']) ? null : $normalized),
+            'exact' => $exact,
             'body' => self::grams($normalized[0]),
             'choices' => self::grams(implode(' ', $normalized[1])),
             'knowledge' => $row['knowledge'] ?? null,
             'learning_goal' => $row['learning_goal'] ?? null,
             'images' => $withMedia ? array_filter(array_column($row['comparison_media'] ?? [], 'sha256')) : [],
+            'shared' => $shared === null ? [] : self::grams(self::neutralImage($shared['body'])),
         ];
     }
 
@@ -65,7 +87,10 @@ final class Aut017Comparison
         if ($first['normalized'] === $second['normalized'] || array_intersect($first['images'], $second['images'])) {
             return 'SIMILAR';
         }
-        foreach (['body', 'choices'] as $field) {
+        foreach (['body', 'choices', 'shared'] as $field) {
+            if (empty($first[$field]) || empty($second[$field])) {
+                continue;
+            }
             $common = count(array_intersect_key($first[$field], $second[$field]));
             if ($common * 100 >= (count($first[$field]) + count($second[$field]) - $common) * 55) {
                 return 'SIMILAR';

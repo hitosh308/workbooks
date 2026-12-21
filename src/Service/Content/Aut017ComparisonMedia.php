@@ -22,19 +22,23 @@ final class Aut017ComparisonMedia
      * @param list<string> $knowledge
      * @return array<string,array{mime:string,size:int,base64:string,codes:list<string>}>
      */
-    public static function capture(Connection $db, array $knowledge): array
+    public static function capture(Connection $db, array $knowledge, bool $groups = false): array
     {
         if ($knowledge === []) {
             return [];
         }
         $marks = implode(',', array_fill(0, count($knowledge), '?'));
-        $cursor = $db->execute("SELECT DISTINCT m.id,m.code,m.storage_path,m.mime_type,m.content_hash,m.file_size
-            FROM question_version_media link JOIN media_assets m ON m.id=link.media_asset_id
+        $scope = $groups ? " OR EXISTS (SELECT 1 FROM question_group_media gm
+            WHERE gm.media_asset_id=m.id)" : '';
+        $knowledgeFilter = $groups ? '' : " AND k.code IN ($marks)";
+        $cursor = $db->execute("SELECT m.id,m.code,m.storage_path,m.mime_type,m.content_hash,m.file_size
+            FROM media_assets m WHERE (EXISTS (SELECT 1 FROM question_version_media link
             JOIN question_versions v ON v.id=link.question_version_id
             JOIN knowledge_items k ON k.id=v.knowledge_item_id
-            WHERE k.code IN ($marks) AND m.media_type='IMAGE' AND m.status IN ('DRAFT','PUBLISHED')
-                AND v.content_hidden=0 AND TRIM(m.rights_notes)<>'' AND m.file_size BETWEEN 1 AND ?
-            ORDER BY m.id DESC", [...$knowledge, self::IMAGE_LIMIT]);
+            WHERE link.media_asset_id=m.id AND v.content_hidden=0$knowledgeFilter)$scope)
+                AND m.media_type='IMAGE' AND m.status IN ('DRAFT','PUBLISHED')
+                AND TRIM(m.rights_notes)<>'' AND m.file_size BETWEEN 1 AND ?
+            ORDER BY m.id DESC", [...($groups ? [] : $knowledge), self::IMAGE_LIMIT]);
         $remaining = self::SNAPSHOT_LIMIT;
         $images = [];
         while ($remaining > 128 && ($asset = $cursor->fetch('assoc'))) {
@@ -137,7 +141,7 @@ final class Aut017ComparisonMedia
     public static function registered(array $row, array $catalog, array $registry): array
     {
         $media = [];
-        foreach ($row['media'] ?? [] as $code) {
+        foreach ([...($row['media'] ?? []), ...($row['shared_material']['media'] ?? [])] as $code) {
             $asset = $catalog[$code] ?? [];
             $sha = $asset['sha256'] ?? null;
             $image = $sha === null ? [] : ($registry[$sha] ?? []);
@@ -163,7 +167,7 @@ final class Aut017ComparisonMedia
     {
         $media = [];
         $figures = $row['comparison_media'] ?? [];
-        foreach ($row['media'] ?? [] as $i => $code) {
+        foreach ([...($row['media'] ?? []), ...($row['shared_material']['media'] ?? [])] as $i => $code) {
             $figure = $figures[$i] ?? [];
             $image = ['code' => $code, 'sha256' => $figure['sha256'] ?? null];
             if (isset($row['comparison_version'], $figure['data'])) {
@@ -213,7 +217,15 @@ final class Aut017ComparisonMedia
     private static function material(array $row): ?array
     {
         $images = $row['comparison_media'] ?? [];
+        $shared = $row['shared_material'] ?? null;
+        if ($shared !== null && !QueueDocument::digest($shared['material_sha256'] ?? null)) {
+            return null;
+        }
         if ($images === []) {
+            if ($shared !== null) {
+                return ['shared_material' => $shared];
+            }
+
             return [];
         }
 
@@ -227,6 +239,7 @@ final class Aut017ComparisonMedia
             }
         }
 
-        return ['version' => $version, 'images' => $images];
+        return ['version' => $version, 'images' => $images]
+            + ($shared === null ? [] : ['shared_material' => $shared]);
     }
 }

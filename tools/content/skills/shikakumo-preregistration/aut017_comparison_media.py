@@ -33,7 +33,7 @@ def registered_images(rows):
 
 def registered(row, catalog, registry):
     images = []
-    for code in row.get("media", []):
+    for code in [*row.get("media", []), *row.get("shared_material", {}).get("media", [])]:
         asset = catalog.get(code, {})
         digest = asset.get("sha256")
         witness = registry.get(digest, {})
@@ -49,7 +49,7 @@ def registered(row, catalog, registry):
 def produced(row):
     images = []
     figures = row.get("comparison_media", [])
-    for i, code in enumerate(row.get("media", [])):
+    for i, code in enumerate([*row.get("media", []), *row.get("shared_material", {}).get("media", [])]):
         figure = figures[i] if i < len(figures) else {}
         image = {"code": code, "sha256": figure.get("sha256")}
         if "comparison_version" in row and "data" in figure:
@@ -63,15 +63,18 @@ def produced(row):
 
 def material(row):
     images = row.get("comparison_media", [])
+    shared = row.get("shared_material")
+    if shared is not None and not re.fullmatch("[a-f0-9]{64}", shared.get("material_sha256") or ""):
+        return None
     if not images:
-        return {}
+        return {"shared_material": shared} if shared is not None else {}
     version = row.get("comparison_version", {})
     if not re.fullmatch("[a-f0-9]{64}", version.get("content_hash") or version.get("sha256") or ""):
         return None
     if any(not re.fullmatch("[a-f0-9]{64}", image.get("sha256") or "")
            or ("data" not in image and "file" not in image) for image in images):
         return None
-    return {"version": version, "images": images}
+    return {"version": version, "images": images} | ({"shared_material": shared} if shared is not None else {})
 
 
 def proofs(matches, target, pool):

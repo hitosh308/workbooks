@@ -19,7 +19,7 @@ import aut017_media
 import aut017_comparison_media as comparison_media
 import batch
 import contract as c
-from aut017_input import Capacity, Day, LIMIT, MEDIA_RULE, NO_MEDIA, PNG_REQUIRED, RESOURCES, members, schema
+from aut017_input import Capacity, Day, LIMIT, GROUP_COMPARISON, GROUP_RULE, MEDIA_RULE, NO_MEDIA, PNG_REQUIRED, RESOURCES, members, schema
 from aut017_quality import Population, project
 
 SHA = "b" * 40
@@ -59,13 +59,16 @@ def specs(counts):
     return units
 
 
-def support(requests, registered=(), prior=(), incomplete=(), media_assets=(), registered_images=None):
+def support(requests, registered=(), prior=(), incomplete=(), media_assets=(), registered_images=None,
+            registered_groups=()):
     fmt = "support-2"
     counts = {key: 0 for key in ("logical_questions", "inclusions", "published_active_inclusions")}
     totals = counts | {"versions": len(registered)}
     coverage = {"format": "coverage-1", "totals": totals, "certifications": [], "exam_versions": [], "exam_domains": [],
                 "knowledge_items": [], "exam_knowledge": [], "domain_knowledge": []}
     authoring = {"format": "authoring-1", "questions": list(registered), "sources": [], "exam_sources": []}
+    if any(request["quality_rule"] == GROUP_RULE for request in requests):
+        authoring.update(format="authoring-2", question_groups=list(registered_groups))
     if media_assets:
         authoring["media_assets"] = list(media_assets)
     for request in requests:
@@ -110,8 +113,9 @@ def metadata(folder, ident, name, mime, raw, version="1"):
 
 
 def publication(requests, *, override=None, registered=(), prior=(), incomplete=(),
-                media_assets=(), registered_images=None):
-    files = {"support.zip": support(requests, registered, prior, incomplete, media_assets, registered_images)}
+                media_assets=(), registered_images=None, registered_groups=()):
+    files = {"support.zip": support(requests, registered, prior, incomplete, media_assets, registered_images,
+                                   registered_groups)}
     descriptor = c.file_record(files["support.zip"]) | {"path": "support.zip"}
     context = c.fields(requests[0], ("environment", "production_date"))
     entries = []
@@ -223,6 +227,8 @@ class AI:
         self.corrupt_candidate = None
         self.unreadable_recheck = False
         self.duplicate_candidate = None
+        self.group_quality_failure = None
+        self.group_media = False
 
     def __call__(self, role, delivery, group, revision):
         data = delivery["input"]
@@ -281,11 +287,30 @@ class AI:
                         item["figures"][0]["data"]["kind"] = "unsupported"
                     if self.correct_figure and number == 1 and revision == 2:
                         item["figures"][0]["data"]["points"][0][1] = 9
+                if "group" in row["slot"]:
+                    material = {"body": "| 観測 | 値 |\n| --- | --- |\n| A | 4 |\n\n```python\nn = 4\n```",
+                                "media": []}
+                    if revision == 2:
+                        material["body"] += "\n\n範囲を明確化。"
+                    if self.group_media and row["slot"]["format"].get("media") == PNG_REQUIRED:
+                        item.pop("figures")
+                        item["media"] = []
+                        for obj, field in ((item, "body"), (item["choices"][-1], "body"), (item, "explanation")):
+                            obj[field] = obj[field].split("\n\n![]")[0]
+                        material["body"] += "\n\n![](media:figure-1)"
+                        material.update(media=["figure-1"], figures=[figure(revision)])
+                    item["shared_material"] = material
+                if self.group_media:
+                    for spec in [*item.get("figures", []), *item.get("shared_material", {}).get("figures", [])]:
+                        spec["data"]["title"] = "Group fixture " + spec["data"]["title"]
                 output[key] = item
         elif role == "solve":
             self.contexts[(revision, group)] = context
             for key, row in data.items():
-                assert set(row) - {"images"} == {"question_id", "body", "question_type", "required_selection_count", "choices"}
+                if "shared_material" in row:
+                    assert len(data) == 1
+                    assert row["shared_material"].keys() == {"body", "sha256"}
+                assert set(row) - {"images", "shared_material"} == {"question_id", "body", "question_type", "required_selection_count", "choices"}
                 assert key == row["question_id"] and key.startswith("Q-")
                 assert all(choice.keys() == {"id", "body"} for choice in row["choices"])
                 count = row["required_selection_count"] or 1
@@ -293,7 +318,7 @@ class AI:
                 start = int((wrong and "改訂" not in row["body"]) or row["body"].endswith("・要修正"))
                 output[key] = {"question_id": key, "ids": [x["id"] for x in row["choices"][start:start+count]], "concerns": []}
                 if "images" in row:
-                    assert len(row["images"]) == 2
+                    assert len(row["images"]) == (1 if self.group_media and "shared_material" in row else 2)
                     output[key]["images_seen"] = {} if self.unviewable else {
                         image["code"]: image["sha256"] for image in row["images"]
                     }
@@ -315,6 +340,8 @@ class AI:
         checks = [{"check_code": code, "result": "PASS", "findings": "fixture", "evidence": ["fixture"]}
                   for code in data["checks"]]
         defects = []
+        if data["slot"]["number"] == self.group_quality_failure:
+            next(check for check in checks if check["check_code"] == "SHARED_MATERIAL")["result"] = "FAIL"
         if data["slot"]["number"] == self.image_alignment_failure and "images" in data["blind"]:
             next(check for check in checks if check["check_code"] == "MEDIA_QUESTION_ALIGNMENT")["result"] = "FAIL"
         mode = self.work_modes.get(data["certification"], self.review_mode)
@@ -331,8 +358,7 @@ class AI:
         output = {"checks": checks, "recommendations": ["参考改善"], "suitability_evidence": "fixture",
                   "major_defects": defects, "rights": {"authorship_rights": rights, "rights_checked_at": c.now(), "sources": sources}}
         if "images" in data["blind"]:
-            output["images_seen"] = {image["code"]: image["sha256"]
-                                     for key in ("blind", "disclosure") for image in data[key]["images"]}
+            output["images_seen"] = {image["code"]: image["sha256"] for image in aut017.quality.review_images(data)}
         return output
 
     def comparison(self, row, data, opened, observations, role):
@@ -427,8 +453,8 @@ def run_work(root, vector, drive, ai, cli=False, *, trust=TRUST, started=STARTED
             for group, attachments in step.get("attachments", {}).items():
                 inputs = aut017.p.load(Path(step["groups"][group]))["input"]
                 expected = ([image for row in inputs.values() for image in row.get("images", [])] if phase == "solve"
-                            else [image for row in inputs["items"].values() for section in ("blind", "disclosure")
-                                  for image in row.get("quality", {}).get(section, {}).get("images", [])])
+                            else [image for row in inputs["items"].values()
+                                  for image in aut017.quality.review_images(row.get("quality", {}))])
                 files = {row["code"]: row for row in expected}
                 if phase in ("review", "recheck"):
                     files.update(comparison_media.attachments(inputs))
@@ -575,6 +601,88 @@ class Acceptance(unittest.TestCase):
         question["body"] = "![画像](https://example.org/image.png)"
         with self.assertRaisesRegex(ValueError, "Markdown or media"):
             project(request, slot, question)
+
+    def test_group_revision_and_isolated_shared_images(self):
+        [request] = specs([3])
+        request.update(format="aut017-request-3", quality_rule=GROUP_RULE, media_comparison=GROUP_COMPARISON)
+        settings = request["settings"]
+        settings["question_groups"] = {"percentage": 67, "sizes": [2]}
+        settings["formats"][0]["media"] = PNG_REQUIRED
+        first = request["plan"][0]["format_code"]
+        for index, row in enumerate(request["plan"]):
+            row["media"] = PNG_REQUIRED if index < 2 else NO_MEDIA
+            if index < 2:
+                row.update(format_code=first, group={"id": "g-1", "size": 2, "position": index + 1})
+        self.ai.group_media = self.ai.mismatch = self.ai.mismatch_first_only = True
+        [outcome] = self.produce([request])
+        archives, result = inspect_archives(self.drive, outcome)
+        self.assertEqual(result["counts"]["PASS"], 3, result)
+        content = archives["completion"][1]["content.json"]
+        self.assertEqual(content["manifest"]["schema_version"], "1.1")
+        self.assertEqual([x["question"] for x in content["question_groups"][0]["members"]], ["P0001", "P0002"])
+        evidence = archives["evidence"][1]
+        self.assertEqual(len(content["media_assets"]), 1)
+        for revision in (1, 2):
+            rows = [evidence[f"slots/{n}/{revision}.json"] for n in (1, 2)]
+            self.assertEqual(rows[0]["shared_material"], rows[1]["shared_material"])
+            self.assertEqual(len({row["answer"]["response"]["context_id"] for row in rows}), 2)
+            self.assertLessEqual(max(row["answer"]["fixed_at"] for row in rows),
+                                 min(row["disclosure"]["disclosed_at"] for row in rows))
+        self.assertNotEqual(evidence["slots/2/1.json"]["blind"]["shared_material"],
+                            evidence["slots/2/2.json"]["blind"]["shared_material"])
+        self.assertNotIn("slots/3/2.json", evidence)
+
+    def test_group_partial_result_keeps_independent_and_rejects_wrong_order(self):
+        [request] = specs([3])
+        request.update(format="aut017-request-3", quality_rule=GROUP_RULE, media_comparison=GROUP_COMPARISON)
+        request["settings"]["question_groups"] = {"percentage": 70, "sizes": [2]}
+        for index in range(2):
+            request["plan"][index].update(format_code=request["plan"][0]["format_code"],
+                                          group={"id": "g-1", "size": 2, "position": index + 1})
+        self.ai.group_quality_failure = 1
+        [outcome] = self.produce([request])
+        archives, result = inspect_archives(self.drive, outcome)
+        self.assertEqual([row["state"] for row in result["slots"]], ["FAIL", "HELD", "PASS"], result)
+        self.assertEqual(archives["completion"][1]["content.json"]["question_groups"], [])
+        request["plan"][0]["group"]["position"] = 2
+        with self.assertRaisesRegex(ValueError, "fixed group membership"):
+            Day(*publication([request]), TRUST, STARTED)
+
+    def test_independent_request_compares_registered_group_material(self):
+        [request] = specs([1])
+        request.update(format="aut017-request-3", quality_rule=GROUP_RULE, media_comparison=GROUP_COMPARISON)
+        plan = request["settings"]
+        slot = {"number": 1, "format": plan["formats"][0], "allocation": plan["allocations"][0]}
+        registered = draft(slot, f"{request['certification']}の問題文1") | {
+            "certification": "other-cert", "code": "prior-member", "version_no": 1,
+        }
+        material = {"certification": "other-cert", "body": "以前の比較資料", "media": [],
+                    "material_sha256": "a" * 64, "members": [{"question": "prior-member", "version_no": 1}]}
+        [outcome] = self.produce([request], registered=[registered], registered_groups=[material])
+        archives, result = inspect_archives(self.drive, outcome)
+        self.assertEqual(result["counts"]["PASS"], 1, result)
+        evidence = archives["evidence"][1]["slots/1/1.json"]["comparison"]
+        self.assertEqual(evidence["matches"], {"registered/1": "SIMILAR"})
+        self.assertIn("registered/1", evidence["media_evidence"])
+        review = next(data for stage, data in self.ai.roles if stage == "review")
+        self.assertEqual(review["candidate_rows"]["registered/1"]["shared_material"]["body"], "以前の比較資料")
+
+    def test_failed_group_keeps_another_group_and_independent_question(self):
+        [request] = specs([5])
+        request.update(format="aut017-request-3", quality_rule=GROUP_RULE, media_comparison=GROUP_COMPARISON)
+        request["settings"]["question_groups"] = {"percentage": 80, "sizes": [2]}
+        for index in range(4):
+            head = index // 2 * 2
+            request["plan"][index].update(format_code=request["plan"][head]["format_code"],
+                                          group={"id": f"g-{head // 2 + 1}", "size": 2, "position": index % 2 + 1})
+        self.ai.group_quality_failure = 1
+        [outcome] = self.produce([request])
+        archives, result = inspect_archives(self.drive, outcome)
+        self.assertEqual([row["state"] for row in result["slots"]], ["FAIL", "HELD", "PASS", "PASS", "PASS"])
+        content = archives["completion"][1]["content.json"]
+        self.assertEqual([row["local_id"] for row in content["questions"]], ["P0003", "P0004", "P0005"])
+        self.assertEqual([[m["question"] for m in group["members"]] for group in content["question_groups"]],
+                         [["P0003", "P0004"]])
 
     def test_media_generation_blind_delivery_and_correction(self):
         self.ai.mismatch = self.ai.mismatch_first_only = self.ai.correct_figure = True
@@ -944,6 +1052,9 @@ def intake_fixtures(queue_path, day_path, output, mode, queue_version):
     ai = AI()
     ai.nominal = mode != "simulated"
     ai.distinct = True
+    if mode == "grouped":
+        ai.group_media = True
+        ai.correction_certification = target["certification"]
     if mode == "mixed":
         ai.correction_certification = target["certification"]
         ai.work_modes = {header["requests"][1]["certification"]: "item",

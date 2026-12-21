@@ -30,10 +30,13 @@ final class Aut017Media
     /** @param array<string,mixed> $request */
     public static function verifyPlan(array $request): void
     {
-        $extended = $request['quality_rule'] === self::RULE;
+        $groupContract = $request['quality_rule'] === Aut017Groups::RULE;
+        $mediaRule = $groupContract ? self::rule($request['settings']) : $request['quality_rule'];
+        $extended = $mediaRule === self::RULE;
         QueueDocument::check(
-            !isset($request['media_comparison'])
-            || ($extended && $request['media_comparison'] === Aut017ComparisonMedia::VERSION),
+            $groupContract ? ($request['media_comparison'] ?? null) === Aut017Groups::COMPARISON
+                : (!isset($request['media_comparison'])
+                    || ($extended && $request['media_comparison'] === Aut017ComparisonMedia::VERSION)),
             'aut017_media_plan',
         );
         $formats = array_column($request['settings']['formats'], null, 'code');
@@ -82,7 +85,7 @@ final class Aut017Media
      * @param list<array<string,mixed>> $figures
      * @return array{visible:list<array<string,mixed>>,hidden:list<array<string,mixed>>}
      */
-    public static function presentation(array $question, array $figures): array
+    public static function presentation(array $question, array $figures, bool $sharedVisible = false): array
     {
         $images = [];
         foreach ($figures as $figure) {
@@ -109,7 +112,7 @@ final class Aut017Media
                 $hidden = $codes;
             }
         }
-        QueueDocument::check($visible !== []
+        QueueDocument::check(($visible !== [] || $sharedVisible)
             && !array_diff(array_keys($images), [...$visible, ...$hidden]), 'aut017_media_reference');
         $present = ['visible' => [], 'hidden' => []];
         foreach ($figures as $figure) {
@@ -131,8 +134,13 @@ final class Aut017Media
      * @param array<string,string> $files
      * @return list<string> Evidence image paths owned by this slot revision.
      */
-    public static function verify(array $row, array $draft, array $binding, int $number, array $files): array
-    {
+    public static function verifyFigures(
+        array $row,
+        array $draft,
+        array $binding,
+        int|string $number,
+        array $files,
+    ): array {
         $figures = $row['figures'] ?? null;
         $sources = $draft['figures'] ?? null;
         QueueDocument::check(is_array($figures) && array_is_list($figures) && is_array($sources)
@@ -167,8 +175,24 @@ final class Aut017Media
             );
             $paths[] = $file;
         }
+
+        return $paths;
+    }
+
+    /**
+     * @param array<string,mixed> $row
+     * @param array<string,mixed> $draft
+     * @param array<string,mixed> $binding
+     * @param array<string,string> $files
+     * @return list<string>
+     */
+    public static function verify(array $row, array $draft, array $binding, int $number, array $files): array
+    {
+        $paths = self::verifyFigures($row, $draft, $binding, $number, $files);
         $question = $row['question'];
-        $present = self::presentation($question, $figures);
+        [$shared, $images] = Aut017Groups::blindMaterial($row);
+        $present = self::presentation($question, $row['figures'], $images !== []);
+        $present['visible'] = [...$present['visible'], ...$images];
         if (($row['state'] ?? null) === 'FAIL' && ($row['reason'] ?? null) === 'revision did not change the question') {
             QueueDocument::check(
                 !isset($row['blind']) && !isset($row['answer']) && !isset($row['disclosure']),
@@ -185,7 +209,7 @@ final class Aut017Media
             'aut017_media_evidence',
         );
         $expected = array_intersect_key($question, array_flip(['body', 'question_type', 'required_selection_count']))
-            + ['question_id' => $blind['question_id'], 'choices' => [], 'images' => $present['visible']];
+            + ['question_id' => $blind['question_id'], 'choices' => [], 'images' => $present['visible']] + $shared;
         $ids = [];
         foreach ($question['choices'] as $index => $choice) {
             $id = $mapping[$index]['id'] ?? '';
@@ -204,7 +228,7 @@ final class Aut017Media
                 && Aut017Quality::same($row['disclosure']['images'] ?? null, $present['hidden'])),
             'aut017_media_evidence',
         );
-        if (($row['state'] ?? null) === 'PASS') {
+        if (($row['state'] ?? null) === 'PASS' && $shared === []) {
             QueueDocument::check(self::seen(
                 [...$present['visible'], ...$present['hidden']],
                 $row['review']['output'] ?? [],

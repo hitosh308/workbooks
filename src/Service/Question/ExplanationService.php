@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Question;
 
+use App\Service\Content\Aut017Groups;
 use App\Service\Content\Aut017Media;
 use App\Service\Content\AutContentPackage;
 use App\Service\Content\AutPublication;
@@ -128,12 +129,16 @@ final class ExplanationService
                 $record = $contracts[$version][$review['review_id']] ?? [];
                 $required = match ($review['rule_version']) {
                     AutQualityRule::BATCH => AutQualityRule::REQUIRED,
-                    Aut017Media::RULE => Aut017Media::checks(!empty($record['media_hashes'])),
+                    Aut017Media::RULE, Aut017Groups::RULE => Aut017Media::checks(!empty($record['media_hashes'])),
                     AutContentPackage::RULE_VERSION, AutQualityRule::VERSION => Cnt122QualityRule::CHECKS,
                     default => [],
                 };
                 $rows = $items[(int)$review['review_id']] ?? [];
-                $batch = in_array($review['rule_version'], [AutQualityRule::BATCH, Aut017Media::RULE], true);
+                if ($review['rule_version'] === Aut017Groups::RULE && isset($record['group'])) {
+                    array_push($required, ...Aut017Groups::CHECKS);
+                }
+                $batchRules = [AutQualityRule::BATCH, Aut017Media::RULE, Aut017Groups::RULE];
+                $batch = in_array($review['rule_version'], $batchRules, true);
                 if (
                     ($record['contract'] ?? null) !== ($batch ? AutPublication::BATCH : AutPublication::CONTRACT)
                     || ($record['rule_version'] ?? null) !== $review['rule_version']

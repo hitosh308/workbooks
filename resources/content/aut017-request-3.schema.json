@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.workbooks.invalid/content/aut017-request-3.schema.json",
+  "title": "aut017-request-3",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "environment",
+    "production_date",
+    "order",
+    "request_uuid",
+    "certification",
+    "exam",
+    "question_count",
+    "profile_revision",
+    "profile_sha256",
+    "quality_rule",
+    "skill_sha",
+    "submission",
+    "support",
+    "settings",
+    "plan",
+    "media_comparison"
+  ],
+  "properties": {
+    "format": {
+      "const": "aut017-request-3"
+    },
+    "environment": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/environment"
+    },
+    "production_date": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/production_date"
+    },
+    "order": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/order"
+    },
+    "request_uuid": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/request_uuid"
+    },
+    "certification": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/certification"
+    },
+    "exam": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/exam"
+    },
+    "question_count": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/question_count"
+    },
+    "profile_revision": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/profile_revision"
+    },
+    "profile_sha256": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/profile_sha256"
+    },
+    "quality_rule": {
+      "const": "AUT012-PRE-GROUP-1.0"
+    },
+    "skill_sha": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/skill_sha"
+    },
+    "submission": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/submission"
+    },
+    "support": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/support"
+    },
+    "media_comparison": {
+      "const": "visual-group-1"
+    },
+    "settings": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/settings"
+    },
+    "plan": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 500,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "number",
+          "format_code",
+          "allocation"
+        ],
+        "properties": {
+          "number": {
+            "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/plan/items/properties/number"
+          },
+          "format_code": {
+            "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/plan/items/properties/format_code"
+          },
+          "media": {
+            "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/plan/items/properties/media"
+          },
+          "allocation": {
+            "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/plan/items/properties/allocation"
+          },
+          "group": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "size",
+              "position"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^g-[1-9][0-9]{0,2}$"
+              },
+              "size": {
+                "type": "integer",
+                "minimum": 2,
+                "maximum": 5
+              },
+              "position": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 5
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

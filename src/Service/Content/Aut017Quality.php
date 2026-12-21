@@ -166,7 +166,7 @@ final class Aut017Quality
             'number' => $plan['number'],
             'format' => $format,
             'allocation' => $request['settings']['allocations'][$plan['allocation'] - 1],
-        ];
+        ] + array_intersect_key($plan, ['group' => true]);
     }
 
     /**
@@ -178,15 +178,18 @@ final class Aut017Quality
     public static function project(array $row, array $request, array $plan): array
     {
         ['number' => $number, 'format' => $format, 'allocation' => $allocation] = self::slot($request, $plan);
-        $draft = $row['author']['output'] ?? [];
+        $draft = array_diff_key($row['author']['output'] ?? [], ['shared_material' => true]);
         $local = sprintf('P%04d', $number);
         $figures = $row['figures'] ?? [];
         $requireImages = ($plan['media'] ?? Aut017Media::NONE) === Aut017Media::REQUIRED;
-        QueueDocument::check($requireImages ? $figures !== []
-            : $figures === [] && !isset($draft['figures']) && ($draft['media'] ?? null) === [], 'aut017_media_plan');
+        $sharedImages = $row['shared_material']['figures'] ?? [];
+        QueueDocument::check($requireImages === ($figures !== [] || $sharedImages !== [])
+            && ($figures !== [] || (!isset($draft['figures']) && ($draft['media'] ?? null) === []))
+            && (isset($plan['group']) === isset($row['shared_material']))
+            && (isset($plan['group']) === isset($row['author']['output']['shared_material'])), 'aut017_media_plan');
         $question = array_diff_key($draft, ['figures' => true])
             + ['local_id' => $local, 'version_no' => 1, 'certification' => $request['certification']];
-        if ($requireImages) {
+        if ($figures !== []) {
             $question['media'] = array_column(array_column($figures, 'asset'), 'code');
             QueueDocument::check(count($question['media']) === count($draft['media']), 'aut017_media_reference');
             $codes = array_combine(
@@ -233,8 +236,8 @@ final class Aut017Quality
             );
         }
 
-        if ($requireImages) {
-            Aut017Media::presentation($question, $figures);
+        if ($figures !== []) {
+            Aut017Media::presentation($question, $figures, $sharedImages !== []);
 
             return [$question, $inclusion];
         }
@@ -256,10 +259,17 @@ final class Aut017Quality
      * @param array<string,mixed> $question
      * @param array<string,array<string,mixed>> $sources
      * @param array<string,true> $authors
+     * @param list<array<string,mixed>> $peers
      * @return string Normalized independent reviewer context.
      */
-    public static function review(array $row, array $question, array $sources, array $authors, string $started): string
-    {
+    public static function review(
+        array $row,
+        array $question,
+        array $sources,
+        array $authors,
+        string $started,
+        array $peers = [],
+    ): string {
         $answer = $row['answer'] ?? [];
         $response = $answer['response'] ?? [];
         $disclosure = $row['disclosure'] ?? [];
@@ -301,14 +311,22 @@ final class Aut017Quality
                 $correct[] = $id;
             }
         }
+        [$shared, $sharedImages] = Aut017Groups::blindMaterial($row);
+        $expected += $shared;
+        $images = ['visible' => [], 'hidden' => []];
         if ($question['media'] !== []) {
-            $images = Aut017Media::presentation($question, $row['figures']);
-            $expected['images'] = $images['visible'];
+            $images = Aut017Media::presentation($question, $row['figures'], $sharedImages !== []);
             $open['images'] = $images['hidden'];
-            QueueDocument::check(Aut017Media::seen(
-                [...$images['visible'], ...$images['hidden']],
-                $review['output'],
-            ), 'aut017_media_evidence');
+        }
+        $visible = [...$images['visible'], ...$sharedImages];
+        if ($visible !== []) {
+            $expected['images'] = $visible;
+            QueueDocument::check(Aut017Media::seen($visible, $response['output']), 'aut017_media_evidence');
+            $qualityImages = [...$visible, ...$images['hidden']];
+            foreach ($peers as $peer) {
+                array_push($qualityImages, ...array_values($peer['images']));
+            }
+            QueueDocument::check(Aut017Media::seen($qualityImages, $review['output']), 'aut017_media_evidence');
         }
         $selected = $response['output']['ids'] ?? null;
         QueueDocument::check(
@@ -323,7 +341,10 @@ final class Aut017Quality
         $quality = $review['output'] ?? [];
         $checks = $quality['checks'] ?? [];
         $recommendations = $quality['recommendations'] ?? null;
-        $required = Aut017Media::checks($question['media'] !== []);
+        $required = Aut017Media::checks($visible !== []);
+        if ($shared !== []) {
+            array_push($required, ...Aut017Groups::CHECKS);
+        }
         QueueDocument::check(
             ($quality['major_defects'] ?? null) === [] && ($row['defects'] ?? null) === []
             && count($checks) === count($required)

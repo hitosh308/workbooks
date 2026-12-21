@@ -190,7 +190,7 @@ def comparison_digest(authoring, coverage):
     return sha(f"support-1\n{AUTHORING}:{authoring}\n{COVERAGE}:{coverage}\n".encode())
 
 
-def read_support(raw, environment, limit=32 * MIB, *, batch=False):
+def read_support(raw, environment, limit=32 * MIB, *, batch=False, groups=False):
     names = {AUTHORING, COVERAGE}
     if batch:
         names.add("comparison-content.json")
@@ -223,7 +223,8 @@ def read_support(raw, environment, limit=32 * MIB, *, batch=False):
     authoring, coverage = payloads[AUTHORING], payloads[COVERAGE]
     counts = manifest["counts"]
     require(all(type(count) is int and count >= 0 for count in counts.values())
-            and authoring["format"] == "authoring-1" and coverage["format"] == "coverage-1", "support documents")
+            and authoring["format"] == ("authoring-2" if groups else "authoring-1")
+            and coverage["format"] == "coverage-1", "support documents")
     totals = coverage["totals"]
     require(counts["questions"] == len(authoring["questions"]) == totals["versions"]
             and all(counts[key] == totals[key] for key in ("logical_questions", "inclusions", "published_active_inclusions")),

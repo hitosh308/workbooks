@@ -22,7 +22,7 @@ final class WeightedAllocation
     }
 
     /** @param array<int,int> $counts Current representation of each candidate. */
-    public function next(array $counts = []): int
+    public function next(array $counts = [], int $size = 1): int
     {
         $best = array_key_first($this->weights) ?? throw new InvalidArgumentException('Missing allocation weights.');
         foreach ($this->weights as $index => $weight) {
@@ -35,6 +35,12 @@ final class WeightedAllocation
             }
         }
         $this->scores[$best] -= $this->total;
+        if ($size > 1) {
+            foreach ($this->weights as $index => $weight) {
+                $this->scores[$index] += ($size - 1) * $weight;
+            }
+            $this->scores[$best] -= ($size - 1) * $this->total;
+        }
 
         return $best;
     }

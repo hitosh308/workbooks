@@ -23,6 +23,8 @@ JSON_LIMIT = 8 * c.MIB
 JST = timezone(timedelta(hours=9))
 RULE = "AUT012-PRE-1.0"
 MEDIA_RULE = "AUT012-PRE-MEDIA-1.0"
+GROUP_RULE = "AUT012-PRE-GROUP-1.0"
+GROUP_COMPARISON = "visual-group-1"
 PNG_REQUIRED = "PNG_REQUIRED"
 NO_MEDIA = "NONE"
 CONTEXT = ("environment", "production_date")
@@ -156,6 +158,41 @@ def observed_file(before, after, raw, expected_id, parent, name, mime, environme
     return current if current is not None else base
 
 
+def contract_version(rule):
+    return {MEDIA_RULE: 2, GROUP_RULE: 3}.get(rule, 1)
+
+
+def group_sizes(count, settings):
+    config = settings.get("question_groups", {})
+    percentage = config.get("percentage", 0)
+    if not percentage:
+        return []
+    partitions = {0: []}
+    for size in range(1, count + 1):
+        for part in config["sizes"]:
+            if size - part in partitions:
+                partitions[size] = [part, *partitions[size - part]]
+                break
+    if percentage == 100:
+        c.require(count in partitions, "group sizes cannot fill reservation")
+        return partitions[count]
+    return partitions[min(partitions, key=lambda size: abs(size * 100 - count * percentage))]
+
+
+def verify_groups(request):
+    sizes = group_sizes(request["question_count"], request["settings"])
+    c.require(not sizes or request["question_count"] <= 5, "group pilot limit")
+    expected = [{"id": f"g-{i}", "size": size, "position": position}
+                for i, size in enumerate(sizes, 1) for position in range(1, size + 1)]
+    heads = {}
+    for i, slot in enumerate(request["plan"]):
+        group = expected[i] if i < len(expected) else None
+        c.require(slot.get("group") == group, "fixed group membership or order")
+        if group:
+            selected = c.fields(slot, ("format_code", "allocation", "media"))
+            c.require(heads.setdefault(group["id"], selected) == selected, "fixed group format or allocation")
+
+
 def scopes(request, authoring, coverage):
     target = (request["certification"], request["exam"])
 
@@ -214,8 +251,14 @@ def scopes(request, authoring, coverage):
         c.require(source and source["source_type"] == "OFFICIAL" and batch.allowed_source_url(source["url"])
                   and any(row[0] == ref["source_code"] for row in links), "official source outside fixed masters")
     media = any(fmt.get("media") == PNG_REQUIRED for fmt in formats.values())
-    c.require(request["quality_rule"] == (MEDIA_RULE if media else RULE)
-              and ("media_comparison" not in request or media), "fixed quality rule")
+    grouped = request["quality_rule"] == GROUP_RULE
+    c.require((grouped and request.get("media_comparison") == GROUP_COMPARISON)
+              or (request["quality_rule"] == (MEDIA_RULE if media else RULE)
+                  and "question_groups" not in settings and ("media_comparison" not in request or media)),
+              "fixed quality rule")
+    c.require(not media or request["question_count"] <= 5, "image pilot limit")
+    if grouped:
+        verify_groups(request)
     c.require(len(request["plan"]) == request["question_count"], "plan quantity")
     for number, slot in enumerate(request["plan"], 1):
         index, fmt = slot["allocation"], slot["format_code"]
@@ -255,7 +298,7 @@ class Day:
         c.require(sum(row["question_count"] for row in entries) <= 500
                   and len({row["request_uuid"] for row in entries}) == len(entries), "day reservation bounds")
         for order, row in enumerate(entries, 1):
-            c.require(row["order"] == order and row["skill_sha"] == trust["skill_sha"] and row["quality_rule"] in (RULE, MEDIA_RULE)
+            c.require(row["order"] == order and row["skill_sha"] == trust["skill_sha"] and row["quality_rule"] in (RULE, MEDIA_RULE, GROUP_RULE)
                       and row["submission"]["folder_id"] == trust["folder_id"]
                       and row["request"]["path"] == f"requests/{row['request_uuid']}.zip", "queue request identity")
         day_names = {"manifest.json", "support.zip"} | {row["request"]["path"] for row in entries}
@@ -266,7 +309,10 @@ class Day:
                   "day manifest mismatch")
         support = archives.pop("support.zip")
         c.require(c.file_record(support) == c.fields(day["support"], ("sha256", "size")), "shared support mismatch")
-        self.support = c.read_support(support, env, limit, batch=True)
+        group_contract = any(entry["quality_rule"] == GROUP_RULE for entry in entries)
+        c.require(not group_contract or all(entry["quality_rule"] == GROUP_RULE for entry in entries),
+                  "mixed group support contracts")
+        self.support = c.read_support(support, env, limit, batch=True, groups=group_contract)
         manifest, authoring, coverage, projection = self.support
         self.proof = c.fields(manifest, ("snapshot_id", "acquired_at", "generated_at", "files", "counts", "projection"))
         self.incomplete = projection.get("incomplete", [])
@@ -286,6 +332,18 @@ class Day:
         self.rows = {f"{kind}/{i}": row for kind, rows in (
             ("registered", authoring["questions"]), ("prior", projection["rows"])
         ) for i, row in enumerate(rows, 1)}
+        materials = {}
+        for group in authoring.get("question_groups", []):
+            for member in group["members"]:
+                key = (group["certification"], member["question"], member["version_no"])
+                c.require(key not in materials, "duplicate registered group member")
+                materials[key] = c.fields(group, ("body", "media", "material_sha256"))
+        for key, row in self.rows.items():
+            if materials and key.startswith("registered/"):
+                shared = materials.pop((row["certification"], row["code"], row["version_no"]), None)
+                if shared is not None:
+                    self.rows[key] = row | {"shared_material": shared}
+        c.require(not materials, "missing registered group member")
         hashes = {row["code"]: row["sha256"] for row in authoring.get("media_assets", []) if row.get("sha256")}
         for key, row in self.rows.items():
             if key.startswith("registered/"):
@@ -306,7 +364,8 @@ class Day:
             expanded += len(request_raw)
             within(expanded <= limit, "nested day expansion exceeds capacity")
             request = c.parse(request_raw)
-            schema("content/aut017-request-1.schema.json", request)
+            request_version = 3 if entry["quality_rule"] == GROUP_RULE else 1
+            schema(f"content/aut017-request-{request_version}.schema.json", request)
             c.require(c.fields(request, (*CONTEXT, "support", *IDENTITY)) ==
                       c.fields(queue, (*CONTEXT, "support")) | c.fields(entry, IDENTITY)
                       and request["settings"]["exam_version_code"] == request["exam"]

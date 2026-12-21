@@ -56,9 +56,9 @@ def freeze(draft, attempt, number, revision):
     return question, metadata, images
 
 
-def presentation(question, figures):
+def presentation(question, figures, *, shared_visible=False):
     refs = validate_markdown(question)
-    c.require(refs["body"], "at least one figure must be visible before answering")
+    c.require(refs["body"] or shared_visible, "at least one figure must be visible before answering")
     visible, hidden = [], []
     for figure in figures:
         asset = figure["asset"]

@@ -6,6 +6,7 @@ $content = $row['content'];
 $review = $row['review'];
 $item = $row['item'];
 $maintenance = $row['maintenance'];
+$group = $review['target']['group'] ?? null;
 ?>
 <div class="text-break">
     <p>
@@ -16,11 +17,20 @@ $maintenance = $row['maintenance'];
             · 採用レビュー #<?= (int)$row['approved_quality_review_id'] ?>
         <?php endif; ?>
     </p>
+    <?php if ($group !== null) : ?>
+        <p>
+            <?php if (!empty($row['group_id'])) : ?>
+                <?= $this->Html->link('大問の全体プレビュー', '/admin/questions/groups/' . $row['group_id']) ?>
+            <?php endif; ?>
+            · 大問 <?= h($group['code']) ?> · 小問 <?= h($group['position']) ?>
+            · 公開時は大問の全小問を選択してください。
+        </p>
+    <?php endif; ?>
     <p>
         <?= $this->element('admin_status', ['status' => $row['status']]) ?> /
         <?= $this->element('admin_status', ['status' => $row['inclusion_status']]) ?>
         <?php if ($review) : ?>
-            · <?= isset($review['score']) ? (int)$review['score'] . '点' : '必須8項目' ?>
+            · <?= isset($review['score']) ? (int)$review['score'] . '点' : '必須' . count($review['checks']) . '項目' ?>
             · <?= h($review['decision']) ?> · レビュー <?= h($jst($review['reviewed_at'])) ?>
         <?php endif; ?>
     </p>
@@ -62,7 +72,7 @@ $maintenance = $row['maintenance'];
         <p>収録適合性 <?= h($review['suitability_evidence']) ?></p>
         <details>
         <?php if (isset($review['recommendations'])) : ?>
-            <summary>必須8項目・推奨事項・改訂証跡</summary>
+            <summary>必須項目・推奨事項・改訂証跡</summary>
             <pre class="text-wrap"><?= h(json_encode([
                 'checks' => $review['checks'], 'recommendations' => $review['recommendations'],
                 'history' => $item['history'], 'comparison_sha256' => $item['comparison_sha256'],

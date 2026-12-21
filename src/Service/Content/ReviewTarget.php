@@ -76,14 +76,14 @@ final class ReviewTarget
      * @param array<string,mixed> $identity Formal question and exam codes.
      * @return array<string,mixed>
      */
-    public static function inspectAut(Connection $db, array $identity, bool $lock): array
+    public static function inspectAut(Connection $db, array $identity, bool $lock, bool $groups = false): array
     {
         $row = self::target($db, $identity, $lock);
         if ($row['content_hidden'] || $row['score_invalidated_at']) {
             throw new AdminDenied('非表示または採点無効の問題は再レビューが必要です。', 409);
         }
 
-        return self::scope($db, $row, $lock, aut: true);
+        return self::scope($db, $row, $lock, aut: true, groups: $groups);
     }
 
     /**
@@ -118,8 +118,13 @@ final class ReviewTarget
      * @param array<string,mixed> $row Locked registration target.
      * @return array<string,mixed>
      */
-    private static function scope(Connection $db, array $row, bool $lock = true, bool $aut = false): array
-    {
+    private static function scope(
+        Connection $db,
+        array $row,
+        bool $lock = true,
+        bool $aut = false,
+        bool $groups = false,
+    ): array {
         $share = $lock ? ' FOR SHARE' : '';
         $id = (int)$row['id'];
         $content = QuestionContent::read($db, $id, $lock);
@@ -151,7 +156,7 @@ final class ReviewTarget
             WHERE r.question_version_id=? ORDER BY m.id' . $share, [$id])->fetchAll('assoc');
         if ($group !== null) {
             if (
-                $aut || (int)$group['exam_question_id'] !== (int)$row['inclusion']
+                ($aut && !$groups) || (int)$group['exam_question_id'] !== (int)$row['inclusion']
                 || (int)$group['exam_version_id'] !== (int)$row['exam'] || $group['status'] === 'SUSPENDED'
             ) {
                 throw new AdminDenied('大問の採用版・収録先・公開状態を確認してください。', 409);
@@ -172,6 +177,10 @@ final class ReviewTarget
             }
             array_push($assets, ...$sharedAssets);
             $row['group_id'] = (int)$group['id'];
+            $row['group_position'] = (int)$group['position'];
+            $row['group_claim'] = [
+                'code' => $group['code'], 'position' => $row['group_position'], 'material_sha256' => $material,
+            ];
         }
         $row['has_media'] = (bool)$assets;
         foreach ($assets as $asset) {

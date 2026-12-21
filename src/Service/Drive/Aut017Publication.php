@@ -5,6 +5,7 @@ namespace App\Service\Drive;
 
 use App\Service\Admin\AutProduction;
 use App\Service\Content\Aut017ComparisonMedia;
+use App\Service\Content\Aut017Groups;
 use App\Service\Content\Aut017Media;
 use App\Service\Content\Aut017Quality;
 use App\Service\Content\Aut017Skill;
@@ -100,13 +101,15 @@ final class Aut017Publication
         try {
             $client = ($this->drive)();
             $knowledge = [];
+            $groupContract = $this->requiresGroups($selection['eligible']);
             foreach ($selection['eligible'] as $row) {
                 $settings = $row['verified_settings'];
-                if (Aut017Media::rule($settings) === Aut017Media::RULE) {
+                if ($groupContract || Aut017Media::rule($settings) === Aut017Media::RULE) {
                     $knowledge = [...$knowledge, ...array_column($settings['allocations'], 'knowledge_code')];
                 }
             }
-            $input = $this->prepare($directory, $client, array_values(array_unique($knowledge)));
+            $input = $this->prepare($directory, $client, array_values(array_unique($knowledge)), $groupContract)
+                + ['group_contract' => $groupContract];
             $ready = $this->db->transactional(fn(): array => $this->freeze($directory, $input));
         } catch (DriveFailure $failure) {
             if (
@@ -139,6 +142,21 @@ final class Aut017Publication
         }
 
         return $this->deliver($ready['fixed'], $client, $ready['rejected']);
+    }
+
+    /** @param list<array<string,mixed>> $jobs Eligible reservations. */
+    private function requiresGroups(array $jobs): bool
+    {
+        foreach ($jobs as $job) {
+            if (isset($job['verified_settings']['question_groups'])) {
+                return true;
+            }
+        }
+
+        return $this->db->execute('SELECT 1 FROM question_group_versions LIMIT 1')->fetchColumn(0) !== false
+            || $this->db->execute(
+                "SELECT 1 FROM aut_jobs WHERE issued_conditions->>'$.has_question_groups'='true' LIMIT 1",
+            )->fetchColumn(0) !== false;
     }
 
     /**
@@ -322,8 +340,12 @@ final class Aut017Publication
      * @param list<string> $comparisonKnowledge
      * @return array<string,mixed>
      */
-    private function prepare(string $directory, DriveClient $client, array $comparisonKnowledge): array
-    {
+    private function prepare(
+        string $directory,
+        DriveClient $client,
+        array $comparisonKnowledge,
+        bool $groupContract,
+    ): array {
         $this->requireComparisonScope();
         $legacy = $batch = null;
         if (DriveSettings::exists($this->private . '/aut-batch-state.json')) {
@@ -359,6 +381,7 @@ final class Aut017Publication
                 $planning = ['coverage' => QueueDocument::decode($coverage), 'sources' => $sources];
             },
             $comparisonKnowledge,
+            $groupContract,
         );
         $support = $this->packages->record($directory . '/' . Aut017Package::SUPPORT);
         $queue = $client->inspectFixed('aut017-queue', function (StreamInterface $body): void {
@@ -464,6 +487,8 @@ final class Aut017Publication
             QueueDocument::check((Aut017Jobs::conditions($row)['format'] ?? null) !== Aut017Package::DAY, 'busy');
         }
         $selection = $this->jobs->candidates($rows, $system, $this->deployedSkill());
+        $groupContract = $this->requiresGroups($selection['eligible']);
+        QueueDocument::check($groupContract === $input['group_contract'], 'aut017_settings');
         $rejected = $selection['rejected'];
         $context = $this->context();
         $entries = $fixed = [];
@@ -487,12 +512,16 @@ final class Aut017Publication
                 'certification' => $row['cert_code'], 'exam' => $row['exam_code'],
                 'question_count' => (int)$row['question_count'],
                 'profile_revision' => (int)$row['active_revision_no'], 'profile_sha256' => $row['settings_hash'],
-                'quality_rule' => Aut017Media::rule($settings), 'skill_sha' => $system['skill_version'],
+                'quality_rule' => $groupContract ? Aut017Groups::RULE : Aut017Media::rule($settings),
+                'skill_sha' => $system['skill_version'],
                 'submission' => ['folder_id' => $this->settings->id('pending_folder_id')],
             ];
             $plan = Aut017Plan::generate($entry['question_count'], $settings, $counts);
-            $comparison = $entry['quality_rule'] === Aut017Media::RULE
-                ? ['media_comparison' => Aut017ComparisonMedia::VERSION] : [];
+            $comparison = match ($entry['quality_rule']) {
+                Aut017Groups::RULE => ['media_comparison' => Aut017Groups::COMPARISON],
+                Aut017Media::RULE => ['media_comparison' => Aut017ComparisonMedia::VERSION],
+                default => [],
+            };
             try {
                 $entry['request'] = $this->packages->request(
                     $directory,
@@ -512,7 +541,8 @@ final class Aut017Publication
             $entries[] = $entry;
             $fixed[(int)$row['id']] = [
                 'format' => Aut017Package::DAY, 'entry' => $entry, 'revision_id' => (int)$row['revision_id'],
-            ] + $context;
+            ] + $context + (Aut017Plan::groupSizes($entry['question_count'], $settings) !== []
+                ? ['has_question_groups' => true] : []);
         }
         if ($fixed === []) {
             return compact('fixed', 'rejected');
