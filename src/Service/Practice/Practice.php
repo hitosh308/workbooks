@@ -278,8 +278,12 @@ final class Practice
                 if ($mode === self::MOCK_TEST) {
                     $this->catalog->requireMockEnabled((int)$examRow['id']);
                 }
+                $selected = array_slice($eligible, 0, $requested);
+                if ($settings['domain_codes']) {
+                    $selected = PracticeSelection::orderSelected($selected);
+                }
                 $slots = [];
-                foreach (array_slice($eligible, 0, $requested) as $candidate) {
+                foreach ($selected as $candidate) {
                     if (!$review) {
                         if (!$this->eligible($examId, $candidate, true, starting: true)) {
                             throw new ConflictException('出題可能な問題が変更されました。もう一度確認してください。');

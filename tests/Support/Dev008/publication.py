@@ -663,8 +663,10 @@ def verify_question_groups(admin_origin, origin, query, preview, commit, action,
     image = {"code": "group-chart", "file": image_file, "rights_notes": "架空の自作資料", "alt_text": "大問の棒グラフ"}
     cert_exam = {"certification": "publication-test", "exam": "first"}
     query("INSERT INTO exam_domains (exam_version_id,code,name,status,sort_order,created,modified) "
-          "SELECT e.id,'group-domain','大問の対象分野','PUBLISHED',1,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6) "
-          "FROM exam_versions e JOIN certifications c ON c.id=e.certification_id "
+          "SELECT e.id,d.code,d.name,'PUBLISHED',d.sort_order,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6) "
+          "FROM exam_versions e JOIN certifications c ON c.id=e.certification_id CROSS JOIN "
+          "(SELECT 'group-domain' code,'大問の対象分野' name,1 sort_order UNION ALL "
+          "SELECT 'group-order-domain','小問順の対象分野',2) d "
           "WHERE e.code='first' AND c.code='publication-test'")
     query("UPDATE certifications c JOIN exam_versions e ON e.certification_id=c.id AND e.code='first' "
           "SET c.default_exam_version_id=e.id,e.test_enabled=1 WHERE c.code='publication-test'")
@@ -688,8 +690,10 @@ def verify_question_groups(admin_origin, origin, query, preview, commit, action,
             "expected_counts": {"questions": len(ids), "exam_questions": len(ids), "question_groups": len(groups),
                                 "group_members": len(ids), "media_assets": int(number == 1)}},
             "questions": questions, "media_assets": [image] if number == 1 else [],
-            "exam_questions": [inclusion | {"question": code, "version_no": number, "sort_order": 20 + index,
-                                            "domains": ["group-domain"] if child == "child-b" else []}
+            "exam_questions": [inclusion | {"question": code, "version_no": number,
+                "sort_order": 20 + {"child-a": 2, "child-b": 0, "child-c": 1}.get(child, index),
+                "domains": (["group-domain"] if child == "child-b" else [])
+                           + (["group-order-domain"] if child in {"child-a", "child-b", "child-c"} else [])}
                                for index, (child, code) in enumerate(ids.items())],
             "question_groups": [cert_exam | {"code": name, "version_no": number,
                 "body": shared + ("\n\n![棒グラフ](media:group-chart)" if name == "training-group" else ""),
@@ -728,11 +732,11 @@ def verify_question_groups(admin_origin, origin, query, preview, commit, action,
     registration = register(original, images)
     codes = {child: "Q-" + hashlib.sha256(f"{registration}/{child}".encode()).hexdigest()[:32] for child in locals_}
 
-    def review(number, registration, children, unchecked=None):
+    def review(number, registration, children, unchecked=None, extra_codes=None):
         at = datetime.now(timezone.utc).isoformat()
         reviews = []
         for child in children:
-            code = codes[child]
+            code = (codes | (extra_codes or {}))[child]
             digest = query(f"SELECT LOWER(HEX(v.content_hash)) FROM question_versions v JOIN questions q "
                            f"ON q.id=v.question_id WHERE q.code='{code}' AND v.version_no={number}")
             checks = [{"check_code": key, "result": "PASS", "findings": "架空資料で確認", "evidence": ["fixture"]}
@@ -864,6 +868,19 @@ def verify_question_groups(admin_origin, origin, query, preview, commit, action,
             assert domain["question_count"] == 1
             domain_item = item(page, actor, domain_path, 1)["item"]
             assert domain_item["question_code"] == codes["child-b"] and domain_item["group"]["position"] == 2
+            if member:
+                for order in ("REGISTERED", "RANDOM"):
+                    scoped, scoped_path = start(page, actor, "PRACTICE", 5, order=order, domain_codes=["group-order-domain"])
+                    assert scoped["question_count"] == 3
+                    chosen = query("SELECT q.code FROM learning_session_items i "
+                                   "JOIN question_versions v ON v.id=i.question_version_id "
+                                   "JOIN questions q ON q.id=v.question_id "
+                                   f"WHERE i.learning_session_id='{scoped['session_id']}' ORDER BY i.position").split()
+                    valid = [[codes[child] for child in ("child-a", "child-b", "child-c")]]
+                    if order == "RANDOM":
+                        valid.append([codes[child] for child in ("child-c", "child-a", "child-b")])
+                    assert chosen in valid, (order, chosen, valid)
+                    assert item(page, actor, scoped_path, 1)["item"]["question_code"] == chosen[0]
             render(page, "/questions/" + codes["child-a"])
             session, path = single(page, actor)
             first = item(page, actor, path, 1)["item"]
@@ -962,6 +979,72 @@ def verify_question_groups(admin_origin, origin, query, preview, commit, action,
     assert learner.request.get(origin + f"/questions/{codes['child-a']}/media/{image['code']}").status == 404
     assert not api_request(learner.context, origin, current_path + "/items/1", actor=actor).ok
     print("PASS IMP-QST-003-A S050, complete approval, grouped practice/test, single review, revision, history and stops")
+    verify_group_duplicates(preview, register, commit, review, query, question, inclusion, manifest,
+                            learner, cert_exam, image, image_bytes)
+
+
+def verify_group_duplicates(preview, register, commit, review, query, question, inclusion, manifest,
+                            learner, cert_exam, image, image_bytes):
+    children = ("duplicate-a", "duplicate-b")
+    image_file = image["file"]
+    rows = [question | {"certification": cert_exam["certification"], "local_id": child, "version_no": 1,
+                        "body": f"共通資料の値を読む完全一致試験 {child}", "media": []} for child in children]
+    inclusions = [inclusion | {"question": child, "version_no": 1} for child in children]
+
+    def bundle(group_code, material="入力値 18", image_code=None):
+        imported_image = [] if image_code is None else [image | {"code": image_code}]
+        used_images = ["duplicate-chart"] if image_code is None else [image_code]
+        files = ["content.json"] + ([image_file] if imported_image else [])
+        return {"manifest": manifest | {"package_id": str(uuid4()), "schema_version": "1.1", "files": files,
+            "expected_counts": {"questions": 2, "exam_questions": 2, "question_groups": 1, "group_members": 2,
+                                "media_assets": len(imported_image)}},
+            "questions": rows, "exam_questions": inclusions, "media_assets": imported_image,
+            "question_groups": [cert_exam | {"code": group_code, "version_no": 1,
+                "body": material + f"\n\n![計測結果](media:{used_images[0]})", "media": used_images,
+                "members": [{"question": child, "version_no": 1, "position": i}
+                            for i, child in enumerate(children, 1)]}]}
+
+    def rejected(data, attachments=None):
+        batch = preview("imports", data, attachments)
+        assert batch["status"] == "INVALID", batch
+        assert any("完全に重複" in issue["message"] for issue in batch["issues"]), batch
+
+    original = bundle("duplicate-original", image_code="duplicate-chart")
+    register(original, {image_file: image_bytes})
+    rejected(bundle("duplicate-code-only"))
+    rejected(bundle("duplicate-media-alias", image_code="duplicate-chart-alias"), {image_file: image_bytes})
+    different_image = training_chart(learner, "#20725a")
+    assert different_image != image_bytes
+    different = bundle("duplicate-different-image", image_code="duplicate-chart-new")
+    assert preview("imports", different, {image_file: different_image})["status"] == "VALIDATED"
+    different_text = bundle("duplicate-different-text", material="入力値 29")
+    package_id = register(different_text)
+    child = children[0]
+    code = "Q-" + hashlib.sha256(f"{package_id}/{child}".encode()).hexdigest()[:32]
+    # S051 accepts the distinct material and keeps the matching question body as a review warning.
+    review_id, = review(1, package_id, [child], extra_codes={child: code})
+    assert query(f"SELECT result FROM quality_review_items WHERE quality_review_id={review_id} "
+                 "AND check_code='SYSTEM_BODY_MATCH'") == "WARN"
+
+    same_package = bundle("duplicate-within-one-package", material="同じパッケージ内の共通資料")
+    same_package["manifest"]["expected_counts"].update(questions=4, exam_questions=4, question_groups=2, group_members=4)
+    aliases = {child: child + "-alias" for child in children}
+    same_package["questions"] = rows + [row | {"local_id": aliases[row["local_id"]]} for row in rows]
+    same_package["exam_questions"] = inclusions + [row | {"question": aliases[row["question"]]} for row in inclusions]
+    group = same_package["question_groups"][0]
+    same_package["question_groups"].append(group | {"code": "duplicate-within-one-package-alias",
+        "members": [member | {"question": aliases[member["question"]]} for member in group["members"]]})
+    rejected(same_package)
+
+    independent = {"manifest": manifest | {"package_id": str(uuid4()), "schema_version": "1.0",
+        "files": ["content.json"], "expected_counts": {"questions": 1, "exam_questions": 1}},
+        "questions": [rows[0] | {"body": "独立問題同士の完全一致試験"}], "exam_questions": [inclusions[0]]}
+    imported = preview("imports", independent)
+    assert imported["status"] == "VALIDATED", imported
+    commit("imports", imported)
+    independent["manifest"]["package_id"] = str(uuid4())
+    rejected(independent)
+    print("PASS IMP-QST-003-A-REV01 exact duplicates with shared text and image SHA-256, manual review and legacy 1.0")
 
 
 def verify_revised_first_publication(origin, query, preview, commit, action, selection, review_doc, ingest,

@@ -296,12 +296,12 @@ final class ContentCatalog
     /** @return array<string,mixed> Authorized group and its current review/presentation state. */
     public function groupPreview(int $id): array
     {
-        $group = QuestionGroups::installed($this->db) ? $this->db->execute(
+        $group = $this->db->execute(
             'SELECT g.*,e.code AS exam,c.code AS certification,c.id AS certification_id FROM question_group_versions g
             JOIN exam_versions e ON e.id=g.exam_version_id
             JOIN certifications c ON c.id=e.certification_id WHERE g.id=?',
             [$id],
-        )->fetch('assoc') : false;
+        )->fetch('assoc');
         if (!$group) {
             throw new AdminDenied('大問版が見つかりません。', 404);
         }

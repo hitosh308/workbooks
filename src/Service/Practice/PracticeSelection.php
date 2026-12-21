@@ -16,17 +16,8 @@ final class PracticeSelection
      */
     public static function select(array $candidates, int $limit, bool $random): array
     {
-        $units = [];
-        foreach ($candidates as $candidate) {
-            $group = $candidate['group_id'] ?? null;
-            $key = $group === null ? 'question-' . $candidate['question'] : 'group-' . $group;
-            $position = $candidate['group_position'] ?? 1;
-            $units[$key][$position] = $candidate;
-        }
-
         $complete = [];
-        foreach ($units as $unit) {
-            ksort($unit);
+        foreach (self::units($candidates) as $unit) {
             $size = reset($unit)['group_size'] ?? 1;
             if (array_keys($unit) === range(1, $size)) {
                 $complete[] = array_values($unit);
@@ -71,5 +62,40 @@ final class PracticeSelection
         }
 
         return $selected;
+    }
+
+    /**
+     * Keep the individually selected domain questions within each group in their published order.
+     *
+     * @param list<array{question:int,inclusion:int,version:int,group_id?:int,group_size?:int,group_position?:int}> $selected
+     * @return list<array{question:int,inclusion:int,version:int,group_id?:int,group_size?:int,group_position?:int}>
+     */
+    public static function orderSelected(array $selected): array
+    {
+        return array_merge(...array_values(self::units($selected)));
+    }
+
+    /**
+     * Preserve the first occurrence of each unit and order its members by their fixed positions.
+     *
+     * @param list<array{question:int,inclusion:int,version:int,group_id?:int,group_size?:int,group_position?:int}> $candidates
+     * @return array<string,array<int,array{question:int,inclusion:int,version:int,group_id?:int,group_size?:int,group_position?:int}>>
+     */
+    private static function units(array $candidates): array
+    {
+        $units = [];
+        foreach ($candidates as $candidate) {
+            $group = $candidate['group_id'] ?? null;
+            $key = $group === null ? 'question-' . $candidate['question'] : 'group-' . $group;
+            $position = $candidate['group_position'] ?? 1;
+            $units[$key][$position] = $candidate;
+        }
+
+        foreach ($units as &$unit) {
+            ksort($unit);
+        }
+        unset($unit);
+
+        return $units;
     }
 }

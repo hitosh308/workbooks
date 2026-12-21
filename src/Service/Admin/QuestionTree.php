@@ -3,7 +3,6 @@ declare(strict_types=1);
 
 namespace App\Service\Admin;
 
-use App\Service\Question\QuestionGroups;
 use App\Service\Question\QuestionMarkdown;
 use Cake\Database\Connection;
 
@@ -191,12 +190,10 @@ final class QuestionTree
                 OR EXISTS (SELECT 1 FROM question_versions v WHERE v.question_id=q.id
                     AND LOCATE(?,CONCAT_WS(' ',v.management_title,v.body,v.status))>0))";
             $params = array_fill(0, 5, $text);
-            if (QuestionGroups::installed($this->db)) {
-                $keyword = "($keyword OR EXISTS (SELECT 1 FROM question_group_members gm
-                    JOIN question_group_versions gv ON gv.id=gm.question_group_version_id
-                    WHERE gm.exam_question_id=i.id AND LOCATE(?,gv.code)>0))";
-                $params[] = $text;
-            }
+            $keyword = "($keyword OR EXISTS (SELECT 1 FROM question_group_members gm
+                JOIN question_group_versions gv ON gv.id=gm.question_group_version_id
+                WHERE gm.exam_question_id=i.id AND LOCATE(?,gv.code)>0))";
+            $params[] = $text;
         }
         if ($statuses !== []) {
             $placeholders = implode(',', array_fill(0, count($statuses), '?'));

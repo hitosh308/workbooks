@@ -69,7 +69,7 @@ final class ImportPlan
      */
     private array $checkedImages = [];
     /**
-     * @var array<string,array<string,array{code:string,digest:string}>> Existing and planned versions by body and target.
+     * @var array<string,array<string,array{code:string,digest:string,exact:string}>> Existing and planned versions by body and target.
      */
     private array $versionsByBody = [];
     private string $path = '';
@@ -81,6 +81,14 @@ final class ImportPlan
      * @var array<int,true> Question versions assigned to a group in this package.
      */
     private array $grouped = [];
+    /**
+     * @var array<int,string> Shared material digests by planned question version.
+     */
+    private array $materialDigests = [];
+    /**
+     * @var array<int,array{path:string,body:string,code:string,target:string,digest:string}>
+     */
+    private array $pendingMatches = [];
 
     private const REGISTRATION_INSERTS = [
         'questions', 'question_versions', 'question_choices', 'question_version_sources',
@@ -118,6 +126,23 @@ final class ImportPlan
                 } catch (AdminDenied $e) {
                     $this->issue('ERROR', $e->getMessage());
                     break 2;
+                }
+            }
+        }
+        if (!$this->counts['errors']) {
+            foreach ($this->pendingMatches as $id => $match) {
+                $this->path = $match['path'];
+                try {
+                    $this->checkQuestionMatches(
+                        $match['body'],
+                        $match['code'],
+                        $match['target'],
+                        $match['digest'],
+                        $this->materialDigests[$id] ?? null,
+                    );
+                } catch (AdminDenied $e) {
+                    $this->issue('ERROR', $e->getMessage());
+                    break;
                 }
             }
         }
@@ -257,7 +282,7 @@ final class ImportPlan
      */
     private function questionGroup(array $in, int $cert, int $exam): array
     {
-        if ($this->draftRegistration || !QuestionGroups::installed($this->db)) {
+        if ($this->draftRegistration) {
             $this->invalid('大問を登録できる環境・契約を確認してください。');
         }
         $number = $in['version_no'];
@@ -304,7 +329,7 @@ final class ImportPlan
             $seen[$qid] = $this->grouped[$vid] = true;
             $summary[] = $position . ' ' . $code . '/' . $member['version_no'];
         }
-        $assets = $images = [];
+        $assets = $images = $mediaRows = [];
         foreach ($in['media'] as $code) {
             $asset = $this->lookup('media_assets', ['code' => $code]);
             if (
@@ -319,6 +344,7 @@ final class ImportPlan
                 $this->invalid('共通資料の画像・権利・代替テキストを確認してください。');
             }
             $assets[] = (int)$asset['id'];
+            $mediaRows[] = $asset;
             $images[$code] = ['url' => '/img/questions/preview.png', 'alt' => $asset['alt_text']];
         }
         $parser = new QuestionMarkdown($images);
@@ -347,7 +373,9 @@ final class ImportPlan
             }
             $this->observations[] = [$storedMembers, $storedAssets];
         } else {
+            $material = QuestionContent::materialDigest($in['body'], $mediaRows);
             foreach ($members as $member) {
+                $this->materialDigests[$member['question_version_id']] = $material;
                 $key = ['question_group_version_id' => $group] + $member;
                 $this->link('question_group_members', $key);
             }
@@ -495,7 +523,7 @@ final class ImportPlan
             [$links, $fk] = $table === 'sources' ? ['question_version_sources', 'source_id']
                 : ['question_version_media', 'media_asset_id'];
             $linked = $this->db->execute("SELECT 1 FROM $links WHERE $fk=? LIMIT 1 FOR UPDATE", [$old['id']])->fetch();
-            if ($table === 'media_assets' && !$linked && QuestionGroups::installed($this->db)) {
+            if ($table === 'media_assets' && !$linked) {
                 $linked = $this->db->execute(
                     'SELECT 1 FROM question_group_media WHERE media_asset_id=? LIMIT 1 FOR UPDATE',
                     [$old['id']],
@@ -603,33 +631,43 @@ final class ImportPlan
             FROM question_versions v JOIN questions q ON q.id=v.question_id
             WHERE CAST(v.body AS BINARY) IN ($marks) ORDER BY v.id FOR SHARE", $bodies)->fetchAll('assoc');
         foreach ($rows as $row) {
-            $content = QuestionContent::read($this->db, (int)$row['id'], true);
+            $id = (int)$row['id'];
+            $digest = QuestionContent::registrationDigest(QuestionContent::read($this->db, $id, true));
+            $material = QuestionContent::storedMaterialDigest($this->db, $id, true);
             $target = $row['code'] . '/' . $row['version_no'];
             $this->versionsByBody[$row['body']][$target] = [
-                'code' => $row['code'], 'digest' => QuestionContent::registrationDigest($content),
+                'code' => $row['code'],
+                'digest' => $digest,
+                'exact' => QuestionContent::exactDuplicateDigest($digest, $material),
             ];
         }
     }
 
     /** Compare other problem identities and retain the candidates the administrator must see before committing. */
-    private function checkQuestionMatches(string $body, string $code, string $target, string $digest): void
-    {
+    private function checkQuestionMatches(
+        string $body,
+        string $code,
+        string $target,
+        string $digest,
+        ?string $material = null,
+    ): void {
+        $exact = QuestionContent::exactDuplicateDigest($digest, $material);
         $matches = [];
         foreach ($this->versionsByBody[$body] ?? [] as $otherTarget => $candidate) {
             if ($candidate['code'] === $code) {
                 continue;
             }
-            if ($candidate['digest'] === $digest) {
+            if ($candidate['exact'] === $exact) {
                 $this->invalid('別の問題 ' . $otherTarget . ' と登録内容が完全に重複しています。');
             }
-            $matches[$otherTarget] = $candidate['digest'];
+            $matches[$otherTarget] = $candidate['exact'];
         }
         if ($matches) {
             $this->observations[] = ['matching_questions', $target, ImportPackage::digest($matches)];
             $this->issue('WARN', '別の問題と本文が一致しています。類似候補 ' . count($matches)
                 . '版。候補例 ' . array_key_first($matches) . ' を確認してください。');
         }
-        $this->versionsByBody[$body][$target] = ['code' => $code, 'digest' => $digest];
+        $this->versionsByBody[$body][$target] = ['code' => $code, 'digest' => $digest, 'exact' => $exact];
     }
 
     /**
@@ -760,7 +798,10 @@ final class ImportPlan
         if ($q && (!($in['update'] ?? false) || !$predecessor || !isset($in['change_type'], $in['change_reason']))) {
             $this->invalid('新版は明示更新・直前版・修正区分・理由が必要です。');
         }
-        $this->checkQuestionMatches($in['body'], $code, $target, $digest);
+        $body = $in['body'];
+        if (!isset($this->package->data['question_groups'])) {
+            $this->checkQuestionMatches($body, $code, $target, $digest);
+        }
         $values = array_intersect_key($in, array_flip(['body', 'explanation', 'difficulty', 'question_type',
             'required_selection_count', 'change_type', 'change_reason']));
         $id = $this->save('question_versions', $keys, $values + ['knowledge_item_id' => $knowledge,
@@ -782,6 +823,10 @@ final class ImportPlan
         }
         $this->drafts[] = $id;
         $this->targets[$target] = $id;
+        if (isset($this->package->data['question_groups'])) {
+            // Compare once the plan has resolved each new small question to its shared material.
+            $this->pendingMatches[$id] = ['path' => $this->path] + compact('body', 'code', 'target', 'digest');
+        }
 
         return [$target, true];
     }

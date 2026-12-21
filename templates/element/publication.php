@@ -23,6 +23,7 @@
     <p><?= $this->Html->link('大問 ' . $questionGroup['code'] . ' の全体プレビュー', '/admin/questions/groups/' . $questionGroup['id']) ?>
         · 第<?= h($questionGroup['version_no']) ?>版 · 小問 <?= h($questionGroup['position']) ?> / <?= h($questionGroup['member_count']) ?>
         · <?= $this->Html->link('この大問のレビューを表示', $url(changes: ['question_group' => $questionGroup['id']])) ?></p>
+    <p>SHARED_MATERIALでは、共通資料と対象の小問だけで解答できること、先行小問の解説から後続小問の正解が分からないことを確認してください。</p>
 <?php endif; ?>
 <p>検証日時 <?= h(gmdate('Y-m-d H:i:s', strtotime($r['reviewed_at'] . ' UTC') + 32400)) ?> JST · <?= h($r['rule_version']) ?></p>
 <?php if (!$r['configured']) : ?><p class="alert alert-warning">この資格・試験版の評価基準は未設定です。承認・公開は保留です。</p><?php endif; ?>

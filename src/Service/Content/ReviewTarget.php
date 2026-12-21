@@ -124,6 +124,10 @@ final class ReviewTarget
         $id = (int)$row['id'];
         $content = QuestionContent::read($db, $id, $lock);
         $digest = QuestionContent::registrationDigest($content);
+        $group = QuestionGroups::forVersion($db, $id, $lock);
+        $sharedAssets = $group === null ? [] : QuestionGroups::media($db, (int)$group['id'], $lock);
+        $material = $group === null ? null : QuestionContent::materialDigest($group['body'], $sharedAssets);
+        $exact = QuestionContent::exactDuplicateDigest($digest, $material);
         $others = $db->execute(
             'SELECT v.id,q.code,v.version_no FROM question_versions v JOIN questions q ON q.id=v.question_id
             WHERE v.question_id<>? AND BINARY v.body=BINARY ? ORDER BY v.id' . $share,
@@ -131,7 +135,10 @@ final class ReviewTarget
         )->fetchAll('assoc');
         $similar = [];
         foreach ($others as $other) {
-            if ($digest === QuestionContent::registrationDigest(QuestionContent::read($db, (int)$other['id'], $lock))) {
+            $otherId = (int)$other['id'];
+            $otherDigest = QuestionContent::registrationDigest(QuestionContent::read($db, $otherId, $lock));
+            $otherMaterial = QuestionContent::storedMaterialDigest($db, $otherId, $lock);
+            if ($exact === QuestionContent::exactDuplicateDigest($otherDigest, $otherMaterial)) {
                 throw new AdminDenied('完全重複 ' . $other['code'] . '/' . $other['version_no'], 409);
             }
             $similar[] = $other['code'] . '/' . $other['version_no'];
@@ -142,7 +149,6 @@ final class ReviewTarget
             WHERE r.question_version_id=? ORDER BY r.id' . $share, [$id])->fetchAll('assoc');
         $assets = $db->execute('SELECT m.* FROM question_version_media r JOIN media_assets m ON m.id=r.media_asset_id
             WHERE r.question_version_id=? ORDER BY m.id' . $share, [$id])->fetchAll('assoc');
-        $group = QuestionGroups::forVersion($db, $id, $lock);
         if ($group !== null) {
             if (
                 $aut || (int)$group['exam_question_id'] !== (int)$row['inclusion']
@@ -150,7 +156,6 @@ final class ReviewTarget
             ) {
                 throw new AdminDenied('大問の採用版・収録先・公開状態を確認してください。', 409);
             }
-            $sharedAssets = QuestionGroups::media($db, (int)$group['id'], $lock);
             $images = [];
             foreach ($sharedAssets as $asset) {
                 if ($asset['media_type'] !== 'IMAGE') {

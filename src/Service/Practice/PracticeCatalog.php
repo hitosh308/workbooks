@@ -240,11 +240,9 @@ final class PracticeCatalog
             'exam' => 'ExamQuestions.exam_version_id', 'inclusion' => 'ExamQuestions.id',
             'question' => 'ExamQuestions.question_id', 'version' => 'ExamQuestions.question_version_id',
         ])->orderBy(['ExamQuestions.sort_order' => 'ASC', 'ExamQuestions.id' => 'ASC']);
-        if (QuestionGroups::installed($query->getConnection())) {
-            $rows->select([
-                'group_id' => 'qgv.id', 'group_size' => 'qgv.member_count', 'group_position' => 'qgm.position',
-            ]);
-        }
+        $rows->select([
+            'group_id' => 'qgv.id', 'group_size' => 'qgv.member_count', 'group_position' => 'qgm.position',
+        ]);
         $candidates = [];
         foreach ($this->public->readyRows($rows, $lock) as $row) {
             $questionId = (int)$row['question'];
@@ -476,9 +474,7 @@ final class PracticeCatalog
             $query->epilog('FOR SHARE');
         }
         $db = $query->getConnection();
-        if (QuestionGroups::installed($db)) {
-            $query->select(['visibility_group' => 'qgv.id']);
-        }
+        $query->select(['visibility_group' => 'qgv.id']);
         $rows = $query->disableHydration()->all()->toList();
         $broken = QuestionGroups::brokenMedia($db, array_map('intval', array_filter(
             array_column($rows, 'visibility_group'),
@@ -516,12 +512,10 @@ final class PracticeCatalog
         $query = $this->public->forStartedSlots($exam, array_keys($pinned))->select([
             'inclusion' => 'ExamQuestions.id', 'version' => 'qv.id', 'body' => 'qv.body',
         ]);
-        if (QuestionGroups::installed($query->getConnection())) {
-            $query->select([
-                'group_code' => 'qgv.code', 'group_version' => 'qgv.version_no', 'group_body' => 'qgv.body',
-                'group_position' => 'qgm.position', 'group_size' => 'qgv.member_count',
-            ]);
-        }
+        $query->select([
+            'group_code' => 'qgv.code', 'group_version' => 'qgv.version_no', 'group_body' => 'qgv.body',
+            'group_position' => 'qgm.position', 'group_size' => 'qgv.member_count',
+        ]);
         $rows = $this->public->readyRows($query);
         if (!$rows) {
             return [];

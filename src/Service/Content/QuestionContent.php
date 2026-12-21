@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Content;
 
 use App\Service\Question\QuestionGroups;
+use App\Service\Question\QuestionMarkdown;
 use Cake\Database\Connection;
 
 /** Portable review target shared by bulk registration and individual draft editing. */
@@ -55,6 +56,43 @@ final class QuestionContent
         sort($fields['media'], SORT_STRING);
 
         return ImportPackage::digest($fields);
+    }
+
+    /**
+     * Compare the displayed material, including image bytes and alternative text, independently of registration IDs.
+     *
+     * @param string $body Shared Markdown.
+     * @param array<array<string,mixed>> $assets Registered image rows with binary hashes.
+     */
+    public static function materialDigest(string $body, array $assets): string
+    {
+        $images = [];
+        foreach ($assets as $asset) {
+            $sha = bin2hex((string)$asset['content_hash']);
+            $images[$asset['code']] = [
+                'url' => '/questions/shared-material/media/' . $sha,
+                'alt' => (string)$asset['alt_text'],
+            ];
+        }
+
+        return ImportPackage::digest((new QuestionMarkdown($images))->render($body)['html']);
+    }
+
+    /** Read the shared part of a stored question for exact duplicate detection. */
+    public static function storedMaterialDigest(Connection $db, int $version, bool $lock): ?string
+    {
+        $group = QuestionGroups::forVersion($db, $version, $lock);
+
+        return $group === null ? null : self::materialDigest(
+            $group['body'],
+            QuestionGroups::media($db, (int)$group['id'], $lock),
+        );
+    }
+
+    /** Keep independent question comparisons on the existing registration digest. */
+    public static function exactDuplicateDigest(string $registration, ?string $material): string
+    {
+        return $material === null ? $registration : ImportPackage::digest([$registration, $material]);
     }
 
     /** Calculate version 1 of the digest under the caller's transaction without changing its approval target. */

@@ -259,11 +259,10 @@ final class FoundationTest extends TestCase
             SELECT c.id, cat.id FROM certifications c CROSS JOIN categories cat
             WHERE c.code = 'sample-empty' AND cat.code = 'sample-grandchild'",
         );
-        // Verify the legacy reader and approval fixtures before upgrading. Roll back
+        // Verify the legacy approval fixtures before upgrading. Roll back
         // their data changes so the HTTP checks receive the original catalog fixtures.
         $db->begin();
         try {
-            $this->verifyQuestionReader($db);
             $this->verifyQualityApproval($db);
         } finally {
             $db->rollback();
@@ -286,6 +285,12 @@ final class FoundationTest extends TestCase
             $relations,
             $db->execute('SELECT * FROM certification_categories ORDER BY certification_id,category_id')->fetchAll('assoc'),
         );
+        $db->begin();
+        try {
+            $this->verifyQuestionReader($db);
+        } finally {
+            $db->rollback();
+        }
         $db->execute("UPDATE categories SET icon_key='it' WHERE code='sample-it'");
         ConnectionManager::alias(self::CONNECTION, 'default');
         try {

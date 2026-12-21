@@ -70,4 +70,21 @@ final class PracticeSelectionTest extends TestCase
 
         self::assertSame([2, 3, 5, 4], array_column(PracticeSelection::select($rows, 5, false), 'question'));
     }
+
+    public function testSelectedMembersStayTogetherInGroupOrder(): void
+    {
+        $rows = [
+            ['question' => 1, 'group_id' => 3, 'group_size' => 5, 'group_position' => 5],
+            ['question' => 2],
+            ['question' => 3, 'group_id' => 4, 'group_size' => 2, 'group_position' => 2],
+            ['question' => 4, 'group_id' => 3, 'group_size' => 5, 'group_position' => 2],
+            ['question' => 5, 'group_id' => 4, 'group_size' => 2, 'group_position' => 1],
+        ];
+        foreach ($rows as &$row) {
+            $row += ['inclusion' => $row['question'], 'version' => $row['question']];
+        }
+        unset($row);
+
+        self::assertSame([4, 1, 2, 5, 3], array_column(PracticeSelection::orderSelected($rows), 'question'));
+    }
 }

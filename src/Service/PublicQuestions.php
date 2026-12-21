@@ -153,9 +153,7 @@ final class PublicQuestions
             $query->epilog('FOR SHARE');
         }
         $db = $query->getConnection();
-        if (QuestionGroups::installed($db)) {
-            $query->select(['visibility_group' => 'qgv.id']);
-        }
+        $query->select(['visibility_group' => 'qgv.id']);
         $rows = $query->where(['qv.score_invalidated_at IS' => null])->disableHydration()->all()->toList();
         $broken = QuestionGroups::brokenMedia($db, array_map('intval', array_filter(
             array_column($rows, 'visibility_group'),

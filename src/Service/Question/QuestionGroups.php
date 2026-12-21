@@ -5,24 +5,10 @@ namespace App\Service\Question;
 
 use Cake\Database\Connection;
 use Cake\ORM\Query\SelectQuery;
-use WeakMap;
 
 /** Shared material is tied to the original inclusion and question version for the lifetime of both. */
 final class QuestionGroups
 {
-    /**
-     * @var \WeakMap<\Cake\Database\Connection,bool>|null
-     */
-    private static ?WeakMap $installed = null;
-
-    /** Some catalog tools and test fixtures open earlier schema generations. */
-    public static function installed(Connection $db): bool
-    {
-        self::$installed ??= new WeakMap();
-
-        return self::$installed[$db] ??= in_array('question_group_versions', $db->getSchemaCollection()->listTables());
-    }
-
     /**
      * Filter public lookups, including lookups made by fixed sessions and history image endpoints.
      *
@@ -31,9 +17,6 @@ final class QuestionGroups
      */
     public static function constrain(SelectQuery $query, bool $started): void
     {
-        if (!self::installed($query->getConnection())) {
-            return;
-        }
         $statuses = $started ? "('PUBLISHED','SUPERSEDED')" : "('PUBLISHED')";
         $query->leftJoin(['qgm' => 'question_group_members'], 'qgm.question_version_id = qv.id')
             ->leftJoin(['qgv' => 'question_group_versions'], 'qgv.id = qgm.question_group_version_id')
@@ -55,9 +38,6 @@ final class QuestionGroups
     /** @return array<string,mixed>|null */
     public static function forVersion(Connection $db, int $version, bool $lock = false): ?array
     {
-        if (!self::installed($db)) {
-            return null;
-        }
         $share = $lock ? ' FOR SHARE' : '';
         $row = $db->execute('SELECT g.*, m.position, m.exam_question_id
             FROM question_group_members m JOIN question_group_versions g ON g.id=m.question_group_version_id
