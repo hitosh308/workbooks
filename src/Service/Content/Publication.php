@@ -6,6 +6,7 @@ namespace App\Service\Content;
 use App\Service\Admin\AdminDenied;
 use App\Service\Admin\QuestionScope;
 use App\Service\Question\ExplanationService;
+use App\Service\Question\QuestionGroups;
 use Cake\Database\Connection;
 use Cake\Utility\Text;
 use DomainException;
@@ -19,13 +20,26 @@ final class Publication
     }
 
     /** @return array<string,mixed> Version history and fixed approval groups. */
-    public function dashboard(int $beforeReview, int $beforeEvent, mixed $group, ?QuestionScope $scope = null): array
-    {
+    public function dashboard(
+        int $beforeReview,
+        int $beforeEvent,
+        mixed $group,
+        ?QuestionScope $scope = null,
+        ?int $questionGroup = null,
+    ): array {
         $matches = '';
         $params = [$beforeReview];
         if ($scope !== null) {
             $matches = 'AND e.certification_id=? AND (? IS NULL OR e.id=?)';
             array_push($params, $scope->certification, $scope->exam, $scope->exam);
+        }
+        if ($questionGroup !== null) {
+            $matches .= ' AND EXISTS (SELECT 1 FROM question_group_members gm
+                WHERE gm.question_group_version_id=? AND gm.question_version_id=r.question_version_id)
+                AND NOT EXISTS (SELECT 1 FROM quality_reviews latest
+                WHERE latest.question_version_id=r.question_version_id
+                AND latest.import_batch_id IS NOT NULL AND latest.id>r.id)';
+            $params[] = $questionGroup;
         }
         $ids = $this->db->execute("SELECT r.id, (e.status='DRAFT' OR c.status='DRAFT') AS draft_parent
             FROM quality_reviews r JOIN import_batches b ON b.id=r.import_batch_id
@@ -43,6 +57,7 @@ final class Publication
             $row['can_publish_initially'] = $row['status'] === 'VERIFIED' && !$row['record']['scope_only']
                 && $row['inclusion_state']['current_version'] === null
                 && $this->canPublishInitially((int)$row['question_version_id'], false);
+            $row['question_group'] = QuestionGroups::forVersion($this->db, (int)$row['question_version_id']);
             $reviews[] = $row;
         }
 
@@ -60,6 +75,10 @@ final class Publication
             ->fetchAll('assoc');
 
         // A matching set is displayed and published as a whole, including members outside this context.
+        foreach ($members as &$member) {
+            $member['question_group'] = QuestionGroups::forVersion($this->db, (int)$member['version_id']);
+        }
+        unset($member);
         if (
             $scope !== null && !array_filter(
                 $members,
@@ -206,11 +225,15 @@ final class Publication
 
             return ['id' => (int)$this->db->execute('SELECT LAST_INSERT_ID()')->fetchColumn(0)];
         }
+        if (in_array($action, ['stop-group', 'stop-shared-material', 'stop-shared-image'], true)) {
+            return $this->stopGroup($action, $input, $admin, $reason);
+        }
         $selected = $input['selected'] ?? [];
         if (!is_array($selected) || !$selected || count($selected) > 100) {
             throw new AdminDenied('操作対象を選択してください。', 422);
         }
         $group = Text::uuid();
+        $records = [];
         foreach ($selected as $id) {
             if (!is_scalar($id) || !ctype_digit((string)$id)) {
                 throw new AdminDenied('レビューIDを確認してください。', 422);
@@ -219,6 +242,13 @@ final class Publication
             if (!$this->currentReview($r) || $r['revision'] !== ($input['revision'][$id] ?? null)) {
                 throw new AdminDenied('レビューまたは状態が変更されました。再確認してください。', 409);
             }
+            if (isset($records[(int)$id])) {
+                throw new AdminDenied('同じレビューは一度だけ選択してください。', 422);
+            }
+            $records[(int)$id] = $r;
+        }
+        $questionGroups = $action === 'approve' ? $this->completeGroups($records, 'DRAFT') : [];
+        foreach ($records as $id => $r) {
             $from = $r['status'];
             $meta = ['reason' => $reason, 'review' => (int)$id];
             if (in_array($action, ['resolve', 'accept-warn'], true) && $from === 'REVIEWING') {
@@ -292,6 +322,10 @@ final class Publication
             } else {
                 throw new AdminDenied('許可されていない状態遷移です。', 409);
             }
+        }
+
+        foreach ($questionGroups as $questionGroup) {
+            $this->setGroupStatus($questionGroup, 'APPROVED', 'approve-group', $admin, $group, $reason);
         }
 
         return ['id' => (int)$this->db->execute('SELECT LAST_INSERT_ID()')->fetchColumn(0)]
@@ -503,6 +537,9 @@ final class Publication
             if ($prior === 0 && !$this->canPublishInitially((int)$t['id'], true)) {
                 throw new AdminDenied('初公開には、公開履歴のない問題の最新版を選択してください。', 409);
             }
+            if (isset($t['group_id']) && $prior && $r['change_type'] === 'SCORING' && $change !== 'SCORING') {
+                throw new AdminDenied('採点に影響する大問・小問の改訂は履歴を継承できません。', 409);
+            }
             $changeType = $prior ? $change : null;
             if ($prior === 0 && $r['predecessor_version_id'] !== null) {
                 $changeType = $r['change_type'];
@@ -536,6 +573,7 @@ final class Publication
             throw new AdminDenied('承認済みセットを選択してください。', 409);
         }
         $targets = [];
+        $records = [];
         foreach ($events as $event) {
             $fixed = json_decode($event['reason'], true, flags: JSON_THROW_ON_ERROR);
             $r = $this->record($fixed['review'], true, $aut);
@@ -564,6 +602,16 @@ final class Publication
                 throw new AdminDenied('同じ試験版の収録を一度に二重置換できません。', 409);
             }
             $targets[$slot] = [$r, $target, $event['id']];
+            $records[] = $r;
+        }
+        $questionGroups = $this->completeGroups($records, 'APPROVED');
+        foreach ($questionGroups as $questionGroup) {
+            $matches = $this->db->execute("SELECT COUNT(*) FROM publication_events
+                WHERE target_type='question_group_versions' AND target_id=? AND approval_group_uuid=?
+                AND action='approve-group'", [$questionGroup['id'], $group])->fetchColumn(0);
+            if ((int)$matches !== 1) {
+                throw new AdminDenied('大問の承認セットが一致しません。', 409);
+            }
         }
         foreach ($targets as [$r, $target, $approval]) {
             foreach (['certifications' => 'certification_id', 'exam_versions' => 'exam'] as $table => $key) {
@@ -620,6 +668,142 @@ final class Publication
                 ['reason' => $reason, 'approval' => $approval],
             );
         }
+        foreach ($questionGroups as $questionGroup) {
+            $older = $this->db->execute("SELECT * FROM question_group_versions WHERE exam_version_id=? AND code=?
+                AND version_no<? AND status='PUBLISHED' FOR UPDATE", [
+                $questionGroup['exam_version_id'], $questionGroup['code'], $questionGroup['version_no'],
+            ])->fetchAll('assoc');
+            foreach ($older as $previousGroup) {
+                $this->setGroupStatus($previousGroup, 'SUPERSEDED', 'supersede-group', $admin, $group, $reason);
+            }
+            $this->db->execute("UPDATE media_assets a JOIN question_group_media m ON m.media_asset_id=a.id
+                SET a.status='PUBLISHED',a.modified=UTC_TIMESTAMP(6)
+                WHERE m.question_group_version_id=? AND a.status='DRAFT'", [$questionGroup['id']]);
+            $this->setGroupStatus($questionGroup, 'PUBLISHED', 'publish-group', $admin, $group, $reason);
+        }
+    }
+
+    /**
+     * A selection may contain independent questions and several groups, each in its entirety.
+     *
+     * @param array<int,array<string,mixed>> $records Selected reviews.
+     * @param string $status Required group state.
+     * @return array<int,array<string,mixed>>
+     */
+    private function completeGroups(array $records, string $status): array
+    {
+        $groups = $selected = [];
+        foreach ($records as $record) {
+            $version = (int)$record['question_version_id'];
+            $group = QuestionGroups::forVersion($this->db, $version, true);
+            if ($group !== null) {
+                if ((int)$group['exam_question_id'] !== (int)$record['record']['inclusion_id']) {
+                    throw new AdminDenied('大問の収録先が承認対象と一致しません。', 409);
+                }
+                $id = (int)$group['id'];
+                $groups[$id] = $group;
+                $selected[$id][] = $version;
+            }
+        }
+        $versions = [];
+        foreach ($groups as $id => $group) {
+            $key = $group['exam_version_id'] . '/' . strtolower($group['code']);
+            $members = QuestionGroups::members($this->db, $id, true);
+            if (
+                isset($versions[$key]) || $group['status'] !== $status
+                || count($members) !== (int)$group['member_count']
+                || array_map('intval', array_column($members, 'position')) !== range(1, (int)$group['member_count'])
+                || array_diff(array_column($members, 'question_version_id'), $selected[$id])
+                || count($members) !== count($selected[$id])
+                || $this->db->execute("SELECT id FROM question_group_versions WHERE exam_version_id=? AND code=?
+                    AND version_no>? AND status IN ('APPROVED','PUBLISHED','SUPERSEDED','SUSPENDED')
+                    LIMIT 1 FOR UPDATE", [$group['exam_version_id'], $group['code'], $group['version_no']])->fetch()
+            ) {
+                throw new AdminDenied('大問ごとに一つの版を選び、その全小問を選択してください。', 409);
+            }
+            $versions[$key] = true;
+        }
+
+        return $groups;
+    }
+
+    /** @param array<string,mixed> $group Locked group version. */
+    private function setGroupStatus(
+        array $group,
+        string $status,
+        string $action,
+        int $admin,
+        ?string $approval,
+        string $reason,
+    ): void {
+        $this->db->execute(
+            'UPDATE question_group_versions SET status=?,modified=UTC_TIMESTAMP(6) WHERE id=?',
+            [$status, $group['id']],
+        );
+        $this->db->execute(
+            "INSERT INTO publication_events (target_type,target_id,action,previous_status,
+            new_status,admin_id,approval_group_uuid,reason,created)
+            VALUES ('question_group_versions',?,?,?,?,?,?,?,UTC_TIMESTAMP(6))",
+            [$group['id'], $action, $group['status'], $status, $admin, $approval, $reason],
+        );
+    }
+
+    /**
+     * Stop a group or its shared material through the reauthenticated publication operation.
+     *
+     * @param array<string,mixed> $input Stop form.
+     * @return array{id:int}
+     */
+    private function stopGroup(string $action, array $input, int $admin, string $reason): array
+    {
+        $id = filter_var($input['group_id'] ?? null, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        $group = $id ? $this->db->execute('SELECT * FROM question_group_versions WHERE id=? FOR UPDATE', [$id])
+            ->fetch('assoc') : false;
+        if (!$group || ($input['group_modified'] ?? null) !== $group['modified']) {
+            throw new AdminDenied('停止する大問を再確認してください。', 409);
+        }
+        if ($action === 'stop-shared-image') {
+            $mediaCode = $input['media_code'] ?? null;
+            if (!is_string($mediaCode) || !preg_match('/\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z/', $mediaCode)) {
+                throw new AdminDenied('停止する共通画像を確認してください。', 422);
+            }
+            $asset = $this->db->execute("SELECT a.id FROM question_group_media m JOIN media_assets a
+                ON a.id=m.media_asset_id WHERE m.question_group_version_id=? AND a.code=?
+                AND a.status='PUBLISHED' FOR UPDATE", [$id, $mediaCode])->fetch('assoc');
+            if (!$asset) {
+                throw new AdminDenied('停止する共通画像を確認してください。', 409);
+            }
+            $this->db->execute('SELECT g.id FROM question_group_versions g
+                JOIN question_group_media m ON m.question_group_version_id=g.id
+                WHERE m.media_asset_id=? ORDER BY g.id FOR UPDATE', [$asset['id']])->fetchAll('num');
+            $this->db->execute(
+                "UPDATE media_assets SET status='SUSPENDED',modified=UTC_TIMESTAMP(6) WHERE id=?",
+                [$asset['id']],
+            );
+            $this->db->execute(
+                "INSERT INTO publication_events (target_type,target_id,action,previous_status,
+                new_status,admin_id,reason,created)
+                VALUES ('media_assets',?,'stop-shared-image','PUBLISHED','SUSPENDED',?,?,UTC_TIMESTAMP(6))",
+                [$asset['id'], $admin, $reason],
+            );
+        } else {
+            $invalidate = ($input['invalidate'] ?? null) === '1';
+            if (
+                !in_array($group['status'], $invalidate ? ['PUBLISHED', 'SUPERSEDED', 'SUSPENDED']
+                : ['PUBLISHED', 'SUPERSEDED'], true)
+            ) {
+                throw new AdminDenied('現在の状態では大問を停止できません。', 409);
+            }
+            if ($invalidate) {
+                $this->db->execute('UPDATE question_versions v
+                    JOIN question_group_members m ON m.question_version_id=v.id
+                    SET v.score_invalidated_at=UTC_TIMESTAMP(6),v.content_hidden=1,v.modified=UTC_TIMESTAMP(6)
+                    WHERE m.question_group_version_id=? AND v.score_invalidated_at IS NULL', [$id]);
+            }
+            $this->setGroupStatus($group, 'SUSPENDED', $action, $admin, null, $reason);
+        }
+
+        return ['id' => (int)$this->db->execute('SELECT LAST_INSERT_ID()')->fetchColumn(0)];
     }
 
     /** Record the previous and new status of the actual fixed inclusion. */
@@ -702,6 +886,13 @@ final class Publication
             || !in_array($t['inclusion_status'], $resuming ? ['ACTIVE', 'SUSPENDED'] : ['DRAFT'], true)
         ) {
             throw new AdminDenied('品質基準・根拠・収録先の状態を確認してください。', 409);
+        }
+        if (isset($t['group_id'])) {
+            $shared = array_column($r['items'], 'result', 'check_code')['SHARED_MATERIAL'] ?? null;
+            if (!in_array($shared, ['PASS', 'WARN'], true)) {
+                throw new AdminDenied('全小問について共通資料の品質・権利を検証してください。', 409);
+            }
+            $required = array_values(array_unique([...$required, 'SHARED_MATERIAL']));
         }
         if ($record['scope_only']) {
             $ready = (new ExplanationService($this->db))->ready([(int)$t['id']], true);

@@ -18,6 +18,12 @@
     data-reauth-item="<?= h($record['question_code'] . ' 第' . $record['version_no'] . '版（レビュー #' . $id . '）') ?>">
     レビュー #<?= $id ?> を選択</label>
 <p><?= $this->element('admin_status', ['status' => $r['status']]) ?> · <?= h($record['certification'] . ' / ' . $record['exam'] . ' · ' . $r['result'] . ' · ' . $record['score'] . '点') ?></p>
+<?php if ($r['question_group'] !== null) : ?>
+    <?php $questionGroup = $r['question_group']; ?>
+    <p><?= $this->Html->link('大問 ' . $questionGroup['code'] . ' の全体プレビュー', '/admin/questions/groups/' . $questionGroup['id']) ?>
+        · 第<?= h($questionGroup['version_no']) ?>版 · 小問 <?= h($questionGroup['position']) ?> / <?= h($questionGroup['member_count']) ?>
+        · <?= $this->Html->link('この大問のレビューを表示', $url(changes: ['question_group' => $questionGroup['id']])) ?></p>
+<?php endif; ?>
 <p>検証日時 <?= h(gmdate('Y-m-d H:i:s', strtotime($r['reviewed_at'] . ' UTC') + 32400)) ?> JST · <?= h($r['rule_version']) ?></p>
 <?php if (!$r['configured']) : ?><p class="alert alert-warning">この資格・試験版の評価基準は未設定です。承認・公開は保留です。</p><?php endif; ?>
 <span>問題版ハッシュ</span> <code class="text-break"><?= h($record['content_hash']) ?></code>
@@ -108,7 +114,11 @@
     ?>
 制作時の改訂 <?= h($production['change_type']) ?> · 前版ID <?= (int)$production['predecessor_version_id'] ?> · <?= h($production['change_reason']) ?><br>
 <?php endif; ?>
-<code class="text-break"><?= h($member['digest']) ?></code></li>
+<code class="text-break"><?= h($member['digest']) ?></code>
+<?php if ($member['question_group'] !== null) : ?>
+    <?= $this->Html->link('大問 ' . $member['question_group']['code'], '/admin/questions/groups/' . $member['question_group']['id']) ?>
+<?php endif; ?>
+</li>
 <?php endforeach; ?></ul>
 <?php if ($initialBlocked) : ?>
 <p class="alert alert-warning">承認後に問題の最新版または公開履歴が変わったため、このセットは公開できません。</p>

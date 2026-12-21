@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Content;
 
+use App\Service\Question\QuestionGroups;
 use Cake\Database\Connection;
 
 /** Portable review target shared by bulk registration and individual draft editing. */
@@ -66,7 +67,28 @@ final class QuestionContent
             ORDER BY BINARY m.code' . ($lock ? ' FOR SHARE' : ''), [$id])
             ->fetchAll('assoc');
 
-        return ImportPackage::digest(['version' => 1, 'content' => $content]);
+        $group = QuestionGroups::forVersion($db, $id, $lock);
+        if ($group === null) {
+            return ImportPackage::digest(['version' => 1, 'content' => $content]);
+        }
+
+        $members = QuestionGroups::members($db, (int)$group['id'], $lock);
+        $assets = QuestionGroups::media($db, (int)$group['id'], $lock);
+        $content['group'] = [
+            'definition' => array_intersect_key($group, array_flip([
+                'id', 'exam_version_id', 'code', 'version_no', 'body', 'change_type', 'member_count',
+            ])),
+            'members' => array_map(static fn(array $row): array => array_intersect_key($row, array_flip([
+                'position', 'exam_question_id', 'question_id', 'question_version_id',
+            ])), $members),
+            'media' => array_map(static function (array $row): array {
+                return ['sha256' => bin2hex((string)$row['content_hash'])] + array_intersect_key($row, array_flip([
+                    'id', 'code', 'media_type', 'mime_type', 'storage_path', 'file_size', 'alt_text', 'rights_notes',
+                ]));
+            }, $assets),
+        ];
+
+        return ImportPackage::digest(['version' => 2, 'content' => $content]);
     }
 
     /** Called only on a new or locked unapproved draft in the writer transaction. */

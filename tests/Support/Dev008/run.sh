@@ -333,6 +333,9 @@ fi
 if [[ "${DEV014_SETTINGS:-0}" == 1 ]]; then
     PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/admin.py "$port" "$container" \
         "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox"
+    if [[ "${DEV018_PUBLICATION_ONLY:-0}" == 1 || "${DEV018_PUBLICATION_ONLY:-0}" == groups ]]; then
+        exit
+    fi
     PYTHONDONTWRITEBYTECODE=1 python3 -u tests/Support/Dev008/settings.py "$origin" "$container" \
         "${DEV008_CHROMIUM:-/usr/bin/chromium}" "$sandbox/members.json" \
         "${DEV008_SCREENSHOTS:-tmp/dev014-screenshots}"

@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Content;
 
 use App\Service\Admin\AdminDenied;
+use App\Service\Question\QuestionGroups;
 use App\Service\Question\QuestionMarkdown;
 use App\Service\Question\QuestionMedia;
 use Cake\Database\Connection;
@@ -21,7 +22,7 @@ final class ReviewTarget
         $id = (int)$row['id'];
         $receipt = $db->execute(
             "SELECT validation_result,completed_at FROM import_batches
-            WHERE package_uuid=? AND schema_version='1.0' AND status='COMMITTED' FOR SHARE",
+            WHERE package_uuid=? AND schema_version IN ('1.0','1.1') AND status='COMMITTED' FOR SHARE",
             [$review['registration_package_id']],
         )->fetch('assoc');
         // An independent post-registration review can cite a genuine AUT-005 receipt.
@@ -141,6 +142,32 @@ final class ReviewTarget
             WHERE r.question_version_id=? ORDER BY r.id' . $share, [$id])->fetchAll('assoc');
         $assets = $db->execute('SELECT m.* FROM question_version_media r JOIN media_assets m ON m.id=r.media_asset_id
             WHERE r.question_version_id=? ORDER BY m.id' . $share, [$id])->fetchAll('assoc');
+        $group = QuestionGroups::forVersion($db, $id, $lock);
+        if ($group !== null) {
+            if (
+                $aut || (int)$group['exam_question_id'] !== (int)$row['inclusion']
+                || (int)$group['exam_version_id'] !== (int)$row['exam'] || $group['status'] === 'SUSPENDED'
+            ) {
+                throw new AdminDenied('大問の採用版・収録先・公開状態を確認してください。', 409);
+            }
+            $sharedAssets = QuestionGroups::media($db, (int)$group['id'], $lock);
+            $images = [];
+            foreach ($sharedAssets as $asset) {
+                if ($asset['media_type'] !== 'IMAGE') {
+                    throw new AdminDenied('共通資料の画像を確認してください。', 409);
+                }
+                $images[$asset['code']] = ['url' => '/img/questions/preview.png', 'alt' => (string)$asset['alt_text']];
+            }
+            $markdown = new QuestionMarkdown($images);
+            if (
+                $markdown->render($group['body'])['violations']
+                || array_diff(array_keys($images), $markdown->mediaCodes($group['body']))
+            ) {
+                throw new AdminDenied('共通資料のMarkdown・画像関係を確認してください。', 409);
+            }
+            array_push($assets, ...$sharedAssets);
+            $row['group_id'] = (int)$group['id'];
+        }
         $row['has_media'] = (bool)$assets;
         foreach ($assets as $asset) {
             if (!in_array($asset['status'], ['DRAFT', 'PUBLISHED'], true) || !trim($asset['rights_notes'])) {
@@ -187,6 +214,17 @@ final class ReviewTarget
         )->fetch('assoc');
         if ($active && QuestionContent::hash($db, (int)$active['question_version_id'], $lock) !== $active['hash']) {
             throw new AdminDenied('実際の置換前版と保存ハッシュが一致しません。', 409);
+        }
+        $previous = (int)($active['question_version_id'] ?? $row['predecessor_version_id'] ?? 0);
+        if ($previous && $previous !== $id) {
+            $priorGroup = QuestionGroups::forVersion($db, $previous, $lock);
+            if (
+                $priorGroup !== null && (int)$priorGroup['exam_version_id'] === (int)$row['exam']
+                && ($group === null || $group['code'] !== $priorGroup['code']
+                    || (int)$group['version_no'] <= (int)$priorGroup['version_no'])
+            ) {
+                throw new AdminDenied('同じ大問の新版と全小問を登録し直してください。', 409);
+            }
         }
         $row['active'] = $active ?: null;
         $row['similar'] = $similar;

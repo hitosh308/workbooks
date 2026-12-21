@@ -7,6 +7,7 @@ use App\Service\CertificationCatalog;
 use App\Service\PublicQuestions;
 use App\Service\Question\ExplanationService;
 use App\Service\Question\Question;
+use App\Service\Question\QuestionGroups;
 use App\Service\Question\QuestionReader;
 use Cake\Database\Connection;
 use Cake\Database\Driver\Mysql;
@@ -16,6 +17,7 @@ use Cake\Http\Exception\NotFoundException;
 use Cake\ORM\Locator\LocatorInterface;
 use Cake\ORM\Query\SelectQuery;
 
+/** @phpstan-import-type GroupPrompt from \App\Service\Question\Question */
 final class PracticeCatalog
 {
     private PublicQuestions $public;
@@ -238,12 +240,25 @@ final class PracticeCatalog
             'exam' => 'ExamQuestions.exam_version_id', 'inclusion' => 'ExamQuestions.id',
             'question' => 'ExamQuestions.question_id', 'version' => 'ExamQuestions.question_version_id',
         ])->orderBy(['ExamQuestions.sort_order' => 'ASC', 'ExamQuestions.id' => 'ASC']);
+        if (QuestionGroups::installed($query->getConnection())) {
+            $rows->select([
+                'group_id' => 'qgv.id', 'group_size' => 'qgv.member_count', 'group_position' => 'qgm.position',
+            ]);
+        }
         $candidates = [];
         foreach ($this->public->readyRows($rows, $lock) as $row) {
             $questionId = (int)$row['question'];
-            $candidates[(int)$row['exam']][$questionId] = [
+            $candidate = [
                 'question' => $questionId, 'inclusion' => (int)$row['inclusion'], 'version' => (int)$row['version'],
             ];
+            if (isset($row['group_id'])) {
+                $candidate += [
+                    'group_id' => (int)$row['group_id'],
+                    'group_size' => (int)$row['group_size'],
+                    'group_position' => (int)$row['group_position'],
+                ];
+            }
+            $candidates[(int)$row['exam']][$questionId] = $candidate;
         }
 
         return array_map('array_values', $candidates);
@@ -414,12 +429,20 @@ final class PracticeCatalog
      *
      * @param int $exam Exam version identifier.
      * @param array{inclusion:int,version:int} $slot Saved question slot.
+     * @param bool $starting Require a currently active inclusion and group.
      * @return \Cake\ORM\Query\SelectQuery<\Cake\Datasource\EntityInterface>
      */
-    public function eligibility(int $exam, array $slot): SelectQuery
+    public function eligibility(int $exam, array $slot, bool $starting = false): SelectQuery
     {
-        return $this->public->forStartedSlot($exam, (int)$slot['inclusion'], (int)$slot['version'])
-            ->select(['id' => 'ExamQuestions.id']);
+        $query = $starting
+            ? $this->public->forVersions([$exam])->where([
+                'ExamQuestions.id' => $slot['inclusion'],
+                'ExamQuestions.question_version_id' => $slot['version'],
+                'qv.score_invalidated_at IS' => null,
+            ])
+            : $this->public->forStartedSlot($exam, (int)$slot['inclusion'], (int)$slot['version']);
+
+        return $query->select(['id' => 'ExamQuestions.id']);
     }
 
     /**
@@ -452,9 +475,19 @@ final class PracticeCatalog
         if ($lock && $query->getConnection()->getDriver() instanceof Mysql) {
             $query->epilog('FOR SHARE');
         }
+        $db = $query->getConnection();
+        if (QuestionGroups::installed($db)) {
+            $query->select(['visibility_group' => 'qgv.id']);
+        }
+        $rows = $query->disableHydration()->all()->toList();
+        $broken = QuestionGroups::brokenMedia($db, array_map('intval', array_filter(
+            array_column($rows, 'visibility_group'),
+        )));
         $versions = [];
-        foreach ($query->disableHydration()->all() as $row) {
-            $versions[(int)$row['exam_version_id']][(int)$row['id']] = (int)$row['question_version_id'];
+        foreach ($rows as $row) {
+            if (!isset($broken[(int)($row['visibility_group'] ?? 0)])) {
+                $versions[(int)$row['exam_version_id']][(int)$row['id']] = (int)$row['question_version_id'];
+            }
         }
 
         return $versions;
@@ -466,7 +499,7 @@ final class PracticeCatalog
      * @param int $exam Stored exam ID.
      * @param array<int,array<string,mixed>> $slots Stored slots keyed by position.
      * @param array<int,int> $visible Visible version for each inclusion.
-     * @return array<int,array{version_id:int,body:string,choices:array<int,string>}>
+     * @return array<int,array{version_id:int,body:string,choices:array<int,string>,group?:GroupPrompt}>
      */
     public function historyQuestions(int $exam, array $slots, array $visible): array
     {
@@ -483,6 +516,12 @@ final class PracticeCatalog
         $query = $this->public->forStartedSlots($exam, array_keys($pinned))->select([
             'inclusion' => 'ExamQuestions.id', 'version' => 'qv.id', 'body' => 'qv.body',
         ]);
+        if (QuestionGroups::installed($query->getConnection())) {
+            $query->select([
+                'group_code' => 'qgv.code', 'group_version' => 'qgv.version_no', 'group_body' => 'qgv.body',
+                'group_position' => 'qgm.position', 'group_size' => 'qgv.member_count',
+            ]);
+        }
         $rows = $this->public->readyRows($query);
         if (!$rows) {
             return [];
@@ -499,10 +538,17 @@ final class PracticeCatalog
 
         $questions = [];
         foreach ($rows as $row) {
-            $questions[$pinned[(int)$row['inclusion']]] = [
+            $question = [
                 'version_id' => (int)$row['version'],
                 'body' => (string)$row['body'], 'choices' => $choices[(int)$row['version']] ?? [],
             ];
+            if (isset($row['group_code'])) {
+                $question['group'] = QuestionGroups::prompt([
+                    'code' => $row['group_code'], 'version_no' => $row['group_version'], 'body' => $row['group_body'],
+                    'position' => $row['group_position'], 'member_count' => $row['group_size'],
+                ]);
+            }
+            $questions[$pinned[(int)$row['inclusion']]] = $question;
         }
 
         return $questions;

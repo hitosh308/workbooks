@@ -670,14 +670,40 @@ sql(f"""
 """.encode())
 sql(b"""INSERT INTO announcements(category,title,body,starts_at,status,modified)
     VALUES ('maintenance','Backup announcement','Fixture','2030-12-17 00:00:00','PUBLISHED',UTC_TIMESTAMP(6));""")
+sql(f"""
+    SET @cert=(SELECT id FROM certifications WHERE code='backup-aut017');
+    SET @exam=(SELECT id FROM exam_versions WHERE certification_id=@cert AND code='fixture');
+    INSERT INTO knowledge_items(code,name,status,created,modified)
+        VALUES ('backup-group-knowledge','Fixture group knowledge','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+    SET @knowledge=LAST_INSERT_ID();
+    INSERT INTO questions (certification_id,code,status,created,modified)
+        VALUES (@cert,'group-archive-a','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)),
+               (@cert,'group-archive-b','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+    INSERT INTO question_versions (question_id,version_no,knowledge_item_id,question_type,body,explanation,
+        difficulty,shuffle_enabled,status,content_hash,created,modified)
+        SELECT id,1,@knowledge,'SINGLE',code,'Fixture','BASIC',1,'DRAFT',UNHEX(REPEAT('01',32)),
+            UTC_TIMESTAMP(6),UTC_TIMESTAMP(6) FROM questions WHERE certification_id=@cert;
+    INSERT INTO exam_questions (exam_version_id,question_id,question_version_id,status,sort_order,created,modified)
+        SELECT @exam,v.question_id,v.id,'DRAFT',0,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6) FROM question_versions v
+        JOIN questions q ON q.id=v.question_id WHERE q.certification_id=@cert;
+    INSERT INTO question_group_versions (exam_version_id,code,version_no,body,member_count,status,created,modified)
+        VALUES (@exam,'archive-group',1,'Fixture material ![plot](media:{figure_code})',2,'DRAFT',
+                UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+    SET @grp=LAST_INSERT_ID();
+    INSERT INTO question_group_members (question_group_version_id,position,exam_question_id,question_version_id,question_id)
+        SELECT @grp,IF(q.code='group-archive-a',1,2),i.id,i.question_version_id,i.question_id
+        FROM exam_questions i JOIN questions q ON q.id=i.question_id WHERE i.exam_version_id=@exam;
+    INSERT INTO question_group_media (question_group_version_id,media_asset_id)
+        SELECT @grp,id FROM media_assets WHERE code='{figure_code}';
+""".encode())
 catalog_record = backup("manual")
 catalog_id = catalog_record["backup_id"]
 backup("restore", catalog_id)
 restored_catalog = private / "archive-restores" / catalog_id
 assert (restored_catalog / image.relative_to(sandbox)).read_bytes() == image_bytes
 catalog_manifest = json.loads((restored_catalog / private.name / "backup-archive-work/manifest.json").read_text())
-assert catalog_manifest["migration"].split(",")[-1] == "20261217000002"
-assert len(catalog_manifest["migration"].split(",")) == 23
+assert catalog_manifest["migration"].split(",")[-1] == "20261221000001"
+assert len(catalog_manifest["migration"].split(",")) == 24
 aut_manifest = restored_catalog / private.name / "backup-archive-work/aut017-preservation.json"
 aut_record = json.loads(aut_manifest.read_text())
 assert aut_record["unconfirmed"][job_id] == ["ISSUING"] and aut_record["temporary_work"] is True
@@ -696,9 +722,18 @@ assert sql(b"SELECT COUNT(*) FROM cake_migrations;"
            b"SELECT m.code,i.status FROM materials m JOIN material_images i ON i.id=m.material_image_id;"
            b"SELECT enabled,daily_question_limit FROM aut_system_settings;"
            b"SELECT title,starts_at,status FROM announcements;",
-           name=restore_db, client="restore") == b"23\narchive-book\tDRAFT\n0\t50\nBackup announcement\t2030-12-17 00:00:00\tPUBLISHED\n"
+           name=restore_db, client="restore") == b"24\narchive-book\tDRAFT\n0\t50\nBackup announcement\t2030-12-17 00:00:00\tPUBLISHED\n"
 assert sql(f"SELECT LOWER(HEX(content_hash)),storage_path FROM media_assets WHERE code='{figure_code}'".encode(),
            name=restore_db, client="restore").decode().strip() == f"{figure_hash}\t{figure_storage}"
+restored_group = sql(b"""SELECT g.code,g.version_no,gm.position,q.code,v.version_no,LOWER(HEX(a.content_hash))
+    FROM question_group_versions g JOIN question_group_members gm ON gm.question_group_version_id=g.id
+    JOIN questions q ON q.id=gm.question_id JOIN question_versions v ON v.id=gm.question_version_id
+    JOIN question_group_media media ON media.question_group_version_id=g.id
+    JOIN media_assets a ON a.id=media.media_asset_id ORDER BY gm.position""", name=restore_db, client="restore")
+assert restored_group.decode().splitlines() == [
+    f"archive-group\t1\t1\tgroup-archive-a\t1\t{figure_hash}",
+    f"archive-group\t1\t2\tgroup-archive-b\t1\t{figure_hash}",
+], restored_group
 isolated_aut_readback = r"""
     require 'config/environment.php';
     require 'vendor/autoload.php';
@@ -725,7 +760,7 @@ changed = subprocess.run(isolated_aut_command, cwd=root, env=isolated_aut_env, c
 assert changed.returncode != 0 and b"aut017_backup_mismatch" in changed.stdout + changed.stderr
 sql(f"UPDATE aut_jobs SET issued_conditions=JSON_REMOVE(issued_conditions,'$.receipt_waiting') "
     f"WHERE request_uuid='{job_id}'".encode())
-print("PASS staging generation 23 archive: catalog, registered PNG, AUT evidence PNG, and altered file rejection")
+print("PASS staging generation 24 archive: catalog, registered PNG, AUT evidence PNG, and altered file rejection")
 
 # An orphan from an interrupted registration must stop both backup and the coordinator.
 orphan = image.parent / ("material-" + "f" * 64 + ".png")

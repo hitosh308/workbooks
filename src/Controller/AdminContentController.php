@@ -263,6 +263,21 @@ final class AdminContentController extends AdminController
         return $selected === $allowed ? [] : $selected;
     }
 
+    /** Show a fixed group and the preview of each registered small question. */
+    public function group(string $id): Response
+    {
+        try {
+            $this->set($this->auth->contentScreen(
+                $this->token,
+                fn(): array => $this->catalog->groupPreview(ContentChanges::id($id)),
+            ));
+
+            return $this->render('question_group');
+        } catch (AdminDenied $error) {
+            return $this->rejected($error);
+        }
+    }
+
     /** Authorize preview media independently of a previous page load. */
     public function media(string $version, string $code): Response
     {

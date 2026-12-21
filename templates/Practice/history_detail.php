@@ -32,6 +32,9 @@ $back = array_intersect_key($this->getRequest()->getQueryParams(), array_flip([
             <?php if ($question === null) : ?>
                 <p>現在、この問題の本文・選択肢・解説は表示できません。</p>
             <?php else : ?>
+                <?php if (isset($question['group'])) : ?>
+                    <?= $this->element('ui/question_group', ['group' => $question['group'], 'markdown' => $markdown]) ?>
+                <?php endif; ?>
                 <?= $this->element('ui/question_markdown', ['text' => $question['body'], 'markdown' => $markdown]) ?>
             <?php endif; ?>
             <?php if ($answer === null) : ?>

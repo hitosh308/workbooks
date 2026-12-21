@@ -18,6 +18,9 @@
             'placement' => 'top', 'spaceForBookmarkTooltip' => isset($bookmark),
         ]) ?>
     <?php endif; ?>
+    <?php if (isset($group)) : ?>
+        <?= $this->element('ui/question_group', compact('group', 'markdown')) ?>
+    <?php endif; ?>
     <?php if (isset($markdown)) : ?>
         <?= $this->element('ui/question_markdown', ['markdown' => $markdown, 'text' => $prompt]) ?>
     <?php else : ?>

@@ -39,6 +39,9 @@ final class GuestBackupRecord
         if (GuestDataInventory::announcementsInstalled($db)) {
             $tables[] = 'announcements';
         }
+        if (GuestDataInventory::questionGroupsInstalled($db)) {
+            $tables = [...$tables, ...GuestDataInventory::QUESTION_GROUP_TABLES];
+        }
         $selects = array_map(static fn(string $table): string => "(SELECT COUNT(*) FROM `$table`)", $tables);
         $row = $db->execute('SELECT /*+ MAX_EXECUTION_TIME(10000) */ ' . implode(',', $selects))->fetch('num');
         if (!$row) {

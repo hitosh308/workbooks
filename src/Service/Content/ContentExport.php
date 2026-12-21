@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Content;
 
+use App\Service\Question\QuestionGroups;
 use Cake\Database\Connection;
 use Laminas\Diactoros\Stream;
 use LengthException;
@@ -80,22 +81,26 @@ final class ContentExport
     }
 
     /** Spool to a private temporary stream to bound response-body memory. */
-    public static function stream(Connection $db): Stream
+    public static function stream(Connection $db, bool $groups = false): Stream
     {
         $stream = new Stream('php://temp', 'w+b');
-        self::write($db, $stream);
+        self::write($db, $stream, groups: $groups);
         $stream->rewind();
 
         return $stream;
     }
 
     /**
-     * Write the same authoring-1 document into a caller-owned stream and return the array sizes.
+     * Write a versioned authoring document into a caller-owned stream and return the array sizes.
      *
      * @return array<string,int>
      */
-    public static function write(Connection $db, StreamInterface $stream, int $limit = PHP_INT_MAX): array
-    {
+    public static function write(
+        Connection $db,
+        StreamInterface $stream,
+        int $limit = PHP_INT_MAX,
+        bool $groups = false,
+    ): array {
         $bytes = 0;
         $write = static function (string $part) use ($stream, $limit, &$bytes): void {
             $size = strlen($part);
@@ -108,7 +113,7 @@ final class ContentExport
             $bytes += $size;
         };
 
-        $write('{"format":"authoring-1"');
+        $write($groups ? '{"format":"authoring-2"' : '{"format":"authoring-1"');
         $counts = [];
         foreach (self::QUERIES as $name => $sql) {
             $write(',"' . $name . '":[');
@@ -136,8 +141,30 @@ final class ContentExport
             $write(($count === 0 ? '' : ',') . $json);
             $count++;
         }
-        $write(']}');
+        $write(']');
+        $counts['questions'] = $count;
+        if ($groups) {
+            $write(',"question_groups":[');
+            $count = 0;
+            $result = $db->execute('SELECT g.id, c.code AS certification,e.code AS exam,g.code,g.version_no,g.body,
+                g.change_type,g.status FROM question_group_versions g JOIN exam_versions e ON e.id=g.exam_version_id
+                JOIN certifications c ON c.id=e.certification_id ORDER BY g.id');
+            while ($row = $result->fetch('assoc')) {
+                $id = (int)$row['id'];
+                unset($row['id']);
+                $row['members'] = array_map(static fn(array $member): array => [
+                    'question' => $member['code'], 'version_no' => (int)$member['version_no'],
+                    'position' => (int)$member['position'],
+                ], QuestionGroups::members($db, $id));
+                $row['media'] = array_column(QuestionGroups::media($db, $id), 'code');
+                $write(($count === 0 ? '' : ',') . json_encode($row, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
+                $count++;
+            }
+            $write(']');
+            $counts['question_groups'] = $count;
+        }
+        $write('}');
 
-        return $counts + ['questions' => $count];
+        return $counts;
     }
 }

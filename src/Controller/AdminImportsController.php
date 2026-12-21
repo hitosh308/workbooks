@@ -70,6 +70,7 @@ final class AdminImportsController extends AdminController
                     AutPublication::id($this->request->getQuery('before_event')) ?? PHP_INT_MAX,
                     $this->request->getQuery('group'),
                     $scope,
+                    AutPublication::id($this->request->getQuery('question_group')),
                 );
             }
 
@@ -135,6 +136,10 @@ final class AdminImportsController extends AdminController
                 targetType: 'publication_event',
             );
 
+            if (in_array($operation, ['stop-group', 'stop-shared-material', 'stop-shared-image'], true)) {
+                return $this->response->withStatus(303)
+                    ->withLocation('/admin/questions/groups/' . (int)$input['group_id']);
+            }
             $query = $this->qualityQuery();
             if ($operation === 'approve') {
                 $query['group'] = $result['group'];
@@ -205,7 +210,10 @@ final class AdminImportsController extends AdminController
         if (in_array($panel, ['aut', 'manual', 'history', 'reviews'], true)) {
             $query['panel'] = $panel;
         }
-        foreach (['cert', 'exam', 'before_review', 'before_event', 'aut_result', 'aut_before', 'aut_page'] as $key) {
+        $numeric = [
+            'cert', 'exam', 'before_review', 'before_event', 'question_group', 'aut_result', 'aut_before', 'aut_page',
+        ];
+        foreach ($numeric as $key) {
             $value = $this->request->getQuery($key);
             if (AutPublication::id($value) !== null) {
                 $query[$key] = (string)$value;
@@ -280,7 +288,8 @@ final class AdminImportsController extends AdminController
     public function export(): Response
     {
         try {
-            $read = fn() => ContentExport::stream($this->db);
+            $groups = $this->request->getQuery('format') === 'authoring-2';
+            $read = fn() => ContentExport::stream($this->db, $groups);
             $stream = $this->auth->importOperation($this->token, 'content-export', $read);
 
             return $this->response->withType('json')->withDownload('authoring-content.json')->withBody($stream);

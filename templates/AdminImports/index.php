@@ -51,12 +51,16 @@ $url = static function (string $path = '', array $changes = [], string $anchor =
 <?= $this->Form->end() ?>
 <?php if (!$reviewMode) : ?>
     <?= $this->Html->link('作問用コンテンツをエクスポート', '/admin/imports/export') ?>
+    <?= $this->Html->link('大問を含むコンテンツをエクスポート', '/admin/imports/export?format=authoring-2') ?>
 <?php endif; ?>
 <?php if (isset($batch_id)) : ?>
 <h2 class="mt-4">検証・登録結果</h2>
 <p><?= h($package_id) ?> · <?= $this->element('admin_status', ['status' => $status]) ?></p>
 <p><?= in_array($status, ['FAILED', 'COMMITTED'], true) ? '確定件数' : '検証時の予定件数' ?>　追加 <?= h($counts['created']) ?>　更新 <?= h($counts['updated']) ?>　スキップ <?= h($counts['skipped']) ?>
 　警告 <?= h($counts['warnings']) ?>　エラー <?= h($counts['errors']) ?></p>
+<?php if (isset($counts['question_groups'])) : ?>
+    <p>大問 <?= h($counts['question_groups']) ?>組 · 小問 <?= h($counts['group_members']) ?>問</p>
+<?php endif; ?>
 <ul><?php foreach ($issues as $issue) : ?>
 <li class="py-1"><?= $this->element('admin_status', ['status' => $issue['severity']]) ?>
     <?= h($issue['path'] . ' ' . $issue['message']) ?></li>
@@ -66,7 +70,7 @@ $url = static function (string $path = '', array $changes = [], string $anchor =
     <?php foreach ($diff as $change) :
         ?><tr><td><?= h($change['path']) ?></td><td><?= h($change['target']) ?></td><td><?= h($change['action']) ?></td><td>
         <?php foreach ($change['changes'] as $field) : ?>
-<div><?= h($field['field']) ?> <?= array_key_exists('from', $field) ? h($field['from']) . ' → ' . h($field['to']) : '' ?></div>
+<div><?= h($field['field']) ?> <?= array_key_exists('from', $field) ? h($field['from']) . ' → ' . h($field['to']) : h($field['to'] ?? '') ?></div>
         <?php endforeach; ?></td></tr><?php
     endforeach; ?>
 </tbody></table>

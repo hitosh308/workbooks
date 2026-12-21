@@ -995,7 +995,8 @@ final class PracticeController extends AppController
                     'confidence' => $answer['confidence'] ?? $draft['confidence'] ?? null,
                     'bookmarked' => isset($bookmarks[$item['id']]),
                     'item_status' => $state, 'revision' => $session['revision'],
-                ], 'explanation' => $this->explanationData($explanation)]]);
+                ] + (isset($item['group']) ? ['group' => $item['group']] : []),
+                    'explanation' => $this->explanationData($explanation)]]);
             }
 
             return $this->json(['data' => $action === 'result'

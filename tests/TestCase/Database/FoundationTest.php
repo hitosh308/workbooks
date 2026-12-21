@@ -274,7 +274,7 @@ final class FoundationTest extends TestCase
         $relations = $db->execute('SELECT * FROM certification_categories ORDER BY certification_id,category_id')
             ->fetchAll('assoc');
         self::assertTrue($migrations->migrate($options));
-        self::assertSame(array_fill(0, 23, 'up'), array_column($migrations->status($options), 'status'));
+        self::assertSame(array_fill(0, 24, 'up'), array_column($migrations->status($options), 'status'));
         self::assertSame([1, 0, 50, null, null], $db->execute(
             'SELECT id, enabled, daily_question_limit, skill_version, quality_rule_version FROM aut_system_settings',
         )->fetch('num'));
@@ -565,10 +565,10 @@ final class FoundationTest extends TestCase
         self::assertSame([], $db->getSchemaCollection()->listTables());
 
         self::assertTrue($migrations->migrate($options + ['target' => 20261130000003]));
-        $early = [...array_fill(0, 3, 'up'), ...array_fill(0, 20, 'down')];
+        $early = [...array_fill(0, 3, 'up'), ...array_fill(0, 21, 'down')];
         self::assertSame($early, array_column($migrations->status($options), 'status'));
         self::assertTrue($migrations->rollback($options + ['target' => 0]));
-        self::assertSame(array_fill(0, 23, 'down'), array_column($migrations->status($options), 'status'));
+        self::assertSame(array_fill(0, 24, 'down'), array_column($migrations->status($options), 'status'));
         self::assertSame([], array_intersect(self::TABLES, $db->getSchemaCollection()->listTables()));
 
         $db->execute('CREATE TABLE existing_data (id INT PRIMARY KEY, label VARCHAR(32)) ENGINE=InnoDB');

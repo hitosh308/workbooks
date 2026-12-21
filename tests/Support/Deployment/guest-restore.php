@@ -60,7 +60,7 @@ try {
     $version = $writer->execute('SELECT VERSION()')->fetchColumn(0);
     $mode = $argv[1];
     $targets = [16 => 20261206000006, 17 => 20261208000001, 18 => 20261211000001, 19 => 20261213000001,
-        20 => 20261215000001, 21 => 20261216000001, 22 => 20261217000001];
+        20 => 20261215000001, 21 => 20261216000001, 22 => 20261217000001, 23 => 20261217000002];
     if ($mode === 'migrate-source') {
         $generation = (int)($argv[2] ?? 0);
         $require(isset($targets[$generation]), 'known source generation');

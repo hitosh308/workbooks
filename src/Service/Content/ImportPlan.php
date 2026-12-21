@@ -6,6 +6,7 @@ namespace App\Service\Content;
 use App\Service\Admin\AdminDenied;
 use App\Service\Admin\CategoryReference;
 use App\Service\Question\Question;
+use App\Service\Question\QuestionGroups;
 use App\Service\Question\QuestionMarkdown;
 use App\Service\Question\QuestionMedia;
 use App\Service\SearchText;
@@ -72,6 +73,14 @@ final class ImportPlan
      */
     private array $versionsByBody = [];
     private string $path = '';
+    /**
+     * @var array<int,list<int>> Inclusions in this package, keyed by question version.
+     */
+    private array $inclusions = [];
+    /**
+     * @var array<int,true> Question versions assigned to a group in this package.
+     */
+    private array $grouped = [];
 
     private const REGISTRATION_INSERTS = [
         'questions', 'question_versions', 'question_choices', 'question_version_sources',
@@ -85,6 +94,10 @@ final class ImportPlan
         private bool $draftRegistration = false,
         private bool $allowNewImages = false,
     ) {
+        if (isset($package->data['question_groups'])) {
+            $this->counts['question_groups'] = count($package->data['question_groups']);
+            $this->counts['group_members'] = $package->data['manifest']['expected_counts']['group_members'];
+        }
         $this->loadMatchingBodies(array_column($package->data['questions'] ?? [], 'body'));
         foreach (ImportPackage::SECTIONS as $table) {
             foreach ($package->data[$table] ?? [] as $i => $input) {
@@ -93,10 +106,11 @@ final class ImportPlan
                     $this->changes = [];
                     $before = count($this->operations);
                     [$key, $new] = $this->plan($table, $input);
-                    if (isset($this->seen[$table][$key])) {
+                    $identity = $table === 'question_groups' ? strtolower($key) : $key;
+                    if (isset($this->seen[$table][$identity])) {
                         $this->invalid('パッケージ内で対象が重複しています。');
                     }
-                    $this->seen[$table][$key] = true;
+                    $this->seen[$table][$identity] = true;
                     $action = count($this->operations) === $before ? 'skipped' : ($new ? 'created' : 'updated');
                     $this->counts[$action]++;
                     $this->diff[] = ['path' => $this->path, 'target' => $key, 'action' => $action,
@@ -236,6 +250,120 @@ final class ImportPlan
     }
 
     /**
+     * Plan a complete immutable group after resolving the ordinary questions, inclusions and media.
+     *
+     * @param array<string,mixed> $in Validated group definition.
+     * @return array{string,bool}
+     */
+    private function questionGroup(array $in, int $cert, int $exam): array
+    {
+        if ($this->draftRegistration || !QuestionGroups::installed($this->db)) {
+            $this->invalid('大問を登録できる環境・契約を確認してください。');
+        }
+        $number = $in['version_no'];
+        $key = ['exam_version_id' => $exam, 'code' => $in['code'], 'version_no' => $number];
+        $old = $this->lookup('question_group_versions', $key);
+        if ($number > 1) {
+            $prior = $this->lookup('question_group_versions', array_replace($key, ['version_no' => $number - 1]));
+            if (!$prior || $prior['code'] !== $in['code']) {
+                $this->invalid('同じ大問コードで連続する直前版が必要です。');
+            }
+        }
+        $members = $seen = $summary = [];
+        foreach ($in['members'] as $index => $member) {
+            $position = $index + 1;
+            $code = $this->questionCode($member['question']);
+            $q = $this->lookup('questions', ['code' => $code]);
+            if (!$q || (int)$q['certification_id'] !== $cert || $member['position'] !== $position) {
+                $this->invalid('小問の資格と連続する出題順を確認してください。');
+            }
+            $qid = (int)$q['id'];
+            $version = $this->lookup('question_versions', [
+                'question_id' => $qid, 'version_no' => $member['version_no'],
+            ]);
+            if (!$version || isset($seen[$qid]) || isset($this->grouped[(int)$version['id']])) {
+                $this->invalid('小問版の参照または大問への重複所属を確認してください。');
+            }
+            $vid = (int)$version['id'];
+            $inclusion = $this->id('exam_questions', [
+                'exam_version_id' => $exam, 'question_id' => $qid, 'question_version_id' => $vid,
+            ]);
+            if (!$old && ($vid >= 0 || ($this->inclusions[$vid] ?? []) !== [$inclusion])) {
+                $this->invalid('新しい小問版と対象試験版の収録を同じパッケージに登録してください。');
+            }
+            if (
+                ($in['change_type'] ?? null) === 'SCORING' && $version['predecessor_version_id'] !== null
+                && $version['change_type'] !== 'SCORING'
+            ) {
+                $this->invalid('採点に影響する共通資料の改訂では既存小問も採点影響版として登録してください。');
+            }
+            $members[] = [
+                'position' => $position, 'question_id' => $qid, 'question_version_id' => $vid,
+                'exam_question_id' => $inclusion,
+            ];
+            $seen[$qid] = $this->grouped[$vid] = true;
+            $summary[] = $position . ' ' . $code . '/' . $member['version_no'];
+        }
+        $assets = $images = [];
+        foreach ($in['media'] as $code) {
+            $asset = $this->lookup('media_assets', ['code' => $code]);
+            if (
+                !$asset || $asset['media_type'] !== 'IMAGE' || $asset['status'] === 'SUSPENDED'
+                || trim((string)$asset['alt_text']) === '' || trim((string)$asset['rights_notes']) === ''
+                || (!isset($this->checkedImages[$code]) && QuestionMedia::imagePath(
+                    $asset['storage_path'],
+                    $asset['mime_type'],
+                    $asset['content_hash'],
+                ) === null)
+            ) {
+                $this->invalid('共通資料の画像・権利・代替テキストを確認してください。');
+            }
+            $assets[] = (int)$asset['id'];
+            $images[$code] = ['url' => '/img/questions/preview.png', 'alt' => $asset['alt_text']];
+        }
+        $parser = new QuestionMarkdown($images);
+        if (
+            $parser->render($in['body'])['violations']
+            || array_diff($in['media'], $parser->mediaCodes($in['body']))
+        ) {
+            $this->invalid('共通資料のMarkdownと画像の関連付けを確認してください。');
+        }
+        $group = $this->save('question_group_versions', $key, [
+            'body' => $in['body'], 'member_count' => count($members), 'change_type' => $in['change_type'] ?? null,
+        ], false, ['status' => 'DRAFT']);
+        if ($old) {
+            $storedMembers = array_map(static fn(array $row): array => array_map(
+                'intval',
+                array_intersect_key($row, array_flip([
+                    'position', 'question_id', 'question_version_id', 'exam_question_id',
+                ])),
+            ), QuestionGroups::members($this->db, $group, true));
+            $storedAssets = array_map('intval', array_column(QuestionGroups::media($this->db, $group, true), 'id'));
+            if (
+                ImportPackage::digest($storedMembers) !== ImportPackage::digest($members)
+                || array_diff($storedAssets, $assets) || array_diff($assets, $storedAssets)
+            ) {
+                $this->invalid('登録済みの大問構成・媒体を変更できません。新版を指定してください。');
+            }
+            $this->observations[] = [$storedMembers, $storedAssets];
+        } else {
+            foreach ($members as $member) {
+                $key = ['question_group_version_id' => $group] + $member;
+                $this->link('question_group_members', $key);
+            }
+            foreach ($assets as $asset) {
+                $this->link('question_group_media', [
+                    'question_group_version_id' => $group, 'media_asset_id' => $asset,
+                ]);
+            }
+        }
+        $this->changes[] = ['field' => '小問（順序・版）', 'to' => implode('、', $summary)];
+        $this->changes[] = ['field' => '共通資料の画像', 'to' => implode('、', $in['media'])];
+
+        return [implode('/', [$in['certification'], $in['exam'], $in['code'], $number]), !$old];
+    }
+
+    /**
      * Map one validated input record onto its catalog rows.
      *
      * @param array<string,mixed> $in Validated input record.
@@ -286,6 +414,9 @@ final class ImportPlan
                 $parent = empty($parent['parent_id']) ? null : $this->byId($table, (int)$parent['parent_id']);
             }
         }
+        if ($table === 'question_groups') {
+            return $this->questionGroup($in, (int)$cert, (int)$exam);
+        }
         if ($table === 'questions') {
             return $this->question($in, $cert ?? throw new AdminDenied('資格コードが必要です。', 422));
         }
@@ -298,7 +429,12 @@ final class ImportPlan
             $v = $this->id('question_versions', ['question_id' => (int)$q['id'], 'version_no' => $in['version_no']]);
             $key = ['exam_version_id' => $exam, 'question_id' => (int)$q['id'], 'question_version_id' => $v];
             $old = $this->lookup($table, $key);
+            $group = $v > 0 ? QuestionGroups::forVersion($this->db, $v, true) : null;
+            if ($group !== null && (!$old || (int)$old['id'] !== (int)$group['exam_question_id'] || $update)) {
+                $this->invalid('大問に固定された収録先・分野・登録順は変更できません。');
+            }
             $id = $this->save($table, $key, $values, $update, $draft);
+            $this->inclusions[$v][] = $id;
             foreach ($in['domains'] as $domain) {
                 $d = $this->id('exam_domains', ['exam_version_id' => $exam, 'code' => $domain]);
                 $link = ['exam_question_id' => $id, 'exam_domain_id' => $d];
@@ -359,6 +495,12 @@ final class ImportPlan
             [$links, $fk] = $table === 'sources' ? ['question_version_sources', 'source_id']
                 : ['question_version_media', 'media_asset_id'];
             $linked = $this->db->execute("SELECT 1 FROM $links WHERE $fk=? LIMIT 1 FOR UPDATE", [$old['id']])->fetch();
+            if ($table === 'media_assets' && !$linked && QuestionGroups::installed($this->db)) {
+                $linked = $this->db->execute(
+                    'SELECT 1 FROM question_group_media WHERE media_asset_id=? LIMIT 1 FOR UPDATE',
+                    [$old['id']],
+                )->fetch();
+            }
             if ($table === 'sources' && !$linked) {
                 $linked = $this->db->execute(
                     'SELECT 1 FROM exam_version_sources WHERE source_id=? LIMIT 1 FOR UPDATE',

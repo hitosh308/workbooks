@@ -3451,6 +3451,26 @@ components:
           minimum: 1
         body:
           type: string
+        group:
+          type: object
+          description: 大問の小問を出題する場合に、その収録に固定された共通資料を返す。
+          properties:
+            code: *id001
+            version_no:
+              type: integer
+              minimum: 1
+            body:
+              type: string
+            position:
+              type: integer
+              minimum: 1
+              maximum: 5
+            total:
+              type: integer
+              minimum: 2
+              maximum: 5
+          required: [code, version_no, body, position, total]
+          additionalProperties: false
         choices:
           type: array
           items:
