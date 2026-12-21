@@ -1,6 +1,7 @@
 """Run the AUT-017 production path in a private, single-task workspace."""
 
 import argparse
+import base64
 import collections
 import io
 import subprocess
@@ -12,12 +13,13 @@ import batch
 import contract as c
 import produce as p
 from aut017_input import (
-    Capacity, Day, IDENTITY, JSON_LIMIT, JST, LIMIT, RESOURCES, connector_file, drive_check, observed_file, schema, within,
+    Capacity, Day, IDENTITY, JSON_LIMIT, JST, LIMIT, MEDIA_RULE, RESOURCES,
+    connector_file, drive_check, observed_file, schema, within,
 )
 import aut017_quality as quality
+import aut017_media as media
+import aut017_comparison_media as visual_media
 
-COMPLETION = "aut017-completion-1"
-EVIDENCE = "aut017-evidence-1"
 ZIP_MIME = "application/zip"
 ARCHIVE_LIMIT = 32 * c.MIB
 OUTCOMES = ("PASS", "HELD", "FAIL", "UNPRODUCED")
@@ -27,16 +29,19 @@ class Pending(ValueError):
     pass
 
 
-def zip_bytes(payloads, limit):
-    within(sum(map(len, payloads.values())) <= limit, "evidence expansion exceeds capacity")
-    within(len(payloads) <= 20000, "evidence members exceed capacity")
+def zip_bytes(payloads, limit, expanded=None, count=1003):
+    within(sum(map(len, payloads.values())) <= (expanded or limit), "ZIP expansion exceeds capacity")
+    within(len(payloads) <= count, "ZIP member count exceeds capacity")
     with io.BytesIO() as output:
         with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
             for name, raw in payloads.items():
-                bounded_json(raw)
-                archive.writestr(zipfile.ZipInfo(name), raw, compress_type=zipfile.ZIP_DEFLATED)
+                image = media.IMAGE_PATH.fullmatch(name)
+                if not image:
+                    bounded_json(raw)
+                archive.writestr(zipfile.ZipInfo(name), raw,
+                                 compress_type=zipfile.ZIP_STORED if image else zipfile.ZIP_DEFLATED)
         result = output.getvalue()
-    within(len(result) <= limit, "evidence transfer exceeds capacity")
+    within(len(result) <= limit, "ZIP transfer exceeds capacity")
     return result
 
 
@@ -54,24 +59,37 @@ def outcome(slot, history):
     return {"number": slot, "state": latest["state"], "reason": latest["reason"]}
 
 
-def completion(binding, slots, history):
+def completion(binding, slots, history, load_image=None):
     accepted = [history[row["number"]][-1] for row in slots if row["state"] == "PASS"]
     if not accepted:
         return None
     count = len(accepted)
-    within(count * 2 <= 1000, "S050 row limit")
+    version = 2 if binding["quality_rule"] == MEDIA_RULE else 1
+    figures = [figure for row in accepted for figure in row.get("figures", [])]
+    images = {figure["asset"]["file"]: load_image(figure) for figure in figures}
+    within(count * 2 + len(figures) <= 1000 and len(images) <= 100, "S050 row or image limit")
     document = {"manifest": {"package_id": binding["attempt_id"], "schema_version": "1.0",
                             "created_at": binding["started_at"], "created_by": "shikakumo-preregistration",
                             "files": ["content.json"], "expected_counts": {"questions": count, "exam_questions": count}},
                 "questions": [row["question"] for row in accepted], "exam_questions": [row["inclusion"] for row in accepted]}
+    if figures:
+        document["media_assets"] = [figure["asset"] for figure in figures]
+        document["manifest"]["files"].extend(images)
+        document["manifest"]["expected_counts"]["media_assets"] = len(figures)
     schema("content/import.schema.json", document)
     raw = c.json_bytes(document)
     within(len(raw) <= 2 * c.MIB, "S050 JSON exceeds 2 MiB")
     bounded_json(raw)
-    manifest = {"format": COMPLETION, "binding": binding, "files": {"content.json": c.file_record(raw)},
+    payloads = {"content.json": raw} | images
+    manifest = {"format": f"aut017-completion-{version}", "binding": binding,
+                "files": {name: c.file_record(data) for name, data in payloads.items()},
                 "passed_slots": [row["number"] for row in slots if row["state"] == "PASS"]}
-    schema("content/aut017-completion-1.schema.json", manifest)
-    return p.completion_zip({"manifest.json": manifest, "content.json": document})
+    schema(f"content/aut017-completion-{version}.schema.json", manifest)
+    if version == 1:
+        return p.completion_zip({"manifest.json": manifest, "content.json": document})
+    index = c.json_bytes(manifest)
+    within(len(index) <= 2 * c.MIB, "completion manifest exceeds capacity")
+    return zip_bytes({"manifest.json": index} | payloads, 8 * c.MIB, expanded=16 * c.MIB, count=102)
 
 
 def bounded_json(raw):
@@ -83,7 +101,7 @@ def bounded_json(raw):
         raise
 
 
-def produced_rows(history, slots):
+def produced_rows(history, slots, visual=False):
     rows = {}
     for number, revisions in history.items():
         for record in reversed(revisions):
@@ -94,6 +112,16 @@ def produced_rows(history, slots):
                 c.normalized(draft.get("body"), draft.get("choices"))
             except ValueError:
                 continue
+            if visual:
+                draft = {key: value for key, value in draft.items() if key not in ("comparison_media", "comparison_version")}
+            if "figures" in record:
+                draft = record["question"] | {"comparison_media": [
+                    {"sha256": figure["bytes"]["sha256"], "data": authored["data"]}
+                    for figure, authored in zip(record["figures"], draft["figures"])
+                ]}
+                if visual:
+                    draft["comparison_version"] = {"local_id": draft["local_id"], "revision": record["revision"],
+                                                   "sha256": record["question_sha256"]}
             rows[number] = draft | {"learning_goal": slots[number]["allocation"]["learning_goal"]}
             break
     return rows
@@ -127,15 +155,17 @@ def hold_slots(slots, history):
 
 
 def evidence(binding, result, documents, completed, receipt):
-    summary = {"format": "aut017-result-1", "binding": binding} | result
+    version = 2 if binding["quality_rule"] == MEDIA_RULE else 1
+    schema_name = f"content/aut017-evidence-{version}.schema.json"
+    summary = {"format": f"aut017-result-{version}", "binding": binding} | result
     summary_raw = c.json_bytes(summary)
     bounded_json(summary_raw)
-    schema("content/aut017-evidence-1.schema.json#/$defs/result", summary)
+    schema(schema_name + "#/$defs/result", summary)
     payloads = {"result.json": summary_raw} | documents
-    manifest = {"format": EVIDENCE, "binding": binding, "method": c.WORK_PROCESS,
+    manifest = {"format": f"aut017-evidence-{version}", "binding": binding, "method": c.WORK_PROCESS,
                 "completion": None if completed is None else c.file_record(completed) | {"readback": receipt},
                 "files": {name: c.file_record(raw) for name, raw in payloads.items()}}
-    schema("content/aut017-evidence-1.schema.json", manifest)
+    schema(schema_name, manifest)
     raw = c.json_bytes(manifest)
     within(len(raw) <= 4 * c.MIB, "evidence index exceeds capacity")
     return zip_bytes({"manifest.json": raw} | payloads, ARCHIVE_LIMIT)
@@ -161,7 +191,15 @@ def publication(root, day, simulated=False):
     c.require(c.freshness(day.proof["acquired_at"], day.proof["generated_at"], day.started, day.started),
               "shared support is stale or future-dated")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    p.atomic(root / "population.json", c.json_bytes(day.rows))
+    rows = day.rows
+    if any(request.get("media_comparison") == visual_media.VERSION for request, _, _ in day.requests):
+        originals = day.support[3].get("registered_images", {})
+        registry = visual_media.registered_images(originals)
+        catalog = {row["code"]: row for row in day.support[1].get("media_assets", [])}
+        rows = {ident: row | {"visual_media": visual_media.registered(row, catalog, registry)}
+                if ident.startswith("registered/") else row for ident, row in rows.items()}
+        write(root / "comparison-images.json", originals or {})
+    p.atomic(root / "population.json", c.json_bytes(rows))
     write(root / "day.json", {"support": day.proof, "comparison_incomplete": day.incomplete,
                               "drive_observation": day.observation, "originals": day.originals,
                               "started_at": day.started, "simulated": simulated,
@@ -240,6 +278,7 @@ class Work:
         spec = p.load(root / "requests" / f"{ident}.json")
         self.request, self.catalog = spec["request"], spec["catalog"]
         self.folder = self.request["submission"]["folder_id"]
+        self.visual = self.request.get("media_comparison") == visual_media.VERSION
         self.prefix = f"aut017-{ident}-"
         self.binding = c.fields(self.request, ("environment", "production_date", *IDENTITY)) | {
             "request_zip_sha256": spec["original"], "originals": day["originals"], "started_at": day["started_at"],
@@ -248,9 +287,15 @@ class Work:
         self.files = names(self.binding)
         settings = self.request["settings"]
         formats = {row["code"]: row for row in settings["formats"]}
-        self.slots = {str(row["number"]): {"number": row["number"], "format": formats[row["format_code"]],
-                                          "allocation": settings["allocations"][row["allocation"] - 1]}
-                      for row in self.request["plan"]}
+        self.slots = {}
+        for row in self.request["plan"]:
+            fmt = formats[row["format_code"]]
+            if "media" in row:
+                fmt = fmt | {"media": row["media"]}
+            self.slots[str(row["number"])] = {
+                "number": row["number"], "format": fmt,
+                "allocation": settings["allocations"][row["allocation"] - 1],
+            }
 
     def state_file(self, name):
         return self.home / (name + ".json")
@@ -287,7 +332,68 @@ class Work:
             write(folder / f"{group}.json", {"prepared_at": c.now()} | payload)
             deliveries[group] = str(folder / f"{group}.json")
         write(self.state_file(f"{revision}-{stage}-groups"), list(deliveries))
-        return {"phase": stage, "revision": revision, "groups": deliveries}
+        response = {"phase": stage, "revision": revision, "groups": deliveries}
+        if stage in ("solve", "review") or stage == "recheck" and self.visual:
+            attachments = {group: self.attachments(stage, data) for group, data in groups.items()}
+            if any(attachments.values()):
+                response["attachments"] = attachments
+        return response
+
+    def attachments(self, stage, data):
+        images = {}
+        if stage == "solve":
+            figures = (image for item in data.values() for image in item.get("images", []))
+        else:
+            figures = (image for item in data["items"].values()
+                       for key in ("blind", "disclosure") for image in item.get("quality", {}).get(key, {}).get("images", []))
+            if self.visual:
+                images.update(self.comparison_attachments(data))
+        for image in figures:
+            self.read_image(image["file"], c.fields(image, ("size", "sha256")))
+            images[image["code"]] = str(self.home / image["file"])
+        return images
+
+    def comparison_attachments(self, data):
+        selected = visual_media.attachments(data)
+        if not selected:
+            return {}
+        originals = c.parse(read(self.root / "comparison-images.json", JSON_LIMIT), bounded=False)
+        attachments = {}
+        for digest, expected in selected.items():
+            raw = base64.b64decode(originals[digest]["base64"], validate=True)
+            c.require(c.file_record(raw) == c.fields(expected, ("size", "sha256")),
+                      "registered comparison image changed")
+            path = self.root / expected["file"]
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            p.atomic(path, raw)
+            attachments[digest] = str(path)
+        return attachments
+
+    def unavailable_comparison_files(self, data):
+        unavailable = set()
+        for image in visual_media.attachments(data).values():
+            try:
+                raw = read(self.root / image["file"], visual_media.IMAGE_LIMIT)
+                if c.file_record(raw) != c.fields(image, ("size", "sha256")):
+                    unavailable.add(image["file"])
+            except (OSError, Capacity):
+                unavailable.add(image["file"])
+        return unavailable
+
+    def store_image(self, name, png):
+        c.require(media.IMAGE_PATH.fullmatch(name), "invalid image path")
+        path = self.home / name
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        p.atomic(path, png)
+
+    def read_image(self, name, expected):
+        c.require(media.IMAGE_PATH.fullmatch(name), "invalid image path")
+        raw = read(self.home / name, media.IMAGE_MAX)
+        c.require(c.file_record(raw) == expected, "fixed image changed")
+        return raw
+
+    def figure_bytes(self, figure):
+        return self.read_image(figure["asset"]["file"], figure["bytes"])
 
     def deliveries(self, phase, revision, events):
         groups = p.load(self.state_file(f"{revision}-{phase}-groups"))
@@ -318,6 +424,7 @@ class Work:
         authors = {}
         previous = self.records(1, "reviewed") if revision == 2 else {}
         preceding = p.load(self.state_file("author-contexts-1")) if revision == 2 else []
+        attempt = p.load(self.state_file("attempt"))["attempt_id"]
         for group, delivery, event in self.deliveries("author", revision, events):
             response = {} if event is None else event["output"]
             if event is not None:
@@ -329,14 +436,16 @@ class Work:
                     drafts[number] = {"revision": revision, "state": "UNPRODUCED", "reason": "author output missing"}
                     continue
                 drafts[number] = quality.freeze(self.request, self.slots[number], revision,
-                                                 event_item(event, response[number], target=item), previous.get(number))
+                                                 event_item(event, response[number], target=item),
+                                                 previous.get(number), attempt, self.store_image)
         review_contexts = p.load(self.state_file("review-contexts-1")) if revision == 2 else []
         c.require(not set(authors.values()) & set(review_contexts), "author reused an independent review context")
         write(self.state_file(f"author-contexts-{revision}"), sorted(set(authors.values()) | set(preceding)))
         self.save_records(revision, "frozen", drafts)
+        blind = {number: row["blind"] for number, row in drafts.items()
+                 if "blind" in row and row.get("state") != "FAIL"}
         return self.deliver("solve", revision, {
-            group: {row["question_id"]: row for row in entries.values()}
-            for group, entries in grouped({number: row["blind"] for number, row in drafts.items() if "blind" in row}).items()
+            group: {row["question_id"]: row for row in entries.values()} for group, entries in grouped(blind).items()
         })
 
     def seal(self, revision, events):
@@ -360,6 +469,13 @@ class Work:
                 if ident not in responses:
                     row.update(state="HELD", reason="independent answer missing")
                     continue
+                images = row["blind"].get("images", [])
+                if images and not media.seen(images, responses[ident]):
+                    row.update(state="HELD", reason="independent reviewer could not view every fixed image",
+                               unavailable_answer=event_item(event, responses[ident]))
+                    continue
+                for image in images:
+                    self.read_image(image["file"], c.fields(image, ("size", "sha256")))
                 row["answer"] = quality.seal(row["blind"], event_item(event, responses[ident]))
         # The whole round's blind answers are immutable before any disclosure file is created.
         self.save_records(revision, "sealed", frozen)
@@ -374,21 +490,27 @@ class Work:
 
     def shared(self):
         base = c.parse(read(self.root / "population.json", 100 * c.MIB), bounded=False)
-        shared = quality.Population(base)
+        if self.visual:
+            base = {ident: (row | row.get("visual_media", {})) if ident.startswith("registered/")
+                    else visual_media.produced(row) for ident, row in base.items()}
+        shared = quality.Population(base, self.binding["quality_rule"] == MEDIA_RULE, self.visual)
         for ident in self.day["requests"][:self.request["order"] - 1]:
             home = self.root / ident
             confirmed = p.load(home / "confirmed.json")
             raw = read(home / "produced.json", 100 * c.MIB)
             c.require(c.file_record(raw) == confirmed["produced"], "earlier comparison original changed")
             earlier = c.parse(raw, bounded=False)
-            shared.extend({f"same-day/{ident}/{number}": row for number, row in earlier.items()})
+            shared.extend({f"same-day/{ident}/{number}": visual_media.produced(row) if self.visual else row
+                           for number, row in earlier.items()})
         return shared
 
     def comparisons(self, phase, revision, history, targets):
         slots = {int(k): v for k, v in self.slots.items()}
-        existing = produced_rows({int(k): v for k, v in history.items()}, slots)
+        existing = produced_rows({int(k): v for k, v in history.items()}, slots, self.visual)
         shared = self.shared()
-        local = quality.Population({str(k): v for k, v in existing.items()})
+        local = quality.Population({str(k): visual_media.produced(v) if self.visual else v
+                                    for k, v in existing.items()}, shared.with_media, self.visual)
+        pool = shared.rows | local.rows
         official = p.load(self.state_file("official"))["scope"]
         published = {key: row for key, row in official.items() if row["scope"]["status"] == "PUBLISHED"}
         declarations, prompts = {}, {}
@@ -398,6 +520,10 @@ class Work:
                 matches = shared.candidates(key, local)
                 hashes = {key: local.hashes[key]} | {ident: local.hashes[ident] for ident in matches if ident in local.hashes}
                 declaration = {"matches": matches, "fingerprints": hashes}
+                if self.visual and "EXACT" not in matches.values():
+                    proofs = visual_media.proofs(matches, local.rows[key], pool)
+                    if proofs:
+                        declaration["media_evidence"] = proofs
                 if phase == "recheck" and c.fields(row["comparison"], declaration) == declaration:
                     continue
                 declarations[key] = declaration
@@ -406,9 +532,11 @@ class Work:
                     item["quality"] = quality.review_input(row, self.request, self.slots[key], self.catalog)
                 else:
                     item["target"] = local.rows[key]
+                if "media_evidence" in declaration:
+                    item["media_evidence"] = declaration["media_evidence"]
+                    item["target"] = local.rows[key]
                 if "EXACT" not in matches.values():
-                    candidates.update({ident: local.rows[ident] if ident in local.rows else shared.rows[ident]
-                                       for ident in matches})
+                    candidates.update({ident: pool[ident] for ident in matches})
                 else:
                     item["candidate_ids"] = []
                     item["mechanical_duplicate"] = True
@@ -428,6 +556,8 @@ class Work:
         reviewers = p.load(self.state_file(f"reviewers-{context_revision}"))
         declarations = p.load(self.state_file(f"{revision}-{phase}-comparisons"))
         for group, delivery, event in self.deliveries(phase, revision, events):
+            delivered = delivery["input"]
+            unavailable = self.unavailable_comparison_files(delivered) if self.visual else set()
             response = {} if event is None else event["output"]
             if event is not None:
                 group_event(delivery, event, self.day["simulated"], reviewer=reviewers[group])
@@ -448,10 +578,15 @@ class Work:
                     current[key] = row = quality.evaluate_review(row, event_item(event, output["quality"], access, target=target), self.catalog)
                 declaration = declarations[key]
                 if row["state"] == "PASS":
-                    official = delivery["input"]["official"]
+                    official = delivered["official"]
+                    proofs = declaration.get("media_evidence", {}).copy()
+                    for ident in proofs:
+                        figures = delivered["candidate_rows"][ident].get("comparison_media", [])
+                        if any(figure.get("file") in unavailable for figure in figures):
+                            proofs[ident] = None
                     assessment = quality.evaluate_comparison(declaration["matches"], official, event_item(
                         event, output["comparison"], comparison_access(official, output["comparison"], event), target=target,
-                    ))
+                    ), proofs)
                     row["comparison"] = assessment | declaration
                     row.update(c.fields(assessment, ("state", "reason")))
         self.save_records(revision, "rechecked" if phase == "recheck" else "reviewed", current)
@@ -514,12 +649,12 @@ class Work:
         if reason:
             hold_slots(statuses, rows)
         try:
-            completed = completion(binding, statuses, rows)
+            completed = completion(binding, statuses, rows, self.figure_bytes)
         except (Capacity, RuntimeError) as error:
             reason = str(error)
             hold_slots(statuses, rows)
             completed = None
-        produced = produced_rows(rows, {int(k): v for k, v in self.slots.items()})
+        produced = produced_rows(rows, {int(k): v for k, v in self.slots.items()}, self.visual)
         p.atomic(self.home / "produced.json", c.json_bytes({str(key): row for key, row in produced.items()}))
         population = self.state_file("population")
         official = self.state_file("official")
@@ -540,6 +675,8 @@ class Work:
         for number, revisions in rows.items():
             for row in revisions:
                 documents[f"slots/{number}/{row['revision']}.json"] = c.json_bytes(row)
+                for figure in row.get("figures", []):
+                    documents[figure["asset"]["file"]] = self.figure_bytes(figure)
         result = quality_summary(statuses, rows, reason)
         try:
             receipt = {"file_id": "x" * 128, "version": "9" * 20, "name": self.files["completion"], "folder_id": self.folder}
@@ -615,7 +752,10 @@ class Work:
 
 
 def population_evidence(shared, day):
-    return {"method": batch.METHOD, "count": len(shared.rows), "sha256": c.digest(shared.hashes),
+    method = "nfkc-casefold-bigram-jaccard-55-media-v1" if shared.with_media else batch.METHOD
+    if shared.visual:
+        method = visual_media.METHOD
+    return {"method": method, "count": len(shared.rows), "sha256": c.digest(shared.hashes),
             "registered": day["support"]["counts"]["questions"],
             "prior": sum(key.startswith("prior/") for key in shared.rows),
             "earlier_same_day": sum(key.startswith("same-day/") for key in shared.rows)}

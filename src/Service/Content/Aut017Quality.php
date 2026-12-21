@@ -157,9 +157,14 @@ final class Aut017Quality
      */
     public static function slot(array $request, array $plan): array
     {
+        $format = array_column($request['settings']['formats'], null, 'code')[$plan['format_code']];
+        if (isset($plan['media'])) {
+            $format['media'] = $plan['media'];
+        }
+
         return [
             'number' => $plan['number'],
-            'format' => array_column($request['settings']['formats'], null, 'code')[$plan['format_code']],
+            'format' => $format,
             'allocation' => $request['settings']['allocations'][$plan['allocation'] - 1],
         ];
     }
@@ -175,7 +180,21 @@ final class Aut017Quality
         ['number' => $number, 'format' => $format, 'allocation' => $allocation] = self::slot($request, $plan);
         $draft = $row['author']['output'] ?? [];
         $local = sprintf('P%04d', $number);
-        $question = $draft + ['local_id' => $local, 'version_no' => 1, 'certification' => $request['certification']];
+        $figures = $row['figures'] ?? [];
+        $requireImages = ($plan['media'] ?? Aut017Media::NONE) === Aut017Media::REQUIRED;
+        QueueDocument::check($requireImages ? $figures !== []
+            : $figures === [] && !isset($draft['figures']) && ($draft['media'] ?? null) === [], 'aut017_media_plan');
+        $question = array_diff_key($draft, ['figures' => true])
+            + ['local_id' => $local, 'version_no' => 1, 'certification' => $request['certification']];
+        if ($requireImages) {
+            $question['media'] = array_column(array_column($figures, 'asset'), 'code');
+            QueueDocument::check(count($question['media']) === count($draft['media']), 'aut017_media_reference');
+            $codes = array_combine(
+                array_map(static fn(string $code): string => "![](media:$code)", $draft['media']),
+                array_map(static fn(string $code): string => "![](media:$code)", $question['media']),
+            );
+            $question = Aut017Media::replaceCodes($question, $codes);
+        }
         $inclusion = [
             'question' => $local, 'version_no' => 1, 'certification' => $request['certification'],
             'exam' => $request['exam'], 'domains' => $allocation['domain_codes'], 'sort_order' => $number,
@@ -190,7 +209,7 @@ final class Aut017Quality
             $references[$evidence['source_code']][$evidence['reference_location']] = true;
         }
         QueueDocument::check(
-            ($draft['question_type'] ?? null) === $format['question_type'] && ($draft['media'] ?? null) === []
+            ($draft['question_type'] ?? null) === $format['question_type']
             && ($draft['knowledge'] ?? null) === $allocation['knowledge_code']
             && $draft['difficulty'] === $allocation['difficulty']
             && array_key_exists('required_selection_count', $draft)
@@ -214,6 +233,11 @@ final class Aut017Quality
             );
         }
 
+        if ($requireImages) {
+            Aut017Media::presentation($question, $figures);
+
+            return [$question, $inclusion];
+        }
         $renderer = new QuestionMarkdown();
         $markdown = [$question['body'], $question['explanation'], ...array_column($choices, 'body'),
             ...array_column($choices, 'explanation')];
@@ -277,6 +301,15 @@ final class Aut017Quality
                 $correct[] = $id;
             }
         }
+        if ($question['media'] !== []) {
+            $images = Aut017Media::presentation($question, $row['figures']);
+            $expected['images'] = $images['visible'];
+            $open['images'] = $images['hidden'];
+            QueueDocument::check(Aut017Media::seen(
+                [...$images['visible'], ...$images['hidden']],
+                $review['output'],
+            ), 'aut017_media_evidence');
+        }
         $selected = $response['output']['ids'] ?? null;
         QueueDocument::check(
             self::same($blind, $expected) && self::same($answer['input'] ?? null, $expected)
@@ -290,10 +323,11 @@ final class Aut017Quality
         $quality = $review['output'] ?? [];
         $checks = $quality['checks'] ?? [];
         $recommendations = $quality['recommendations'] ?? null;
+        $required = Aut017Media::checks($question['media'] !== []);
         QueueDocument::check(
             ($quality['major_defects'] ?? null) === [] && ($row['defects'] ?? null) === []
-            && count($checks) === count(AutQualityRule::REQUIRED)
-            && !array_diff(AutQualityRule::REQUIRED, array_column($checks, 'check_code'))
+            && count($checks) === count($required)
+            && !array_diff($required, array_column($checks, 'check_code'))
             && is_array($recommendations) && array_is_list($recommendations) && count($recommendations) <= 100
             && self::texts($quality, ['suitability_evidence']),
             'aut017_quality',

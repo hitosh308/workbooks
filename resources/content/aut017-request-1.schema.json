@@ -69,6 +69,9 @@
     "support": {
       "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/$defs/support"
     },
+    "media_comparison": {
+      "const": "visual-1"
+    },
     "settings": {
       "allOf": [
         {
@@ -104,6 +107,9 @@
           "format_code": {
             "type": "string",
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+          },
+          "media": {
+            "enum": ["NONE", "PNG_REQUIRED"]
           },
           "allocation": {
             "type": "integer",

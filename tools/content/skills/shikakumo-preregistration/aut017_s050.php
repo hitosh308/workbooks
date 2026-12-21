@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 
+use App\Service\Content\Aut017Figure;
 use App\Service\Content\ImportPackage;
 use App\Service\Question\QuestionMarkdown;
 
@@ -15,6 +16,10 @@ if (($argv[1] ?? '') === 'content') {
     exit(0);
 }
 $question = json_decode($input, true, 64, JSON_THROW_ON_ERROR);
+if (($argv[1] ?? '') === 'figure') {
+    echo Aut017Figure::render($question);
+    exit(0);
+}
 $markdown = new QuestionMarkdown();
 $fields = [
     $question['body'],

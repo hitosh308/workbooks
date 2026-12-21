@@ -83,6 +83,7 @@ final class ImportPlan
         private Connection $db,
         private ImportPackage $package,
         private bool $draftRegistration = false,
+        private bool $allowNewImages = false,
     ) {
         $this->loadMatchingBodies(array_column($package->data['questions'] ?? [], 'body'));
         foreach (ImportPackage::SECTIONS as $table) {
@@ -220,7 +221,10 @@ final class ImportPlan
 
             return (int)($row['id'] ?? 0);
         }
-        if ($this->draftRegistration && !in_array($table, self::REGISTRATION_INSERTS, true)) {
+        $newImage = $this->allowNewImages
+            && (($table === 'media_assets' && ($values['mime_type'] ?? null) === 'image/png')
+                || $table === 'question_version_media');
+        if ($this->draftRegistration && !$newImage && !in_array($table, self::REGISTRATION_INSERTS, true)) {
             $this->invalid('参照するマスターまたは関連の事前整備が必要です。');
         }
         $id = $identity ? --$this->temporary : 0;

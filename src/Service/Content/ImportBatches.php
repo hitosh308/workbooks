@@ -111,10 +111,7 @@ final class ImportBatches
             }
             $this->db->createSavePoint('write_package');
             try {
-                foreach ($package->images as $name => $bytes) {
-                    $relative = 'images/import-' . hash('sha256', $bytes) . '.' . pathinfo($name, PATHINFO_EXTENSION);
-                    $this->files->put($relative, $bytes);
-                }
+                $this->files->putImages($package);
                 if ($plan instanceof ReviewPlan) {
                     $stored['reviews'] = $plan->apply((int)$batch['id']);
                 } else {

@@ -11,6 +11,7 @@ use App\Service\Content\Aut017Evidence;
 use App\Service\Content\Aut017Quality;
 use App\Service\Content\Aut017Registration;
 use App\Service\Content\AutRegistrationResults;
+use App\Service\Content\ImportFiles;
 use App\Service\Content\Queue\QueueDocument;
 use App\Service\Content\SupportSnapshot;
 use Cake\Database\Connection;
@@ -266,7 +267,17 @@ final readonly class Aut017Intake
                 $verified['result']['slots'],
             );
         }
+        $mediaFiles = null;
+        $collectImages = true;
         try {
+            foreach ($verified['verified'] ?? [] as $member) {
+                if ($member['slotImages'] !== []) {
+                    $mediaFiles = new ImportFiles($this->db);
+                    $mediaFiles->acquire();
+                    break;
+                }
+            }
+
             return $this->db->transactional(function () use (
                 $uuid,
                 $binding,
@@ -276,6 +287,7 @@ final readonly class Aut017Intake
                 $error,
                 $started,
                 $job,
+                $mediaFiles,
             ): array {
                 $this->guard(lock: true);
                 $locked = $this->job($uuid, true);
@@ -306,6 +318,7 @@ final readonly class Aut017Intake
                     $issue,
                     $error,
                     $started,
+                    $mediaFiles,
                 );
             });
         } catch (DriveFailure $failure) {
@@ -329,10 +342,13 @@ final readonly class Aut017Intake
             } catch (DriveFailure $failure) {
                 throw $failure;
             } catch (Throwable) {
+                $collectImages = false;
                 throw new DriveFailure('database_unconfirmed', retryable: true);
             }
 
             throw new DriveFailure('database_retry', retryable: true);
+        } finally {
+            $mediaFiles?->release($collectImages && !$this->db->inTransaction());
         }
     }
 

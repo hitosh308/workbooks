@@ -160,6 +160,9 @@ final class ReviewTarget
             if (!$valid) {
                 throw new AdminDenied('媒体の実体と登録情報が一致しません。', 409);
             }
+            if ($asset['mime_type'] === 'image/png') {
+                $row['media_hashes'][$asset['code']] = bin2hex($asset['content_hash']);
+            }
         }
         $domains = $db->execute(
             'SELECT d.id,d.exam_version_id,d.parent_id,d.code,d.name,d.status,k.code AS knowledge

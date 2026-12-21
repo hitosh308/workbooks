@@ -67,7 +67,7 @@ final readonly class Aut017Inputs
      * @param array<int,array<string,mixed>> $first First-round comparison rows.
      * @param array<int,array<string,mixed>> $final Final comparison rows.
      * @param array<int,mixed> $official Verified published official scopes.
-     * @return array<int,array{matches:array<int|string,string>,fingerprints:array<int,string>}>
+     * @return array<int,array{matches:array<int|string,string>,fingerprints:array<int,string>,media_evidence?:array<int|string,string|null>}>
      */
     public function verifyReviews(array $shared, array $first, array $final, array $official, bool $complete): array
     {
@@ -76,13 +76,16 @@ final readonly class Aut017Inputs
             $row,
             ['reference' => true, 'observed' => true],
         ), $official);
-        $sharedFeatures = array_map(Aut017Comparison::features(...), $shared);
+        $media = $this->binding['quality_rule'] === Aut017Media::RULE;
+        $visual = ($this->request['media_comparison'] ?? null) === Aut017ComparisonMedia::VERSION;
+        $featuresFor = static fn(array $row): array => Aut017Comparison::features($row, $media, $visual);
+        $sharedFeatures = array_map($featuresFor, $shared);
         $populations = [1 => $first, 2 => $final];
         $declarations = $features = $hashes = [];
         foreach ([['review', 1], ['review', 2], ['recheck', 2]] as [$stage, $revision]) {
             $local = $populations[$revision];
             $pool = $shared + $local;
-            $features[$revision] ??= $sharedFeatures + array_map(Aut017Comparison::features(...), $local);
+            $features[$revision] ??= $sharedFeatures + array_map($featuresFor, $local);
             $hashes[$revision] ??= array_map(ImportPackage::digest(...), $local);
             $localFeatures = $features[$revision];
             $localHashes = $hashes[$revision];
@@ -116,6 +119,12 @@ final readonly class Aut017Inputs
                     'matches' => $matches,
                     'fingerprints' => [$number => $localHashes[$number]] + array_intersect_key($localHashes, $matches),
                 ];
+                if ($visual && !in_array('EXACT', $matches, true)) {
+                    $proofs = Aut017ComparisonMedia::proofs($matches, $local[$number], $pool);
+                    if ($proofs !== []) {
+                        $declaration['media_evidence'] = $proofs;
+                    }
+                }
                 if (!$review) {
                     if (Aut017Quality::same($declarations[$number] ?? null, $declaration)) {
                         QueueDocument::check(!isset($row['initial_comparison']), 'aut017_input_hash');
@@ -142,6 +151,10 @@ final readonly class Aut017Inputs
                 if ($exact) {
                     $item['mechanical_duplicate'] = true;
                 }
+                if (isset($declaration['media_evidence'])) {
+                    $item['media_evidence'] = $declaration['media_evidence'];
+                    $item['target'] = $local[$number];
+                }
                 $groups[$group] ??= ['items' => [], 'candidate_rows' => [], 'official' => $published];
                 $groups[$group]['items'][$number] = $item;
                 if (!$exact) {
@@ -164,14 +177,15 @@ final readonly class Aut017Inputs
     private function qualityInput(array $row, array $slot): array
     {
         $references = $row['question']['sources'];
-        $checks = AutQualityRule::REQUIRED;
+        $checks = Aut017Media::checks($row['question']['media'] !== []);
         sort($checks, SORT_STRING);
 
         return array_intersect_key($this->request, ['certification' => true, 'exam' => true]) + [
             'blind' => $row['blind'], 'answer' => $row['answer']['response']['output'],
             'disclosure' => $row['disclosure'], 'slot' => $slot, 'sources' => $references,
             'source_catalog' => $this->catalog(array_column($references, 'code')), 'checks' => $checks,
-        ];
+        ] + (isset($row['figures']) ? ['figures' => $row['author']['output']['figures'],
+            'media_assets' => array_column($row['figures'], 'asset')] : []);
     }
 
     /**

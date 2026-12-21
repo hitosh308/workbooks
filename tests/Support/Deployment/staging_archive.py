@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import struct
 import subprocess
 import time
 import sys
+from zipfile import ZipFile
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -606,8 +608,36 @@ backup("manual", expected="media-inventory")
 image.unlink()
 backup("manual", expected="media-inventory")
 image.write_bytes(image_bytes)
+# Keep the media_assets PNG and the PNG in a retained evidence ZIP in the same restore set.
+data = {"kind": "bar", "title": "Fixture totals", "x_label": "Month", "y_label": "Items",
+        "points": [["Apr", 4], ["May", 8]]}
+figure = run("php", source / "tools/content/skills/shikakumo-preregistration/aut017_s050.php",
+             "figure", payload=json.dumps(data).encode())
+figure_hash = hashlib.sha256(figure).hexdigest()
+figure_code = "m-" + "a" * 32
+figure_storage = f"images/import-{figure_hash}.png"
+figure_path = private / "media" / figure_storage
+figure_path.write_bytes(figure)
+sql(f"""
+    INSERT INTO media_assets(code,media_type,storage_path,content_hash,mime_type,file_size,alt_text,rights_notes,
+        status,created,modified)
+    VALUES ('{figure_code}','IMAGE','{figure_storage}',UNHEX('{figure_hash}'),'image/png',{len(figure)},
+        'Fixture bar chart','Original fixture','DRAFT',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
+""".encode())
+figure_member = f"images/{figure_code}.png"
+with BytesIO() as buffer:
+    with ZipFile(buffer, "w") as archive:
+        archive.writestr("manifest.json", json.dumps({"format": "aut017-evidence-2", "files": {
+            figure_member: {"size": len(figure), "sha256": figure_hash},
+        }}))
+        archive.writestr(figure_member, figure)
+    figure_evidence = buffer.getvalue()
+figure_evidence_hash = hashlib.sha256(figure_evidence).hexdigest()
 drive_work = private / "drive-work"
 drive_work.mkdir(mode=0o700, exist_ok=True)
+figure_evidence_path = drive_work / f"in-aut017-{figure_evidence_hash}.zip"
+figure_evidence_path.write_bytes(figure_evidence)
+figure_evidence_path.chmod(0o600)
 issue_bytes = b"retained AUT-017 day original"
 issue_digest = hashlib.sha256(issue_bytes).hexdigest()
 issue_path = drive_work / f"aut017-{issue_digest}.zip"
@@ -633,6 +663,8 @@ sql(f"""
         issued_revision_id,issued_conditions,status)
     VALUES ('{job_id}','{job_id}',@profile,'2025-10-01',1,LAST_INSERT_ID(),
         JSON_OBJECT('environment','staging','production_date','2025-10-01','day_sha256','{issue_digest}',
+            'receipt_waiting', JSON_OBJECT('evidence', JSON_OBJECT('size',{len(figure_evidence)},
+                'sha256Checksum','{figure_evidence_hash}')),
             'publication',JSON_OBJECT('zip_original',JSON_OBJECT('size',{len(issue_bytes)},'sha256Checksum','{issue_digest}'))),
         'ISSUING');
 """.encode())
@@ -652,6 +684,12 @@ assert aut_record["unconfirmed"][job_id] == ["ISSUING"] and aut_record["temporar
 assert aut_record["files"][issue_path.name] == issue_digest
 assert (restored_catalog / issue_path.relative_to(sandbox)).read_bytes() == issue_bytes
 assert not (restored_catalog / temporary.relative_to(sandbox)).exists()
+assert (restored_catalog / figure_path.relative_to(sandbox)).read_bytes() == figure
+assert aut_record["files"][figure_evidence_path.name] == figure_evidence_hash
+restored_evidence = restored_catalog / figure_evidence_path.relative_to(sandbox)
+assert restored_evidence.read_bytes() == figure_evidence
+with ZipFile(restored_evidence) as archive:
+    assert archive.read(figure_member) == figure
 sql((restored_catalog / private.name / "backup-archive-work/database.sql").read_bytes(),
     name=restore_db, client="restore")
 assert sql(b"SELECT COUNT(*) FROM cake_migrations;"
@@ -659,6 +697,8 @@ assert sql(b"SELECT COUNT(*) FROM cake_migrations;"
            b"SELECT enabled,daily_question_limit FROM aut_system_settings;"
            b"SELECT title,starts_at,status FROM announcements;",
            name=restore_db, client="restore") == b"23\narchive-book\tDRAFT\n0\t50\nBackup announcement\t2030-12-17 00:00:00\tPUBLISHED\n"
+assert sql(f"SELECT LOWER(HEX(content_hash)),storage_path FROM media_assets WHERE code='{figure_code}'".encode(),
+           name=restore_db, client="restore").decode().strip() == f"{figure_hash}\t{figure_storage}"
 isolated_aut_readback = r"""
     require 'config/environment.php';
     require 'vendor/autoload.php';
@@ -676,10 +716,16 @@ isolated_aut_env = os.environ | {"AUT017_FIXTURE_RESTORE_PASSWORD": restore_pass
 checked = subprocess.run(isolated_aut_command, cwd=root, env=isolated_aut_env, capture_output=True)
 assert checked.returncode == 0, checked.stderr.decode().replace(restore_pass, "[redacted]")[-1200:]
 assert json.loads(checked.stdout) == {job_id: ["ISSUING"]}
+restored_evidence.write_bytes(b"altered evidence")
+altered = subprocess.run(isolated_aut_command, cwd=root, env=isolated_aut_env, capture_output=True)
+assert altered.returncode != 0 and b"aut017_backup_mismatch" in altered.stdout + altered.stderr
+restored_evidence.write_bytes(figure_evidence)
 sql(f"UPDATE aut_jobs SET question_count=2 WHERE request_uuid='{job_id}'".encode(), name=restore_db, client="restore")
 changed = subprocess.run(isolated_aut_command, cwd=root, env=isolated_aut_env, capture_output=True)
 assert changed.returncode != 0 and b"aut017_backup_mismatch" in changed.stdout + changed.stderr
-print("PASS staging generation 23 archive: announcements, AUT settings, draft and image, missing and altered image rejection")
+sql(f"UPDATE aut_jobs SET issued_conditions=JSON_REMOVE(issued_conditions,'$.receipt_waiting') "
+    f"WHERE request_uuid='{job_id}'".encode())
+print("PASS staging generation 23 archive: catalog, registered PNG, AUT evidence PNG, and altered file rejection")
 
 # An orphan from an interrupted registration must stop both backup and the coordinator.
 orphan = image.parent / ("material-" + "f" * 64 + ".png")

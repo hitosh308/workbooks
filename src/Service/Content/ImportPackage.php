@@ -102,7 +102,7 @@ final class ImportPackage
     }
 
     /** @param array<string,string> $files Archive member bytes. */
-    private static function validateFiles(array $files): self
+    public static function validateFiles(array $files): self
     {
         $json = $files['content.json'] ?? '';
         if (strlen($json) > self::MAX_JSON) {

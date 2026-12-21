@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace App\Service\Question;
 
+use App\Service\Content\Aut017Media;
 use App\Service\Content\AutContentPackage;
 use App\Service\Content\AutPublication;
 use App\Service\Content\AutQualityRule;
@@ -124,22 +125,22 @@ final class ExplanationService
         foreach ($reviews as $review) {
             $version = (int)$review['version_id'];
             if ($review['review_type'] === AutPublication::TYPE) {
+                $record = $contracts[$version][$review['review_id']] ?? [];
                 $required = match ($review['rule_version']) {
                     AutQualityRule::BATCH => AutQualityRule::REQUIRED,
+                    Aut017Media::RULE => Aut017Media::checks(!empty($record['media_hashes'])),
                     AutContentPackage::RULE_VERSION, AutQualityRule::VERSION => Cnt122QualityRule::CHECKS,
                     default => [],
                 };
                 $rows = $items[(int)$review['review_id']] ?? [];
-                $record = $contracts[$version][$review['review_id']] ?? [];
-                $batch = $review['rule_version'] === AutQualityRule::BATCH;
+                $batch = in_array($review['rule_version'], [AutQualityRule::BATCH, Aut017Media::RULE], true);
                 if (
                     ($record['contract'] ?? null) !== ($batch ? AutPublication::BATCH : AutPublication::CONTRACT)
                     || ($record['rule_version'] ?? null) !== $review['rule_version']
                     || ($batch && (($record['required_checks'] ?? null) !== $required || isset($record['score'])))
                     || !$required || count($rows) !== count($required)
                     || array_diff($required, array_column($rows, 'check_code'))
-                    || ($review['rule_version'] === AutQualityRule::BATCH
-                        && array_diff(array_column($rows, 'result'), ['PASS']))
+                    || ($batch && array_diff(array_column($rows, 'result'), ['PASS']))
                 ) {
                     continue;
                 }

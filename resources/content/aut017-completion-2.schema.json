@@ -1,0 +1,185 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.workbooks.invalid/content/aut017-completion-2.schema.json",
+  "title": "aut017-completion-2",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "binding",
+    "files",
+    "passed_slots"
+  ],
+  "properties": {
+    "format": {
+      "const": "aut017-completion-2"
+    },
+    "binding": {
+      "$ref": "#/$defs/binding"
+    },
+    "files": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "content.json"
+      ],
+      "properties": {
+        "content.json": {
+          "$ref": "#/$defs/file"
+        }
+      },
+      "maxProperties": 101,
+      "patternProperties": {
+        "^images/m-[a-f0-9]{32}\\.png$": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-completion-1.schema.json#/$defs/file"
+        }
+      }
+    },
+    "passed_slots": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 500
+      },
+      "minItems": 1,
+      "maxItems": 500,
+      "uniqueItems": true
+    }
+  },
+  "$defs": {
+    "binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "environment",
+        "production_date",
+        "order",
+        "request_uuid",
+        "certification",
+        "exam",
+        "question_count",
+        "profile_revision",
+        "profile_sha256",
+        "skill_sha",
+        "submission",
+        "quality_rule",
+        "request_zip_sha256",
+        "originals",
+        "verification",
+        "attempt_id",
+        "started_at"
+      ],
+      "properties": {
+        "environment": {
+          "enum": [
+            "staging",
+            "production"
+          ]
+        },
+        "production_date": {
+          "type": "string",
+          "format": "date"
+        },
+        "order": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/$defs/request_identity/properties/order"
+        },
+        "request_uuid": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/$defs/request_identity/properties/request_uuid"
+        },
+        "certification": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/$defs/request_identity/properties/certification"
+        },
+        "exam": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/$defs/request_identity/properties/exam"
+        },
+        "question_count": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/$defs/request_identity/properties/question_count"
+        },
+        "profile_revision": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/$defs/request_identity/properties/profile_revision"
+        },
+        "profile_sha256": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/$defs/request_identity/properties/profile_sha256"
+        },
+        "skill_sha": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/$defs/request_identity/properties/skill_sha"
+        },
+        "submission": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/$defs/request_identity/properties/submission"
+        },
+        "quality_rule": {
+          "const": "AUT012-PRE-MEDIA-1.0"
+        },
+        "request_zip_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "originals": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "queue",
+            "day_zip",
+            "support"
+          ],
+          "properties": {
+            "queue": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "file_id",
+                "version",
+                "size",
+                "sha256"
+              ],
+              "properties": {
+                "file_id": {
+                  "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/properties/day_zip/properties/file_id"
+                },
+                "version": {
+                  "anyOf": [
+                    {
+                      "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/properties/day_zip/properties/version"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "size": {
+                  "$ref": "https://schemas.workbooks.invalid/content/aut017-completion-1.schema.json#/$defs/file/properties/size"
+                },
+                "sha256": {
+                  "$ref": "https://schemas.workbooks.invalid/content/aut017-completion-1.schema.json#/$defs/file/properties/sha256"
+                }
+              }
+            },
+            "day_zip": {
+              "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/properties/day_zip"
+            },
+            "support": {
+              "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/$defs/support"
+            }
+          }
+        },
+        "verification": {
+          "enum": [
+            "SIMULATED",
+            "AI_WORK_PROCESS"
+          ]
+        },
+        "attempt_id": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/$defs/request_identity/properties/request_uuid"
+        },
+        "started_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "file": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-completion-1.schema.json#/$defs/file"
+    }
+  }
+}
