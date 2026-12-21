@@ -466,7 +466,7 @@ final class PracticeCatalog
      * @param int $exam Stored exam ID.
      * @param array<int,array<string,mixed>> $slots Stored slots keyed by position.
      * @param array<int,int> $visible Visible version for each inclusion.
-     * @return array<int,array{body:string,choices:array<int,string>}>
+     * @return array<int,array{version_id:int,body:string,choices:array<int,string>}>
      */
     public function historyQuestions(int $exam, array $slots, array $visible): array
     {
@@ -500,6 +500,7 @@ final class PracticeCatalog
         $questions = [];
         foreach ($rows as $row) {
             $questions[$pinned[(int)$row['inclusion']]] = [
+                'version_id' => (int)$row['version'],
                 'body' => (string)$row['body'], 'choices' => $choices[(int)$row['version']] ?? [],
             ];
         }
