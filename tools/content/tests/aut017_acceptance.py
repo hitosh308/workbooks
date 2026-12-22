@@ -60,7 +60,7 @@ def specs(counts):
 
 
 def support(requests, registered=(), prior=(), incomplete=(), media_assets=(), registered_images=None,
-            registered_groups=()):
+            registered_groups=(), source_link=None):
     fmt = "support-2"
     counts = {key: 0 for key in ("logical_questions", "inclusions", "published_active_inclusions")}
     totals = counts | {"versions": len(registered)}
@@ -88,7 +88,8 @@ def support(requests, registered=(), prior=(), incomplete=(), media_assets=(), r
                 code = row["source_code"]
                 if not any(source["code"] == code for source in authoring["sources"]):
                     authoring["sources"].append({"code": code, "source_type": "OFFICIAL", "title": "架空資料",
-                                                 "url": "https://example.org/publisher", "publisher": "架空機関"})
+                                                 "url": "https://example.org/publisher", "publisher": "架空機関"}
+                                                | (source_link or {}))
                 authoring["exam_sources"].append(pair | {"source": code, "domain": row["domain_code"],
                                                          "reference_location": row["reference_location"]})
     author, coverage_raw = map(c.json_bytes, (authoring, coverage))
@@ -113,9 +114,9 @@ def metadata(folder, ident, name, mime, raw, version="1"):
 
 
 def publication(requests, *, override=None, registered=(), prior=(), incomplete=(),
-                media_assets=(), registered_images=None, registered_groups=()):
+                media_assets=(), registered_images=None, registered_groups=(), source_link=None):
     files = {"support.zip": support(requests, registered, prior, incomplete, media_assets, registered_images,
-                                   registered_groups)}
+                                   registered_groups, source_link)}
     descriptor = c.file_record(files["support.zip"]) | {"path": "support.zip"}
     context = c.fields(requests[0], ("environment", "production_date"))
     entries = []
@@ -350,12 +351,21 @@ class AI:
             checks[0]["result"] = "NOT_CHECKED"
         if mode == "batch":
             defects.append({"id": "common", "scope": "BATCH", "reason": "共通根拠が不正確"})
-        catalog = {row["code"]: row["url"] for row in data["source_catalog"]}
+        catalog = {row["code"]: row for row in data["source_catalog"]}
         sources = []
         for row in data["sources"]:
-            url = catalog[row["code"]]
+            source = catalog[row["code"]]
+            url = source["url"]
             checked = opened(url, row["reference_location"])
-            sources.append(row | {"url": url, "basis": "fixture", "checked_at": checked, "rights": rights})
+            claim = row | {"url": url, "basis": "fixture", "checked_at": checked, "rights": rights}
+            if source.get("public_url") and mode != "unconfirmed-link":
+                public = source["public_url"]
+                if public != url and mode != "unobserved-link":
+                    opened(public, "公開リンク先")
+                claim["public_link"] = {"url": public} | rights
+                if mode == "wrong-link":
+                    claim["public_link"]["url"] = url
+            sources.append(claim)
         output = {"checks": checks, "recommendations": ["参考改善"], "suitability_evidence": "fixture",
                   "major_defects": defects, "rights": {"authorship_rights": rights, "rights_checked_at": c.now(), "sources": sources}}
         if "images" in data["blind"]:
@@ -905,6 +915,9 @@ class Acceptance(unittest.TestCase):
             ("valid", None, None, None),
             ("review", "context_id", "other-reviewer", "reviewer context or sequence mismatch"),
             ("review", "received_at", before_request, "group response identity or timeline"),
+            ("review", "received_at", "2031-01-06T00:00:00.123456789Z", "UTC time required"),
+            ("review", "sent_at", "2031-01-06T00:00:00+00:00", "UTC time required"),
+            ("solve", "launched_at", "2031-02-30T00:00:00.000000Z", "day is out of range for month"),
             ("solve", "launched_at", before_request, "independent reviewer launched before the question was fixed"),
             ("solve", "inherited_context", "PARENT", "independent reviewer boundary"),
             ("solve", "launch", None, "'launch'"),
@@ -923,6 +936,9 @@ class Acceptance(unittest.TestCase):
                     answer, review = row["answer"]["response"], row["review"]
                     self.assertEqual(answer["context_id"], answer["launch"]["reviewer_context_id"])
                     self.assertEqual(answer["context_id"], review["context_id"])
+                    for value in (answer["launch"]["launched_at"], answer["sent_at"], answer["received_at"],
+                                  review["sent_at"], review["received_at"], row["fixed_at"]):
+                        self.assertRegex(value, r"\.\d{6}Z$")
                     self.assertLessEqual(c.instant(row["answer"]["fixed_at"]), c.instant(review["sent_at"]))
                 else:
                     self.assertNotIn("completion", archives)
@@ -930,6 +946,39 @@ class Acceptance(unittest.TestCase):
                                      "seal" if stage == "solve" else stage)
                     if stage == "solve":
                         self.assertNotIn("disclosure", evidence["slots/1/1.json"])
+
+    def test_source_public_link_is_evaluated_separately_from_internal_access(self):
+        terms = {"link_conditions": "公開リンク先のみ掲載可", "link_basis": "提供元の規約を確認"}
+        for public, mode, expected in (
+            (None, None, "PASS"),
+            ("https://example.org/publisher", None, "PASS"),
+            ("https://example.org/link", None, "PASS"),
+            ("https://example.org/link", "unconfirmed-link", "HELD"),
+            ("https://example.org/link", "unobserved-link", "HELD"),
+            ("https://example.org/link", "wrong-link", "HELD"),
+            (None, "unobserved", "HELD"),
+        ):
+            with self.subTest(public=public, mode=mode), tempfile.TemporaryDirectory() as root:
+                self.root, self.drive, self.ai = Path(root), DriveFixture(), AI()
+                self.ai.review_mode = mode
+                policy = terms | {"public_url": public}
+                [outcome] = self.produce(specs([1]), source_link=policy)
+                archives, result = inspect_archives(self.drive, outcome)
+                self.assertEqual(result["counts"][expected], 1)
+                for role in ("author", "review"):
+                    data = next(data for stage, data in self.ai.roles if stage == role)
+                    sources = (next(iter(data.values()))["sources"] if role == "author"
+                               else data["items"]["1"]["quality"]["source_catalog"])
+                    self.assertEqual(sources[0]["public_url"], public)
+                    self.assertEqual(sources[0]["link_basis"], terms["link_basis"])
+                record = archives["evidence"][1]["slots/1/1.json"]
+                claim = record["review"]["output"]["rights"]["sources"][0]
+                self.assertEqual(claim["url"], "https://example.org/publisher")
+                if expected == "PASS":
+                    self.assertEqual(claim.get("public_link", {}).get("url"), public)
+                else:
+                    self.assertEqual(record["source_issues"],
+                                     ["source_access_unobserved" if public is None else "source_public_link"])
 
     def test_revision_is_limited_to_failed_slot_and_rechecks_changed_candidates(self):
         self.ai.mismatch = True

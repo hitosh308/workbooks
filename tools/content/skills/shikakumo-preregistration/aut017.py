@@ -636,8 +636,11 @@ class Work:
                 if phase == "review":
                     claims = output["quality"].get("rights", {})
                     refs = claims.get("sources", []) if isinstance(claims, dict) else []
-                    refs = {(x.get("url"), x.get("reference_location")) for x in refs if isinstance(x, dict)}
-                    access = [obs for obs in event.get("observations", []) if (obs["url"], obs["location"]) in refs]
+                    refs = {(x.get("url"), x.get("reference_location")) for x in refs if isinstance(x, dict)
+                            and c.text(x.get("url")) and c.text(x.get("reference_location"))}
+                    public_urls = {self.catalog[ref["code"]].get("public_url") for ref in row["question"]["sources"]}
+                    access = [obs for obs in event.get("observations", []) if
+                              (obs["url"], obs["location"]) in refs or obs["url"] in public_urls]
                     current[key] = row = quality.evaluate_review(
                         row, event_item(event, output["quality"], access, target=target), self.catalog, target["quality"],
                     )

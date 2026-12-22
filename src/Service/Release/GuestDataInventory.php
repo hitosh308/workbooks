@@ -8,15 +8,16 @@ use RuntimeException;
 
 final class GuestDataInventory
 {
-    private const SCHEMA = '285507fe93fa41fbf92d3bce59916d540a9985b09f5982077835c7535eb3431c';
+    private const SCHEMA = '3efc5a8d34809a287942be0275150480f8f12d046dc54538f88a738c0da693e4';
     public const CATALOG_MIGRATION = '20261213000001';
     public const CATALOG_RECEIPT_MIGRATION = '20261215000001';
     public const CATEGORY_ICON_MIGRATION = '20261216000001';
     public const AUT_PRODUCTION_MIGRATION = '20261217000001';
     public const ANNOUNCEMENTS_MIGRATION = '20261217000002';
     public const QUESTION_GROUPS_MIGRATION = '20261221000001';
+    public const SOURCE_PUBLIC_LINKS_MIGRATION = '20261222000001';
     public const QUESTION_GROUP_TABLES = ['question_group_versions', 'question_group_members', 'question_group_media'];
-    public const LATEST_GENERATION = 24;
+    public const LATEST_GENERATION = 25;
     public const CATALOG_COLUMNS = [
         'catalog_import_batches' => 8, 'catalog_import_items' => 13, 'certification_profiles' => 8,
         'exam_occurrences' => 19, 'exam_version_profiles' => 25, 'material_images' => 11,
@@ -69,6 +70,7 @@ final class GuestDataInventory
         self::AUT_PRODUCTION_MIGRATION => 'CreateAutProduction',
         self::ANNOUNCEMENTS_MIGRATION => 'CreateAnnouncements',
         self::QUESTION_GROUPS_MIGRATION => 'CreateQuestionGroups',
+        self::SOURCE_PUBLIC_LINKS_MIGRATION => 'AddSourcePublicLinks',
     ];
 
     /** Hash schema metadata only. View replacement, unknown tables and column drift fail closed. */
@@ -90,7 +92,7 @@ final class GuestDataInventory
             IS_NULLABLE, COLUMN_KEY, EXTRA, COLLATION_NAME FROM information_schema.COLUMNS
             WHERE TABLE_SCHEMA=DATABASE() ORDER BY BINARY TABLE_NAME, ORDINAL_POSITION')->fetchAll('num');
         $digest = hash('sha256', serialize($columns));
-        if (count($columns) !== 588 + 7 || $digest !== self::SCHEMA) {
+        if (count($columns) !== 591 + 7 || $digest !== self::SCHEMA) {
             throw new RuntimeException('Guest database column inventory mismatch.');
         }
 
@@ -105,10 +107,10 @@ final class GuestDataInventory
     public static function history(Mysql $writer, bool $baseline = false, ?int $expectedGeneration = null): array
     {
         $rows = $writer->execute('SELECT /*+ MAX_EXECUTION_TIME(2000) */ version,migration_name,plugin,breakpoint
-            FROM cake_migrations ORDER BY version LIMIT 25')->fetchAll('num');
+            FROM cake_migrations ORDER BY version LIMIT ' . (self::LATEST_GENERATION + 1))->fetchAll('num');
         $count = count($rows);
         $generation = $expectedGeneration ?? ($baseline ? $count : self::LATEST_GENERATION);
-        $expected = in_array($generation, [16, 17, 18, 19, 20, 21, 22, 23, self::LATEST_GENERATION], true)
+        $expected = $generation >= 16 && $generation <= self::LATEST_GENERATION
             ? array_slice(self::MIGRATIONS, 0, $generation, true) : [];
         if (
             $count !== $generation || array_column($rows, 1, 0) !== $expected || count($rows) !== count($expected)
@@ -146,7 +148,7 @@ final class GuestDataInventory
             ],
             22 => [...self::tables(21), ...array_keys(self::AUT_PRODUCTION_COLUMNS)],
             23 => [...self::tables(22), 'announcements'],
-            self::LATEST_GENERATION => [...self::tables(23), ...self::QUESTION_GROUP_TABLES],
+            24, 25 => [...self::tables(23), ...self::QUESTION_GROUP_TABLES],
             default => throw new RuntimeException('Guest migration generation is unapproved.'),
         };
     }
@@ -176,6 +178,13 @@ final class GuestDataInventory
     public static function questionGroupsInstalled(Mysql $db): bool
     {
         return $db->execute('SELECT 1 FROM cake_migrations WHERE version=?', [self::QUESTION_GROUPS_MIGRATION])
+            ->fetchColumn(0) !== false;
+    }
+
+    /** Check whether the source link migration is recorded. */
+    public static function sourcePublicLinksInstalled(Mysql $db): bool
+    {
+        return $db->execute('SELECT 1 FROM cake_migrations WHERE version=?', [self::SOURCE_PUBLIC_LINKS_MIGRATION])
             ->fetchColumn(0) !== false;
     }
 
@@ -226,7 +235,8 @@ final class GuestDataInventory
                         'catalog-stop','catalog-stop-offer','catalog-batch-save',
                         'catalog-draft-approve','catalog-draft-cancel',
                         'catalog-certification-create','catalog-certification-edit',
-                        'catalog-category-create','catalog-category-edit','catalog-category-delete'))
+                        'catalog-category-create','catalog-category-edit','catalog-category-delete',
+                        'catalog-source-public-link'))
                 OR (target_type IS NULL AND target_id IS NULL AND BINARY result='DENIED'
                     AND BINARY action IN ('aut-production-reserve','aut-production-change','aut-production-cancel',
                         'aut-production-retry','aut-production-stop','aut-production-resume',
@@ -250,6 +260,7 @@ final class GuestDataInventory
                         AND BINARY target_type='categories'
                     OR BINARY action IN ('catalog-certification-create','catalog-certification-edit')
                         AND BINARY target_type='certifications'
+                    OR BINARY action='catalog-source-public-link' AND BINARY target_type='sources'
                     OR BINARY action='catalog-batch-save' AND BINARY target_type='catalog_import_batches'
                     OR BINARY action='catalog-image-store' AND BINARY target_type='material_images'
                     OR BINARY action='catalog-stop-offer' AND BINARY target_type='material_links'

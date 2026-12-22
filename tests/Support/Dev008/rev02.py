@@ -229,6 +229,7 @@ def run(origin, spec_path, container, executable, screenshots):
         assert explanation["is_correct"] and explanation["verified_at"] == VERIFIED
         assert explanation["sources"][0]["reference_location"] == "検証フィクスチャ 第1節"
         assert explanation["sources"][0]["purpose"] == "ANSWER"
+        assert explanation["sources"][0]["url"] is None
         assert len(explanation["choice_explanations"]) == 2
         confirmed = get(path, actor)
         assert confirmed["explanation"] == explanation
@@ -264,7 +265,20 @@ def run(origin, spec_path, container, executable, screenshots):
         assert not external and page.locator("iframe").count() == 0
         assert not page.locator('img[src^="javascript:"]').count()
         source = page.get_by_role("link", name="検証専用の架空根拠資料", exact=True)
-        check_external_popup(page, source, "https://example.invalid/dev004", "noopener noreferrer")
+        expect(source).to_have_count(0)
+        expect(page.get_by_text("検証専用の架空根拠資料", exact=True)).to_be_visible()
+        for public_url in ("https://example.invalid/dev004", "https://example.invalid/public-reference"):
+            sql(container, f"""UPDATE sources SET public_url='{public_url}',link_conditions='架空の掲載条件',
+                link_basis='試験用の確認根拠' WHERE id IN
+                (SELECT source_id FROM question_version_sources WHERE question_version_id={V1})""")
+            assert get(path, actor)["explanation"]["sources"][0]["url"] == public_url
+            page.reload()
+            check_external_popup(page, source, public_url, "noopener noreferrer")
+        sql(container, f"""UPDATE sources SET public_url=NULL,link_conditions=NULL,link_basis=NULL WHERE id IN
+            (SELECT source_id FROM question_version_sources WHERE question_version_id={V1})""")
+        page.reload()
+        assert get(path, actor)["explanation"] == explanation
+        expect(source).to_have_count(0)
         check_external_popup(page, page.get_by_role("link", name="解説本文の資料", exact=True),
                              "https://example.invalid/explanation")
         capture_external_links(page, screenshots, "explanation")

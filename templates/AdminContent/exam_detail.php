@@ -36,7 +36,9 @@ $form = fn(string $action, string $label) => $this->element('admin_content_actio
         <li class="list-inline-item"><a href="<?= h($qualificationUrl . '&tab=materials') ?>">資格管理の教材へ</a></li>
     </ul>
 <?php elseif ($examTab === 'scope') : ?>
-    <?= $this->element('admin_exam_scope', ['domains' => $detail['domains'], 'sources' => $detail['sources']]) ?>
+    <?= $this->element('admin_exam_scope', [
+        'domains' => $detail['domains'], 'sources' => $detail['sources'], 'sourceSettings' => !$reference,
+    ]) ?>
     <?php if (!$reference) : ?>
         <ul class="list-inline mt-3 mb-0">
             <li class="list-inline-item">

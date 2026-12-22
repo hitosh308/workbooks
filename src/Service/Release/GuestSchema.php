@@ -20,7 +20,8 @@ final class GuestSchema
             21 => '48ae09472f5832be085d0894889da2fcba798f280d3d36336ae8857da79aa8ef',
             22 => 'b58c3246f11d70a7d207632bb3565b6dca26eed2956d5e2cfb26eb7722454fa9',
             23 => 'db22bce07414c073e6d4db4ed791c2b04d02c5fb861583be666ef9092f436c16',
-            24 => 'df9514b43a6d609036b05e34875af72bf78c78985c15341f157ce9c3c0aae754'],
+            24 => 'df9514b43a6d609036b05e34875af72bf78c78985c15341f157ce9c3c0aae754',
+            25 => '2735b0deebc93b67e436b8b222d8aa99fbfbd39b409ca4d4af0386b3bda8b26c'],
         '8.4.13' => [16 => 'd2be97ea74f0c9efbccda7cb4e84cbc86d78e079ab5b3de6bec94193de0c0afd',
             17 => 'ed12a9d34cd85f69cc38053de132d1b9ff4e65b5d311a7717068c3915a271808',
             18 => '3d3818f78dd1b2dec3046ffae22c124c1bd3389625a75a8f2d18939b5f3de807',
@@ -29,7 +30,8 @@ final class GuestSchema
             21 => '48ae09472f5832be085d0894889da2fcba798f280d3d36336ae8857da79aa8ef',
             22 => 'b58c3246f11d70a7d207632bb3565b6dca26eed2956d5e2cfb26eb7722454fa9',
             23 => 'db22bce07414c073e6d4db4ed791c2b04d02c5fb861583be666ef9092f436c16',
-            24 => 'df9514b43a6d609036b05e34875af72bf78c78985c15341f157ce9c3c0aae754'],
+            24 => 'df9514b43a6d609036b05e34875af72bf78c78985c15341f157ce9c3c0aae754',
+            25 => '2735b0deebc93b67e436b8b222d8aa99fbfbd39b409ca4d4af0386b3bda8b26c'],
     ];
 
     /** Resolve the supported server release from its vendor version string. */
@@ -94,7 +96,8 @@ final class GuestSchema
             $columns = self::withoutSeedLedger($columns);
         }
         $expectedColumns = [
-            16 => 411, 17 => 412, 18 => 432, 19 => 523, 20 => 523, 21 => 524, 22 => 562, 23 => 571, 24 => 588,
+            16 => 411, 17 => 412, 18 => 432, 19 => 523, 20 => 523,
+            21 => 524, 22 => 562, 23 => 571, 24 => 588, 25 => 591,
         ];
         if (!isset($expectedColumns[$generation]) || count($columns) !== $expectedColumns[$generation] + 7) {
             throw new RuntimeException('Guest column inventory mismatch.');

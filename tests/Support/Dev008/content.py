@@ -479,6 +479,29 @@ def verify(origin, container, directory, manager, password, learner, second, sec
     expect(manager.locator(f'img[src="{asset}"]')).to_have_attribute("alt", "問題図")
     check_external_popup(manager, manager.get_by_role("link", name="検証専用の架空根拠資料", exact=True),
                          "https://example.invalid/dev004", "noopener noreferrer")
+    source_settings = manager.get_by_role("link", name="公開リンク設定", exact=True).first.get_attribute("href")
+    csrf = next(cookie["value"] for cookie in manager.context.cookies(origin)
+                if cookie["name"] == "__Host-workbooks-admin-csrf")
+    assert learner.request.get(origin + source_settings).status == 401
+    show(source_settings)
+    expect(manager.get_by_role("link", name="https://example.invalid/dev004")).to_be_visible()
+    expect(manager.get_by_label("公開リンクURL", exact=True)).to_have_count(0)
+    show(source_settings, second)
+    link_form = second.locator(f'form[action="{source_settings}"]')
+    original = fields(link_form) | {"reason": "rights", "current": second_password}
+    public = original | {"public_url": "https://example.invalid/authorized", "link_conditions": "入口ページのみ",
+                         "link_basis": "公式掲載条件を確認"}
+    assert manager.request.post(origin + source_settings, form=public | {
+        "_csrfToken": csrf, "current": password,
+    }, max_redirects=0).status == 403
+    assert second.request.post(origin + source_settings, form=original | {"public_url": public["public_url"]},
+                               max_redirects=0).status == 422
+    assert second.request.post(origin + source_settings, form=public, max_redirects=0).status == 303
+    assert second.request.post(origin + source_settings, form=original, max_redirects=0).status == 409
+    show(source_settings, second)
+    expect(second.get_by_label("公開リンクURL", exact=True)).to_have_value(public["public_url"])
+    cleared = original | {"revision": link_form.locator('input[name="revision"]').input_value()}
+    assert second.request.post(origin + source_settings, form=cleared, max_redirects=0).status == 303
     image = manager.request.get(origin + asset)
     assert image.ok and image.body() == (directory / "media/images/prompt.png").read_bytes()
     assert learner.request.get(origin + asset).status == 401

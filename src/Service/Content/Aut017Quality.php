@@ -400,6 +400,21 @@ final class Aut017Quality
                 'aut017_sources',
             );
             self::permission($claim['rights'] ?? []);
+            $source = $sources[$claim['code']];
+            $publicUrl = $source['public_url'] ?? null;
+            if ($publicUrl === null) {
+                QueueDocument::check(!array_key_exists('public_link', $claim), 'aut017_public_link');
+            } else {
+                $link = $claim['public_link'] ?? null;
+                QueueDocument::check(
+                    is_string($publicUrl) && QuestionMarkdown::isAllowedLink($publicUrl)
+                    && self::texts($source, ['link_conditions', 'link_basis'])
+                    && is_array($link) && count($link) === 4 && ($link['url'] ?? null) === $publicUrl
+                    && self::seen($access, ['url' => $publicUrl]),
+                    'aut017_public_link',
+                );
+                self::permission($link);
+            }
             unset($refs[$key]);
         }
     }

@@ -7,6 +7,8 @@ description: 承認済みのシカクモ制作依頼を固定コミットから�
 
 最初に信頼済みの固定IDから読んだキューの形式・環境・世代と、指定された40桁のコミットを照合する。処理開始の実時刻を取得しておく。
 
+工程管理者が採取する実測UTCは、操作の都度 `datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")` で取得する。小数部6桁・末尾 `Z` を使い、ナノ秒9桁の取得方式は使用しない。工程CLIへ渡す前に形式と時系列を照合する。時刻や独立会話IDの捏造・後付け補完は禁止する。[記録と入力前検証](references/aut017.md#独立会話の識別子と操作時刻)
+
 - `aut017-queue-1` は [AUT-017制作手順](references/aut017.md) と [aut017.py](aut017.py) を使う。ChatGPT標準AI・新規の独立レビュー会話・Driveコネクタを使う。08Cの固定ファイルを照合し、固定契約に従い、通常は10問単位で作問・独立検証する。第3契約で大問を含む依頼は大問を一括制作し、小問ごとに独立会話で検証する。固定枠が `PNG_REQUIRED` の場合は、同手順の図表生成と実画像添付を適用する。
 - `aut-drive-queue-3` と `aut-production-request-3` は、検証用の隔離制作経路で [汎用依頼の固定](references/batch.md#aut-016-c1の汎用依頼) を確認してから、同じ50問の制作・独立解答・品質レビューを実行する。成果物は私有作業領域に保持する。
 - `aut-drive-queue-2` と `aut-production-request-2` は [50問一括制作・提出](references/batch.md) と [batch.py](batch.py) を使う。この分岐では以下の旧手順・配点・改訂上限・Drive運用を適用しない。

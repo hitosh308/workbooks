@@ -11,6 +11,7 @@ use App\Service\Admin\PresentationCatalog;
 use App\Service\Admin\PresentationDecisions;
 use App\Service\Admin\QuestionScope;
 use App\Service\Admin\QuestionTree;
+use App\Service\Admin\SourcePublicLink;
 use Cake\Database\Connection;
 use Cake\Datasource\ConnectionManager;
 use Cake\Http\Response;
@@ -212,6 +213,36 @@ final class AdminContentController extends AdminController
                 );
             }
 
+            return $this->rejected($error);
+        }
+    }
+
+    /** Show the shared source and apply OWNER changes to its public link policy. */
+    public function sourcePublicLink(string $target): Response
+    {
+        $path = $this->request->getPath();
+        try {
+            $id = ContentChanges::id($target);
+            if ($this->request->is('post')) {
+                $input = (array)$this->request->getData();
+                $this->auth->importOperation(
+                    $this->token,
+                    'catalog-source-public-link',
+                    fn(): array => SourcePublicLink::save($this->db, $id, $input),
+                    password: is_string($input['current'] ?? null) ? $input['current'] : '',
+                    targetType: 'sources',
+                    ownerOnly: true,
+                );
+
+                return $this->response->withStatus(303)->withLocation($path);
+            }
+            $this->set($this->auth->contentScreen($this->token, fn(string $role): array => SourcePublicLink::read(
+                $this->db,
+                $id,
+            ) + ['owner' => $role === 'OWNER', 'path' => $path]));
+
+            return $this->render('source_public_link');
+        } catch (AdminDenied $error) {
             return $this->rejected($error);
         }
     }

@@ -1477,9 +1477,11 @@ def verify_aut(origin, container, executable, directory, pin):
         }, actor)
         assert graded.ok, graded.text()
         explanation = graded.json()["data"]["explanation"]
-        assert explanation["is_correct"] and explanation["sources"][0]["url"].startswith("https://")
+        source = explanation["sources"][0]
+        assert explanation["is_correct"] and source["url"] is None and source["reference_location"]
         assert learner.reload().ok
-        expect(learner.locator('a[target="_blank"]').filter(has_text="根拠").first).to_be_visible()
+        expect(learner.get_by_text(source["title"], exact=True)).to_be_visible()
+        expect(learner.get_by_role("link", name=source["title"], exact=True)).to_have_count(0)
 
         def start_version(exam="FIXTURE-EXAM"):
             opened = api_request(learner.context, public, "/learning-sessions", "POST", {

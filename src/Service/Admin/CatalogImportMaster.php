@@ -14,7 +14,9 @@ final class CatalogImportMaster
         'exam_versions' => ['name', 'valid_from', 'valid_to', 'test_enabled', 'default_test_count'],
         'exam_domains' => ['name', 'sort_order'],
         'knowledge_items' => ['name', 'description'],
-        'sources' => ['title', 'source_type', 'publisher', 'url', 'edition', 'published_at'],
+        'sources' => [
+            'title', 'source_type', 'publisher', 'url', 'edition', 'published_at', ...SourcePublicLink::FIELDS,
+        ],
     ];
     private const DEFAULTS = [
         'certifications' => ['description' => null, 'organization' => null, 'official_url' => null,
@@ -24,7 +26,8 @@ final class CatalogImportMaster
         ],
         'exam_domains' => ['sort_order' => 0, 'parent_id' => null],
         'knowledge_items' => ['description' => null],
-        'sources' => ['edition' => null, 'published_at' => null, 'checked_at' => null, 'notes' => null],
+        'sources' => ['edition' => null, 'published_at' => null, 'checked_at' => null, 'notes' => null,
+            'public_url' => null, 'link_conditions' => null, 'link_basis' => null],
     ];
     private const NUMBERS = ['sort_order', 'default_test_count'];
 
@@ -253,6 +256,9 @@ final class CatalogImportMaster
             if ($table === 'exam_versions') {
                 PresentationInput::examPeriod($after['valid_from'], $after['valid_to']);
             }
+            if ($table === 'sources') {
+                SourcePublicLink::validate($values, $before ?? []);
+            }
             $this->entities[$table][$id] = compact('path', 'key', 'fields', 'before', 'after');
             $this->loaded[$table][serialize($key)] = $after;
         } catch (AdminDenied $error) {
@@ -306,7 +312,8 @@ final class CatalogImportMaster
         }
         if ($before !== null && $changed) {
             $impact = $this->impact($table, $id);
-            $protected = $table === 'sources' && $impact;
+            $protected = $table === 'sources' && $impact
+                && array_diff_key($changed, array_flip(SourcePublicLink::FIELDS)) !== [];
             if ($impact) {
                 $warnings[] = '登録済みの資格・試験版への影響を確認してください。';
             }

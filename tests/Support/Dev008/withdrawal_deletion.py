@@ -31,7 +31,7 @@ def run(origin, container, executable, fixtures):
 
     schema_size = query("SELECT COUNT(DISTINCT table_name), COUNT(*) FROM information_schema.columns "
                         "WHERE table_schema=DATABASE() AND table_name NOT IN ('cake_migrations','cake_seeds')")
-    assert schema_size == "64\t588", schema_size
+    assert schema_size == "64\t591", schema_size
     member, generation = query(
         "SELECT id, incarnation_uuid FROM members WHERE email='changed@example.invalid'"
     ).split("\t")

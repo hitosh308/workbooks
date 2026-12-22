@@ -43,14 +43,18 @@ foreach ($sources as $source) {
         <?php endif; ?>
         <?php if (isset($references[$id])) : ?>
             <h5 class="h6 mt-3">この分野の根拠資料</h5>
-            <?= $this->element('admin_exam_sources', ['sources' => $references[$id]]) ?>
+            <?= $this->element('admin_exam_sources', [
+                'sources' => $references[$id], 'sourceSettings' => $sourceSettings ?? false,
+            ]) ?>
         <?php endif; ?>
     </section>
 <?php endforeach; ?>
 <section class="border-top py-3 text-break">
     <h3 class="h4">試験版全体の根拠資料</h3>
     <?php if (isset($references[0])) : ?>
-        <?= $this->element('admin_exam_sources', ['sources' => $references[0]]) ?>
+        <?= $this->element('admin_exam_sources', [
+            'sources' => $references[0], 'sourceSettings' => $sourceSettings ?? false,
+        ]) ?>
     <?php else : ?>
         <p class="mb-0">試験版全体の根拠資料は未登録です。</p>
     <?php endif; ?>

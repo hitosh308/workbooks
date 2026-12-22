@@ -5,6 +5,7 @@ use App\Service\Admin\AdminAuth;
 use App\Service\Admin\AdminDenied;
 use App\Service\Admin\AnnouncementManagement;
 use App\Service\Admin\CertificationManagement;
+use App\Service\Admin\SourcePublicLink;
 use App\Service\Deletion\MemberAdmission;
 use App\Service\MaterialImages;
 use App\Service\Practice\GuestStore;
@@ -60,7 +61,7 @@ try {
     $version = $writer->execute('SELECT VERSION()')->fetchColumn(0);
     $mode = $argv[1];
     $targets = [16 => 20261206000006, 17 => 20261208000001, 18 => 20261211000001, 19 => 20261213000001,
-        20 => 20261215000001, 21 => 20261216000001, 22 => 20261217000001, 23 => 20261217000002];
+        20 => 20261215000001, 21 => 20261216000001, 22 => 20261217000001, 23 => 20261217000002, 24 => 20261221000001];
     if ($mode === 'migrate-source') {
         $generation = (int)($argv[2] ?? 0);
         $require(isset($targets[$generation]), 'known source generation');
@@ -233,6 +234,24 @@ try {
             $require($error->getCode() === 409, 'missing revision rejected and audited');
         }
         $edit(['name' => 'After edit', 'revision' => $editor->form($id)['revision']] + $input);
+        $writer->execute("INSERT INTO sources (code,title,source_type,publisher,url,status,created,modified)
+            VALUES ('backup-source','Fixture source','OFFICIAL','Fixture','https://example.invalid/internal',
+                'ACTIVE',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
+        $sourceId = (int)$writer->execute('SELECT LAST_INSERT_ID()')->fetchColumn(0);
+        $admin->importOperation(
+            $token,
+            'catalog-source-public-link',
+            static fn() => SourcePublicLink::save($source, $sourceId, [
+                'revision' => SourcePublicLink::read($source, $sourceId)['revision'],
+                'reason' => 'rights',
+                'public_url' => 'https://example.invalid/public',
+                'link_conditions' => 'Entry page only',
+                'link_basis' => 'Fixture permission',
+            ]),
+            password: $password,
+            targetType: 'sources',
+            ownerOnly: true,
+        );
         $announcements = new AnnouncementManagement($source);
         foreach (['draft', 'publish'] as $operation) {
             $admin->importOperation(
@@ -292,7 +311,15 @@ try {
         GuestRestoreSql::import($restore, $dump, GuestDataInventory::LATEST_GENERATION);
         $require(count(GuestSchema::verify($restore, $version)) === GuestDataInventory::LATEST_GENERATION, 'restore schema');
         $require((int)$restore->execute('SELECT COUNT(*) FROM admins')->fetchColumn(0) === 1, 'restore owners');
-        $require((int)$restore->execute('SELECT COUNT(*) FROM admin_audit_logs')->fetchColumn(0) === 7, 'restore audit');
+        $require((int)$restore->execute('SELECT COUNT(*) FROM admin_audit_logs')->fetchColumn(0) === 8, 'restore audit');
+        $require(
+            $restore->execute("SELECT s.url,s.public_url,s.link_conditions,s.link_basis,a.result
+                FROM sources s JOIN admin_audit_logs a ON a.target_type='sources' AND a.target_id=s.id
+                WHERE s.code='backup-source' AND a.action='catalog-source-public-link'")->fetch('num')
+            === ['https://example.invalid/internal', 'https://example.invalid/public',
+                'Entry page only', 'Fixture permission', 'OK'],
+            'restore source link policy and audit',
+        );
         $require(
             $restore->execute('SELECT title,body,starts_at,related_url,status FROM announcements ORDER BY id')
                 ->fetchAll('num') === [

@@ -225,7 +225,7 @@ final class ContentCatalog
                 LEFT JOIN exam_domain_knowledge_items map ON map.exam_domain_id=d.id
                 LEFT JOIN knowledge_items k ON k.id=map.knowledge_item_id
                 WHERE d.exam_version_id=? ORDER BY d.sort_order,d.id,k.id', [$id]);
-            $data['sources'] = $read('SELECT s.title,s.url,r.reference_location,r.purpose,r.exam_domain_id
+            $data['sources'] = $read('SELECT r.source_id,s.title,s.url,r.reference_location,r.purpose,r.exam_domain_id
                 FROM exam_version_sources r JOIN sources s ON s.id=r.source_id
                 WHERE r.exam_version_id=? ORDER BY r.id', [$id]);
         }
