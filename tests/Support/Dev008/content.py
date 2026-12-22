@@ -474,7 +474,8 @@ def verify(origin, container, directory, manager, password, learner, second, sec
     setup_media(container)
     sample, version = query("SELECT q.id,v.id FROM questions q JOIN question_versions v ON v.question_id=q.id "
                             "WHERE q.code='practice-example-1' AND v.version_no=1").split()
-    show(f"/admin/questions?cert={cert}&id={sample}")
+    sample_url = f"/admin/questions?cert={cert}&id={sample}"
+    show(sample_url)
     asset = f"/admin/questions/media/{version}/problem-diagram"
     expect(manager.locator(f'img[src="{asset}"]')).to_have_attribute("alt", "問題図")
     check_external_popup(manager, manager.get_by_role("link", name="検証専用の架空根拠資料", exact=True),
@@ -502,6 +503,7 @@ def verify(origin, container, directory, manager, password, learner, second, sec
     expect(second.get_by_label("公開リンクURL", exact=True)).to_have_value(public["public_url"])
     cleared = original | {"revision": link_form.locator('input[name="revision"]').input_value()}
     assert second.request.post(origin + source_settings, form=cleared, max_redirects=0).status == 303
+    show(sample_url)
     image = manager.request.get(origin + asset)
     assert image.ok and image.body() == (directory / "media/images/prompt.png").read_bytes()
     assert learner.request.get(origin + asset).status == 401
