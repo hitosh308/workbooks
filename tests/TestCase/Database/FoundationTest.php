@@ -200,8 +200,13 @@ final class FoundationTest extends TestCase
             ]);
             $reject($review);
         }
+        $db->execute(
+            "INSERT INTO admins (login_id,password_hash,role,status,created,modified)
+             VALUES ('foundation-review','unused-test-hash','OWNER','ACTIVE',UTC_TIMESTAMP(),UTC_TIMESTAMP())",
+        );
+        $reviewer = (int)$db->execute('SELECT LAST_INSERT_ID()')->fetchColumn(0);
         $db->update('quality_review_items', [
-            'result' => 'WARN', 'resolution' => 'テスト用の承認理由', 'resolved_by' => 1,
+            'result' => 'WARN', 'resolution' => 'テスト用の承認理由', 'resolved_by' => $reviewer,
             'resolved_at' => '2026-11-29 00:00:00.000001',
         ], ['quality_review_id' => $review, 'check_code' => 'EXPLANATION']);
         $db->update('quality_reviews', ['review_type' => 'HUMAN'], ['id' => $review]);
@@ -215,7 +220,7 @@ final class FoundationTest extends TestCase
             [$review],
         );
         $service->checkReview($version, $review, 'REV02-FIXTURE', ['ANSWER', 'EXPLANATION']);
-        // Pin a fixture on the pre-DEV-018 schema to verify REV-02 learner metadata.
+        // Pin the adopted review to verify the learner metadata.
         $db->update(
             'question_versions',
             ['approved_quality_review_id' => $review, 'status' => 'PUBLISHED'],
@@ -259,21 +264,19 @@ final class FoundationTest extends TestCase
             SELECT c.id, cat.id FROM certifications c CROSS JOIN categories cat
             WHERE c.code = 'sample-empty' AND cat.code = 'sample-grandchild'",
         );
-        // Verify the legacy approval fixtures before upgrading. Roll back
-        // their data changes so the HTTP checks receive the original catalog fixtures.
+        self::assertTrue($migrations->migrate($options + ['target' => 20261215000001]));
+        $before = $db->execute('SELECT * FROM categories ORDER BY id')->fetchAll('assoc');
+        $relations = $db->execute('SELECT * FROM certification_categories ORDER BY certification_id,category_id')
+            ->fetchAll('assoc');
+        self::assertTrue($migrations->migrate($options));
+        self::assertSame(array_fill(0, 25, 'up'), array_column($migrations->status($options), 'status'));
+        // Exercise the legacy approval fixtures against the upgraded schema.
         $db->begin();
         try {
             $this->verifyQualityApproval($db);
         } finally {
             $db->rollback();
         }
-
-        self::assertTrue($migrations->migrate($options + ['target' => 20261215000001]));
-        $before = $db->execute('SELECT * FROM categories ORDER BY id')->fetchAll('assoc');
-        $relations = $db->execute('SELECT * FROM certification_categories ORDER BY certification_id,category_id')
-            ->fetchAll('assoc');
-        self::assertTrue($migrations->migrate($options));
-        self::assertSame(array_fill(0, 24, 'up'), array_column($migrations->status($options), 'status'));
         self::assertSame([1, 0, 50, null, null], $db->execute(
             'SELECT id, enabled, daily_question_limit, skill_version, quality_rule_version FROM aut_system_settings',
         )->fetch('num'));
@@ -570,10 +573,10 @@ final class FoundationTest extends TestCase
         self::assertSame([], $db->getSchemaCollection()->listTables());
 
         self::assertTrue($migrations->migrate($options + ['target' => 20261130000003]));
-        $early = [...array_fill(0, 3, 'up'), ...array_fill(0, 21, 'down')];
+        $early = [...array_fill(0, 3, 'up'), ...array_fill(0, 22, 'down')];
         self::assertSame($early, array_column($migrations->status($options), 'status'));
         self::assertTrue($migrations->rollback($options + ['target' => 0]));
-        self::assertSame(array_fill(0, 24, 'down'), array_column($migrations->status($options), 'status'));
+        self::assertSame(array_fill(0, 25, 'down'), array_column($migrations->status($options), 'status'));
         self::assertSame([], array_intersect(self::TABLES, $db->getSchemaCollection()->listTables()));
 
         $db->execute('CREATE TABLE existing_data (id INT PRIMARY KEY, label VARCHAR(32)) ENGINE=InnoDB');

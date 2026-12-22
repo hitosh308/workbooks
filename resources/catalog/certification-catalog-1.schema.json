@@ -309,6 +309,19 @@
         "url": {
           "$ref": "#/$defs/https_url"
         },
+        "public_url": {
+          "anyOf": [{"$ref": "#/$defs/https_url"}, {"type": "null"}]
+        },
+        "link_conditions": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "link_basis": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "maxLength": 2000
+        },
         "edition": {
           "anyOf": [
             {

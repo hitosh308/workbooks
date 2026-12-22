@@ -42,7 +42,8 @@ final class ContentExport
             JOIN exam_versions e ON e.id=d.exam_version_id
             JOIN certifications c ON c.id=e.certification_id
             JOIN knowledge_items k ON k.id=r.knowledge_item_id ORDER BY r.exam_domain_id,r.knowledge_item_id',
-        'sources' => 'SELECT code,title,publisher,url,edition,source_type,published_at
+        'sources' => 'SELECT code,title,publisher,url,edition,source_type,published_at,
+            public_url,link_conditions,link_basis
             FROM sources ORDER BY id',
         'exam_sources' => 'SELECT c.code AS certification, e.code AS exam, d.code AS domain, s.code AS source,
             r.purpose,r.reference_location

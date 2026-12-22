@@ -242,15 +242,24 @@ def evaluate_review(record, event, catalog, prompt=None):
         return record | {"state": "HELD", "reason": str(error)}
     if has_images and not media.seen(review_images(prompt or record), review):
         return record | {"state": "HELD", "reason": "quality reviewer could not view every fixed image"}
-    rights = batch.source_issues(record["question"], review["rights"], record["fixed_at"], event["received_at"],
+    # Use the existing evidence checks for internal access and reuse. Publication is assessed separately.
+    claims = review["rights"]
+    sources = claims.get("sources", []) if isinstance(claims, dict) else []
+    internal = claims
+    if isinstance(sources, list) and isinstance(claims, dict) and "sources" in claims:
+        internal = claims | {"sources": [
+            {key: value for key, value in row.items() if key != "public_link"} if isinstance(row, dict) else row
+            for row in sources
+        ]}
+    rights = batch.source_issues(record["question"], internal, record["fixed_at"], event["received_at"],
                                  {key: row["url"] for key, row in catalog.items()})
-    observed = {(row["url"], row["location"], row["opened_at"]) for row in observed_accesses(event)}
-    sources = review["rights"].get("sources", []) if isinstance(review["rights"], dict) else []
-    if isinstance(sources, list) and any(
-        not isinstance(row, dict) or (row.get("url"), row.get("reference_location"), row.get("checked_at")) not in observed
-        for row in sources
-    ):
+    access = observed_accesses(event)
+    observed = {(row["url"], row["location"], row["opened_at"]) for row in access}
+    if not rights and any((row["url"], row["reference_location"], row["checked_at"]) not in observed for row in sources):
         rights.append("source_access_unobserved")
+    opened = {row["url"] for row in access}
+    if not rights and any(not public_link_confirmed(row, catalog[row["code"]], opened) for row in sources):
+        rights.append("source_public_link")
     expected = {row["id"] for row in record["disclosure"]["choices"] if row["is_correct"]}
     answer = record["answer"]["response"]["output"]
     mismatch = set(answer["ids"]) != expected
@@ -267,6 +276,18 @@ def evaluate_review(record, event, catalog, prompt=None):
         return record | {"state": "HELD", "reason": "quality unconfirmed: " + ", ".join(
             [*unchecked, *rights, *(["independent concerns"] if answer["concerns"] else [])])}
     return record | {"state": "PASS", "reason": None}
+
+
+def public_link_confirmed(claim, source, opened):
+    public_url = source.get("public_url")
+    if public_url is None:
+        return "public_link" not in claim
+    link = claim.get("public_link")
+    return (batch.allowed_source_url(public_url) and public_url in opened
+            and all(c.text(source.get(key)) for key in ("link_conditions", "link_basis"))
+            and isinstance(link, dict) and link.keys() == {"url", "status", "terms", "basis"}
+            and link["url"] == public_url and link["status"] == "PERMITTED"
+            and all(c.text(link[key]) and len(link[key]) <= 12000 for key in ("terms", "basis")))
 
 
 class Population:

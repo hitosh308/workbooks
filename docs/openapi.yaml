@@ -3388,8 +3388,9 @@ components:
         title:
           type: string
         url:
-          type: string
+          type: [string, 'null']
           format: uri
+          description: 利用者向け公開リンクURL。未設定はnull。
         reference_location:
           type: string
         purpose:

@@ -190,6 +190,47 @@ final class CatalogImportMysqlTest extends TestCase
         ));
     }
 
+    public function testSourcePublicLinkUpdatesKeepReferencedMasterAndRequireLinkEvidence(): void
+    {
+        $document = $this->example();
+        $code = $document['sources'][0]['code'];
+        $internal = $document['sources'][0]['url'];
+        $select = fn(): array => $this->db->execute('SELECT * FROM sources WHERE code=?', [$code])->fetch('assoc');
+        $this->save($document);
+        $before = $select();
+        self::assertNull($before['public_url']);
+        $links = fn(): array => $this->db->execute(
+            'SELECT * FROM exam_version_sources WHERE source_id=? ORDER BY id',
+            [$before['id']],
+        )->fetchAll('assoc');
+        $references = $links();
+        self::assertNotEmpty($references);
+
+        $settings = ['code' => $code, 'public_url' => $internal, 'link_conditions' => '詳細ページへのリンク可',
+            'link_basis' => '公式掲載条件のリンク条項を確認'];
+        $this->save($this->patch(['sources' => [$settings]]));
+        self::assertSame($internal, $select()['public_url']);
+        $other = 'https://example.invalid/public';
+        $missingBasis = $this->patch(['sources' => [['code' => $code, 'public_url' => $other]]]);
+        self::assertSame(422, $this->service->dryRun($this->token, $this->json($missingBasis))['status']);
+        $this->save($this->patch(['sources' => [array_replace($settings, ['public_url' => $other])]]));
+        $this->save($this->patch(['sources' => [['code' => $code]]]));
+        self::assertSame($other, $select()['public_url']);
+
+        $unsafe = $this->patch(['sources' => [array_replace($settings, ['public_url' => 'https://a@b.invalid'])]]);
+        self::assertSame(422, $this->service->dryRun($this->token, $this->json($unsafe))['status']);
+        $modifiedInternal = $this->patch(['sources' => [['code' => $code, 'url' => $other]]]);
+        self::assertSame(422, $this->service->dryRun($this->token, $this->json($modifiedInternal))['status']);
+
+        $this->save($this->patch(['sources' => [['code' => $code, 'public_url' => null]]]));
+        $after = $select();
+        self::assertNull($after['public_url']);
+        self::assertSame($settings['link_basis'], $after['link_basis']);
+        $identity = array_flip(['id', 'code', 'title', 'url']);
+        self::assertSame(array_intersect_key($before, $identity), array_intersect_key($after, $identity));
+        self::assertSame($references, $links());
+    }
+
     public function testProductionCreatesMultipleEditionsAndOwnerApprovalRequiresReauthentication(): void
     {
         $document = $this->example(format: CatalogImportInput::AUT_FORMAT);

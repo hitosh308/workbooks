@@ -457,6 +457,12 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         ];
         foreach ($cases as $prefix => $n) {
             $doc = json_decode(str_replace('example-', $prefix, $template), true, flags: JSON_THROW_ON_ERROR);
+            if ($prefix === 'k017-' || $prefix === 'm017-') {
+                $doc['sources'][0] += [
+                    'public_url' => $prefix === 'k017-' ? 'https://example.com/public-reference' : $doc['sources'][0]['url'],
+                    'link_conditions' => '架空の掲載条件', 'link_basis' => '掲載先を隔離試験で確認',
+                ];
+            }
             if ($grouped) {
                 $doc['aut_production'][0]['question_groups'] = ['percentage' => 67, 'sizes' => [2]];
                 foreach ($doc['aut_production'][0]['formats'] as &$format) {

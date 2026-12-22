@@ -23,7 +23,7 @@ if (($confirmed ?? false) !== true) {
                         <?php if ($this->Ui->isHttpsUrl($source['url'] ?? '')) : ?>
                             <?= $this->Ui->externalLink($source['title'], $source['url'], 'noopener noreferrer') ?>
                         <?php else : ?>
-                            <?= h($source['title']) ?>
+                            <span><?= h($source['title']) ?></span>
                         <?php endif; ?>
                         <div class="small text-body-secondary">
                             <?= h($source['reference_location'] ?? $source['reference'] ?? '') ?>

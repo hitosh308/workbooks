@@ -200,6 +200,8 @@ return function (RouteBuilder $routes): void {
             ->setMethods(['GET', 'HEAD', 'POST']);
         $builder->connect('/admin/certifications/edit/{id}', 'AdminContent::manageCertification')
             ->setMethods(['GET', 'HEAD', 'POST'])->setPatterns(['id' => '[1-9][0-9]*'])->setPass(['id']);
+        $builder->connect('/admin/sources/{id}/public-link', 'AdminContent::sourcePublicLink')
+            ->setMethods(['GET', 'HEAD', 'POST'])->setPatterns(['id' => '[1-9][0-9]*'])->setPass(['id']);
         $sections = 'certifications|exam-versions|questions';
         $builder->get('/admin/{section}', 'AdminContent::index')
             ->setPatterns(['section' => $sections])->setPass(['section']);

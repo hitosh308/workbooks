@@ -796,7 +796,8 @@ final class PracticePhysicalDesignTest extends TestCase
             ['<a href="https://shop.invalid/book">元のHTML</a>'],
         );
         $preserved = ['materials', 'material_links', 'material_exam_versions', 'media_assets', 'certifications',
-            'exam_versions', 'questions', 'question_versions', 'quality_reviews', 'learning_sessions', 'answers'];
+            'exam_versions', 'questions', 'question_versions', 'quality_reviews', 'learning_sessions', 'answers',
+            'sources', 'exam_version_sources', 'question_version_sources'];
         $old = [];
         foreach ($preserved as $table) {
             $old[$table] = $db->execute("SELECT * FROM $table")->fetchAll('assoc');
@@ -810,15 +811,22 @@ final class PracticePhysicalDesignTest extends TestCase
         $db->execute('DELETE FROM cake_migrations WHERE version=20261212000000');
 
         self::assertTrue($migrations->migrate($connection));
-        $this->assertTotals($db, [64, 588]);
+        $this->assertTotals($db, [64, 591]);
         $driver = $db->getWriteDriver();
         self::assertInstanceOf(Mysql::class, $driver);
-        self::assertCount(24, GuestSchema::verify($driver, GuestSchema::mysqlVersion($driver), allowSeedLedger: true));
+        self::assertCount(25, GuestSchema::verify($driver, GuestSchema::mysqlVersion($driver), allowSeedLedger: true));
         foreach ($old as $table => $rows) {
             $actual = $db->execute("SELECT * FROM $table")->fetchAll('assoc');
             if ($table === 'materials') {
                 self::assertSame([null, null, null, null, null, null, null], array_slice(array_values($actual[0]), 12));
                 $actual = array_map(static fn(array $row): array => array_slice($row, 0, 12), $actual);
+            }
+            if ($table === 'sources') {
+                $actual = array_map(static function (array $source): array {
+                    self::assertSame([null, null, null], array_slice(array_values($source), -3));
+
+                    return array_slice($source, 0, -3);
+                }, $actual);
             }
             self::assertSame($rows, $actual, $table);
         }

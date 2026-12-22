@@ -21,7 +21,7 @@ use DomainException;
  *
  * @phpstan-import-type Grade from \App\Service\Question\Question
  * @phpstan-import-type ResultChoice from \App\Service\Question\Question
- * @phpstan-type Source array{title:string,url:string,reference_location:string,purpose:string}
+ * @phpstan-type Source array{title:string,url:?string,reference_location:string,purpose:string}
  * @phpstan-type Metadata array{sources:list<Source>,verified_at:string}
  * @phpstan-type Explanation array{correct:?bool,confidence:?string,choices:list<ResultChoice>,
  *     explanation:string,sources:list<Source>,verified_date:string,version_no:int}
@@ -228,7 +228,7 @@ final class ExplanationService
     {
         $marks = implode(',', array_fill(0, count($versions), '?'));
         $rows = $this->db->execute(
-            "SELECT link.question_version_id, s.title, s.url, link.reference_location, link.purpose
+            "SELECT link.question_version_id, s.title, s.url, s.public_url, link.reference_location, link.purpose
              FROM question_version_sources link JOIN sources s ON s.id = link.source_id
              WHERE link.question_version_id IN ($marks) ORDER BY link.id" . $this->sharedLock($lock),
             $versions,
@@ -241,8 +241,11 @@ final class ExplanationService
             if (!QuestionMarkdown::isAllowedLink($url) || trim($title) === '' || trim($location) === '') {
                 continue;
             }
+            $publicUrl = $row['public_url'];
             $sources[(int)$row['question_version_id']][] = [
-                'title' => $title, 'url' => $url, 'reference_location' => $location,
+                'title' => $title,
+                'url' => is_string($publicUrl) && QuestionMarkdown::isAllowedLink($publicUrl) ? $publicUrl : null,
+                'reference_location' => $location,
                 'purpose' => (string)$row['purpose'],
             ];
         }

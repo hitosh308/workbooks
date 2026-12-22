@@ -727,8 +727,8 @@ backup("restore", catalog_id)
 restored_catalog = private / "archive-restores" / catalog_id
 assert (restored_catalog / image.relative_to(sandbox)).read_bytes() == image_bytes
 catalog_manifest = json.loads((restored_catalog / private.name / "backup-archive-work/manifest.json").read_text())
-assert catalog_manifest["migration"].split(",")[-1] == "20261221000001"
-assert len(catalog_manifest["migration"].split(",")) == 24
+assert catalog_manifest["migration"].split(",")[-1] == "20261222000001"
+assert len(catalog_manifest["migration"].split(",")) == 25
 aut_manifest = restored_catalog / private.name / "backup-archive-work/aut017-preservation.json"
 aut_record = json.loads(aut_manifest.read_text())
 assert aut_record["unconfirmed"] == {extra_job: ["ISSUING"]} and aut_record["temporary_work"] is True
@@ -750,7 +750,7 @@ assert sql(b"SELECT COUNT(*) FROM cake_migrations;"
            b"SELECT m.code,i.status FROM materials m JOIN material_images i ON i.id=m.material_image_id;"
            b"SELECT enabled,daily_question_limit FROM aut_system_settings;"
            b"SELECT title,starts_at,status FROM announcements;",
-           name=restore_db, client="restore") == b"24\narchive-book\tDRAFT\n0\t50\nBackup announcement\t2030-12-17 00:00:00\tPUBLISHED\n"
+           name=restore_db, client="restore") == b"25\narchive-book\tDRAFT\n0\t50\nBackup announcement\t2030-12-17 00:00:00\tPUBLISHED\n"
 assert sql(f"SELECT LOWER(HEX(content_hash)),storage_path FROM media_assets WHERE code='{figure_code}'".encode(),
            name=restore_db, client="restore").decode().strip() == f"{figure_hash}\t{figure_storage}"
 restored_group = sql(b"""SELECT g.code,g.version_no,gm.position,q.code,v.version_no,LOWER(HEX(a.content_hash))
@@ -790,7 +790,7 @@ sql(f"DELETE FROM aut_jobs WHERE request_uuid='{extra_job}'; "
     f"UPDATE aut_jobs SET status='ISSUING',issued_conditions=JSON_REMOVE(issued_conditions,'$.receipt_waiting','$.closed') "
     f"WHERE request_uuid='{job_id}'".encode())
 extra_path.unlink()
-print("PASS staging generation 24 archive: catalog, registered PNG, AUT evidence PNG, and altered file rejection")
+print("PASS staging generation 25 archive: catalog, registered PNG, AUT evidence PNG, and altered file rejection")
 
 # An orphan from an interrupted registration must stop both backup and the coordinator.
 orphan = image.parent / ("material-" + "f" * 64 + ".png")

@@ -42,7 +42,9 @@ $form = fn($action, $target, $label, $exam = 0) => $this->element('admin_content
         <?php foreach ($v['sources'] as $s) : ?>
             <p><?= QuestionMarkdown::isAllowedLink($s['url'])
                 ? $this->Ui->externalLink($s['title'], $s['url'], 'noopener noreferrer')
-                : h($s['title']) ?> · <?= h($s['purpose']) ?> · <?= h($s['reference_location']) ?></p>
+                : h($s['title']) ?> · <?= h($s['purpose']) ?> · <?= h($s['reference_location']) ?>
+                <?= $this->Html->link('公開リンク設定', '/admin/sources/' . (int)$s['source_id'] . '/public-link') ?>
+            </p>
         <?php endforeach; ?>
         <?php if ($v['status'] === 'DRAFT' && $v['group'] === null) : ?><?= $form('edit-draft', $v['id'], '下書きを保存') ?><?php endif; ?>
         <?php if ($v['status'] === 'PUBLISHED') : ?>
