@@ -19,6 +19,16 @@ use JsonException;
 /** DB operations run with the same singleton lock used by the admin reservation and approval writers. */
 final readonly class Aut017Jobs
 {
+    public const NIGHTLY = 'nightly';
+    public const AD_HOC = 'ad_hoc';
+    public const SEQUENCE_SQL = "COALESCE(CAST(issued_conditions->>'$.publication_sequence' AS UNSIGNED),1)";
+
+    /** @param array<string,mixed> $conditions Fixed issue record. */
+    public static function publicationSequence(array $conditions): int
+    {
+        return $conditions['publication_sequence'] ?? 1;
+    }
+
     /** Bind to the validated environment database. */
     public function __construct(private Connection $db)
     {
@@ -53,25 +63,29 @@ final readonly class Aut017Jobs
      *
      * @param list<array<string,mixed>> $rows Day's rows under the singleton lock.
      * @param array<string,mixed> $system Locked configuration.
+     * @param string|null $request Explicit ad-hoc request UUID.
      * @return array{eligible:list<array<string,mixed>>,rejected:int}
      */
-    public function candidates(array $rows, array $system, ?string $deployed): array
+    public function candidates(array $rows, array $system, ?string $deployed, ?string $request = null): array
     {
         $eligible = [];
         $rejected = 0;
         $remaining = (int)$system['daily_question_limit'];
         $edition = [];
         foreach ($rows as $row) {
-            if (!self::unissued($row)) {
+            $adHoc = (self::conditions($row)['publication_kind'] ?? null) === self::AD_HOC;
+            if (!self::unissued($row) || ($request === null ? $adHoc : $row['request_uuid'] !== $request)) {
                 $remaining -= (int)$row['question_count'];
+            }
+            if (!self::unissued($row) && !$adHoc) {
                 $edition[(int)$row['profile_id']] = true;
             }
         }
         foreach ($rows as $row) {
-            if (!self::unissued($row)) {
+            $adHoc = (self::conditions($row)['publication_kind'] ?? null) === self::AD_HOC;
+            if (!self::unissued($row) || ($request === null ? $adHoc : $row['request_uuid'] !== $request)) {
                 continue;
             }
-            $id = (int)$row['id'];
             $count = (int)$row['question_count'];
             $profile = (int)$row['profile_id'];
             $reason = match (true) {
@@ -81,13 +95,13 @@ final readonly class Aut017Jobs
                 $system['quality_rule_version'] !== AutQualityRule::BATCH => 'aut017_quality',
                 !(bool)$row['enabled'] => 'aut017_edition_disabled',
                 AutProduction::preparationIssues($row) !== [] => 'aut017_settings',
-                isset($edition[$profile]) => 'aut017_duplicate',
+                $request === null && isset($edition[$profile]) => 'aut017_duplicate',
                 $count < 1 || $count > $remaining
                     || (int)$system['daily_question_limit'] > AutProduction::MAX_DAILY_LIMIT => 'aut017_limit',
                 default => null,
             };
             if ($reason !== null) {
-                $this->reject($id, $reason);
+                $this->reject($row, $reason);
                 $rejected++;
                 continue;
             }
@@ -97,11 +111,11 @@ final readonly class Aut017Jobs
                 QueueDocument::check($problem === null, $problem ?? 'aut017_settings');
                 $this->validateMasters((int)$row['exam_id'], $settings);
             } catch (AdminDenied | CatalogImportInputError | JsonException) {
-                $this->reject($id, 'aut017_settings');
+                $this->reject($row, 'aut017_settings');
                 $rejected++;
                 continue;
             } catch (DriveFailure $failure) {
-                $this->reject($id, $failure->category);
+                $this->reject($row, $failure->category);
                 $rejected++;
                 continue;
             }
@@ -142,10 +156,14 @@ final readonly class Aut017Jobs
     {
         $conditions = self::conditions($row);
 
+        $metadata = $row['issued_conditions'] === null || array_keys($conditions) === ['preparation_error']
+            || (($conditions['publication_kind'] ?? null) === self::AD_HOC && array_diff_key($conditions, [
+                'preparation_error' => true, 'publication_kind' => true, 'retry_source_uuid' => true,
+            ]) === []);
+
         return $row['status'] === 'RESERVED' && $row['issued_revision_id'] === null
             && $row['adopted_attempt_id'] === null && $row['registration_result_id'] === null
-            && !(bool)$row['has_attempts']
-            && ($row['issued_conditions'] === null || array_keys($conditions) === ['preparation_error']);
+            && !(bool)$row['has_attempts'] && $metadata;
     }
 
     /**
@@ -165,10 +183,15 @@ final readonly class Aut017Jobs
         return ($time ?? new DateTimeImmutable())->setTimezone(new DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z');
     }
 
-    /** Save a stable reason without closing the reservation. */
-    public function reject(int $id, string $reason): void
+    /**
+     * Save a stable reason without closing the reservation.
+     *
+     * @param array<string,mixed> $row Locked reservation.
+     */
+    public function reject(array $row, string $reason): void
     {
-        $this->save($id, ['preparation_error' => $reason], ['status' => 'RESERVED']);
+        $conditions = ['preparation_error' => $reason] + self::conditions($row);
+        $this->save((int)$row['id'], $conditions, ['status' => 'RESERVED']);
     }
 
     /**

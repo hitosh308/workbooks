@@ -54,7 +54,7 @@ final class Aut017Preservation
             $db,
             "SELECT * FROM admin_audit_logs WHERE action LIKE 'aut-production-%' ORDER BY id",
         );
-        $originals = $unconfirmed = $leaders = $submissions = [];
+        $originals = $unconfirmed = $leaders = $sequences = $positions = $submissions = [];
         $history = new Aut017History($work);
         $sql = 'SELECT j.*,r.result,r.request_id AS result_request,r.package_id AS result_attempt,
                 LOWER(HEX(r.zip_sha256)) AS result_sha256,a.attempt_uuid,a.artifacts AS adopted_artifacts
@@ -66,10 +66,14 @@ final class Aut017Preservation
             if (isset($conditions['publication'])) {
                 $date = $conditions['production_date'] ?? '';
                 $day = $conditions['day_sha256'] ?? '';
-                if (isset($leaders[$date][$day])) {
+                $sequence = $conditions['publication_sequence'] ?? 1;
+                if (isset($leaders[$date][$day]) || (is_int($sequence) && isset($sequences[$date][$sequence]))) {
                     $unconfirmed[$job['request_uuid']][] = 'duplicate_publication';
                 } else {
-                    $leaders[$date][$day] = $conditions['publication'];
+                    $leaders[$date][$day] = $conditions;
+                    if (is_int($sequence)) {
+                        $sequences[$date][$sequence] = $day;
+                    }
                 }
             }
         }
@@ -79,7 +83,25 @@ final class Aut017Preservation
             }
             $id = $job['request_uuid'];
             $conditions = Aut017Jobs::conditions($job);
-            $publication = $leaders[$job['scheduled_on']][$conditions['day_sha256'] ?? ''] ?? [];
+            $leader = $leaders[$job['scheduled_on']][$conditions['day_sha256'] ?? ''] ?? [];
+            $publication = $leader['publication'] ?? [];
+            if (isset($conditions['publication_sequence']) || isset($leader['publication_sequence'])) {
+                $sequence = $conditions['publication_sequence'] ?? null;
+                $order = $conditions['entry']['order'] ?? null;
+                $kind = $conditions['publication_kind'] ?? null;
+                $date = $job['scheduled_on'];
+                if (
+                    !is_int($sequence) || $sequence < 1 || $sequence !== ($leader['publication_sequence'] ?? null)
+                    || !is_int($order) || $order < 1 || isset($positions[$date][$sequence][$order])
+                    || !in_array($kind, [Aut017Jobs::NIGHTLY, Aut017Jobs::AD_HOC], true)
+                    || $kind !== ($leader['publication_kind'] ?? null)
+                    || isset($conditions['publication']) !== ($order === 1)
+                ) {
+                    $unconfirmed[$id][] = 'publication_order';
+                } else {
+                    $positions[$date][$sequence][$order] = true;
+                }
+            }
             if (
                 ($conditions['environment'] ?? null) !== $environment || $publication === []
                 || ($conditions['day_sha256'] ?? null) !== ($publication['zip_original']['sha256Checksum'] ?? null)

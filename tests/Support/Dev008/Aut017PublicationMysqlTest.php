@@ -1560,6 +1560,293 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         $this->runProducer(['publication', $queuePath, $this->work . '/test-day.zip', $date . 'T00:00:00Z']);
     }
 
+    public function testAut017IssuesAndReceivesMultiplePublicationsOnTheSameDay(): void
+    {
+        $db = $this->database();
+        $clock = new DateTimeImmutable('now', new DateTimeZone('Asia/Tokyo'));
+        $day = $clock->format('Y-m-d');
+        $tomorrow = $clock->modify('+1 day')->format('Y-m-d');
+        $worker = 'worker@example.test';
+        $this->profile([
+            'aut017_enabled' => '1', 'registration_enabled' => '1', 'aut017_submitter_email' => $worker,
+            'aut017_queue_file_id' => 'aut017-queue-file', 'aut017_requests_file_id' => 'aut017-requests-file',
+            'max_attempts' => '1',
+        ]);
+        $settings = DriveSettings::load($this->private, 'staging');
+        $run = new DriveRun($this->private, 'staging');
+        $nextDay = null;
+        $clockRead = static function () use (&$nextDay): DateTimeImmutable {
+            return $nextDay ?? new DateTimeImmutable();
+        };
+        $publication = fn(): Aut017Publication => new Aut017Publication(
+            $this->private,
+            $settings,
+            $run,
+            $db,
+            $this->client(...),
+            $clockRead,
+            static fn(): string => str_repeat('f', 40),
+        );
+        $nightly = fn(): array => $run->exclusive($publication()->publish(...));
+        $extra = fn(string $uuid, int $profile, int $count): array => $run->exclusive(fn(): array => $publication()->publishAdHoc($uuid, $profile, $count));
+        $retry = fn(string $uuid, string $source): array => $run->exclusive(fn(): array => $publication()->publishAdHoc($uuid, source: $source));
+        $system = static fn(array $fields) => $db->update('aut_system_settings', $fields, ['id' => 1]);
+        $job = static fn(string $uuid): array => $db->execute(
+            'SELECT * FROM aut_jobs WHERE request_uuid=?',
+            [$uuid],
+        )->fetch('assoc');
+        $parked = $db->execute('SELECT id,scheduled_on FROM aut_jobs WHERE scheduled_on<=?', [$tomorrow])->fetchAll('assoc');
+        $password = 'Isolated AUT-017 same day password!';
+        $login = 'aut017-extra-' . bin2hex(random_bytes(5));
+        $db->execute(
+            "INSERT INTO admins (login_id,password_hash,role,status,password_changed_at,created,modified)
+                VALUES (?,?,'OWNER','ACTIVE',UTC_TIMESTAMP(),UTC_TIMESTAMP(),UTC_TIMESTAMP())",
+            [$login, AdminPassword::hash($password)],
+        );
+        $token = (new AdminAuth($db))->login($login, $password);
+        $catalog = new CatalogImport($db);
+        $template = (string)file_get_contents(ROOT . '/resources/catalog/certification-catalog-2.create.example.json');
+        $profiles = [];
+        $night = [Text::uuid(), Text::uuid()];
+        $additional = Text::uuid();
+        $retryFailed = Text::uuid();
+        $retryPartial = Text::uuid();
+        $requests = [...$night, $additional, $retryFailed, $retryPartial];
+        $receive = fn(): array => array_values(array_filter(
+            $run->exclusive(fn(): array => (
+                new Aut017Intake($this->private, $settings, $run, $db, $this->client())
+            )->receive()['results']),
+            static fn(array $result): bool => in_array($result['request_id'], $requests, true),
+        ));
+        $afterMidnight = Text::uuid();
+        $reserve = static function (string $uuid, int $profile, string $date, int $count) use ($db): void {
+            $db->insert('aut_jobs', [
+                'request_uuid' => $uuid, 'reservation_group_uuid' => $uuid, 'profile_id' => $profile,
+                'scheduled_on' => $date, 'question_count' => $count, 'status' => 'RESERVED',
+            ]);
+        };
+        $remote = ['aut017-requests-file' => '', 'aut017-queue-file' => ''];
+        $versions = ['aut017-requests-file' => 1, 'aut017-queue-file' => 5];
+        $patches = $listing = $submissions = [];
+        $queueUnavailable = true;
+        $loseAcknowledgment = false;
+        $this->override = function (RequestInterface $request) use (
+            $db,
+            &$remote,
+            &$versions,
+            &$patches,
+            &$listing,
+            &$submissions,
+            &$queueUnavailable,
+            &$loseAcknowledgment,
+        ): ?array {
+            self::assertFalse($db->inTransaction());
+            $path = $request->getUri()->getPath();
+            $id = basename($path);
+            parse_str($request->getUri()->getQuery(), $query);
+            if ($path === '/drive/v3/files') {
+                return [200, ['files' => array_values($listing)]];
+            }
+            if (isset($listing[$id])) {
+                return [200, ($query['alt'] ?? null) === 'media' ? $submissions[$id] : $listing[$id]];
+            }
+            if (!isset($remote[$id])) {
+                return null;
+            }
+            $isZip = $id === 'aut017-requests-file';
+            if (!$isZip && $queueUnavailable) {
+                return [503, ''];
+            }
+            if ($request->getMethod() === 'PATCH') {
+                $patches[] = $id;
+                $remote[$id] = (string)$request->getBody();
+                $versions[$id]++;
+                if (!$isZip && $loseAcknowledgment) {
+                    $queueUnavailable = true;
+                }
+
+                return [200, '{}'];
+            }
+            if (($query['alt'] ?? null) === 'media') {
+                return [200, $remote[$id]];
+            }
+
+            return [200, [
+                'id' => $id, 'trashed' => false, 'parents' => ['support-folder'],
+                'name' => $isZip ? 'aut017-requests.zip' : 'aut017-queue.json',
+                'mimeType' => $isZip ? DriveSettings::ZIP : DriveSettings::JSON,
+                'version' => (string)$versions[$id], 'size' => (string)strlen($remote[$id]),
+                'sha256Checksum' => hash('sha256', $remote[$id]),
+                'properties' => ['workbooks_environment' => 'staging'],
+            ]];
+        };
+        $produce = function (string $mode, string $name) use (&$remote, &$versions, &$listing, &$submissions, $worker): void {
+            $queuePath = $this->work . '/extra-queue.json';
+            $zipPath = $this->work . '/extra-requests.zip';
+            $output = $this->work . '/' . $name;
+            $this->write($queuePath, $remote['aut017-queue-file']);
+            $this->write($zipPath, $remote['aut017-requests-file']);
+            $this->runProducer(['intake', $queuePath, $zipPath, $output, $mode, (string)$versions['aut017-queue-file']]);
+            $incoming = [];
+            foreach (json_decode((string)file_get_contents($output . '/metadata.json'), true) as $file) {
+                $id = $file['id'];
+                $file['size'] = (string)$file['size'];
+                $incoming[$id] = $file + ['owners' => [['emailAddress' => $worker]],
+                    'lastModifyingUser' => ['emailAddress' => $worker]];
+                $submissions[$id] = (string)file_get_contents($output . '/' . $file['name']);
+            }
+            $listing = array_reverse($incoming) + $listing;
+        };
+
+        try {
+            foreach ($parked as $row) {
+                $db->update('aut_jobs', ['scheduled_on' => '2099-01-01'], ['id' => $row['id']]);
+            }
+            foreach (['multi-a-', 'multi-z-'] as $i => $prefix) {
+                $doc = json_decode(str_replace('example-', $prefix, $template), true, flags: JSON_THROW_ON_ERROR);
+                $doc['request_id'] = Text::uuid();
+                $json = json_encode($doc, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+                $preview = $catalog->dryRun($token, $json);
+                self::assertSame(200, $preview['status'], json_encode($preview));
+                $catalog->confirm($token, $json, $preview['confirmation'], $password, 'correction');
+                $profile = (int)$db->execute(
+                    'SELECT p.id FROM aut_profiles p JOIN exam_versions e ON e.id=p.exam_version_id WHERE e.code=?',
+                    [$prefix . '2026'],
+                )->fetchColumn(0);
+                $db->update('aut_profiles', ['enabled' => 1], ['id' => $profile]);
+                $profiles[] = $profile;
+                $reserve($night[$i], $profile, $day, 3 - $i);
+            }
+            $reserve($afterMidnight, $profiles[0], $tomorrow, 1);
+            $system(['enabled' => 1, 'daily_question_limit' => 9,
+                'skill_version' => str_repeat('f', 40), 'quality_rule_version' => AutQualityRule::BATCH]);
+
+            try {
+                $extra($additional, $profiles[0], 1);
+                self::fail('The fixed queue is unavailable.');
+            } catch (DriveFailure) {
+                self::assertSame('RESERVED', $job($additional)['status']);
+            }
+            $queueUnavailable = false;
+            $first = $nightly();
+            self::assertSame(['ISSUED', 1, 'nightly', 2], [
+                $first['state'], $first['publication_sequence'], $first['publication_kind'], $first['issued'],
+            ]);
+            self::assertSame('RESERVED', $job($additional)['status']);
+            $this->failure('aut017_prior_pending', fn() => $extra($additional, $profiles[0], 1));
+            $run->exclusive(fn() => $this->failure('busy', fn() => $extra($additional, $profiles[0], 1)));
+            self::assertCount(2, $patches);
+            // Compatibility with already issued records without private issuance metadata.
+            $db->execute("UPDATE aut_jobs SET issued_conditions=JSON_REMOVE(issued_conditions,
+                '$.publication_sequence','$.publication_kind') WHERE request_uuid IN (?,?)", $night);
+            $produce('same-day', 'night');
+            $original = $receive();
+            self::assertSame($night, array_column($original, 'request_id'));
+            self::assertSame(['PARTIALLY_COMPLETED', 'FAILED'], array_column($original, 'job_state'));
+            self::assertSame([2, 0], array_column(array_column($original, 'counts'), 'registered'));
+            $sourceRows = array_map($job, $night);
+            $evidence = Aut017History::path($this->work, $original[0]['artifacts']['evidence']);
+            self::assertTrue(rename($evidence, $evidence . '.fixture'));
+            try {
+                $this->failure('aut017_original', fn() => $retry($retryFailed, $night[1]));
+                self::assertCount(2, $patches);
+            } finally {
+                rename($evidence . '.fixture', $evidence);
+            }
+
+            $loseAcknowledgment = true;
+            try {
+                $retry($retryFailed, $night[1]);
+                self::fail('The queue write response is unconfirmed.');
+            } catch (DriveFailure $failure) {
+                self::assertTrue($failure->updateUnconfirmed, $failure->category);
+            }
+            $failedFixed = json_decode($job($retryFailed)['issued_conditions'], true, flags: JSON_THROW_ON_ERROR);
+            self::assertSame('ISSUING', $job($retryFailed)['status']);
+            self::assertSame($night[1], $failedFixed['retry_source_uuid']);
+            self::assertSame(2, (int)$job($retryFailed)['question_count']);
+            self::assertSame('ALREADY_ISSUED', $nightly()['state']);
+            $this->failure('aut017_prior_pending', fn() => $retry($retryPartial, $night[0]));
+            self::assertCount(4, $patches);
+            $queueUnavailable = $loseAcknowledgment = false;
+            $local = $this->work . '/aut017-' . $failedFixed['publication']['queue_original']['sha256Checksum'] . '.json';
+            self::assertTrue(rename($local, $local . '.fixture'));
+            $restored = $run->exclusive(fn(): array => $publication()->publish(retryOnly: true));
+            self::assertSame(['ISSUED', 2, 'ad_hoc', $failedFixed['day_sha256']], [
+                $restored['state'], $restored['publication_sequence'], $restored['publication_kind'],
+                $restored['day_sha256'],
+            ]);
+            self::assertSame(file_get_contents($local . '.fixture'), file_get_contents($local));
+            self::assertCount(4, $patches);
+            self::assertSame('ALREADY_ISSUED', $retry($retryFailed, $night[1])['state']);
+            $this->failure('aut017_request_conflict', fn() => $extra($retryFailed, $profiles[1], 2));
+
+            $produce('all-held', 'failed-retry');
+            $registered = $receive();
+            self::assertSame([...$night, $retryFailed], array_column($registered, 'request_id'));
+            self::assertSame($original, array_slice($registered, 0, 2));
+            $this->failure('aut017_retry_exists', fn() => $retry(Text::uuid(), $night[1]));
+
+            $older = $this->work . '/aut017-' . $first['day_sha256'] . '.zip';
+            self::assertTrue(rename($older, $older . '.fixture'));
+            try {
+                $this->failure('aut017_original', fn() => $retry($retryPartial, $night[0]));
+                self::assertCount(4, $patches);
+            } finally {
+                rename($older . '.fixture', $older);
+            }
+            $versions['aut017-queue-file']--;
+            $this->failure('aut017_distribution_unconfirmed', fn() => $retry($retryPartial, $night[0]));
+            $versions['aut017-queue-file']++;
+            $third = $retry($retryPartial, $night[0]);
+            self::assertSame(3, $third['publication_sequence']);
+            self::assertSame(1, (int)$job($retryPartial)['question_count']);
+            $archive = new ZipArchive();
+            $latest = $this->work . '/aut017-' . $third['day_sha256'] . '.zip';
+            self::assertTrue($archive->open($latest, ZipArchive::CHECKCONS));
+            $this->write($this->work . '/extra-support.zip', $archive->getFromName('support.zip'));
+            $archive->close();
+            self::assertTrue($archive->open($this->work . '/extra-support.zip', ZipArchive::CHECKCONS));
+            $comparison = json_decode($archive->getFromName(SupportArchive::COMPARISON), true, flags: JSON_THROW_ON_ERROR);
+            $archive->close();
+            self::assertContains('aut017-' . $night[0], array_column($comparison['registered_originals'], 'request_id'));
+            foreach ([...$night, $retryFailed] as $uuid) {
+                self::assertContains('aut017-' . $uuid, array_column($comparison['rows'], 'request_id'));
+            }
+            $produce('compare', 'partial-retry');
+            $registered = $receive();
+            self::assertSame([...$night, $retryFailed, $retryPartial], array_column($registered, 'request_id'));
+            self::assertSame(1, $registered[3]['counts']['failed'], json_encode($registered[3]));
+            self::assertSame(0, $registered[3]['counts']['registered']);
+            self::assertSame($registered, $receive());
+            self::assertSame($sourceRows, array_map($job, $night));
+
+            $this->failure('aut017_limit', fn() => $extra(Text::uuid(), $profiles[0], 1));
+            $fourth = $extra($additional, $profiles[0], 1);
+            self::assertSame(4, $fourth['publication_sequence']);
+            // This reservation predates the retries, so ordering by aut_jobs.id would be wrong.
+            self::assertLessThan((int)$job($retryFailed)['id'], (int)$job($additional)['id']);
+            $produce('all-held', 'extra');
+            self::assertSame([...$night, $retryFailed, $retryPartial, $additional], array_column($receive(), 'request_id'));
+            $inventory = Aut017Preservation::inspect($db, $this->work, 'staging');
+            foreach ([$first, $restored, $third, $fourth] as $issue) {
+                $name = 'aut017-' . $issue['day_sha256'] . '.zip';
+                self::assertSame($issue['day_sha256'], $inventory['files'][$name]);
+            }
+            $nextDay = new DateTimeImmutable($tomorrow . ' 00:00:01', new DateTimeZone('Asia/Tokyo'));
+            $next = $nightly();
+            self::assertSame(['ISSUED', 1, $tomorrow], [
+                $next['state'], $next['publication_sequence'], $next['production_date'],
+            ]);
+            self::assertSame('ISSUED', $job($afterMidnight)['status']);
+        } finally {
+            foreach ($parked as $row) {
+                $db->update('aut_jobs', ['scheduled_on' => $row['scheduled_on']], ['id' => $row['id']]);
+            }
+            $system(['enabled' => 0, 'daily_question_limit' => 50, 'skill_version' => null, 'quality_rule_version' => null]);
+        }
+    }
+
     public function testAut017WorkWithSimulatedAi(): void
     {
         $this->runProducer([]);

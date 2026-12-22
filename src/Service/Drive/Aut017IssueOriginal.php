@@ -69,8 +69,12 @@ final class Aut017IssueOriginal
             'queue',
         );
         // The server may first read back the queue after production has already started.
-        $baseVersion = $started < $confirmedAt && $queueRef['version'] !== null
-            ? self::queueBaseVersion($db, $queue, $queueFile) : null;
+        $publicationBase = self::queueBaseVersion($db, $queue, $queueFile, $conditions);
+        QueueDocument::check(
+            !isset($conditions['publication_sequence']) || $publicationBase !== null,
+            'aut017_original',
+        );
+        $baseVersion = $started < $confirmedAt && $queueRef['version'] !== null ? $publicationBase : null;
         if ($baseVersion !== null && $queueRef['version'] === $baseVersion) {
             Aut017DriveCheck::reject(
                 'receipt-issued-original',
@@ -175,13 +179,18 @@ final class Aut017IssueOriginal
     }
 
     /**
-     * Only the day's first request retains the pre-upload Drive record. Bind it to this exact queue.
+     * The first request of each publication retains the pre-upload Drive record.
      *
      * @param array<string,mixed> $queue Retained queue.
      * @param array<string,mixed> $queueFile Confirmed Drive record.
+     * @param array<string,mixed> $conditions Issue record for the UUID being received.
      */
-    private static function queueBaseVersion(Connection $db, array $queue, array $queueFile): ?string
-    {
+    private static function queueBaseVersion(
+        Connection $db,
+        array $queue,
+        array $queueFile,
+        array $conditions,
+    ): ?string {
         $row = $db->execute(
             'SELECT issued_conditions FROM aut_jobs WHERE request_uuid=? AND scheduled_on=?',
             [$queue['requests'][0]['request_uuid'], $queue['production_date']],
@@ -198,6 +207,9 @@ final class Aut017IssueOriginal
             ($leader['format'] ?? null) !== Aut017Package::DAY
             || ($leader['environment'] ?? null) !== $queue['environment']
             || ($leader['day_sha256'] ?? null) !== $queue['day_zip']['sha256']
+            || Aut017Jobs::publicationSequence($leader) !== Aut017Jobs::publicationSequence($conditions)
+            || ($leader['publication_kind'] ?? Aut017Jobs::NIGHTLY)
+                !== ($conditions['publication_kind'] ?? Aut017Jobs::NIGHTLY)
             || ($original['size'] ?? null) !== $queueFile['size']
             || ($original['sha256Checksum'] ?? null) !== $queueFile['sha256Checksum']
             || ($base['id'] ?? null) !== $queueFile['id'] || ($base['mimeType'] ?? null) !== $queueFile['mimeType']

@@ -701,6 +701,26 @@ sql(f"""
     INSERT INTO question_group_media (question_group_version_id,media_asset_id)
         SELECT @grp,id FROM media_assets WHERE code='{figure_code}';
 """.encode())
+# Back up a second publication on the same date, alongside an already preserved legacy issue.
+extra_job = "e8c09856-2036-432e-8158-014c58cef5dc"
+extra_bytes = b"second publication fixture"
+extra_digest = hashlib.sha256(extra_bytes).hexdigest()
+extra_path = drive_work / f"aut017-{extra_digest}.zip"
+extra_path.write_bytes(extra_bytes)
+extra_path.chmod(0o600)
+sql(f"""
+    UPDATE aut_jobs SET status='ABANDONED',
+        issued_conditions=JSON_SET(issued_conditions,'$.closed',JSON_OBJECT('check',JSON_OBJECT('state','ABSENT')))
+        WHERE request_uuid='{job_id}';
+    INSERT INTO aut_jobs(request_uuid,reservation_group_uuid,profile_id,scheduled_on,question_count,
+        issued_revision_id,issued_conditions,status)
+    SELECT '{extra_job}','{extra_job}',profile_id,scheduled_on,1,issued_revision_id,
+        JSON_OBJECT('environment','staging','production_date','2025-10-01','day_sha256','{extra_digest}',
+            'publication_kind','ad_hoc','publication_sequence',2,'retry_source_uuid','{job_id}',
+            'entry',JSON_OBJECT('order',1),
+            'publication',JSON_OBJECT('zip_original',JSON_OBJECT('size',{len(extra_bytes)},'sha256Checksum','{extra_digest}'))),
+        'ISSUING' FROM aut_jobs WHERE request_uuid='{job_id}';
+""".encode())
 catalog_record = backup("manual")
 catalog_id = catalog_record["backup_id"]
 backup("restore", catalog_id)
@@ -711,9 +731,11 @@ assert catalog_manifest["migration"].split(",")[-1] == "20261221000001"
 assert len(catalog_manifest["migration"].split(",")) == 24
 aut_manifest = restored_catalog / private.name / "backup-archive-work/aut017-preservation.json"
 aut_record = json.loads(aut_manifest.read_text())
-assert aut_record["unconfirmed"][job_id] == ["ISSUING"] and aut_record["temporary_work"] is True
+assert aut_record["unconfirmed"] == {extra_job: ["ISSUING"]} and aut_record["temporary_work"] is True
 assert aut_record["files"][issue_path.name] == issue_digest
 assert (restored_catalog / issue_path.relative_to(sandbox)).read_bytes() == issue_bytes
+assert aut_record["files"][extra_path.name] == extra_digest
+assert (restored_catalog / extra_path.relative_to(sandbox)).read_bytes() == extra_bytes
 assert not (restored_catalog / temporary.relative_to(sandbox)).exists()
 assert (restored_catalog / figure_path.relative_to(sandbox)).read_bytes() == figure
 assert aut_record["files"][figure_evidence_path.name] == figure_evidence_hash
@@ -756,7 +778,7 @@ isolated_aut_command = ["php", "-r", isolated_aut_readback, str(restored_catalog
 isolated_aut_env = os.environ | {"AUT017_FIXTURE_RESTORE_PASSWORD": restore_pass}
 checked = subprocess.run(isolated_aut_command, cwd=root, env=isolated_aut_env, capture_output=True)
 assert checked.returncode == 0, checked.stderr.decode().replace(restore_pass, "[redacted]")[-1200:]
-assert json.loads(checked.stdout) == {job_id: ["ISSUING"]}
+assert json.loads(checked.stdout) == {extra_job: ["ISSUING"]}
 restored_evidence.write_bytes(b"altered evidence")
 altered = subprocess.run(isolated_aut_command, cwd=root, env=isolated_aut_env, capture_output=True)
 assert altered.returncode != 0 and b"aut017_backup_mismatch" in altered.stdout + altered.stderr
@@ -764,8 +786,10 @@ restored_evidence.write_bytes(figure_evidence)
 sql(f"UPDATE aut_jobs SET question_count=2 WHERE request_uuid='{job_id}'".encode(), name=restore_db, client="restore")
 changed = subprocess.run(isolated_aut_command, cwd=root, env=isolated_aut_env, capture_output=True)
 assert changed.returncode != 0 and b"aut017_backup_mismatch" in changed.stdout + changed.stderr
-sql(f"UPDATE aut_jobs SET issued_conditions=JSON_REMOVE(issued_conditions,'$.receipt_waiting') "
+sql(f"DELETE FROM aut_jobs WHERE request_uuid='{extra_job}'; "
+    f"UPDATE aut_jobs SET status='ISSUING',issued_conditions=JSON_REMOVE(issued_conditions,'$.receipt_waiting','$.closed') "
     f"WHERE request_uuid='{job_id}'".encode())
+extra_path.unlink()
 print("PASS staging generation 24 archive: catalog, registered PNG, AUT evidence PNG, and altered file rejection")
 
 # An orphan from an interrupted registration must stop both backup and the coordinator.

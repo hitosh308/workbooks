@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use App\Service\Admin\AdminDenied;
+use App\Service\Admin\AutProduction;
 use App\Service\Content\ImportPackage;
 use App\Service\Content\Queue\ProductionConfigInput;
 use App\Service\Content\Queue\ProductionConfigStore;
@@ -42,6 +43,8 @@ if ($command === '--help' && $argc === 2) {
         . "refresh-support|register-package ID|resend-results}\n";
     echo "Fixed file roles: support, results (queue.json is managed by queue commands)\n";
     echo "DB production: aut017-issue, aut017-receive\n";
+    echo "  aut017-issue-extra REQUEST_UUID PROFILE_ID COUNT\n";
+    echo "  aut017-issue-retry REQUEST_UUID SOURCE_REQUEST_UUID\n";
     echo "Staging queue commands: queue-initialize, queue-state, queue-tick, queue-register,\n";
     echo "  queue-hold, queue-resume, queue-official\n";
     echo "Owner-approved staging recovery: queue-recover-aut-req-011\n";
@@ -58,6 +61,7 @@ if ($command === '--help' && $argc === 2) {
 $expected = [
     'list' => 2, 'metadata' => 3, 'download' => 4, 'update' => 3, 'verify' => 3, 'refresh-support' => 2,
     'register-package' => 3, 'resend-results' => 2, 'aut017-issue' => 2, 'aut017-receive' => 2,
+    'aut017-issue-extra' => 5, 'aut017-issue-retry' => 4,
     'queue-initialize' => 2, 'queue-state' => 2, 'queue-tick' => 2, 'queue-register' => 2,
     'queue-hold' => 2, 'queue-resume' => 2, 'queue-official' => 2,
     'queue-recover-aut-req-011' => 2,
@@ -77,14 +81,15 @@ $acquiredAt = null;
 $registrationResult = null;
 $queueOperation = str_starts_with($command, 'queue-');
 $configOperation = str_starts_with($command, 'production-config-');
-$automation = $configOperation || $queueOperation || in_array($command, [
-    'refresh-support', 'register-package', 'resend-results', 'aut017-issue', 'aut017-receive',
+$aut017Issue = in_array($command, ['aut017-issue', 'aut017-issue-extra', 'aut017-issue-retry'], true);
+$automation = $aut017Issue || $configOperation || $queueOperation || in_array($command, [
+    'refresh-support', 'register-package', 'resend-results', 'aut017-receive',
 ], true);
 $target = match ($command) {
     'list' => 'pending',
     'queue-register', 'queue-recover-aut-req-011' => 'queue',
     'refresh-support' => 'support',
-    'aut017-issue' => 'aut017-queue',
+    'aut017-issue', 'aut017-issue-extra', 'aut017-issue-retry' => 'aut017-queue',
     'aut017-receive' => 'pending',
     'resend-results' => 'results',
     'metadata', 'download', 'register-package' => 'sha256:' . hash('sha256', $id),
@@ -174,6 +179,7 @@ try {
         $queueOperation,
         $configOperation,
         $manualIssue,
+        $aut017Issue,
         $id,
         $argv,
         $root,
@@ -212,9 +218,9 @@ try {
         }
         $settings = DriveSettings::load($private, $environment, $other);
         $work = $private . '/drive-work';
-        $drive = static function () use ($settings, $work, $run, $private, $command): DriveClient {
+        $drive = static function () use ($settings, $work, $run, $private, $command, $aut017Issue): DriveClient {
             $files = new DriveFiles($work);
-            $driveOnly = in_array($command, ['aut017-issue', 'aut017-receive'], true);
+            $driveOnly = $aut017Issue || $command === 'aut017-receive';
             $http = new DriveHttp($settings, $files, $run->admit(...), driveOnly: $driveOnly);
 
             return new DriveClient(
@@ -225,8 +231,18 @@ try {
                 $run->admit(...),
             );
         };
-        if ($command === 'aut017-issue') {
-            return (new Aut017Publication($private, $settings, $run, $db(), $drive))->publish();
+        if ($aut017Issue) {
+            $publication = new Aut017Publication($private, $settings, $run, $db(), $drive);
+
+            return match ($command) {
+                'aut017-issue-extra' => $publication->publishAdHoc(
+                    $id,
+                    AutProduction::positive($argv[3]),
+                    AutProduction::positive($argv[4], AutProduction::MAX_DAILY_LIMIT),
+                ),
+                'aut017-issue-retry' => $publication->publishAdHoc($id, source: $argv[3]),
+                default => $publication->publish(),
+            };
         }
         if ($command === 'aut017-receive') {
             $connection = $db();
@@ -340,6 +356,17 @@ try {
             JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR,
         ) . "\n");
     }
+    if ($aut017Issue && $command !== 'aut017-issue') {
+        $reason = match (true) {
+            $failure instanceof DriveFailure => $failure->category,
+            $failure instanceof AdminDenied => 'aut017_reservation',
+            default => 'private_configuration',
+        };
+        fwrite(STDOUT, json_encode([
+            'state' => 'BLOCKED', 'reason' => $reason,
+            'retryable' => $failure instanceof DriveFailure && $failure->retryable,
+        ], JSON_THROW_ON_ERROR) . "\n");
+    }
     $audit(
         'failed',
         $reason ?? ($failure instanceof DriveFailure ? $failure->category : 'private_configuration'),
@@ -383,7 +410,7 @@ if (in_array($command, ['queue-tick', 'queue-register', 'queue-recover-aut-req-0
     ])), $result['results']);
     $audit('succeeded', details: ['state' => $result['state'], 'receipts' => $details,
         'reconciliation' => $result['reconciliation'], 'issue_retry' => $result['retry']]);
-} elseif ($command === 'aut017-issue') {
+} elseif ($aut017Issue) {
     $audit(isset($result['reason']) ? 'blocked' : 'succeeded', $result['reason'] ?? null, details: $result);
 } else {
     $audit('succeeded');
@@ -393,7 +420,7 @@ $finished = true;
 if ($configOperation && ($result['operation'] ?? null) === 'ERROR') {
     exit(1);
 }
-if (($command === 'aut017-issue' && $result['state'] === 'BLOCKED')
+if (($aut017Issue && $result['state'] === 'BLOCKED')
     || ($command === 'aut017-receive' && (
         in_array($result['retry']['state'], ['RETRY_PENDING', 'BLOCKED'], true)
         || $result['reconciliation']['state'] === 'UNCONFIRMED'

@@ -141,7 +141,8 @@ def publication(requests, *, override=None, registered=(), prior=(), incomplete=
 
 
 class DriveFixture:
-    def __init__(self, lose=()):
+    def __init__(self, lose=(), id_prefix="fixture"):
+        self.id_prefix = id_prefix
         self.files = {}
         self.calls = []
         self.lose = set(lose)
@@ -156,7 +157,7 @@ class DriveFixture:
         self.calls.append(filename)
         kind = filename.rsplit("-", 1)[1].split(".")[0]
         if kind not in self.not_created:
-            ident = f"fixture-{len(self.calls)}"
+            ident = f"{self.id_prefix}-{len(self.calls)}"
             self.files[ident] = (metadata(folder, ident, filename, "application/zip", raw), raw)
         if kind in self.lose or kind in self.not_created:
             raise OSError("fixture response lost")
@@ -347,7 +348,7 @@ class AI:
         mode = self.work_modes.get(data["certification"], self.review_mode)
         if mode == "all-held" or mode == "item" and data["slot"]["number"] == 1:
             checks[0]["result"] = "NOT_CHECKED"
-        if self.review_mode == "batch":
+        if mode == "batch":
             defects.append({"id": "common", "scope": "BATCH", "reason": "共通根拠が不正確"})
         catalog = {row["code"]: row["url"] for row in data["source_catalog"]}
         sources = []
@@ -1102,7 +1103,11 @@ def intake_fixtures(queue_path, day_path, output, mode, queue_version):
         ai.correction_certification = target["certification"]
         ai.work_modes = {header["requests"][1]["certification"]: "item",
                          header["requests"][2]["certification"]: "all-held"}
-    drive = DriveFixture()
+    if mode == "same-day":
+        ai.work_modes = {target["certification"]: "item", header["requests"][1]["certification"]: "batch"}
+    if mode == "all-held":
+        ai.review_mode = "all-held"
+    drive = DriveFixture(id_prefix=target["request_uuid"] if mode in ("same-day", "all-held", "compare") else "fixture")
     with tempfile.TemporaryDirectory() as work:
         result = run_work(Path(work), (queue, raw, observe), drive, ai, trust=trust, started=c.now())
         assert all(row["phase"] == "submitted" for row in result), result
