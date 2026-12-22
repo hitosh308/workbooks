@@ -887,6 +887,49 @@ class Acceptance(unittest.TestCase):
                 self.assertEqual((result["counts"]["PASS"], result["counts"]["HELD"]), expected)
                 self.assertEqual(bool(result["batch_hold"]), mode in ("batch", "reuse"))
 
+    def test_independent_evidence_across_cli_boundaries(self):
+        class EvidenceFixture(AI):
+            def __call__(self, role, delivery, group, revision):
+                event = super().__call__(role, delivery, group, revision)
+                if role == stage:
+                    envelope = event["launch"] if field in ("launched_at", "inherited_context") else event
+                    if value is None:
+                        del envelope[field]
+                    else:
+                        envelope[field] = value
+                return event
+
+        before_request = "2000-01-01T00:00:00Z"
+        cases = (
+            ("valid", None, None, None),
+            ("review", "context_id", "other-reviewer", "reviewer context or sequence mismatch"),
+            ("review", "received_at", before_request, "group response identity or timeline"),
+            ("solve", "launched_at", before_request, "independent reviewer launched before the question was fixed"),
+            ("solve", "inherited_context", "PARENT", "independent reviewer boundary"),
+            ("solve", "launch", None, "'launch'"),
+            ("review", "sent_at", None, "'sent_at'"),
+        )
+        for stage, field, value, reason in cases:
+            with self.subTest(stage=stage, field=field), tempfile.TemporaryDirectory() as root:
+                drive, ai = DriveFixture(), EvidenceFixture()
+                [outcome] = run_work(Path(root), publication(specs([1])), drive, ai, cli=True)
+                archives, result = inspect_archives(drive, outcome)
+                evidence = archives["evidence"][1]
+                self.assertEqual(result["batch_hold"], reason)
+                self.assertEqual(result["counts"]["PASS"], int(reason is None))
+                if reason is None:
+                    row = evidence["slots/1/1.json"]
+                    answer, review = row["answer"]["response"], row["review"]
+                    self.assertEqual(answer["context_id"], answer["launch"]["reviewer_context_id"])
+                    self.assertEqual(answer["context_id"], review["context_id"])
+                    self.assertLessEqual(c.instant(row["answer"]["fixed_at"]), c.instant(review["sent_at"]))
+                else:
+                    self.assertNotIn("completion", archives)
+                    self.assertEqual(evidence["inputs.json"]["unconfirmed_event"]["phase"],
+                                     "seal" if stage == "solve" else stage)
+                    if stage == "solve":
+                        self.assertNotIn("disclosure", evidence["slots/1/1.json"])
+
     def test_revision_is_limited_to_failed_slot_and_rechecks_changed_candidates(self):
         self.ai.mismatch = True
         self.ai.mismatch_first_only = True

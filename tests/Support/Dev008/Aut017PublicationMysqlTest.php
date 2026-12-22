@@ -424,8 +424,8 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
     public function testAut017ReceivesDraftsWithTheIssuedRevision(bool $grouped): void
     {
         $db = $this->database(interruptCommit: true);
-        $clock = new DateTimeImmutable('now');
-        $date = $clock->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d');
+        $clock = new DateTimeImmutable('now', new DateTimeZone('Asia/Tokyo'));
+        $date = $clock->format('Y-m-d');
         $worker = 'worker@example.test';
         $this->profile([
             'aut017_enabled' => '1', 'registration_enabled' => '1', 'aut017_submitter_email' => $worker,
@@ -1400,6 +1400,25 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             $row['author']['context_id'] = $row['answer']['response']['context_id'];
         });
         $this->failure('aut017_context', fn() => Aut017Evidence::verify($modified, $completion, $issue, []));
+        foreach (
+            [
+            ['aut017_context', static function (array &$row): void {
+                $row['review']['context_id'] = 'other-reviewer';
+            }],
+            ['aut017_timeline', static function (array &$row): void {
+                $row['answer']['response']['launch']['launched_at'] = '2000-01-01T00:00:00Z';
+            }],
+            ['aut017_context', static function (array &$row): void {
+                $row['answer']['response']['launch']['inherited_context'] = 'PARENT';
+            }],
+            ['aut017_context', static function (array &$row): void {
+                unset($row['review']['sent_at']);
+            }],
+            ] as [$category, $change]
+        ) {
+            $modified = $mutate($evidence, 'slots/1/2.json', $change);
+            $this->failure($category, fn() => Aut017Evidence::verify($modified, $completion, $issue, []));
+        }
         foreach (
             [
             'aut017_quality' => static function (array &$row): void {

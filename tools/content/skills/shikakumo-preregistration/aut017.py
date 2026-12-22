@@ -499,6 +499,9 @@ class Work:
             responses = {} if event is None else event["output"]
             if event is not None:
                 group_event(delivery, event, self.day["simulated"], contexts=contexts, blind=True)
+                launched = c.instant(event["launch"]["launched_at"])
+                c.require(launched >= max(c.instant(frozen[number]["fixed_at"]) for number in by_id.values()),
+                          "independent reviewer launched before the question was fixed")
                 c.require(responses.keys() <= by_id.keys(), "unexpected independent response")
                 reviewers[group] = event_item(event, None)
                 isolated.add(event["context_id"].casefold())
