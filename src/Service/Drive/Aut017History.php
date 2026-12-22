@@ -129,7 +129,7 @@ final readonly class Aut017History
     }
 
     /**
-     * @param list<string> $requests Earlier requests in the same fixed queue.
+     * @param list<string> $requests Earlier requests in the same publication.
      * @return array{rows:array<string,array<string,mixed>>,registered:array<string,string>}
      */
     public function earlier(Connection $db, array $requests): array
@@ -187,16 +187,26 @@ final readonly class Aut017History
      * @param array<string,mixed> $projection
      * @return array<string,mixed>
      */
-    public function append(Connection $db, array $projection, string $date, string $environment): array
-    {
-        $jobs = $db->execute("SELECT j.request_uuid,j.question_count,j.status,j.issued_conditions,r.id,r.result
+    public function append(
+        Connection $db,
+        array $projection,
+        string $date,
+        string $environment,
+        bool $includeToday = false,
+    ): array {
+        $lastDate = $includeToday ? '<=' : '<';
+        $jobs = $db->execute("SELECT j.request_uuid,j.scheduled_on,j.question_count,j.status,
+                j.issued_conditions,r.id,r.result
             FROM aut_jobs j LEFT JOIN aut_registration_results r ON r.id=j.registration_result_id
-            WHERE j.scheduled_on<? AND j.issued_revision_id IS NOT NULL
-                AND (j.status='ABANDONED' OR r.id IS NOT NULL)
-            ORDER BY j.scheduled_on,j.id", [$date]);
+            WHERE j.scheduled_on $lastDate ? AND j.issued_revision_id IS NOT NULL
+                AND (j.status='ABANDONED' OR r.id IS NOT NULL OR j.scheduled_on=?)
+            ORDER BY j.scheduled_on," . Aut017Jobs::SEQUENCE_SQL . ",
+                CAST(j.issued_conditions->>'$.entry.order' AS UNSIGNED),j.id", [$date, $date]);
         while ($job = $jobs->fetch('assoc')) {
             $result = is_string($job['result']) ? QueueDocument::decode($job['result']) : [];
+            $sameDay = $job['scheduled_on'] === $date;
             if (($result['error'] ?? null) === 'aut017_simulated') {
+                QueueDocument::check(!$sameDay, 'aut017_prior_unverified');
                 continue;
             }
             $raw = Aut017Jobs::conditions($job);
@@ -227,6 +237,7 @@ final readonly class Aut017History
                 $recovered = $codes(array_keys($originals['rows']));
                 $unconfirmed = $codes(array_diff(range(1, $count), array_keys($originals['rows'])));
                 if ($missing !== null || $unconfirmed !== [] || isset($record['reason'])) {
+                    QueueDocument::check(!$sameDay, 'aut017_prior_unverified');
                     $projection['incomplete'][] = [
                         'request_id' => $scope, 'run_id' => $scope, 'attempt_id' => $attempt,
                         'missing' => $missing, 'recovered' => $recovered, 'unconfirmed' => $unconfirmed,

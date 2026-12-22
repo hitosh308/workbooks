@@ -84,14 +84,13 @@ final readonly class Aut017Intake
                 $results[] = ['request_id' => $uuid, 'state' => 'REJECTED', 'error' => 'aut017_unissued'];
                 continue;
             }
-            $ordered[] = [$job, $files, Aut017Jobs::conditions($job)['entry']['order'] ?? 0];
+            $conditions = Aut017Jobs::conditions($job);
+            $ordered[] = [$job, $files, [
+                $job['scheduled_on'], Aut017Jobs::publicationSequence($conditions),
+                $conditions['entry']['order'] ?? 0, $job['id'],
+            ]];
         }
-        usort($ordered, static function (array $a, array $b): int {
-            $first = [$a[0]['scheduled_on'], $a[2], $a[0]['id']];
-            $second = [$b[0]['scheduled_on'], $b[2], $b[0]['id']];
-
-            return $first <=> $second;
-        });
+        usort($ordered, static fn(array $a, array $b): int => $a[2] <=> $b[2]);
         foreach ($ordered as [$job, $files]) {
             $this->guard();
             try {

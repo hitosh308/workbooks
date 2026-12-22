@@ -3,10 +3,13 @@ declare(strict_types=1);
 
 namespace App\Service\Admin;
 
+use App\Service\Content\Aut017Registration;
 use App\Service\Content\Aut017Skill;
 use App\Service\Content\AutQualityRule;
 use App\Service\Content\Queue\Aut017Plan;
+use App\Service\Content\Queue\QueueDocument;
 use App\Service\Drive\Aut017Jobs;
+use App\Service\Drive\Aut017Package;
 use Cake\Database\Connection;
 use Cake\Utility\Text;
 use DateTimeImmutable;
@@ -20,10 +23,13 @@ final class AutProduction
     public const DEFAULT_QUESTION_COUNT = 50;
     private const MAX_COUNT = 4_294_967_295;
     public const PAGE_SIZE = 20;
-    private const PREPARATION_ERROR = "(JSON_LENGTH(j.issued_conditions)=1
-        AND JSON_CONTAINS_PATH(j.issued_conditions,'one','$.preparation_error')=1)";
+    private const RESERVATION_METADATA = "((JSON_LENGTH(j.issued_conditions)=1
+        AND JSON_CONTAINS_PATH(j.issued_conditions,'one','$.preparation_error')=1)
+        OR (COALESCE(j.issued_conditions->>'$.publication_kind','')='ad_hoc'
+        AND JSON_LENGTH(JSON_REMOVE(j.issued_conditions,'$.preparation_error',
+            '$.publication_kind','$.retry_source_uuid'))=0))";
     private const ISSUED = "(j.status NOT IN ('RESERVED','CANCELLED') OR j.issued_revision_id IS NOT NULL
-        OR (j.issued_conditions IS NOT NULL AND NOT " . self::PREPARATION_ERROR . ")
+        OR (j.issued_conditions IS NOT NULL AND NOT " . self::RESERVATION_METADATA . ")
         OR j.adopted_attempt_id IS NOT NULL
         OR j.registration_result_id IS NOT NULL OR EXISTS (SELECT 1 FROM aut_job_attempts t WHERE t.job_id=j.id))";
     private const OCCUPIED = "(j.status='RESERVED' OR " . self::ISSUED . ')';
@@ -325,6 +331,73 @@ final class AutProduction
     }
 
     /**
+     * Reserve one explicitly selected request. The caller holds the singleton row lock.
+     *
+     * @param array<string,mixed> $system Locked settings row.
+     */
+    public function reserveAdHoc(
+        array $system,
+        string $date,
+        string $request,
+        ?int $profile,
+        ?int $count,
+        ?string $source,
+    ): void {
+        $conditions = ['publication_kind' => Aut017Jobs::AD_HOC];
+        if ($source !== null) {
+            $original = $this->db->execute(
+                'SELECT j.*,r.result FROM aut_jobs j
+                    LEFT JOIN aut_registration_results r ON r.id=j.registration_result_id
+                    WHERE j.request_uuid=? FOR UPDATE',
+                [$source],
+            )->fetch('assoc');
+            QueueDocument::check(
+                $original !== false && $original['scheduled_on'] === $date
+                && (Aut017Jobs::conditions($original)['format'] ?? null) === Aut017Package::DAY
+                && self::retryable($original['status']),
+                'aut017_retry_source',
+            );
+            $duplicate = $this->db->execute(
+                "SELECT 1 FROM aut_jobs WHERE scheduled_on=? AND status<>'CANCELLED'
+                    AND issued_conditions->>'$.retry_source_uuid'=? LIMIT 1",
+                [$date, $source],
+            )->fetchColumn(0);
+            QueueDocument::check($duplicate === false, 'aut017_retry_exists');
+            $result = is_string($original['result']) ? QueueDocument::decode($original['result']) : [];
+            $requested = (int)$original['question_count'];
+            $registered = $result['counts']['registered'] ?? null;
+            if ($original['status'] === 'ABANDONED' && $original['registration_result_id'] === null) {
+                $registered = 0;
+            } else {
+                QueueDocument::check(
+                    ($result['aut017'] ?? null) === Aut017Registration::FORMAT
+                    && ($result['request_id'] ?? null) === $source
+                    && ($result['job_state'] ?? null) === $original['status']
+                    && ($result['counts']['requested'] ?? null) === $requested
+                    && is_array($result['registered'] ?? null) && count($result['registered']) === $registered,
+                    'aut017_retry_source',
+                );
+            }
+            QueueDocument::check(
+                is_int($registered) && $registered >= 0 && $registered < $requested,
+                'aut017_retry_source',
+            );
+            $profile = (int)$original['profile_id'];
+            $count = $requested - $registered;
+            $conditions['retry_source_uuid'] = $source;
+        }
+        QueueDocument::check($profile !== null && $profile > 0 && $count !== null && $count > 0, 'aut017_request');
+        $day = new DateTimeImmutable($date, new DateTimeZone('Asia/Tokyo'));
+        $this->validateCapacity([$day, $day], $count, $profile, (int)$system['daily_question_limit'], additional: true);
+        $this->requireReady($system, $profile, $count);
+        $this->db->insert('aut_jobs', [
+            'request_uuid' => $request, 'reservation_group_uuid' => $request, 'profile_id' => $profile,
+            'scheduled_on' => $date, 'question_count' => $count, 'status' => 'RESERVED',
+            'issued_conditions' => json_encode($conditions, JSON_THROW_ON_ERROR),
+        ]);
+    }
+
+    /**
      * @param array<string,mixed> $system Locked settings row.
      * @param array<string,mixed> $input Submitted form.
      * @return array{id:int,context:array<string,mixed>}
@@ -389,10 +462,19 @@ final class AutProduction
         $context = [
             'group' => $row['reservation_group_uuid'], 'previous_date' => $oldDate, 'previous_count' => $oldCount,
         ];
+        $conditions = Aut017Jobs::conditions($row);
+        $adHoc = ($conditions['publication_kind'] ?? null) === Aut017Jobs::AD_HOC;
         if ($cancel) {
-            $this->db->update('aut_jobs', ['status' => 'CANCELLED', 'issued_conditions' => null], ['id' => $id]);
+            $metadata = $adHoc ? json_encode(
+                array_diff_key($conditions, ['preparation_error' => true]),
+                JSON_THROW_ON_ERROR,
+            ) : null;
+            $this->db->update('aut_jobs', ['status' => 'CANCELLED', 'issued_conditions' => $metadata], ['id' => $id]);
 
             return compact('id', 'context');
+        }
+        if ($adHoc) {
+            throw new AdminDenied('随時依頼は取消後に新しいUUIDで作成してください。', 409);
         }
         $range = self::range($input['date'] ?? null, null);
         $date = $range[0]->format('Y-m-d');
@@ -464,10 +546,18 @@ final class AutProduction
     }
 
     /** @param array{\DateTimeImmutable,\DateTimeImmutable} $range Inclusive JST dates. */
-    private function validateCapacity(array $range, int $count, int $profile, int $limit, int $exclude = 0): void
-    {
+    private function validateCapacity(
+        array $range,
+        int $count,
+        int $profile,
+        int $limit,
+        int $exclude = 0,
+        bool $additional = false,
+    ): void {
         [$from, $to] = array_map(static fn(DateTimeImmutable $date): string => $date->format('Y-m-d'), $range);
+        QueueDocument::check(!$additional || ($limit >= 1 && $limit <= self::MAX_DAILY_LIMIT), 'aut017_limit');
         if ($count > $limit) {
+            QueueDocument::check(!$additional, 'aut017_limit');
             $dates = $from === $to ? $from : "{$from}〜{$to}";
             throw new AdminDenied("{$dates}：依頼数が日次上限（{$limit}問）を超えています。", 409);
         }
@@ -483,7 +573,7 @@ final class AutProduction
         ) {
             $date = $row['scheduled_on'];
             $usage[$date] = ($usage[$date] ?? 0) + (int)$row['question_count'];
-            if ((int)$row['profile_id'] === $profile) {
+            if (!$additional && (int)$row['profile_id'] === $profile) {
                 $duplicates[$date] = true;
             }
         }
@@ -493,6 +583,7 @@ final class AutProduction
                 $errors[] = "{$date}：同じ試験版の予約・発行済み依頼があります。";
             }
             if ($limit - $occupied < $count) {
+                QueueDocument::check(!$additional, 'aut017_limit');
                 $remaining = max(0, $limit - $occupied);
                 $errors[] = "{$date}：残り{$remaining}問のため{$count}問を予約できません。";
             }
