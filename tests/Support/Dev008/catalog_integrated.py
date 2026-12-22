@@ -907,7 +907,6 @@ def verify_aut_adhoc(origin, container, owner, password, admin, anonymous, profi
     before = current_jobs()
     assert owner.request.post(url, form={"intent": first["intent"], "current": password}).status == 403
     assert send(admin, first, 403) is None
-    assert owner.request.post(url, form=first | {"current": "invalid"}, max_redirects=0).status == 401
     send(owner, first | {"intent": first["intent"] + "z"}, 422)
     assert current_jobs() == before
     with (Path(os.environ["MEMBER_LOGIN_SESSION_BASE"]) / "aut017-web.lock").open("a") as lock:
@@ -977,6 +976,10 @@ def verify_aut_adhoc(origin, container, owner, password, admin, anonymous, profi
         "el => el.getBoundingClientRect().right <= innerWidth"
     )
     capture("history-mobile")
+    # Earlier reservation tests may have used most of this account's reauthentication attempts.
+    # Check password denial after all operations that need the same authenticated OWNER.
+    assert owner.request.post(url, form=limit | {"current": "invalid"}, max_redirects=0).status == 401
+    assert current_jobs() == before + 4
     sql(container, "UPDATE aut_system_settings SET daily_question_limit=48 WHERE id=1")
     print("PASS AUT-017-IMP01-B owner and CSRF, immediate issue, same-day retry counts, stable UUID, "
           "unknown response, contention, daily limit and desktop/mobile history")
