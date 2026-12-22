@@ -72,7 +72,9 @@ final class Aut017Publication
         ?int $profile = null,
         ?int $count = null,
         ?string $source = null,
+        ?string $expectedDate = null,
     ): array {
+        QueueDocument::check($expectedDate === null || $expectedDate === $this->date, 'aut017_date');
         $uuid = '/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/';
         QueueDocument::check(
             preg_match($uuid, $request) === 1 && ($source === null
@@ -85,6 +87,18 @@ final class Aut017Publication
             + ['request_uuid' => $request] + ($source === null ? [] : ['retry_source_uuid' => $source]);
     }
 
+    /**
+     * Retry only the publication that contains this confirmed request identity.
+     *
+     * @return array<string,mixed>
+     */
+    public function recover(string $request, string $expectedDate): array
+    {
+        QueueDocument::check($expectedDate === $this->date, 'aut017_date');
+
+        return $this->publishRequest(true, $request, recover: true) + ['request_uuid' => $request];
+    }
+
     /** @return array<string,mixed> */
     private function publishRequest(
         bool $retryOnly,
@@ -92,11 +106,19 @@ final class Aut017Publication
         ?int $profile = null,
         ?int $count = null,
         ?string $source = null,
+        bool $recover = false,
     ): array {
         $this->settings->requireAut017();
         $this->run->admitQueue();
         QueueDocument::check(!$this->db->inTransaction(), 'aut017_transaction');
-        $selection = $this->db->transactional(function () use ($retryOnly, $request, $profile, $count, $source): array {
+        $selection = $this->db->transactional(function () use (
+            $retryOnly,
+            $request,
+            $profile,
+            $count,
+            $source,
+            $recover,
+        ): array {
             $system = $this->jobs->system();
             QueueDocument::check($this->today() === $this->date, 'aut017_date');
             $blockedDate = $this->production->priorIssuingDay($this->date);
@@ -110,6 +132,16 @@ final class Aut017Publication
                     'SELECT * FROM aut_jobs WHERE request_uuid=? FOR UPDATE',
                     [$request],
                 )->fetch('assoc');
+                if ($recover) {
+                    QueueDocument::check(
+                        $existing !== false && $existing['scheduled_on'] === $this->date
+                        && isset($groups[Aut017Jobs::conditions($existing)['day_sha256'] ?? '']),
+                        'aut017_unissued',
+                    );
+                    $sha = Aut017Jobs::conditions($existing)['day_sha256'];
+
+                    return ['fixed' => $groups[$sha], 'enabled' => (bool)$system['enabled']];
+                }
                 if ($existing === false) {
                     $this->requireComparisonScope();
                     $this->production->reserveAdHoc($system, $this->date, $request, $profile, $count, $source);
