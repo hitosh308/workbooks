@@ -1771,7 +1771,16 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             $queueUnavailable = $loseAcknowledgment = false;
             $local = $this->work . '/aut017-' . $failedFixed['publication']['queue_original']['sha256Checksum'] . '.json';
             self::assertTrue(rename($local, $local . '.fixture'));
-            $restored = $run->exclusive(fn(): array => $publication()->publish(retryOnly: true));
+            $run->exclusive(fn() => $this->failure(
+                'aut017_unissued',
+                fn() => $publication()->recover(Text::uuid(), $day),
+            ));
+            $run->exclusive(fn() => $this->failure(
+                'aut017_date',
+                fn() => $publication()->publishAdHoc($additional, $profiles[0], 1, expectedDate: $tomorrow),
+            ));
+            self::assertCount(4, $patches);
+            $restored = $run->exclusive(fn(): array => $publication()->recover($retryFailed, $day));
             self::assertSame(['ISSUED', 2, 'ad_hoc', $failedFixed['day_sha256']], [
                 $restored['state'], $restored['publication_sequence'], $restored['publication_kind'],
                 $restored['day_sha256'],

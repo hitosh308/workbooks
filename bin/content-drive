@@ -45,6 +45,8 @@ if ($command === '--help' && $argc === 2) {
     echo "DB production: aut017-issue, aut017-receive\n";
     echo "  aut017-issue-extra REQUEST_UUID PROFILE_ID COUNT\n";
     echo "  aut017-issue-retry REQUEST_UUID SOURCE_REQUEST_UUID\n";
+    echo "  aut017-issue-recover REQUEST_UUID --date YYYY-MM-DD\n";
+    echo "  Extra and retry also accept --date YYYY-MM-DD.\n";
     echo "Staging queue commands: queue-initialize, queue-state, queue-tick, queue-register,\n";
     echo "  queue-hold, queue-resume, queue-official\n";
     echo "Owner-approved staging recovery: queue-recover-aut-req-011\n";
@@ -61,7 +63,7 @@ if ($command === '--help' && $argc === 2) {
 $expected = [
     'list' => 2, 'metadata' => 3, 'download' => 4, 'update' => 3, 'verify' => 3, 'refresh-support' => 2,
     'register-package' => 3, 'resend-results' => 2, 'aut017-issue' => 2, 'aut017-receive' => 2,
-    'aut017-issue-extra' => 5, 'aut017-issue-retry' => 4,
+    'aut017-issue-extra' => 5, 'aut017-issue-retry' => 4, 'aut017-issue-recover' => 5,
     'queue-initialize' => 2, 'queue-state' => 2, 'queue-tick' => 2, 'queue-register' => 2,
     'queue-hold' => 2, 'queue-resume' => 2, 'queue-official' => 2,
     'queue-recover-aut-req-011' => 2,
@@ -69,7 +71,17 @@ $expected = [
     'production-config-rollback' => 2, 'production-config-queue' => 5, 'production-config-index-sha' => 2,
 ];
 $manualIssue = $command === 'queue-tick' && $argc === 3 && $id === '--manual-issue';
-if (!isset($expected[$command]) || ($argc !== $expected[$command] && !$manualIssue)) {
+$dateOption = match ($command) {
+    'aut017-issue-extra' => 5,
+    'aut017-issue-retry' => 4,
+    'aut017-issue-recover' => 3,
+    default => null,
+};
+$expectedDate = $dateOption !== null && $argc === $dateOption + 2 && $argv[$dateOption] === '--date'
+    && preg_match('/\A[0-9]{4}-[0-9]{2}-[0-9]{2}\z/', $argv[$dateOption + 1]) === 1
+    ? $argv[$dateOption + 1] : null;
+if (!isset($expected[$command]) || ($argc !== $expected[$command] && !$manualIssue && $expectedDate === null)
+    || ($command === 'aut017-issue-recover' && $expectedDate === null)) {
     fwrite(STDERR, "Invalid arguments. Use --help.\n");
     exit(2);
 }
@@ -81,7 +93,7 @@ $acquiredAt = null;
 $registrationResult = null;
 $queueOperation = str_starts_with($command, 'queue-');
 $configOperation = str_starts_with($command, 'production-config-');
-$aut017Issue = in_array($command, ['aut017-issue', 'aut017-issue-extra', 'aut017-issue-retry'], true);
+$aut017Issue = in_array($command, ['aut017-issue', 'aut017-issue-extra', 'aut017-issue-retry', 'aut017-issue-recover'], true);
 $automation = $aut017Issue || $configOperation || $queueOperation || in_array($command, [
     'refresh-support', 'register-package', 'resend-results', 'aut017-receive',
 ], true);
@@ -89,7 +101,7 @@ $target = match ($command) {
     'list' => 'pending',
     'queue-register', 'queue-recover-aut-req-011' => 'queue',
     'refresh-support' => 'support',
-    'aut017-issue', 'aut017-issue-extra', 'aut017-issue-retry' => 'aut017-queue',
+    'aut017-issue', 'aut017-issue-extra', 'aut017-issue-retry', 'aut017-issue-recover' => 'aut017-queue',
     'aut017-receive' => 'pending',
     'resend-results' => 'results',
     'metadata', 'download', 'register-package' => 'sha256:' . hash('sha256', $id),
@@ -180,6 +192,7 @@ try {
         $configOperation,
         $manualIssue,
         $aut017Issue,
+        $expectedDate,
         $id,
         $argv,
         $root,
@@ -239,8 +252,10 @@ try {
                     $id,
                     AutProduction::positive($argv[3]),
                     AutProduction::positive($argv[4], AutProduction::MAX_DAILY_LIMIT),
+                    expectedDate: $expectedDate,
                 ),
-                'aut017-issue-retry' => $publication->publishAdHoc($id, source: $argv[3]),
+                'aut017-issue-retry' => $publication->publishAdHoc($id, source: $argv[3], expectedDate: $expectedDate),
+                'aut017-issue-recover' => $publication->recover($id, $expectedDate),
                 default => $publication->publish(),
             };
         }

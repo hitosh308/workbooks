@@ -2,7 +2,9 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+import fcntl
 import json
+import os
 from pathlib import Path
 import ssl
 import subprocess
@@ -831,3 +833,153 @@ def verify_aut_reservations(origin, container, owner, password, admin, anonymous
     finally:
         sql(container, f"UPDATE aut_jobs SET status='PARTIALLY_COMPLETED',scheduled_on='{days[0]}' WHERE id={issued}")
     print("PASS AUT-017-08C-FIX01 unresolved prior issuance warning and cleared warning after confirmation")
+    verify_aut_adhoc(origin, container, owner, password, admin, anonymous, a, jst.isoformat())
+
+
+def verify_aut_adhoc(origin, container, owner, password, admin, anonymous, profile, date):
+    """Exercise actual OWNER POST, stable intents, and result pages with an isolated CLI response fixture."""
+    url = origin + "/admin/aut-production"
+    adhoc = url + "?tab=adhoc"
+    screenshots = os.environ.get("DEV008_SCREENSHOTS")
+
+    def capture(name):
+        if screenshots:
+            path = Path(screenshots) / f"aut017-imp01-b-{name}.png"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            owner.screenshot(path=str(path), full_page=True)
+
+    def scalar(statement):
+        return sql(container, statement).strip()
+
+    def fields():
+        return owner.locator("#aut-adhoc-issue").evaluate("f => Object.fromEntries(new FormData(f))")
+
+    def send(page, data, status=303):
+        csrf = unquote(next(c["value"] for c in page.context.cookies() if c["name"] == "__Host-workbooks-admin-csrf"))
+        result = page.request.post(url, form=data | {"_csrfToken": csrf, "current": password}, max_redirects=0)
+        assert result.status == status, (result.status, result.text()[:2500])
+        return result.headers.get("location")
+
+    def form(count):
+        assert owner.goto(adhoc).ok
+        owner.get_by_label("資格・試験版").select_option(str(profile))
+        owner.get_by_label("作問数").fill(str(count))
+        owner.get_by_role("button", name="発行内容を確認").click()
+        expect(owner.locator("#aut-adhoc-issue")).to_be_visible()
+        return fields()
+
+    def detail(job):
+        return f"{url}?tab=history&job={job}"
+
+    def settle(job, status, requested, registered):
+        # Insert the same immutable receipt counters used by the production writer.
+        receipt_status = "REGISTERED" if registered else "REJECTED"
+        documents = "JSON_OBJECT()" if registered else "NULL"
+        sql(container, f"""
+            INSERT INTO aut_registration_results
+                (package_id,request_id,zip_sha256,status,actor,processed_at,duration_ms,result,reviews,evidence)
+            SELECT UUID(),request_uuid,UNHEX(SHA2(UUID(),256)),'{receipt_status}','content-drive',UTC_TIMESTAMP(6),1,
+                JSON_OBJECT('aut017','aut017-registration-1','request_id',request_uuid,'job_state','{status}',
+                    'counts',JSON_OBJECT('requested',{requested},'registered',{registered},'unproduced',1),
+                    'registered',JSON_EXTRACT('{json.dumps([{"question_code": "fixture", "version_no": 1}] * registered)}','$')),
+                {documents},{documents}
+            FROM aut_jobs WHERE id={job};
+            UPDATE aut_jobs SET status='{status}',registration_result_id=LAST_INSERT_ID() WHERE id={job};
+            INSERT INTO aut_job_attempts (job_id,attempt_uuid,attempt_no,status,started_at,finished_at)
+            VALUES ({job},UUID(),1,'{status}',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+        """)
+
+    def current_jobs():
+        return int(scalar(f"SELECT COUNT(*) FROM aut_jobs WHERE scheduled_on='{date}'"))
+
+    sql(container, "UPDATE aut_system_settings SET daily_question_limit=12 WHERE id=1")
+    assert anonymous.goto(adhoc).status == 401
+    assert admin.goto(adhoc).ok
+    expect(admin.get_by_text("随時作問はOWNERが実行できます。")).to_be_visible()
+    expect(admin.locator("#aut-adhoc-profile")).to_have_count(0)
+    owner.set_viewport_size({"width": 1280, "height": 900})
+    assert owner.goto(adhoc).ok
+    capture("form-pc")
+    first = form(3)
+    canonical = owner.url
+    assert "intent=" in canonical
+    assert owner.reload().ok and first["intent"] == fields()["intent"]
+    before = current_jobs()
+    assert owner.request.post(url, form={"intent": first["intent"], "current": password}).status == 403
+    assert send(admin, first, 403) is None
+    send(owner, first | {"intent": first["intent"] + "z"}, 422)
+    assert current_jobs() == before
+    with (Path(os.environ["MEMBER_LOGIN_SESSION_BASE"]) / "aut017-web.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        assert owner.goto(origin + send(owner, first)).ok
+        assert "発行・受信または保全が実行中" in owner.locator("main").inner_text(), owner.locator("main").inner_text()
+        expect(owner.get_by_text("Driveへの配布を確認しました。")).to_have_count(0)
+        assert current_jobs() == before and fields()["intent"] == first["intent"]
+
+    owner.get_by_role("button", name="追加依頼を発行").click()
+    dialogue = owner.get_by_role("dialog")
+    dialogue.get_by_label("現在のパスワード").fill(password)
+    dialogue.get_by_role("button", name="追加依頼を発行").click()
+    expect(owner.get_by_text("Driveへの配布を確認しました。")).to_be_visible()
+    assert current_jobs() == before + 1
+    owner.get_by_role("link", name="この依頼の実行履歴").click()
+    first_id = int(owner.url.split("job=")[1])
+    expect(owner.get_by_text("開始の記録なし", exact=False)).to_be_visible()
+    assert owner.goto(origin + send(owner, first)).ok and current_jobs() == before + 1
+    settle(first_id, "FAILED", 3, 0)
+
+    second = form(2)
+    assert owner.goto(origin + send(owner, second)).ok
+    expect(owner.get_by_text("発行処理の応答を確認できませんでした", exact=False)).to_be_visible()
+    expect(owner.get_by_text("Driveへの配布を確認しました。")).to_have_count(0)
+    assert owner.reload().ok and fields()["intent"] == second["intent"] and current_jobs() == before + 2
+    capture("pending-pc")
+    owner.get_by_role("link", name="この依頼の実行履歴").click()
+    second_id = int(owner.url.split("job=")[1])
+    expect(owner.get_by_role("link", name="当日に不足分を再作問", exact=False)).to_have_count(0)
+    owner.locator("section").first.get_by_role("link", name="Drive配布を再照合").click()
+    assert owner.goto(origin + send(owner, fields())).ok
+    expect(owner.get_by_text("Driveへの配布を確認しました。")).to_be_visible()
+    assert current_jobs() == before + 2
+    settle(second_id, "PARTIALLY_COMPLETED", 2, 1)
+
+    for job, count in ((first_id, 3), (second_id, 1)):
+        assert owner.goto(detail(job)).ok
+        expect(owner.get_by_role("link", name="この依頼から再予約")).to_be_visible()
+        owner.locator("section").first.get_by_role("link", name=f"当日に不足分を再作問（{count}問）").click()
+        expect(owner.get_by_role("button", name="不足分を発行")).to_be_visible()
+        if job == second_id:
+            owner.set_viewport_size({"width": 390, "height": 844})
+            assert owner.locator("html").evaluate("el => el.scrollWidth <= innerWidth")
+            capture("retry-mobile")
+        data = fields()
+        assert owner.goto(origin + send(owner, data | {"count": 99})).ok
+        expect(owner.get_by_text("Driveへの配布を確認しました。")).to_be_visible()
+        owner.get_by_role("link", name="この依頼の実行履歴").click()
+        child = int(owner.url.split("job=")[1])
+        assert scalar(f"SELECT question_count FROM aut_jobs WHERE id={child}") == str(count)
+        expect(owner.get_by_role("link", name=f"依頼 #{job}", exact=True)).to_be_visible()
+        assert owner.goto(detail(job)).ok
+        expect(owner.get_by_role("link", name=f"依頼 #{child}（発行済み）")).to_be_visible()
+        expect(owner.get_by_role("link", name=f"再作問依頼 #{child}", exact=True)).to_be_visible()
+        expect(owner.locator("section").first.get_by_role("link", name="当日に不足分を再作問",
+                                                        exact=False)).to_have_count(0)
+    assert current_jobs() == before + 4
+    limit = form(5)
+    assert owner.goto(origin + send(owner, limit)).ok
+    expect(owner.get_by_text("当日の予約と日次制作上限を確認してください。", exact=False)).to_be_visible()
+    assert current_jobs() == before + 4
+    assert scalar("SELECT COUNT(*) FROM admin_audit_logs WHERE action='aut-production-authorize-issue' AND result='OK'") != "0"
+    assert owner.goto(detail(second_id)).ok
+    assert owner.locator("html").evaluate("el => el.scrollWidth <= innerWidth")
+    assert owner.get_by_role("link", name=f"依頼 #{second_id} の詳細").evaluate(
+        "el => el.getBoundingClientRect().right <= innerWidth"
+    )
+    capture("history-mobile")
+    # Earlier reservation tests may have used most of this account's reauthentication attempts.
+    # Check password denial after all operations that need the same authenticated OWNER.
+    assert owner.request.post(url, form=limit | {"current": "invalid"}, max_redirects=0).status == 401
+    assert current_jobs() == before + 4
+    sql(container, "UPDATE aut_system_settings SET daily_question_limit=48 WHERE id=1")
+    print("PASS AUT-017-IMP01-B owner and CSRF, immediate issue, same-day retry counts, stable UUID, "
+          "unknown response, contention, daily limit and desktop/mobile history")

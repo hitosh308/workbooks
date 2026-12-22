@@ -60,8 +60,11 @@ final class UiElementsTest extends TestCase
                     'status' => 'PARTIALLY_COMPLETED', 'question_count' => 50, 'result' => $encoded,
                     'registration_result_id' => 1, 'issued_conditions' => null, 'issued_revision_no' => 1,
                     'result_status' => 'REGISTERED', 'processed_at' => '2026-12-18 00:00:00', 'attempts' => [],
+                    'request_uuid' => 'e7f2b7fa-45cf-4833-8062-173bae3116ca', 'retry_source_id' => null, 'retries' => [],
                 ],
-                'jobs' => [], 'page' => 1, 'owner' => false, 'url' => $url, 'label' => static fn(string $status) => $status,
+                'jobs' => [], 'page' => 1, 'owner' => false, 'url' => $url,
+                'date' => '2026-12-22', 'issueMessage' => static fn(): ?string => null,
+                'label' => static fn(string $status) => $status,
             ]);
             $publication = $view->element('aut_publication', [
                 'aut' => [

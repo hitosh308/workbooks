@@ -33,6 +33,8 @@ final class AutProduction
         OR j.adopted_attempt_id IS NOT NULL
         OR j.registration_result_id IS NOT NULL OR EXISTS (SELECT 1 FROM aut_job_attempts t WHERE t.job_id=j.id))";
     private const OCCUPIED = "(j.status='RESERVED' OR " . self::ISSUED . ')';
+    private const AD_HOC = "COALESCE(j.issued_conditions->>'$.publication_kind','')='ad_hoc'";
+    private const HISTORY_VISIBLE = '(' . self::ISSUED . ' OR ' . self::AD_HOC . ')';
     private const EDITIONS = "SELECT e.id AS exam_id,e.code AS exam_code,e.name AS exam_name,e.status AS exam_status,
         c.id AS cert_id,c.code AS cert_code,c.name AS cert_name,c.status AS cert_status,
     p.id AS profile_id,p.enabled,r.revision_no AS active_revision_no,r.settings AS active_settings
@@ -145,8 +147,8 @@ final class AutProduction
         $offset = ($page - 1) * self::PAGE_SIZE;
         $limit = self::PAGE_SIZE + 1;
         $groups = array_column($this->rows(
-            "SELECT reservation_group_uuid FROM aut_jobs GROUP BY reservation_group_uuid
-             ORDER BY MAX(scheduled_on) DESC,MAX(id) DESC LIMIT $limit OFFSET $offset",
+            'SELECT reservation_group_uuid FROM aut_jobs j WHERE NOT ' . self::AD_HOC . "
+             GROUP BY reservation_group_uuid ORDER BY MAX(scheduled_on) DESC,MAX(id) DESC LIMIT $limit OFFSET $offset",
         ), 'reservation_group_uuid');
         if ($groups === []) {
             return [];
@@ -173,9 +175,22 @@ final class AutProduction
         $limit = self::PAGE_SIZE + 1;
 
         return $this->rows(
-            'SELECT j.id,j.status,j.scheduled_on,j.question_count,e.name AS exam_name,c.name AS cert_name '
-            . self::JOB_SCOPE . ' WHERE ' . self::ISSUED
-            . " ORDER BY j.scheduled_on DESC,j.id DESC LIMIT $limit OFFSET $offset",
+            "SELECT j.id,j.status,j.scheduled_on,j.question_count,j.issued_conditions,j.request_uuid,
+                j.registration_result_id,r.result,
+                e.name AS exam_name,c.name AS cert_name,r.status AS result_status,
+                NULLIF(r.result->>'$.counts.registered','null') AS registered,
+                NULLIF(r.result->>'$.counts.unproduced','null') AS unproduced,
+                source.id AS retry_source_id,
+                (SELECT child.id FROM aut_jobs child
+                    WHERE child.scheduled_on=j.scheduled_on AND child.status<>'CANCELLED'
+                        AND child.issued_conditions->>'$.retry_source_uuid'=j.request_uuid
+                    ORDER BY child.id LIMIT 1) AS retry_job_id "
+            . self::JOB_SCOPE . " LEFT JOIN aut_registration_results r ON r.id=j.registration_result_id
+             LEFT JOIN aut_jobs source ON source.request_uuid=j.issued_conditions->>'$.retry_source_uuid'
+             WHERE " . self::HISTORY_VISIBLE
+            . " ORDER BY j.scheduled_on DESC,COALESCE(CAST(
+                j.issued_conditions->>'$.publication_sequence' AS UNSIGNED),1) DESC,
+                j.id DESC LIMIT $limit OFFSET $offset",
         );
     }
 
@@ -184,18 +199,69 @@ final class AutProduction
     {
         $row = $this->db->execute(
             'SELECT j.*,e.name AS exam_name,c.name AS cert_name,c.id AS cert_id,e.id AS exam_id,
-                rev.revision_no AS issued_revision_no,r.status AS result_status,r.processed_at,r.result '
-            . self::JOB_SCOPE . ' LEFT JOIN aut_registration_results r ON r.id=j.registration_result_id
+                rev.revision_no AS issued_revision_no,r.status AS result_status,r.processed_at,r.result,
+                source.id AS retry_source_id '
+            . self::JOB_SCOPE . " LEFT JOIN aut_registration_results r ON r.id=j.registration_result_id
              LEFT JOIN aut_profile_revisions rev ON rev.id=j.issued_revision_id
-             WHERE j.id=? AND ' . self::ISSUED,
+             LEFT JOIN aut_jobs source ON source.request_uuid=j.issued_conditions->>'$.retry_source_uuid'
+             WHERE j.id=? AND " . self::HISTORY_VISIBLE,
             [$id],
         )->fetch('assoc');
         if ($row === false) {
             throw new AdminDenied('実行履歴に該当する依頼がありません。', 404);
         }
         $row['attempts'] = $this->rows('SELECT * FROM aut_job_attempts WHERE job_id=? ORDER BY attempt_no', [$id]);
+        $row['retries'] = $this->rows(
+            "SELECT id,status FROM aut_jobs
+             WHERE scheduled_on=? AND issued_conditions->>'$.retry_source_uuid'=? ORDER BY id",
+            [$row['scheduled_on'], $row['request_uuid']],
+        );
 
         return $row;
+    }
+
+    /** @return array<string,mixed>|null */
+    public function historyByUuid(string $uuid): ?array
+    {
+        $id = $this->db->execute(
+            'SELECT j.id FROM aut_jobs j WHERE j.request_uuid=? AND ' . self::HISTORY_VISIBLE,
+            [$uuid],
+        )->fetchColumn(0);
+
+        return $id === false ? null : $this->historyDetail((int)$id);
+    }
+
+    /**
+     * Use the same immutable receipt and registration count for the preview and the writer.
+     *
+     * @param array<string,mixed> $job Issued job with its linked receipt JSON (if present).
+     */
+    public static function adHocRetryCount(array $job): ?int
+    {
+        if (
+            !self::retryable($job['status'])
+            || (Aut017Jobs::conditions($job)['format'] ?? null) !== Aut017Package::DAY
+        ) {
+            return null;
+        }
+        $requested = (int)$job['question_count'];
+        if ($job['status'] === 'ABANDONED' && $job['registration_result_id'] === null) {
+            return $requested > 0 ? $requested : null;
+        }
+        $result = is_string($job['result']) ? QueueDocument::decode($job['result']) : [];
+        $registered = $result['counts']['registered'] ?? null;
+        if (
+            ($result['aut017'] ?? null) !== Aut017Registration::FORMAT
+            || ($result['request_id'] ?? null) !== $job['request_uuid']
+            || ($result['job_state'] ?? null) !== $job['status']
+            || ($result['counts']['requested'] ?? null) !== $requested
+            || !is_array($result['registered'] ?? null) || count($result['registered']) !== $registered
+            || $registered < 0 || $registered >= $requested
+        ) {
+            return null;
+        }
+
+        return $requested - $registered;
     }
 
     /**
@@ -351,39 +417,16 @@ final class AutProduction
                     WHERE j.request_uuid=? FOR UPDATE',
                 [$source],
             )->fetch('assoc');
-            QueueDocument::check(
-                $original !== false && $original['scheduled_on'] === $date
-                && (Aut017Jobs::conditions($original)['format'] ?? null) === Aut017Package::DAY
-                && self::retryable($original['status']),
-                'aut017_retry_source',
-            );
+            QueueDocument::check($original !== false && $original['scheduled_on'] === $date, 'aut017_retry_source');
+            $count = self::adHocRetryCount($original);
+            QueueDocument::check($count !== null, 'aut017_retry_source');
             $duplicate = $this->db->execute(
                 "SELECT 1 FROM aut_jobs WHERE scheduled_on=? AND status<>'CANCELLED'
                     AND issued_conditions->>'$.retry_source_uuid'=? LIMIT 1",
                 [$date, $source],
             )->fetchColumn(0);
             QueueDocument::check($duplicate === false, 'aut017_retry_exists');
-            $result = is_string($original['result']) ? QueueDocument::decode($original['result']) : [];
-            $requested = (int)$original['question_count'];
-            $registered = $result['counts']['registered'] ?? null;
-            if ($original['status'] === 'ABANDONED' && $original['registration_result_id'] === null) {
-                $registered = 0;
-            } else {
-                QueueDocument::check(
-                    ($result['aut017'] ?? null) === Aut017Registration::FORMAT
-                    && ($result['request_id'] ?? null) === $source
-                    && ($result['job_state'] ?? null) === $original['status']
-                    && ($result['counts']['requested'] ?? null) === $requested
-                    && is_array($result['registered'] ?? null) && count($result['registered']) === $registered,
-                    'aut017_retry_source',
-                );
-            }
-            QueueDocument::check(
-                is_int($registered) && $registered >= 0 && $registered < $requested,
-                'aut017_retry_source',
-            );
             $profile = (int)$original['profile_id'];
-            $count = $requested - $registered;
             $conditions['retry_source_uuid'] = $source;
         }
         QueueDocument::check($profile !== null && $profile > 0 && $count !== null && $count > 0, 'aut017_request');
