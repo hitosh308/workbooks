@@ -3,7 +3,9 @@
 import argparse
 import base64
 import collections
+import fcntl
 import io
+import os
 import subprocess
 import uuid
 import zipfile
@@ -17,6 +19,8 @@ from aut017_input import (
     contract_version,
     connector_file, drive_check, observed_file, schema, within,
 )
+import aut017_contract as contracts
+import aut017_responses as responses
 import aut017_quality as quality
 import aut017_media as media
 import aut017_groups as question_groups
@@ -397,7 +401,9 @@ class Work:
                     "stage": stage, "revision": revision, "group": int(group),
                 }
             within(len(c.json_bytes(payload if scoped else data)) <= JSON_LIMIT, f"{stage}: group input exceeds capacity")
-            write(folder / f"{group}.json", {"prepared_at": c.now()} | payload)
+            contract = contracts.response_contract(stage, data)
+            within(len(c.json_bytes(contract)) <= JSON_LIMIT, f"{stage}: response contract exceeds capacity")
+            write(folder / f"{group}.json", {"prepared_at": c.now(), "response_contract": contract} | payload)
             deliveries[group] = str(folder / f"{group}.json")
         write(self.state_file(f"{revision}-{stage}-groups"), list(deliveries))
         response = {"phase": stage, "revision": revision, "groups": deliveries}
@@ -468,15 +474,159 @@ class Work:
         for group in groups:
             yield group, p.load(self.home / str(revision) / phase / f"{group}.json"), events.get(group)
 
+    def require_response_stage(self, stage, revision):
+        c.require(self.state_file(f"{revision}-{stage}-groups").exists(), "response stage has not been issued")
+        c.require(not any(self.state_file(name).exists() for name in (
+            "prepared", "batch-hold", f"{revision}-{stage}-advancing",
+        )), "response stage is closed")
+
+    def response_round(self, stage, revision, events, corrected_events=None):
+        """Check evidence before deciding whether an output error can be corrected."""
+        self.require_response_stage(stage, revision)
+        contexts, corrected_contexts = self.solve_contexts(revision) if stage == "solve" else (set(), set())
+        reviewers = p.load(self.state_file(f"reviewers-{1 if stage == 'recheck' else revision}")) \
+            if stage in ("review", "recheck") else {}
+        previous_phase = {"solve": "frozen", "review": "disclosed", "recheck": "reviewed"}.get(stage)
+        records = self.records(1 if stage == "recheck" else revision, previous_phase) if previous_phase else {}
+        forbidden_author_contexts = set(p.load(self.state_file("review-contexts-1"))) \
+            if stage == "author" and revision == 2 else set()
+        checked, originals, pending, errors = {}, {}, {}, []
+        for group, delivery, event in self.deliveries(stage, revision, events):
+            try:
+                c.require(event is not None, "event or actual conversation/timestamps missing")
+                self.check_response_event(stage, delivery, event, reviewers.get(group), contexts, records)
+                c.require(event["context_id"].casefold() not in forbidden_author_contexts,
+                          "author reused an independent review context")
+                output, issues = responses.inspect(stage, revision, group, delivery, event)
+                if stage == "review" and issues:
+                    c.require(not responses.reported_batch_defect(output), "batch-wide major defect in review")
+                originals[group] = (delivery, event, output, issues)
+                issued = responses.correction_path(self, stage, revision, group) / "issued.json"
+                if issued.exists():
+                    fixed = p.load(issued)
+                    c.require(issues and fixed["delivery"] == c.digest(delivery), "correction delivery or original changed")
+                    pending[group] = issued
+            except (ValueError, KeyError, TypeError, AttributeError) as error:
+                errors.append(self.evidence_error(stage, revision, group, error))
+        if errors:
+            return originals, pending, checked, errors
+        if corrected_events is not None:
+            expected = {group for group, (_, _, _, issues) in originals.items() if issues}
+            c.require(pending and set(corrected_events) == expected == set(pending),
+                      "corrected responses must match issued groups")
+        for group, (delivery, event, output, issues) in originals.items():
+            selected = event
+            if corrected_events is not None and group in pending:
+                selected = corrected_events[group]
+                try:
+                    self.check_response_event(stage, delivery, selected, reviewers.get(group),
+                                              corrected_contexts, records)
+                    output, issues = responses.corrected(self, stage, revision, group, event, selected, delivery)
+                except (ValueError, KeyError, TypeError, AttributeError) as error:
+                    errors.append(self.evidence_error(stage, revision, group, error))
+                    continue
+            errors.extend(issues)
+            checked[group] = (selected, output, issues)
+        return originals, pending, checked, errors
+
+    def solve_contexts(self, revision):
+        contexts = set(p.load(self.state_file(f"author-contexts-{revision}")))
+        if revision == 2:
+            contexts.update(p.load(self.state_file("review-contexts-1")))
+        return contexts, contexts.copy()
+
+    def check_response_event(self, stage, delivery, event, reviewer, contexts, records):
+        if stage in ("review", "recheck"):
+            c.require(reviewer is not None, "independent reviewer evidence is missing")
+        group_event(delivery, event, self.day["simulated"], reviewer=reviewer,
+                    contexts=contexts, blind=stage == "solve")
+        if stage == "solve":
+            by_id = {row["blind"]["question_id"]: row for row in records.values() if "blind" in row}
+            launched = c.instant(event["launch"]["launched_at"])
+            c.require(all(launched >= c.instant(by_id[key]["fixed_at"]) for key in delivery["input"]),
+                      "independent reviewer launched before the question was fixed")
+        elif stage in ("review", "recheck"):
+            for key in delivery["input"]["items"]:
+                row = records[key]
+                earlier = row["disclosure"]["disclosed_at"] if stage == "review" else row["review"]["received_at"]
+                c.require(c.instant(earlier) <= c.instant(event["sent_at"]), "review or recheck sent out of sequence")
+
+    @staticmethod
+    def evidence_error(stage, revision, group, error):
+        return {"stage": stage, "revision": revision, "group": group, "problem_id": None, "field": [],
+                "expected": "fixed input, original response, actual conversation and operation evidence",
+                "reason": str(error), "recoverable": False, "batch_stop": True}
+
+    def process_responses(self, action, stage, revision, events, corrected_events, *, validate=False):
+        original_record = self.state_file(f"{revision}-{stage}-correction-originals")
+        event_hashes = {group: c.file_record(c.json_bytes(event)) for group, event in events.items()}
+        if original_record.exists() and p.load(original_record) != event_hashes:
+            originals, pending, checked = {}, {}, {}
+            errors = [self.evidence_error(stage, revision, None, "original round changed after correction was requested")]
+        else:
+            originals, pending, checked, errors = self.response_round(stage, revision, events, corrected_events)
+        fatal_errors = [issue for issue in errors if issue.get("batch_stop")]
+        if validate:
+            return {"phase": "validation", "stage": stage, "revision": revision, "valid": not errors,
+                    "batch_stop": bool(fatal_errors), "correction_pending": list(pending), "errors": errors}
+        if fatal_errors:
+            for group, event in (corrected_events or {}).items():
+                if group in pending:
+                    group_errors = checked[group][2] if group in checked else fatal_errors
+                    responses.record_correction(self, stage, revision, group, event, group_errors)
+            return self.stop_response(action, stage, revision, events, fatal_errors[0]["reason"])
+        if errors and corrected_events is None:
+            if pending:
+                return {"phase": "correction-pending", "stage": stage, "revision": revision, "groups": list(pending)}
+            write(original_record, event_hashes)
+            prepared = {}
+            for group, (delivery, event, _, issues) in originals.items():
+                if issues:
+                    prepared[group] = responses.prepare(self, stage, revision, group, delivery, event, issues)
+                    write(responses.correction_path(self, stage, revision, group) / "issued.json",
+                          {"issued_at": c.now(), "delivery": c.digest(delivery)})
+            return {"phase": "correct", "stage": stage, "revision": revision, "groups": prepared}
+        if corrected_events is not None:
+            for group, event in corrected_events.items():
+                responses.record_correction(self, stage, revision, group, event, checked[group][2])
+        write(self.state_file(f"{revision}-{stage}-advancing"), {"stage": stage})
+        resolved = {}
+        blocked_authors = {}
+        for group, (event, output, issues) in checked.items():
+            if issues:
+                if stage == "author":
+                    # Prefer the original authored content for comparison if the correction did not succeed.
+                    _, original_event, original, _ = originals[group]
+                    blocked_authors[group] = (event["context_id"], responses.comparison_drafts(
+                        original_event, original, event, output,
+                    ))
+                continue
+            resolved[group] = {key: value for key, value in event.items()
+                               if key not in ("raw_output", "sent_prompt", "prompt_sha256")} | {"output": output}
+        if stage == "official":
+            return self.official(resolved)
+        if stage == "author":
+            return self.freeze(revision, resolved, blocked_authors)
+        if stage == "solve":
+            return self.seal(revision, resolved, rejected={
+                group: originals[group][1]["context_id"] for group in originals.keys() - resolved.keys()
+            })
+        return self.review(revision, resolved, stage, rejected=originals.keys() - resolved.keys())
+
+    def stop_response(self, action, stage, revision, events, reason):
+        write(self.state_file("unconfirmed-event"), {"phase": action, "revision": revision,
+              "responses": {group: c.file_record(c.json_bytes(event)) for group, event in events.items()}})
+        return self.hold(reason, stage=stage)
+
     def official(self, events):
         _, delivery, event = next(self.deliveries("official", 0, events))
         if event is None:
-            return self.hold("official scope unconfirmed")
+            return self.hold("official scope unconfirmed", stage="official")
         group_event(delivery, event, self.day["simulated"])
         scope = quality.official_scope(delivery["input"], event)
         write(self.state_file("official"), {"scope": scope, "event": event_item(event, None, event.get("observations", []))})
         if any(not row["confirmed"] for row in scope.values()):
-            return self.hold("official scope unconfirmed")
+            return self.hold("official scope unconfirmed", stage="official")
         return self.authoring(1, self.slots)
 
     def authoring(self, revision, targets, initial=None):
@@ -486,13 +636,16 @@ class Work:
             for number in targets
         }))
 
-    def freeze(self, revision, events):
+    def freeze(self, revision, events, blocked_authors=None):
         drafts = {}
         authors = {}
         previous = self.records(1, "reviewed") if revision == 2 else {}
         preceding = p.load(self.state_file("author-contexts-1")) if revision == 2 else []
         attempt = p.load(self.state_file("attempt"))["attempt_id"]
         for group, delivery, event in self.deliveries("author", revision, events):
+            blocked = (blocked_authors or {}).get(group)
+            if blocked is not None:
+                authors[group] = blocked[0].casefold()
             response = {} if event is None else event["output"]
             if event is not None:
                 group_event(delivery, event, self.day["simulated"])
@@ -500,7 +653,17 @@ class Work:
                 c.require(response.keys() <= delivery["input"].keys(), "unexpected authored slot")
             for number, item in delivery["input"].items():
                 if number not in response:
-                    drafts[number] = {"revision": revision, "state": "UNPRODUCED", "reason": "author output missing"}
+                    if blocked is not None and number in blocked[1]:
+                        # Retain comparable drafts with evidence from the event that supplied them.
+                        source, draft = blocked[1][number]
+                        drafts[number] = {
+                            "revision": revision, "state": "HELD", "reason": "author format correction failed",
+                            "format_hold": True, "author": event_item(source, draft, target=item),
+                        }
+                    else:
+                        drafts[number] = {"revision": revision, "state": "UNPRODUCED", "reason": "author output missing"}
+                        if blocked is not None:
+                            drafts[number]["format_hold"] = True
                     continue
                 drafts[number] = quality.freeze(self.request, self.slots[number], revision,
                                                  event_item(event, response[number], target=item),
@@ -511,7 +674,7 @@ class Work:
                             or any("shared_material" not in row or row["shared_material"] != members[0].get("shared_material")
                                    for row in members)):
                 for row in members:
-                    if "author" not in row:
+                    if "author" not in row or row.get("state") == "HELD":
                         continue
                     for key in ("shared_material", "question", "inclusion", "question_sha256", "blind", "mapping", "figures"):
                         row.pop(key, None)
@@ -526,12 +689,14 @@ class Work:
             group: {row["question_id"]: row for row in entries.values()} for group, entries in self.review_groups(blind).items()
         })
 
-    def seal(self, revision, events):
+    def seal(self, revision, events, rejected=None):
         frozen = self.records(revision, "frozen")
         contexts = set(p.load(self.state_file(f"author-contexts-{revision}")))
         if revision == 2:
             contexts.update(p.load(self.state_file("review-contexts-1")))
-        isolated = set()
+        rejected = rejected or {}
+        isolated = {context.casefold() for context in rejected.values()}
+        contexts.update(isolated)
         reviewers = {}
         identities = {row["blind"]["question_id"]: number for number, row in frozen.items() if "blind" in row}
         for group, delivery, event in self.deliveries("solve", revision, events):
@@ -548,7 +713,10 @@ class Work:
             for ident, number in by_id.items():
                 row = frozen[number]
                 if ident not in responses:
-                    row.update(state="HELD", reason="independent answer missing")
+                    row.update(state="HELD", reason="independent answer format correction failed" if group in rejected
+                               else "independent answer missing")
+                    if group in rejected:
+                        row["format_hold"] = True
                     continue
                 images = row["blind"].get("images", [])
                 if images and not media.seen(images, responses[ident]):
@@ -652,7 +820,7 @@ class Work:
         write(self.state_file("population"), population_evidence(shared, self.day))
         return self.deliver(phase, revision, prompts)
 
-    def review(self, revision, events, phase="review"):
+    def review(self, revision, events, phase="review", rejected=()):
         current = self.records(revision, "disclosed") if phase == "review" else self.records(1, "reviewed")
         if phase == "recheck":
             for key in self.records(2, "reviewed"):
@@ -673,6 +841,8 @@ class Work:
                     row["initial_comparison"] = row.pop("comparison")
                 if key not in response:
                     row.update(state="HELD", reason="quality or comparison evidence missing")
+                    if group in rejected:
+                        row.update(reason=f"{phase} format correction failed", format_hold=True)
                     continue
                 output = response[key]
                 if phase == "review":
@@ -705,14 +875,14 @@ class Work:
         history = self.history(revision, "reviewed")
         common = common_defect(history)
         if common:
-            return self.hold(common)
+            return self.hold(common, stage=phase)
         if revision == 1:
             failed = {key: row for key, row in current.items() if row["state"] == "FAIL"}
             for numbers in self.groups.values():
                 keys = [str(n) for n in numbers]
                 if any("author" in current.get(key, {}) for key in keys) and any(
                     current[key]["state"] != "PASS" for key in keys
-                ):
+                ) and not any(current[key].get("format_hold") for key in keys):
                     failed.update({key: current[key] for key in keys})
                 else:
                     for key in keys:
@@ -752,8 +922,8 @@ class Work:
                 rows[key].append(row)
         return rows
 
-    def hold(self, reason):
-        write(self.state_file("batch-hold"), {"reason": reason})
+    def hold(self, reason, stage=None):
+        write(self.state_file("batch-hold"), {"reason": reason} | ({"stage": stage} if stage else {}))
         return self.finish()
 
     def finish(self):
@@ -797,6 +967,10 @@ class Work:
         unconfirmed = self.state_file("unconfirmed-event")
         if unconfirmed.exists():
             report["unconfirmed_event"] = p.load(unconfirmed)
+        corrections = responses.summary(self)
+        stopped_stage = p.load(hold).get("stage") if hold.exists() else None
+        if corrections["requested"] or stopped_stage:
+            report["response_corrections"] = corrections | {"stopped_stage": stopped_stage}
         documents = {"inputs.json": c.json_bytes(report)}
         for number, revisions in rows.items():
             for row in revisions:
@@ -804,6 +978,8 @@ class Work:
                 for figure in question_groups.figures(row):
                     documents[figure["asset"]["file"]] = self.figure_bytes(figure)
         result = quality_summary(statuses, rows, reason)
+        if corrections["requested"] or stopped_stage:
+            write(self.state_file("response-corrections"), report["response_corrections"])
         if self.single:
             path = self.home / self.files["result"]
             p.atomic(path, result_archive(binding, result, documents))
@@ -887,6 +1063,9 @@ class Work:
     def submitted(self, receipt, counts):
         outcome = {"phase": "submitted", "receipt": receipt, "counts": counts,
                    "produced": c.file_record(read(self.home / "produced.json", 100 * c.MIB))}
+        correction_report = self.state_file("response-corrections")
+        if correction_report.exists():
+            outcome["response_corrections"] = p.load(correction_report)
         write(self.state_file("confirmed"), outcome)
         return outcome
 
@@ -916,20 +1095,48 @@ def comparison_access(official, output, event):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("action", choices=("start", "begin", "official", "freeze", "seal", "review", "recheck", "hold",
+    parser.add_argument("action", choices=("start", "begin", "validate", "official", "freeze", "seal", "review", "recheck", "hold",
                                              "send-result", "confirm-result",
                                              "send-completion", "send-evidence", "confirm-completion", "confirm-evidence"))
     parser.add_argument("input", type=Path)
     parser.add_argument("--revision", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--stage", choices=("official", "author", "solve", "review", "recheck"))
+    parser.add_argument("--corrected", type=Path)
     args = parser.parse_args()
+    if (args.action == "validate") != bool(args.stage):
+        parser.error("--stage is required only for validate")
+    # All CLI operations for a private workspace use the same lock.
+    if args.action == "start":
+        args.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = os.open(args.root, os.O_RDONLY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        execute(args)
+    finally:
+        os.close(directory)
+
+
+def event_files(folder):
+    events = {}
+    for path in sorted(folder.iterdir()):
+        c.require(path.suffix == ".json" and path.stem.isascii() and path.stem.isdigit(), "unexpected event file")
+        events[path.stem] = p.load(path, limit=JSON_LIMIT)
+    return events
+
+
+def require_skill_checkout(expected):
+    c.require(batch.checked_commit(require_clean=True) == expected, "fixed skill checkout changed")
+    changes = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all", "--",
+                                       "content", "catalog"], cwd=RESOURCES)
+    c.require(not changes, "fixed input and output schemas changed")
+
+
+def execute(args):
     if args.action == "start":
         c.require(not (args.root / "day.json").exists(), "existing verified publication")
         data = p.load(args.input)
         trust = data["trust"]
-        c.require(batch.checked_commit(require_clean=True) == trust["skill_sha"], "fixed skill checkout changed")
-        changes = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all", "--",
-                                           "content", "catalog"], cwd=RESOURCES)
-        c.require(not changes, "fixed input and output schemas changed")
+        require_skill_checkout(trust["skill_sha"])
         started, now = c.instant(data["started_at"]), c.instant(c.now())
         c.require(started <= now and started.astimezone(JST).date() == now.astimezone(JST).date(),
                   "production start is not on the current JST day")
@@ -951,30 +1158,35 @@ def main():
         return
     work = next_request(args.root)
     c.require(work is not None, "no pending request")
-    actions = {"official": work.official, "freeze": work.freeze, "seal": work.seal,
-               "review": work.review, "recheck": work.review}
-    if args.action in actions:
+    if not work.day["simulated"]:
+        require_skill_checkout(work.request["skill_sha"])
+    stages = {"official": "official", "freeze": "author", "seal": "solve", "review": "review", "recheck": "recheck"}
+    if args.action in stages or args.action == "validate":
+        stage = args.stage or stages[args.action]
+        revision = 0 if stage == "official" else 2 if stage == "recheck" else args.revision
+        validating = args.action == "validate"
+        # A repeated or out-of-order command must never overwrite a completed stage or submission.
+        if not validating:
+            work.require_response_stage(stage, revision)
         events = {}
-        for path in args.input.iterdir():
-            c.require(path.suffix == ".json" and path.stem.isascii() and path.stem.isdigit(), "unexpected event file")
-            events[path.stem] = p.load(path, limit=JSON_LIMIT)
         try:
-            if args.action == "official":
-                value = work.official(events)
-            elif args.action == "recheck":
-                value = work.review(2, events, phase="recheck")
+            events = event_files(args.input)
+            corrected = event_files(args.corrected) if args.corrected is not None else None
+            value = work.process_responses(args.action, stage, revision, events, corrected, validate=validating)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as error:
+            if validating:
+                value = {"phase": "validation", "stage": stage, "revision": revision, "valid": False,
+                         "batch_stop": True, "errors": [work.evidence_error(stage, revision, None, error)]}
             else:
-                value = actions[args.action](args.revision, events)
-        except (ValueError, KeyError, TypeError, AttributeError, RuntimeError) as error:
-            write(work.state_file("unconfirmed-event"), {"phase": args.action, "revision": args.revision,
-                "responses": {group: c.file_record(c.json_bytes(event)) for group, event in events.items()}})
-            value = work.hold(str(error))
+                value = work.stop_response(args.action, stage, revision, events, str(error))
     else:
         data = p.load(args.input)
         if args.action == "begin":
             value = work.start(data)
         elif args.action == "hold":
-            value = work.hold(data["reason"])
+            c.require(not work.state_file("prepared").exists(), "result already prepared")
+            c.require(data.get("stage") is None or data["stage"] in stages.values(), "unknown stopped stage")
+            value = work.hold(data["reason"], stage=data.get("stage"))
         else:
             method, kind = args.action.split("-", 1)
             value = {"send": work.send, "confirm": work.confirm}[method](kind, data)

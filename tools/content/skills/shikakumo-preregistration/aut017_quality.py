@@ -4,13 +4,12 @@ import re
 import uuid
 
 import batch
+import aut017_contract as contracts
 import contract as c
 from aut017_input import Capacity, PNG_REQUIRED, schema, validate_markdown
 import aut017_media as media
+from aut017_media import review_images
 import aut017_groups as groups
-
-STATUSES = {"PASS", "FAIL", "NOT_CHECKED"}
-
 
 class UntrustedReview(ValueError):
     pass
@@ -55,15 +54,8 @@ def blind_input(question):
 
 
 def seal(blind, envelope):
-    answer = envelope["output"]
-    fields = ("question_id", "ids", "concerns", "images_seen") if "images" in blind else ("question_id", "ids", "concerns")
-    check_shape(answer, fields, "independent answer fields")
-    ids = answer["ids"]
-    c.require(answer["question_id"] == blind["question_id"] and isinstance(ids, list)
-              and all(isinstance(ident, str) for ident in ids) and len(ids) == len(set(ids))
-              and set(ids) <= {row["id"] for row in blind["choices"]}
-              and isinstance(answer["concerns"], list) and all(map(c.text, answer["concerns"])),
-              "independent answer binding")
+    error = next(contracts.violations(contracts.solve_schema(blind), envelope["output"]), None)
+    c.require(error is None, "independent answer binding")
     return {"input": blind, "response": envelope, "sha256": c.digest(envelope), "fixed_at": c.now()}
 
 
@@ -77,7 +69,7 @@ def valid_review(review, has_images=False, grouped=False):
     c.require(isinstance(rows, list) and len(rows) == len(required), "required quality checks")
     for row in rows:
         check_shape(row, ("check_code", "result", "findings", "evidence"), "quality check fields")
-        c.require(row["result"] in STATUSES, "unknown quality check status")
+        c.require(row["result"] in contracts.CHECK_RESULTS, "unknown quality check status")
     c.require({row["check_code"] for row in rows} == required and batch.review_text_valid(review), "quality evidence")
     c.require(isinstance(review["major_defects"], list) and len(review["major_defects"]) <= 100,
               "major defects shape")
@@ -118,7 +110,7 @@ def official_scope(requested, event):
         fixed = ref["fixed"]
         row = event["output"][ident]
         check_shape(row, ("status", "complete", "range", "method", "basis", "items"), "official scope response")
-        c.require(row["status"] in ("PUBLISHED", "NOT_PUBLISHED", "UNVERIFIED", "UNAVAILABLE")
+        c.require(row["status"] in contracts.OFFICIAL_STATUSES
                   and all(c.text(row[k]) for k in ("range", "method", "basis"))
                   and isinstance(row["items"], dict), "official scope evidence")
         all_items = fixed.get("verification_mode") == "ALL"
@@ -222,12 +214,6 @@ def review_input(record, request, slot, catalog, peers=None):
           "media_assets": [figure["asset"] for figure in record["figures"]]} if question["media"] else {}) | (
         {"group_review": peers, "shared_material": record["shared_material"],
          "shared_source": record["author"]["output"]["shared_material"]} if grouped else {})
-
-
-def review_images(prompt):
-    return [image for key in ("blind", "disclosure") for image in prompt.get(key, {}).get("images", [])] + [
-        image for peer in prompt.get("group_review", []) for image in peer["images"]
-    ]
 
 
 def evaluate_review(record, event, catalog, prompt=None):
@@ -399,7 +385,7 @@ def evaluate_comparison(matches, published, event, proofs=None):
         c.require(output["official"].keys() == published.keys(), "official reference coverage")
         for ident, ref in published.items():
             official_check(ref, output["official"][ident], event, verdicts)
-        c.require(all(result in {"CLEAR", "FOUND", "NOT_CHECKED"} for result in verdicts), "comparison status")
+        c.require(all(result in contracts.COMPARISON_RESULTS for result in verdicts), "comparison status")
     except (KeyError, TypeError, AttributeError, ValueError) as error:
         return record | {"state": "HELD", "reason": f"comparison unconfirmed: {error}"}
     if "FOUND" in verdicts:

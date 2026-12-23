@@ -69,3 +69,9 @@ def presentation(question, figures, *, shared_visible=False):
 
 def seen(images, output):
     return output.get("images_seen") == {row["code"]: row["sha256"] for row in images}
+
+
+def review_images(prompt):
+    return [image for key in ("blind", "disclosure") for image in prompt.get(key, {}).get("images", [])] + [
+        image for peer in prompt.get("group_review", []) for image in peer["images"]
+    ]
