@@ -11,6 +11,7 @@ use GuzzleHttp\Psr7\Request;
 /** Read-only AUT preservation during a held staging deployment window. No issuance or registration. */
 final class StagingAutPreservation
 {
+    private const RESULT_NAME = '~\Aaut018-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}-result\.zip\z~';
     private string $private;
     private string $output;
     private ?DriveSettings $settings = null;
@@ -212,11 +213,12 @@ final class StagingAutPreservation
         return $meta;
     }
 
-    private function listing(string $parent): array
+    private function listing(string $parent, ?array $submissions): array
     {
         self::need(DriveSettings::validId($parent));
+        $fields = $submissions === null ? 'id' : 'id,name';
         $query = ['q' => "'$parent' in parents and trashed = false",
-            'fields' => 'nextPageToken,incompleteSearch,files(id)', 'pageSize' => 100];
+            'fields' => "nextPageToken,incompleteSearch,files($fields)", 'pageSize' => 100];
         $files = [];
         $seen = [];
         for ($page = 0; $page < $this->settings->maxPages(); $page++) {
@@ -224,11 +226,13 @@ final class StagingAutPreservation
             self::need(($data['incompleteSearch'] ?? false) === false && is_array($data['files'] ?? null));
             foreach ($data['files'] as $file) {
                 self::need(DriveSettings::validId($file['id'] ?? '') && !isset($files[$file['id']]));
-                $files[$file['id']] = true;
+                // The fenced DB snapshot identifies the AUT-018 results that belong to the deployment.
+                $files[$file['id']] = $submissions === null || isset($submissions[$file['id']])
+                    || preg_match(self::RESULT_NAME, $file['name'] ?? '') !== 1;
             }
             if (!isset($data['nextPageToken'])) {
                 ksort($files);
-                return array_keys($files);
+                return array_keys(array_filter($files));
             }
             $token = $data['nextPageToken'];
             self::need(is_string($token) && $token !== '' && !isset($seen[$token]));
@@ -238,7 +242,7 @@ final class StagingAutPreservation
         throw new RuntimeException();
     }
 
-    private function remote(bool $capture): array
+    private function remote(bool $capture, ?array $submissions = null): array
     {
         if (!file_exists($this->private . '/drive.json')) {
             // AUT state without its transport configuration cannot be preserved faithfully.
@@ -288,7 +292,7 @@ final class StagingAutPreservation
             $folder = $this->metadata($parent);
             self::need($folder['mimeType'] === 'application/vnd.google-apps.folder'
                 && $folder['parents'] === [$this->settings->id('exchange_folder_id')]);
-            $folders[$parent] = $this->listing($parent);
+            $folders[$parent] = $this->listing($parent, $submissions);
             foreach ($folders[$parent] as $id) {
                 $ids[$id] = $parent;
             }
@@ -313,7 +317,7 @@ final class StagingAutPreservation
                 $bytes = self::encode($sheets);
             } else {
                 self::need(!str_starts_with($meta['mimeType'], 'application/vnd.google-apps.'));
-                if (str_starts_with($meta['name'] ?? '', 'aut017-')
+                if ((str_starts_with($meta['name'] ?? '', 'aut017-') || isset($submissions[$id]))
                     && ctype_digit($meta['size'] ?? '') && (float)$meta['size'] > $this->settings->maxBytes()
                 ) {
                     $result['files'][$id] = ['metadata' => $meta, 'state' => 'UNCONFIRMED', 'reason' => 'capacity'];
@@ -351,12 +355,13 @@ final class StagingAutPreservation
         }
         // Detect additions, removals and moves during the capture, not only changes to known files.
         foreach ($folders as $parent => $files) {
-            self::need($this->listing($parent) === $files);
+            self::need($this->listing($parent, $submissions) === $files);
         }
+
         return $result;
     }
 
-    public function run(bool $capture, bool $deployed = false): void
+    public function run(bool $capture, bool $deployed = false, ?array $submissions = null): void
     {
         $this->admitted();
         if ($capture) {
@@ -366,7 +371,7 @@ final class StagingAutPreservation
             $environment = json_decode(file_get_contents($this->private . '/environment.json'), true, flags: JSON_THROW_ON_ERROR);
             $rules = array_intersect_key($environment, array_flip(['AUT_QUALITY_APPROVED_RULE', 'AUT_QUALITY_APPROVED_RULE_V2']));
             self::put($this->output . '/quality-rules.json', self::encode($rules));
-            $remote = $this->remote(true);
+            $remote = $this->remote(true, $submissions);
             self::need($this->sources() === $sources);
             self::put($this->output . '/inventory.json', self::encode(['rules' => $rules, 'sources' => $sources, 'local' => $local, 'remote' => $remote]));
         } else {
@@ -385,7 +390,7 @@ final class StagingAutPreservation
                 $saved = array_filter($saved, $original, ARRAY_FILTER_USE_KEY);
                 $current = array_filter($current, $original, ARRAY_FILTER_USE_KEY);
             }
-            self::need($saved === $current && $record['remote'] === $this->remote(false));
+            self::need($saved === $current && $record['remote'] === $this->remote(false, $submissions));
             foreach ($record['remote']['files'] ?? [] as $file) {
                 if (($file['state'] ?? '') === 'UNCONFIRMED') {
                     continue;
@@ -420,7 +425,9 @@ try {
     require_once __DIR__ . '/DriveHttp.php';
     require_once $root . '/config/environment.php';
     $preservation = new StagingAutPreservation($root);
-    $preservation->run($argv[1] === 'capture', deployed: $argv[1] === 'verify-deployed');
+    $input = stream_get_contents(STDIN);
+    $submissions = json_decode($input === '' ? 'null' : $input, true, flags: JSON_THROW_ON_ERROR);
+    $preservation->run($argv[1] === 'capture', deployed: $argv[1] === 'verify-deployed', submissions: $submissions);
     ob_end_clean();
     echo "OK AUT originals preserved and generation matched\n";
 } catch (Throwable) {

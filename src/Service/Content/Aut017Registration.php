@@ -54,7 +54,7 @@ final class Aut017Registration
                 'aut017_attempt_conflict',
             );
         }
-        $received = $artifacts['evidence'];
+        $received = $artifacts['result'] ?? $artifacts['evidence'];
         $artifacts['verified'] = $verified !== null;
         $counts = $verified['counts'] ?? null;
         $errors = $verified['errors'] ?? [];
@@ -323,29 +323,20 @@ final class Aut017Registration
             }
         }
         $group = $members[0]['group'] ?? null;
-        $counts = ['questions' => count($members), 'exam_questions' => count($members)];
-        if ($group !== null) {
-            QueueDocument::check(array_column($group['members'], 'question') === array_column(
+        QueueDocument::check(
+            $group === null || array_column($group['members'], 'question') === array_column(
                 array_column($members, 'question'),
                 'local_id',
-            ), 'aut017_group_registration');
-            $counts += ['question_groups' => 1, 'group_members' => count($members)];
-        }
-        $document = [
-            'manifest' => [
-                'package_id' => $binding['attempt_id'],
-                'schema_version' => $group === null ? '1.0' : '1.1',
-                'created_at' => $binding['started_at'],
-                'created_by' => 'shikakumo-preregistration', 'files' => ['content.json', ...array_keys($images)],
-                'expected_counts' => $counts + ($assets === [] ? [] : ['media_assets' => count($assets)]),
-            ],
-            'questions' => array_column($members, 'question'),
-            'exam_questions' => array_column($members, 'inclusion'),
-        ] + ($group === null ? [] : ['question_groups' => [$group]])
-          + ($assets === [] ? [] : ['media_assets' => array_values($assets)]);
-        $package = ImportPackage::validateFiles(
-            ['content.json' => self::encode($document)] + $images,
-            allowGroups: $group !== null,
+            ),
+            'aut017_group_registration',
+        );
+        $package = Aut017Archive::projectContent(
+            $binding,
+            array_column($members, 'question'),
+            array_column($members, 'inclusion'),
+            $group === null ? null : [$group],
+            array_values($assets),
+            $images,
         );
         $plan = new ImportPlan(
             $db,

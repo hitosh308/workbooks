@@ -11,6 +11,7 @@ import secrets
 import shutil
 import struct
 import subprocess
+import tarfile
 import time
 import sys
 from zipfile import ZipFile
@@ -32,7 +33,16 @@ database = "heibon-salaryman_workbooks_stg"
 restore_db = "heibon-salaryman_workbooks_rst"
 origin = "https://staging-shikakumo.heibon-salaryman.com"
 deployed_sha = "d78de6a6e2685dd93ebc381cb9c4f698ce1edf24"
+historical_releases = [
+    "aa4bae62d07c69f6a142611531e9701736656599",
+    "246df400b77336226793b35a5d11117cc426cd9c",
+    "43dcfaec146e2995d0604f67fbc8022adda977ce",
+]
 os.environ["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
+
+for revision in historical_releases:
+    present = subprocess.run(["git", "-C", source, "cat-file", "-e", f"{revision}^{{commit}}"], capture_output=True)
+    assert present.returncode == 0, f"The staging archive suite requires historical commit {revision} in the checkout."
 
 
 def run(*args, payload=None):
@@ -721,13 +731,21 @@ sql(f"""
             'publication',JSON_OBJECT('zip_original',JSON_OBJECT('size',{len(extra_bytes)},'sha256Checksum','{extra_digest}'))),
         'ISSUING' FROM aut_jobs WHERE request_uuid='{job_id}';
 """.encode())
-# Preserve a confirmed AUT-018 original with no queue reference in the same backup.
+# Preserve a confirmed AUT-018 issue and retained result with no queue reference in the same backup.
 single_job = "61dd3033-c447-4e82-be4d-5b77b5249c8c"
 single_bytes = b"single request publication fixture"
 single_digest = hashlib.sha256(single_bytes).hexdigest()
 single_path = drive_work / f"aut017-{single_digest}.zip"
 single_path.write_bytes(single_bytes)
 single_path.chmod(0o600)
+with BytesIO() as buffer:
+    with ZipFile(buffer, "w") as archive:
+        archive.writestr("manifest.json", json.dumps({"format": "aut018-result-1"}))
+    single_result = buffer.getvalue()
+single_result_hash = hashlib.sha256(single_result).hexdigest()
+single_result_path = drive_work / f"in-aut017-{single_result_hash}.zip"
+single_result_path.write_bytes(single_result)
+single_result_path.chmod(0o600)
 sql(f"""
     INSERT INTO aut_jobs(request_uuid,reservation_group_uuid,profile_id,scheduled_on,question_count,
         issued_revision_id,issued_conditions,status)
@@ -736,10 +754,13 @@ sql(f"""
             'day_sha256','{single_digest}','publication_kind','nightly','publication_sequence',1,
             'confirmed_at','2025-10-01T19:00:00.000000Z',
             'entry',JSON_OBJECT('request_uuid','{single_job}'),
+            'closed',JSON_OBJECT('check',JSON_OBJECT('state','UNCONFIRMED')),
+            'receipt_waiting',JSON_OBJECT('result',JSON_OBJECT('size',{len(single_result)},
+                'sha256Checksum','{single_result_hash}')),
             'publication',JSON_OBJECT(
                 'zip_original',JSON_OBJECT('size',{len(single_bytes)},'sha256Checksum','{single_digest}'),
                 'zip_file',JSON_OBJECT('size',{len(single_bytes)},'sha256Checksum','{single_digest}'))),
-        'COMPLETED_ZERO' FROM aut_jobs WHERE request_uuid='{job_id}';
+        'ABANDONED' FROM aut_jobs WHERE request_uuid='{job_id}';
 """.encode())
 catalog_record = backup("manual")
 catalog_id = catalog_record["backup_id"]
@@ -757,6 +778,9 @@ assert (restored_catalog / issue_path.relative_to(sandbox)).read_bytes() == issu
 assert aut_record["files"][extra_path.name] == extra_digest
 assert aut_record["files"][single_path.name] == single_digest
 assert (restored_catalog / single_path.relative_to(sandbox)).read_bytes() == single_bytes
+assert aut_record["files"][single_result_path.name] == single_result_hash
+restored_single_result = restored_catalog / single_result_path.relative_to(sandbox)
+assert restored_single_result.read_bytes() == single_result
 assert (restored_catalog / extra_path.relative_to(sandbox)).read_bytes() == extra_bytes
 assert not (restored_catalog / temporary.relative_to(sandbox)).exists()
 assert (restored_catalog / figure_path.relative_to(sandbox)).read_bytes() == figure
@@ -805,6 +829,10 @@ restored_evidence.write_bytes(b"altered evidence")
 altered = subprocess.run(isolated_aut_command, cwd=root, env=isolated_aut_env, capture_output=True)
 assert altered.returncode != 0 and b"aut017_backup_mismatch" in altered.stdout + altered.stderr
 restored_evidence.write_bytes(figure_evidence)
+restored_single_result.write_bytes(b"altered single result")
+altered = subprocess.run(isolated_aut_command, cwd=root, env=isolated_aut_env, capture_output=True)
+assert altered.returncode != 0 and b"aut017_backup_mismatch" in altered.stdout + altered.stderr
+restored_single_result.write_bytes(single_result)
 sql(f"UPDATE aut_jobs SET question_count=2 WHERE request_uuid='{job_id}'".encode(), name=restore_db, client="restore")
 changed = subprocess.run(isolated_aut_command, cwd=root, env=isolated_aut_env, capture_output=True)
 assert changed.returncode != 0 and b"aut017_backup_mismatch" in changed.stdout + changed.stderr
@@ -813,6 +841,7 @@ sql(f"DELETE FROM aut_jobs WHERE request_uuid IN ('{extra_job}','{single_job}');
     f"WHERE request_uuid='{job_id}'".encode())
 extra_path.unlink()
 single_path.unlink()
+single_result_path.unlink()
 print("PASS staging generation 25 archive: catalog, registered PNG, AUT evidence PNG, and altered file rejection")
 
 # An orphan from an interrupted registration must stop both backup and the coordinator.
@@ -934,22 +963,79 @@ run_id = "deploy-run-20261218T000000Z-0123456789abcdef.json"
 write_json(pending, {"target": target, "run_id": run_id})
 metadata = {key: evidence[key] for key in ("name", "version", "id", "sha256Checksum", "mimeType")}
 metadata.update(parents=[evidence["parent"]], size=str(evidence["size"]))
+
+
+def add_verified_receipt(request_id, publication_format, original):
+    attempt = request_id
+    production_date = "2025-10-04" if publication_format == "aut018-request-1" else "2025-10-03"
+    orig = {"size": len(issue_bytes), "sha256Checksum": issue_digest}
+    issued = {"format": publication_format, "environment": "staging", "production_date": production_date,
+              "day_sha256": issue_digest, "publication": {"zip_original": orig}}
+    if publication_format == "aut018-request-1":
+        issued["publication"]["zip_file"] = orig
+        issued["confirmed_at"] = "2025-10-02T19:00:00Z"
+    else:
+        queue = b"retained queue fixture"
+        queue_hash = hashlib.sha256(queue).hexdigest()
+        queue_path = drive_work / f"aut017-{queue_hash}.json"
+        queue_path.write_bytes(queue)
+        queue_path.chmod(0o600)
+        issued["confirmed_at"] = "2025-10-02T19:00:00Z"
+        issued["queue_file"] = {"size": len(queue), "sha256Checksum": queue_hash}
+        issued["publication"]["queue_original"] = issued["queue_file"]
+    role = "result" if publication_format == "aut018-request-1" else "evidence"
+    artifacts = {role: original, "verified": True, "production": {
+        "size": len(production_bytes), "sha256Checksum": production_sha}}
+    result = {"aut017": "aut017-registration-1", "request_id": request_id,
+              "environment": "staging", "artifacts": artifacts}
+
+    def json_sql(value):
+        return f"CAST(CONVERT(0x{json.dumps(value).encode().hex()} USING utf8mb4) AS JSON)"
+
+    sql(f"""
+        INSERT INTO aut_registration_results(package_id,request_id,zip_sha256,status,actor,processed_at,duration_ms,result)
+        VALUES ('{attempt}','{request_id}',UNHEX('{original['sha256Checksum']}'),'HELD','content-drive',
+            UTC_TIMESTAMP(6),1,{json_sql(result)});
+        SET @receipt=LAST_INSERT_ID();
+        INSERT INTO aut_jobs(request_uuid,reservation_group_uuid,profile_id,scheduled_on,question_count,
+            issued_revision_id,issued_conditions,status,registration_result_id)
+        SELECT '{request_id}','{request_id}',profile_id,'{production_date}',1,issued_revision_id,
+            {json_sql(issued)},'COMPLETED_ZERO',@receipt FROM aut_jobs WHERE request_uuid='{job_id}';
+        SET @job=LAST_INSERT_ID();
+        INSERT INTO aut_job_attempts(job_id,attempt_uuid,attempt_no,status,artifacts)
+        VALUES (@job,'{attempt}',1,'COMPLETED_ZERO',{json_sql(artifacts)});
+        UPDATE aut_jobs SET adopted_attempt_id=LAST_INSERT_ID() WHERE id=@job;
+    """.encode())
+
+
+legacy_received = "cbc63013-c3b4-4e7b-b1f0-82dab5783394"
+legacy_evidence = evidence | {"id": "fixtureLegacyReceipt", "name": f"aut017-{legacy_received}-evidence.zip"}
+add_verified_receipt(legacy_received, "aut017-day-1", legacy_evidence)
+
+
+def stage_historical_sources(revision):
+    with tarfile.open(fileobj=BytesIO(run("git", "-C", source, "archive", revision, "src"))) as tree:
+        tree.extractall(root, filter="data")
+
+
 with (private / "deploy.lock").open("r+b") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     settings_cmd = ["bash", "-c", 'exec 3<&"$1"; shift; exec "$@"', "test", str(lock.fileno()), "php",
-                    private / f"deploy-tools-{target}/deploy-staging-settings.php", "preserved",
-                    catalog_head, target, run_id]
+                    private / f"deploy-tools-{target}/deploy-staging-settings.php"]
 
-    def check_submissions(observed, phase=None, state=None):
-        write_json(supplement / "inventory.json", {"remote": {"folders": {evidence["parent"]: [evidence["id"]]},
-            "files": {evidence["id"]: {"metadata": observed, "state": state}}}})
-        checked = subprocess.run(settings_cmd, cwd=root, pass_fds=(lock.fileno(),),
+    def check_submissions(observed, phase=None, state=None, *, others=None, action="preserved"):
+        files = {evidence["id"]: {"metadata": observed, "state": state}} | (others or {})
+        write_json(supplement / "inventory.json", {"remote": {"folders": {evidence["parent"]: list(files)},
+            "files": files}})
+        command = [*settings_cmd, action, catalog_head, target, run_id]
+        checked = subprocess.run(command, cwd=root, pass_fds=(lock.fileno(),),
                                  input=b"null", capture_output=True,
                                  env=os.environ | {"WORKBOOKS_DEPLOY_LOCK_FD": "3"})
         check = json.loads(checked.stdout)
         assert (checked.returncode == 0) == (phase is None), check
         if phase is not None:
             assert check["phase"] == phase, check
+        return check
 
     check_submissions(metadata)
     check_submissions(metadata | {"version": "8"}, "aut_external_unconfirmed")
@@ -957,10 +1043,77 @@ with (private / "deploy.lock").open("r+b") as lock:
     set_comparison(comparison | {"missing": "completion"})
     check_submissions(metadata, "aut_unresolved_requests")
     set_comparison(comparison)
+    expected_snapshot = check_submissions(metadata, action="snapshot")
+    current_sources = sandbox / "current-src"
+    (root / "src").rename(current_sources)
+    try:
+        for revision in historical_releases:
+            stage_historical_sources(revision)
+            try:
+                old_package = root / "src/Service/Drive/Aut017Package.php"
+                assert "const SINGLE" not in old_package.read_text()
+                assert check_submissions(metadata, action="snapshot") == expected_snapshot, revision
+            finally:
+                shutil.rmtree(root / "src")
+    finally:
+        current_sources.rename(root / "src")
+    print("PASS staging snapshots using the installed classes from PRs #173, #174 and #175 with legacy receipts")
+
+    adopted = "73a387eb-63ea-4b8d-a56a-dbc574dd9b6f"
+    accepted_result = {"id": "fixtureAcceptedResult", "parent": evidence["parent"], "version": "4",
+                       "name": f"aut018-{adopted}-result.zip", "mimeType": "application/zip",
+                       "size": len(single_result), "sha256Checksum": single_result_hash}
+    single_result_path.write_bytes(single_result)
+    single_result_path.chmod(0o600)
+    add_verified_receipt(adopted, "aut018-request-1", accepted_result)
+    accepted_metadata = {key: accepted_result[key] for key in ("name", "version", "id", "sha256Checksum", "mimeType")}
+    accepted_metadata.update(parents=[accepted_result["parent"]], size=str(accepted_result["size"]))
+    late_id = "fixtureLateResult"
+    late = {"id": late_id, "name": f"aut018-{single_job}-result.zip", "parents": [evidence["parent"]]}
+    sql(f"""
+        INSERT INTO aut_jobs(request_uuid,reservation_group_uuid,profile_id,scheduled_on,question_count,
+            issued_revision_id,issued_conditions,status)
+        SELECT '{single_job}','{single_job}',profile_id,'2025-10-02',1,issued_revision_id,
+            JSON_OBJECT('format','aut018-request-1','environment','staging','production_date','2025-10-02',
+                'day_sha256','{issue_digest}','closed',JSON_OBJECT('check',JSON_OBJECT('state','ABSENT')),
+                'publication',JSON_OBJECT('zip_original',JSON_OBJECT('size',{len(issue_bytes)},
+                    'sha256Checksum','{issue_digest}'))),
+            'ABANDONED' FROM aut_jobs WHERE request_uuid='{job_id}';
+    """.encode())
+    late_files = {late_id: {"metadata": late, "state": "UNCONFIRMED"}}
+    receipt_id = accepted_result["id"]
+    check_submissions(metadata, others=late_files | {receipt_id: {"metadata": accepted_metadata}})
+    for field, value in {"id": "otherId", "version": "5", "name": late["name"], "parents": ["otherParent"],
+                         "mimeType": "application/json", "size": "1", "sha256Checksum": "e" * 64}.items():
+        altered = {receipt_id: {"metadata": accepted_metadata | {field: value}}}
+        check_submissions(metadata, "aut_external_unconfirmed", others=late_files | altered)
+    check_submissions(metadata, "aut_external_unconfirmed", others=late_files)
+    sql(f"""
+        SET @job=(SELECT id FROM aut_jobs WHERE request_uuid='{adopted}');
+        UPDATE aut_jobs SET adopted_attempt_id=NULL,registration_result_id=NULL WHERE id=@job;
+        DELETE FROM aut_job_attempts WHERE job_id=@job;
+        DELETE FROM aut_jobs WHERE id=@job OR request_uuid='{single_job}';
+        DELETE FROM aut_registration_results WHERE request_id='{adopted}';
+    """.encode())
+    single_result_path.unlink()
+    print("PASS staging inventory checks all adopted AUT-018 result metadata and permits a late unadopted result")
 
 pending.unlink()
 (private / "write-window").unlink()
 shutil.rmtree(supplement)
+
+# The deploy coordinator stages the target tools while the preflight still autoloads the PR #175 sources.
+git("merge", "--ff-only", "origin/main")
+current_sources = sandbox / "current-src"
+(root / "src").rename(current_sources)
+stage_historical_sources(historical_releases[-1])
+git("add", "-A", "src")
+catalog_head = fixture_commit()
+shutil.rmtree(root / "src")
+current_sources.rename(root / "src")
+git("add", "-A", "src")
+target = next_target()
+sql(f"UPDATE aut_system_settings SET skill_version='{catalog_head}' WHERE id=1".encode())
 aut_rows = b"SELECT * FROM aut_jobs ORDER BY id; SELECT * FROM aut_profiles; SELECT * FROM aut_profile_revisions;"
 before_rows = sql(aut_rows)
 result = auto("wait", extra_env={"SHIKAKUMO_OWNER_STOP_CONFIRMED": "caller-value-ignored"})

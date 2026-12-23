@@ -167,15 +167,19 @@ final class Aut017Publication
                 $nightly = [];
                 foreach ($groups as $group) {
                     $leader = reset($group);
-                    if ($retryOnly && in_array('ISSUING', array_column($group, 'job_status'), true)) {
+                    if (
+                        $retryOnly && ($leader['format'] ?? null) === Aut017Package::DAY
+                        && in_array('ISSUING', array_column($group, 'job_status'), true)
+                    ) {
                         return ['fixed' => $group, 'enabled' => (bool)$system['enabled']];
                     }
                     if (($leader['publication_kind'] ?? Aut017Jobs::NIGHTLY) === Aut017Jobs::NIGHTLY) {
                         $nightly = $group;
                     }
                 }
-                if ($nightly !== []) {
-                    if (!$retryOnly && reset($nightly)['format'] === Aut017Package::SINGLE) {
+                $nightlyFormat = reset($nightly)['format'] ?? null;
+                if ($nightly !== [] && (!$retryOnly || $nightlyFormat === Aut017Package::DAY)) {
+                    if ($nightlyFormat === Aut017Package::SINGLE) {
                         Aut017Jobs::requireSingleReservation($rows, null);
                     }
 
@@ -294,6 +298,7 @@ final class Aut017Publication
             $closed = $date === null ? $this->jobs->latestPublication($this->date) : null;
             if (
                 $closed !== null && $closed['scheduled_on'] < $this->date && $closed['status'] === 'ABANDONED'
+                && (Aut017Jobs::conditions($closed)['format'] ?? null) === Aut017Package::DAY
                 && !isset(Aut017Jobs::conditions($closed)['confirmed_at'])
             ) {
                 $date = $closed['scheduled_on'];
@@ -660,6 +665,26 @@ final class Aut017Publication
         $conditions = Aut017Jobs::conditions($leader);
         $this->requireRetainedDistribution($conditions);
         $recovery = $conditions['recovery_check'] ?? $conditions['closed']['check'] ?? [];
+        if (
+            $kind === 'zip' && $conditions['format'] === Aut017Package::SINGLE
+            && $leader['status'] === 'ABANDONED' && !isset($conditions['confirmed_at'])
+        ) {
+            $publication = $conditions['publication'];
+            $original = Aut017Package::descriptor($publication['zip_original'] ?? null);
+            $base = $publication['zip_base'];
+            if (self::transferred($original, $base, $remote)) {
+                return;
+            }
+            Aut017DriveCheck::requireMatch(
+                'previous-distribution',
+                'aut017-requests',
+                $base,
+                $remote,
+                'aut017_distribution_unconfirmed',
+            );
+
+            return;
+        }
         $expected = $leader['status'] === 'ABANDONED' && !isset($conditions['confirmed_at'])
             ? (($recovery['state'] ?? null) === 'ABSENT' ? $recovery['remote'][$kind] ?? null : null)
             : ($kind === 'zip' ? $conditions['publication']['zip_file'] ?? null : $conditions['queue_file'] ?? null);

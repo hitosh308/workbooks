@@ -52,21 +52,34 @@ function checkStagingSubmissions(string $private, array $submissions): void
 {
     $inventory = QueueDocument::read($private . '/deploy-aut/inventory.json', 16777216);
     $remote = $inventory['remote'] ?? [];
+    $required = array_filter(
+        $submissions,
+        static fn(array $original): bool => str_starts_with($original['name'] ?? '', 'aut018-'),
+    );
     foreach ($remote['files'] ?? [] as $id => $file) {
-        requireStagingSettings(($file['state'] ?? null) !== 'UNCONFIRMED', 'aut_external_unconfirmed');
         $metadata = $file['metadata'];
-        if (!str_starts_with($metadata['name'], 'aut017-')
-            || !isset($remote['folders'][$metadata['parents'][0] ?? ''])) {
+        $adoptedResult = isset($required[$id]);
+        if (!$adoptedResult && str_starts_with($metadata['name'], 'aut018-')) {
+            continue;
+        }
+        requireStagingSettings(($file['state'] ?? null) !== 'UNCONFIRMED', 'aut_external_unconfirmed');
+        if (
+            !$adoptedResult && (!str_starts_with($metadata['name'], 'aut017-')
+            || !isset($remote['folders'][$metadata['parents'][0] ?? '']))
+        ) {
             continue;
         }
         $original = $submissions[$id] ?? [];
-        requireStagingSettings(($original['name'] ?? null) === $metadata['name']
+        requireStagingSettings(($original['id'] ?? null) === $id && ($metadata['id'] ?? null) === $id
+            && ($original['name'] ?? null) === $metadata['name']
             && [$original['parent'] ?? null] === $metadata['parents']
             && ($original['mimeType'] ?? null) === $metadata['mimeType']
             && ($original['version'] ?? null) === $metadata['version']
             && ($original['sha256Checksum'] ?? null) === ($metadata['sha256Checksum'] ?? null)
             && (string)($original['size'] ?? '') === ($metadata['size'] ?? null), 'aut_external_unconfirmed');
+        unset($required[$id]);
     }
+    requireStagingSettings($required === [], 'aut_external_unconfirmed');
 }
 
 ini_set('display_errors', '0');

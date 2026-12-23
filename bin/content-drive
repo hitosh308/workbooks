@@ -394,6 +394,7 @@ try {
     exit(1);
 }
 ob_end_clean();
+$receiptFailed = false;
 if (in_array($command, ['queue-tick', 'queue-register', 'queue-recover-aut-req-011'], true)) {
     $state = $result['state'] ?? null;
     $audit('succeeded', $result['error'] ?? null, details: [
@@ -420,6 +421,20 @@ if (in_array($command, ['queue-tick', 'queue-register', 'queue-recover-aut-req-0
             + ['change' => $result['operation'] ?? null, 'approval_ref' => $result['approval']['approval_ref'] ?? null]);
     }
 } elseif ($command === 'aut017-receive') {
+    foreach ($result['results'] as $receipt) {
+        $state = $receipt['state'] ?? null;
+        if (
+            in_array($state, ['REJECTED', 'FAILED'], true)
+            || ($state === 'RECEIPT_PENDING' && ($receipt['error'] ?? null) !== Aut017Intake::RESULT_PENDING)
+            || (isset($receipt['artifacts']['result']) && (
+                ($receipt['job_state'] ?? null) === 'FAILED' || ($receipt['status'] ?? null) === 'REJECTED'
+                || !empty($receipt['errors'])
+            ))
+        ) {
+            $receiptFailed = true;
+            break;
+        }
+    }
     $details = array_map(static fn(array $row): array => array_intersect_key($row, array_flip([
         'request_id', 'result_id', 'job_state', 'state', 'counts', 'error', 'errors', 'retryable',
     ])), $result['results']);
@@ -439,7 +454,7 @@ if (($aut017Issue && $result['state'] === 'BLOCKED')
     || ($command === 'aut017-receive' && (
         in_array($result['retry']['state'], ['RETRY_PENDING', 'BLOCKED'], true)
         || $result['reconciliation']['state'] === 'UNCONFIRMED'
-        || array_intersect(['RECEIPT_PENDING', 'REJECTED', 'FAILED'], array_column($result['results'], 'state'))
+        || $receiptFailed
     ))
 ) {
     exit(1);

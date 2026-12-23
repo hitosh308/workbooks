@@ -87,6 +87,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          # The staging archive suite reads the installed source trees at pinned historical commits.
+          fetch-depth: ${{ contains(matrix.required, 'staging_archive') && '0' || '1' }}
 
       - name: Set up PHP
         uses: shivammathur/setup-php@v2

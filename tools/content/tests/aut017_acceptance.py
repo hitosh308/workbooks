@@ -163,6 +163,7 @@ class DriveFixture:
         self.id_prefix = id_prefix
         self.files = {}
         self.calls = []
+        self.reads = []
         self.lose = set(lose)
         self.not_created = set()
         self.complete = True
@@ -181,6 +182,7 @@ class DriveFixture:
             raise OSError("fixture response lost")
 
     def read(self, ident, limit):
+        self.reads.append(ident)
         meta, raw = self.files[ident]
         return raw, meta.copy()
 
@@ -249,6 +251,12 @@ class AI:
         self.duplicate_candidate = None
         self.group_quality_failure = None
         self.group_media = False
+        self.hold_at_solve = False
+        self.question_alphabet = None
+
+    def question_text(self, value):
+        digest = c.sha(value.encode())
+        return digest.translate(self.question_alphabet) if self.question_alphabet else digest
 
     def __call__(self, role, delivery, group, revision):
         data = delivery["input"]
@@ -292,11 +300,11 @@ class AI:
                 item = draft(row["slot"], title)
                 if self.distinct:
                     identity = f"{self.question_seed}{row['certification']}-{number}" if self.nominal else number
-                    item["body"] = c.sha(f"fixture-title-{identity}".encode())
+                    item["body"] = self.question_text(f"fixture-title-{identity}")
                     if number == 1 and row["certification"] == self.correction_certification:
                         item["body"] += "・修正済み" if row.get("revision") else "・要修正"
                     for index, choice in enumerate(item["choices"]):
-                        choice["body"] = c.sha(f"fixture-choice-{identity}-{index}".encode())
+                        choice["body"] = self.question_text(f"fixture-choice-{identity}-{index}")
                 if row["slot"]["format"].get("media") == PNG_REQUIRED:
                     item["media"] = ["figure-1", "figure-2", "figure-3"]
                     item["figures"] = [figure(number), figure(number + 1), figure(number + 2)]
@@ -352,6 +360,8 @@ class AI:
                  "sent_at": sent, "received_at": c.now(), "input_sha256": aut017.input_digest(delivery), "observations": observations}
         if role == "solve":
             event["launch"] = {"reviewer_context_id": context, "inherited_context": "NONE", "launched_at": sent}
+            if self.hold_at_solve:
+                event["launch"]["inherited_context"] = "PARENT"
         return event
 
     def review(self, data, opened):
@@ -474,6 +484,10 @@ def run_work(root, vector, drive, ai, cli=False, *, trust=TRUST, started=STARTED
                 found = inventory()
                 entries = [x for x in found["files"] if x["name"] == path.name]
                 if not entries:
+                    if single:
+                        check = {"inventory": found}
+                        pending = action("confirm-result", check) if cli else work.confirm(kind, check)
+                        assert pending["phase"] == "submission-pending"
                     results.append({"state": "BLOCKED", "reason": "upload unconfirmed", "work": work})
                     return results
                 meta = entries[0]
@@ -520,18 +534,20 @@ def inspect_archives(drive, outcome):
     files = list(drive.files.values())
     archives = {}
     for meta, raw in files:
-        if not meta["name"].startswith(f"aut017-{outcome['request_uuid']}-"):
+        if not meta["name"].startswith((f"aut017-{outcome['request_uuid']}-", f"aut018-{outcome['request_uuid']}-")):
             continue
         kind = meta["name"].rsplit("-", 1)[1][:-4]
         with aut017.zipfile.ZipFile(aut017.io.BytesIO(raw)) as archive:
             archives[kind] = (raw, {name: archive.read(name) if aut017_media.IMAGE_PATH.fullmatch(name)
                                      else c.parse(archive.read(name)) for name in archive.namelist()})
-    ev = archives["evidence"][1]
+    single = "result" in archives
+    ev = archives["result" if single else "evidence"][1]
     header = ev["manifest.json"]
-    result = ev["result.json"]
+    result = header if single else ev["result.json"]
     schema(f"content/{header['format']}.schema.json", header)
-    schema(f"content/{header['format']}.schema.json#/$defs/result", result)
-    assert header["binding"] == result["binding"]
+    if not single:
+        schema(f"content/{header['format']}.schema.json#/$defs/result", result)
+        assert header["binding"] == result["binding"]
     assert result["binding"]["verification"] == "SIMULATED"
     assert {r["number"] for r in result["slots"]} == set(range(1, result["binding"]["question_count"] + 1))
     for key, value in header["files"].items():
@@ -550,6 +566,13 @@ def inspect_archives(drive, outcome):
         assert c.file_record(c.json_bytes(completed["content.json"])) == complete_header["files"]["content.json"]
         for file in complete_header["files"].keys() - {"content.json"}:
             assert ev[file] == completed[file] and c.file_record(completed[file]) == complete_header["files"][file]
+    elif single:
+        assert set(archives) == {"result"} and set(ev) == {"manifest.json", *header["files"]}
+        for slot in result["slots"]:
+            number = slot["number"]
+            if slot["state"] == "PASS":
+                row = ev.get(f"slots/{number}/2.json", ev[f"slots/{number}/1.json"])
+                assert row["inclusion"]["sort_order"] == number and row["state"] == "PASS"
     else:
         assert header["completion"] is None
     return archives, result
@@ -1191,14 +1214,53 @@ class Acceptance(unittest.TestCase):
         raw = single_vector(request, now)
         [outcome] = run_work(self.root, (None, raw, observe_single(raw, trust)), self.drive, self.ai,
                              trust=trust, started=now, acquired=now)
-        _, result = inspect_archives(self.drive, outcome)
+        archives, result = inspect_archives(self.drive, outcome)
         self.assertEqual(result["counts"]["PASS"], 50, result.get("batch_hold"))
+        self.assertEqual(set(archives), {"result"})
+        self.assertEqual(self.drive.calls, [f"aut018-{request['request_uuid']}-result.zip"])
+        self.assertEqual(self.drive.reads, ["fixture-1"])
         self.assertEqual(set(result["binding"]["originals"]), {"request_zip"})
         self.assertEqual(aut017.collections.Counter(role for role, _ in self.ai.roles),
                          {"official": 1, "author": 5, "solve": 5, "review": 5})
         self.assertFalse((self.root / "queue.json").exists())
         self.assertFalse((self.root / "requests").exists())
         self.assertIsNone(aut017.next_request(self.root))
+
+    def test_single_result_reconciles_upload_with_no_repeat(self):
+        now = c.now()
+        [request] = specs([1])
+        request["production_date"] = c.instant(now).astimezone(JST).date().isoformat()
+        trust = TRUST | {"request_id": TRUST["day_id"]}
+        raw = single_vector(request, now)
+        vector = (None, raw, observe_single(raw, trust))
+        options = {"trust": trust, "started": now, "acquired": now}
+        filename = f"aut018-{request['request_uuid']}-result.zip"
+        self.drive.lose = {"result"}
+        [outcome] = run_work(self.root, vector, self.drive, self.ai, cli=True, **options)
+        self.assertEqual(outcome["phase"], "submitted")
+        self.assertEqual(self.drive.calls, [filename])
+        self.assertEqual(self.drive.reads, ["fixture-1"])
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(run_work(Path(root), vector, self.drive, AI(), **options)[0]["state"], "BLOCKED")
+        with tempfile.TemporaryDirectory() as root:
+            missing = DriveFixture()
+            missing.not_created = {"result"}
+            [pending] = run_work(Path(root), vector, missing, AI(), **options)
+            work = pending["work"]
+            found = missing.inventory(work.folder, work.prefix)
+            with self.assertRaisesRegex(ValueError, "prior upload"):
+                work.send("result", found)
+            result_path = work.home / filename
+            raw = result_path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "prior upload"):
+                work.finish()
+            self.assertEqual(result_path.read_bytes(), raw)
+            for ident in ("conflict-a", "conflict-b"):
+                missing.files[ident] = (metadata(work.folder, ident, filename, "application/zip", raw), raw)
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                work.confirm("result", {"inventory": missing.inventory(work.folder, work.prefix)})
+            self.assertEqual(missing.calls, [filename])
+            self.assertEqual(missing.reads, [])
 
     def test_full_50_and_500_with_simulated_workers(self):
         for count in (50, 500):
@@ -1321,8 +1383,15 @@ def single_intake_fixture(day_path, output, version, mode):
     ai.group_media = mode in ("grouped", "partial")
     if mode == "grouped":
         ai.correction_certification = target["certification"]
-    else:
-        ai.review_mode = "item" if mode == "partial" else "all-held"
+    elif mode == "partial":
+        ai.review_mode = "item"
+    elif mode == "all-held":
+        ai.review_mode = "all-held"
+    elif mode == "hold":
+        ai.group_media = ai.hold_at_solve = True
+    elif mode == "full":
+        # Keep this all-pass fixture distinct from earlier tests' image comparison pool.
+        ai.question_alphabet = str.maketrans("0123456789abcdef", "".join(chr(0x3400 + i) for i in range(16)))
     drive = DriveFixture(id_prefix=target["request_uuid"])
     with tempfile.TemporaryDirectory() as work:
         observed = observe_single(raw, trust, version)

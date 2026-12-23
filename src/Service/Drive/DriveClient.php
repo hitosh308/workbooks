@@ -20,6 +20,7 @@ final class DriveClient
     private const JSON_LIMIT = 262144;
     private const AUT017_SUBMISSION = '~\Aaut017-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})'
         . '-(completion|evidence)\.zip\z~';
+    private const AUT018_SUBMISSION = '~\Aaut018-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})-result\.zip\z~';
 
     /** @param \Closure():void $admit Check for a stop before publishing a local result. */
     public function __construct(
@@ -43,12 +44,13 @@ final class DriveClient
      * @param array{parent:string,mime:string,name:string,pattern:string,principal:string}|null $target
      * @return ($aut017 is true ? list<array<string,mixed>> : list<DriveRecord>)
      */
-    private function listFiles(string $folder, ?array $target = null, bool $aut017 = false): array
+    private function listFiles(string $folder, ?array $target = null, bool $aut017 = false, bool $exact = false): array
     {
         $this->folder($this->settings->id('exchange_folder_id'));
         $this->folder($folder, $this->settings->id('exchange_folder_id'));
-        $filter = $target === null ? '' : ($target['pattern'] === '' ? " and name = '{$target['name']}'"
+        $filter = $target === null ? '' : ($exact || $target['pattern'] === '' ? " and name = '{$target['name']}'"
             : " and name contains '{$target['name']}'");
+        $exactName = $exact ? ($target['name'] ?? null) : null;
         $query = [
             'q' => "'$folder' in parents and trashed = false" . $filter,
             'fields' => 'nextPageToken,incompleteSearch,files(' . self::FIELDS
@@ -67,6 +69,9 @@ final class DriveClient
                 throw new DriveFailure('remote_response');
             }
             foreach ($batch as $metadata) {
+                if ($exactName !== null && ($metadata['name'] ?? null) !== $exactName) {
+                    continue;
+                }
                 $id = is_array($metadata) ? ($metadata['id'] ?? null) : null;
                 if (!is_string($id) || !DriveSettings::validId($id) || isset($ids[$id])) {
                     throw new DriveFailure('remote_response');
@@ -85,11 +90,13 @@ final class DriveClient
                     $name = $metadata['name'] ?? null;
                     if (
                         !is_string($name) || !str_starts_with($name, $target['name'])
-                        || !preg_match(self::AUT017_SUBMISSION, $name, $match)
+                        || !preg_match($target['pattern'], $name, $match)
                     ) {
                         continue;
                     }
-                    $file = ['id' => $id, 'name' => $name, 'request_uuid' => $match[1], 'role' => $match[2]];
+                    $file = [
+                        'id' => $id, 'name' => $name, 'request_uuid' => $match[1], 'role' => $match[2] ?? 'result',
+                    ];
                     try {
                         $file += $this->queueRecord($metadata, $id, $target);
                     } catch (DriveFailure $error) {
@@ -343,6 +350,20 @@ final class DriveClient
         return $this->listFiles($target['parent'], $target, aut017: true);
     }
 
+    /** @return list<array<string,mixed>> Inventory of the exact result filename for the active request. */
+    public function listAut018Result(string $request): array
+    {
+        $name = "aut018-$request-result.zip";
+        if (!preg_match(self::AUT018_SUBMISSION, $name)) {
+            throw new DriveFailure('target');
+        }
+        $target = $this->aut017Target();
+        $target['name'] = $name;
+        $target['pattern'] = self::AUT018_SUBMISSION;
+
+        return $this->listFiles($target['parent'], $target, aut017: true, exact: true);
+    }
+
     /**
      * @param array<string,mixed> $expected Fully checked inventory record.
      * @param \Closure(\Psr\Http\Message\StreamInterface):void $inspect
@@ -355,7 +376,11 @@ final class DriveClient
         if (!DriveSettings::validId($id) || $this->settings->isFolderId($id) || $this->fixed($id) !== null) {
             throw new DriveFailure('target');
         }
-        $role = str_ends_with($expected['name'], '-completion.zip') ? 'completion' : 'evidence';
+        $single = preg_match(self::AUT018_SUBMISSION, $expected['name']) === 1;
+        $role = $single ? 'result' : (str_ends_with($expected['name'], '-completion.zip') ? 'completion' : 'evidence');
+        if ($single) {
+            $target['pattern'] = self::AUT018_SUBMISSION;
+        }
         $fetch = function () use ($id, $target, $expected, $role): array {
             $meta = $this->json($this->get(
                 DriveHttp::API . '/' . $id,
@@ -372,8 +397,17 @@ final class DriveClient
                 'name' => $meta['name'], 'parent' => $target['parent'], 'principal' => $target['principal'],
             ];
         };
-        $current = $fetch();
-        Aut017DriveCheck::requireMatch('receipt-read', $role, $expected, $current, retryable: true);
+        if ($single) {
+            $current = [
+                'id' => $id, 'name' => $expected['name'], 'version' => $expected['version'],
+                'mimeType' => $expected['mimeType'], 'size' => $expected['size'],
+                'sha256Checksum' => $expected['sha256Checksum'], 'parent' => $target['parent'],
+                'principal' => $target['principal'],
+            ];
+        } else {
+            $current = $fetch();
+            Aut017DriveCheck::requireMatch('receipt-read', $role, $expected, $current, retryable: true);
+        }
         [$observed, $file] = $this->verified($current, $fetch, $role, 'receipt-readback');
         $body = Utils::streamFor($file);
         try {

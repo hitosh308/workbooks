@@ -411,6 +411,7 @@ final class AutPublication
         $items = $evidence['items'];
         $originals = $binding['originals'] ?? [];
         $zip = $conditions['publication']['zip_file'] ?? [];
+        $receiptRole = ($conditions['format'] ?? null) === Aut017Package::SINGLE ? 'result' : 'evidence';
         $bound = match ($conditions['format'] ?? null) {
             Aut017Package::SINGLE => ($binding['publication_format'] ?? null) === Aut017Package::SINGLE
                 && isset($zip['id'], $zip['size'], $zip['sha256Checksum'], $conditions['day_sha256'])
@@ -447,7 +448,7 @@ final class AutPublication
             && $bound
             && ($artifacts['verified'] ?? false) === true
             && Aut017Quality::same($artifacts, $result['artifacts'] ?? null)
-            && ($artifacts['evidence']['sha256Checksum'] ?? null) === $row['zip_digest']
+            && ($artifacts[$receiptRole]['sha256Checksum'] ?? null) === $row['zip_digest']
             && ($result['aut017'] ?? null) === Aut017Registration::FORMAT && $result['status'] === 'REGISTERED'
             && $result['request_id'] === $row['request_id'] && $result['package_id'] === $row['package_id']
             && $result['environment'] === $binding['environment'] && $result['zip_sha256'] === $row['zip_digest']

@@ -13,6 +13,8 @@ use WorkbooksPrivateJson;
 final class Aut017Preservation
 {
     public const FILE = 'aut017-preservation.json';
+    // The deployment snapshot can load this file with classes from the installed release.
+    private const SINGLE = 'aut018-request-1';
     private const TABLES = [
         'aut_system_settings', 'aut_profiles', 'aut_profile_revisions', 'aut_jobs', 'aut_job_attempts',
     ];
@@ -90,7 +92,7 @@ final class Aut017Preservation
             $leader = $leaders[$job['scheduled_on']][$conditions['day_sha256'] ?? ''] ?? [];
             $publication = $leader['publication'] ?? [];
             $format = $conditions['format'] ?? null;
-            $single = $format === Aut017Package::SINGLE;
+            $single = $format === self::SINGLE;
             if (isset($conditions['publication_sequence']) || isset($leader['publication_sequence'])) {
                 $sequence = $conditions['publication_sequence'] ?? null;
                 $order = $single ? 1 : $conditions['entry']['order'] ?? null;
@@ -109,7 +111,7 @@ final class Aut017Preservation
                 }
             }
             if (
-                !in_array($format, [null, Aut017Package::DAY, Aut017Package::SINGLE], true)
+                !in_array($format, [null, Aut017Package::DAY, self::SINGLE], true)
                 || $format !== ($leader['format'] ?? null)
                 || ($conditions['environment'] ?? null) !== $environment || $publication === []
                 || ($conditions['day_sha256'] ?? null) !== ($publication['zip_original']['sha256Checksum'] ?? null)
@@ -147,9 +149,10 @@ final class Aut017Preservation
             }
             $comparison = $conditions['comparison_recovery'] ?? [];
             $result = $job['result'] === null ? [] : QueueDocument::decode($job['result']);
+            $receiptRole = $single ? 'result' : 'evidence';
             $recovered = null;
             $comparisonUnconfirmed = false;
-            if ($forDeployment && $comparison !== []) {
+            if (!$single && $forDeployment && $comparison !== []) {
                 try {
                     QueueDocument::check(is_array($comparison), 'aut017_prior_unverified');
                     $recovered = self::reconciledComparison($db, $history, $job, $result, $comparison);
@@ -169,7 +172,7 @@ final class Aut017Preservation
                 );
             if (
                 in_array($job['status'], ['ISSUING', 'ISSUED', 'RECEIPT_PENDING'], true)
-                || ($job['status'] === 'ABANDONED' && !$receiptReconciled
+                || (!$single && $job['status'] === 'ABANDONED' && !$receiptReconciled
                     && !in_array($closureCheck['state'] ?? null, ['ABSENT', 'CONFIRMED'], true))
             ) {
                 $unconfirmed[$id][] = $conditions['receipt_error'] ?? $conditions['delivery_error'] ?? $job['status'];
@@ -186,7 +189,7 @@ final class Aut017Preservation
                 if (
                     $job['result_request'] !== $id || ($result['aut017'] ?? null) !== Aut017Registration::FORMAT
                     || ($result['environment'] ?? null) !== $environment || ($result['request_id'] ?? null) !== $id
-                    || $job['result_sha256'] !== ($result['artifacts']['evidence']['sha256Checksum'] ?? null)
+                    || $job['result_sha256'] !== ($result['artifacts'][$receiptRole]['sha256Checksum'] ?? null)
                     || ($job['adopted_attempt_id'] !== null && (
                         $job['attempt_uuid'] !== $job['result_attempt'] || $job['adopted_artifacts'] === null
                         || !Aut017Quality::same(
@@ -197,14 +200,14 @@ final class Aut017Preservation
                 ) {
                     $unconfirmed[$id][] = 'receipt_binding';
                 }
-                if (!($result['artifacts']['verified'] ?? false) && $recovered === null) {
+                if (!$single && !($result['artifacts']['verified'] ?? false) && $recovered === null) {
                     $unconfirmed[$id][] = $result['error'] ?? 'receipt_unverified';
                 }
                 self::artifacts($result['artifacts'] ?? [], $id, $originals, $unconfirmed);
             }
             if ($forDeployment) {
                 $observed = ($result['artifacts']['verified'] ?? false) === true ? $result['artifacts'] : $recovered;
-                foreach (['completion', 'evidence'] as $role) {
+                foreach ($single ? ['result'] : ['completion', 'evidence'] as $role) {
                     if (isset($observed[$role]['id'])) {
                         $file = $observed[$role];
                         QueueDocument::check(!isset($submissions[$file['id']]), 'aut017_original_conflict');
@@ -339,11 +342,13 @@ final class Aut017Preservation
      */
     private static function artifacts(array $artifacts, string $id, array &$originals, array &$unconfirmed): void
     {
+        $required = ['production', isset($artifacts['result']) ? 'result' : 'evidence'];
         foreach (
             ['completion' => ['in-aut017-', 'zip'], 'evidence' => ['in-aut017-', 'zip'],
+            'result' => ['in-aut017-', 'zip'],
             'production' => ['production-aut017-', 'json']] as $role => [$prefix, $extension]
         ) {
-            if (isset($artifacts[$role]) || ($role !== 'completion' && ($artifacts['verified'] ?? false))) {
+            if (isset($artifacts[$role]) || (($artifacts['verified'] ?? false) && in_array($role, $required, true))) {
                 self::reference($artifacts[$role] ?? null, $prefix, $extension, $id, $originals, $unconfirmed);
             }
         }

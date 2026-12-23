@@ -1174,7 +1174,8 @@ class DriveClientTest extends TestCase
         $production = 'Profiles and Allocations';
         $extra = false;
         $corrupt = false;
-        $this->override = static function (RequestInterface $request) use (&$version, &$extra, &$corrupt, &$legacy, &$production): ?array {
+        $results = [];
+        $this->override = static function (RequestInterface $request) use (&$version, &$extra, &$corrupt, &$legacy, &$production, &$results): ?array {
             if ($request->getMethod() === 'POST') {
                 self::assertSame(DriveSettings::TOKEN_URI, (string)$request->getUri());
 
@@ -1192,8 +1193,15 @@ class DriveClientTest extends TestCase
                 return [200, ['values' => [[str_contains((string)$uri, 'Results%21') ? $legacy : 'fixture sheet']]]];
             }
             if ($id === 'files') {
-                return [200, ['files' => $query['q'] === "'evidence' in parents and trashed = false"
-                    ? array_merge([['id' => 'original']], $extra ? [['id' => 'late']] : []) : []]];
+                return [200, ['files' => match ($query['q']) {
+                    "'evidence' in parents and trashed = false" =>
+                        array_merge([['id' => 'original']], $extra ? [['id' => 'late']] : []),
+                    "'pending' in parents and trashed = false" => array_map(
+                        static fn(string $id): array => ['id' => $id, 'name' => $results[$id]['name']],
+                        array_keys($results),
+                    ),
+                    default => [],
+                }]];
             }
             if (($query['alt'] ?? '') === 'media') {
                 return [200, $corrupt ? 'changed' : 'original bytes'];
@@ -1201,7 +1209,7 @@ class DriveClientTest extends TestCase
             $folder = in_array($id, ['pending', 'processed', 'evidence'], true);
             $sheet = in_array($id, ['owner-sheet', 'display', 'old-results'], true);
 
-            return [200, [
+            return [200, ($results[$id] ?? []) + [
                 'id' => $id, 'name' => $id, 'trashed' => false, 'version' => $version,
                 'parents' => [match ($id) {
                     'pending', 'processed', 'evidence' => 'exchange',
@@ -1260,9 +1268,32 @@ class DriveClientTest extends TestCase
         $extra = true;
         self::assertNotSame($record, $remote->invoke($preserver, false));
         $extra = false;
+
+        $results = [
+            'adopted' => ['name' => 'aut018-73a387eb-63ea-4b8d-a56a-dbc574dd9b6f-result.zip', 'parents' => ['pending']],
+            'unadopted' => ['name' => 'aut018-61dd3033-c447-4e82-be4d-5b77b5249c8c-result.zip',
+                'parents' => ['pending'], 'size' => '999999999'],
+        ];
+        $submissions = ['adopted' => $results['adopted']];
+        $this->history = [];
+        $record = $remote->invoke($preserver, true, $submissions);
+        self::assertSame(['adopted'], $record['folders']['pending']);
+        self::assertArrayHasKey('adopted', $record['files']);
+        self::assertArrayNotHasKey('unadopted', $record['files']);
+        self::assertSame(6, count(array_filter(
+            $this->history,
+            static fn(string $request): bool => $request === 'GET /drive/v3/files',
+        )));
+        // Changing or removing a late submission cannot invalidate a previously captured generation.
+        $results['unadopted']['version'] = '8';
+        self::assertSame($record, $remote->invoke($preserver, false, $submissions));
+        unset($results['unadopted']);
+        self::assertSame($record, $remote->invoke($preserver, false, $submissions));
+        $results['adopted']['version'] = '8';
+        self::assertNotSame($record, $remote->invoke($preserver, false, $submissions));
         $corrupt = true;
         $this->expectException(RuntimeException::class);
-        $remote->invoke($preserver, false);
+        $remote->invoke($preserver, false, $submissions);
     }
 
     protected function client(): DriveClient
