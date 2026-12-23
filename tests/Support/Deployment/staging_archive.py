@@ -33,7 +33,16 @@ database = "heibon-salaryman_workbooks_stg"
 restore_db = "heibon-salaryman_workbooks_rst"
 origin = "https://staging-shikakumo.heibon-salaryman.com"
 deployed_sha = "d78de6a6e2685dd93ebc381cb9c4f698ce1edf24"
+historical_releases = [
+    "aa4bae62d07c69f6a142611531e9701736656599",
+    "246df400b77336226793b35a5d11117cc426cd9c",
+    "43dcfaec146e2995d0604f67fbc8022adda977ce",
+]
 os.environ["PATH"] = str(tools) + os.pathsep + os.environ["PATH"]
+
+for revision in historical_releases:
+    present = subprocess.run(["git", "-C", source, "cat-file", "-e", f"{revision}^{{commit}}"], capture_output=True)
+    assert present.returncode == 0, f"The staging archive suite requires historical commit {revision} in the checkout."
 
 
 def run(*args, payload=None):
@@ -1005,19 +1014,10 @@ add_verified_receipt(legacy_received, "aut017-day-1", legacy_evidence)
 
 
 def stage_historical_sources(revision):
-    present = subprocess.run(["git", "-C", source, "cat-file", "-e", f"{revision}^{{commit}}"], capture_output=True)
-    repo = source if present.returncode == 0 else git("-C", source, "remote", "get-url", "origin")
-    git("fetch", "-q", "--no-tags", "--depth=1", repo, revision)
-    assert git("rev-parse", "FETCH_HEAD") == revision
-    with tarfile.open(fileobj=BytesIO(run("git", "archive", revision, "src"))) as tree:
+    with tarfile.open(fileobj=BytesIO(run("git", "-C", source, "archive", revision, "src"))) as tree:
         tree.extractall(root, filter="data")
 
 
-historical_releases = [
-    "aa4bae62d07c69f6a142611531e9701736656599",
-    "246df400b77336226793b35a5d11117cc426cd9c",
-    "43dcfaec146e2995d0604f67fbc8022adda977ce",
-]
 with (private / "deploy.lock").open("r+b") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     settings_cmd = ["bash", "-c", 'exec 3<&"$1"; shift; exec "$@"', "test", str(lock.fileno()), "php",
