@@ -902,18 +902,23 @@ class Acceptance(unittest.TestCase):
         class EvidenceFixture(AI):
             def __call__(self, role, delivery, group, revision):
                 event = super().__call__(role, delivery, group, revision)
+                if role == "solve":
+                    self.answer_received_at = event["received_at"]
                 if role == stage:
-                    envelope = event["launch"] if field in ("launched_at", "inherited_context") else event
+                    envelope = event["launch"] if field in ("launched_at", "inherited_context", "reviewer_context_id") else event
                     if value is None:
                         del envelope[field]
                     else:
-                        envelope[field] = value
+                        envelope[field] = self.answer_received_at if value == "before-seal" else value
                 return event
 
         before_request = "2000-01-01T00:00:00Z"
         cases = (
             ("valid", None, None, None),
+            ("official", "context_id", None, "'context_id'"),
+            ("official", "observations", [], "official scope unconfirmed"),
             ("review", "context_id", "other-reviewer", "reviewer context or sequence mismatch"),
+            ("review", "sent_at", "before-seal", "group response identity or timeline"),
             ("review", "received_at", before_request, "group response identity or timeline"),
             ("review", "received_at", "2031-01-06T00:00:00.123456789Z", "UTC time required"),
             ("review", "sent_at", "2031-01-06T00:00:00+00:00", "UTC time required"),
@@ -921,8 +926,10 @@ class Acceptance(unittest.TestCase):
             ("solve", "launched_at", before_request, "independent reviewer launched before the question was fixed"),
             ("solve", "inherited_context", "PARENT", "independent reviewer boundary"),
             ("solve", "launch", None, "'launch'"),
+            ("solve", "reviewer_context_id", None, "'reviewer_context_id'"),
             ("review", "sent_at", None, "'sent_at'"),
         )
+        roles = ["official", "author", "solve", "review"]
         for stage, field, value, reason in cases:
             with self.subTest(stage=stage, field=field), tempfile.TemporaryDirectory() as root:
                 drive, ai = DriveFixture(), EvidenceFixture()
@@ -931,19 +938,35 @@ class Acceptance(unittest.TestCase):
                 evidence = archives["evidence"][1]
                 self.assertEqual(result["batch_hold"], reason)
                 self.assertEqual(result["counts"]["PASS"], int(reason is None))
+                expected_roles = roles if reason is None else roles[:roles.index(stage) + 1]
+                self.assertEqual([role for role, _ in ai.roles], expected_roles)
                 if reason is None:
                     row = evidence["slots/1/1.json"]
                     answer, review = row["answer"]["response"], row["review"]
+                    official = evidence["inputs.json"]["official_observation"]
+                    self.assertNotIn("launch", official)
+                    self.assertNotEqual(official["context_id"], answer["context_id"])
                     self.assertEqual(answer["context_id"], answer["launch"]["reviewer_context_id"])
                     self.assertEqual(answer["context_id"], review["context_id"])
-                    for value in (answer["launch"]["launched_at"], answer["sent_at"], answer["received_at"],
-                                  review["sent_at"], review["received_at"], row["fixed_at"]):
-                        self.assertRegex(value, r"\.\d{6}Z$")
-                    self.assertLessEqual(c.instant(row["answer"]["fixed_at"]), c.instant(review["sent_at"]))
+                    timestamps = (official["sent_at"], *[item["opened_at"] for item in official["observations"]],
+                                  official["received_at"], row["author"]["sent_at"], row["author"]["received_at"],
+                                  row["fixed_at"], answer["launch"]["launched_at"], answer["sent_at"], answer["received_at"],
+                                  row["answer"]["fixed_at"], row["disclosure"]["disclosed_at"],
+                                  review["sent_at"], review["received_at"])
+                    for timestamp in timestamps:
+                        self.assertRegex(timestamp, r"\.\d{6}Z$")
+                    instants = list(map(c.instant, timestamps))
+                    self.assertEqual(instants, sorted(instants))
                 else:
                     self.assertNotIn("completion", archives)
-                    self.assertEqual(evidence["inputs.json"]["unconfirmed_event"]["phase"],
-                                     "seal" if stage == "solve" else stage)
+                    if reason == "official scope unconfirmed":
+                        self.assertFalse(evidence["inputs.json"]["official"][0]["confirmed"])
+                    else:
+                        self.assertEqual(evidence["inputs.json"]["unconfirmed_event"]["phase"],
+                                         "seal" if stage == "solve" else stage)
+                    if stage == "official":
+                        self.assertEqual(result["counts"]["UNPRODUCED"], 1)
+                        self.assertNotIn("slots/1/1.json", evidence)
                     if stage == "solve":
                         self.assertNotIn("disclosure", evidence["slots/1/1.json"])
 
@@ -988,7 +1011,11 @@ class Acceptance(unittest.TestCase):
         evidence_rows = archives["evidence"][1]
         self.assertIn("slots/1/2.json", evidence_rows)
         self.assertNotIn("slots/2/2.json", evidence_rows)
-        self.assertIn("initial_comparison", evidence_rows["slots/2/1.json"])
+        initial = evidence_rows["slots/2/1.json"]
+        recheck = initial["comparison"]["event"]
+        self.assertEqual(initial["review"]["context_id"], recheck["context_id"])
+        self.assertLessEqual(c.instant(initial["review"]["received_at"]), c.instant(recheck["sent_at"]))
+        self.assertIn("initial_comparison", initial)
         authors = [data for role, data in self.ai.roles if role == "author"]
         self.assertEqual([len(group) for group in authors], [10, 1, 1])
 
