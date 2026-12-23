@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.workbooks.invalid/content/aut018-result-1.schema.json",
+  "title": "AUT-018 single result archive manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "binding",
+    "slots",
+    "counts",
+    "batch_hold",
+    "quality_summary",
+    "files"
+  ],
+  "properties": {
+    "format": {
+      "const": "aut018-result-1"
+    },
+    "binding": {
+      "required": [
+        "publication_format"
+      ],
+      "oneOf": [
+        {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-completion-1.schema.json#/$defs/binding"
+        },
+        {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-completion-2.schema.json#/$defs/binding"
+        },
+        {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-completion-3.schema.json#/$defs/binding"
+        }
+      ]
+    },
+    "slots": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-evidence-2.schema.json#/$defs/result/properties/slots"
+    },
+    "counts": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-evidence-2.schema.json#/$defs/result/properties/counts"
+    },
+    "batch_hold": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-evidence-2.schema.json#/$defs/result/properties/batch_hold"
+    },
+    "quality_summary": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-evidence-2.schema.json#/$defs/result/properties/quality_summary"
+    },
+    "files": {
+      "type": "object",
+      "required": [
+        "inputs.json"
+      ],
+      "maxProperties": 1001,
+      "propertyNames": {
+        "pattern": "^(?:inputs\\.json|slots/[1-9][0-9]{0,2}/[12]\\.json|images/m-[a-f0-9]{32}\\.png)$"
+      },
+      "additionalProperties": {
+        "$ref": "https://schemas.workbooks.invalid/content/aut017-completion-1.schema.json#/$defs/file"
+      }
+    }
+  }
+}

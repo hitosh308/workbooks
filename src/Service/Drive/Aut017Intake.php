@@ -47,34 +47,85 @@ final readonly class Aut017Intake
         $this->settings->requireAut017();
         SupportSnapshot::requireInnoDb($this->db);
         $this->run->admitQueue();
-        $today = AutProduction::today()->format('Y-m-d');
-        $latest = $this->jobs->latestPublication($today);
-        $single = null;
-        if ($latest !== null && (Aut017Jobs::conditions($latest)['format'] ?? null) === Aut017Package::SINGLE) {
-            $finished = in_array($latest['status'], ['COMPLETED', 'COMPLETED_ZERO', 'PARTIALLY_COMPLETED'], true);
-            if (!$finished || $latest['scheduled_on'] === $today) {
-                $single = $latest['request_uuid'];
-            }
+        $single = $this->job();
+        if ($single !== null) {
+            return $this->receiveSingle($single);
         }
-        $inventory = [];
-        foreach ($this->drive->listAut017($single) as $file) {
-            $inventory[$file['request_uuid']][$file['role']][] = $file;
+        // Switching the issue format does not strand already open legacy requests.
+        $legacySql = "SELECT 1 FROM aut_jobs WHERE issued_revision_id IS NOT NULL AND issued_conditions->>'$.format'=?";
+        $params = [Aut017Package::DAY];
+        if ($this->settings->singleRequestEnabled()) {
+            $legacySql .= " AND status IN ('ISSUED','RECEIPT_PENDING') AND scheduled_on<=?";
+            $params[] = AutProduction::today()->format('Y-m-d');
         }
-        $this->confirmAbsent($inventory, $single);
+        $legacy = $this->db->execute($legacySql . ' LIMIT 1', $params)->fetchColumn(0);
+        if ($legacy === false) {
+            return ['state' => 'IDLE', 'results' => []];
+        }
+
+        return $this->receiveLegacy();
+    }
+
+    /**
+     * @param array<string,mixed> $job The active single request.
+     * @return array<string,mixed>
+     */
+    private function receiveSingle(array $job): array
+    {
         if (!(bool)(new AutProduction($this->db))->system()['enabled']) {
             return ['state' => 'STOPPED', 'results' => []];
         }
         $this->settings->requireRegistrationEnabled();
-        // A pinned local original can be rechecked even after its Drive entry becomes unavailable.
+        $uuid = $job['request_uuid'];
+        $history = new Aut017History($this->work);
+        $history->requireCommit($this->db, $uuid, $this->settings->environment);
+        try {
+            $files = $this->drive->listAut018Result($uuid);
+            if ($files === []) {
+                $result = $job['scheduled_on'] < AutProduction::today()->format('Y-m-d')
+                    ? $this->waiting($uuid, [], 'aut018_result_pending')
+                    : ['request_id' => $uuid, 'state' => 'RECEIPT_PENDING', 'error' => 'aut018_result_pending'];
+            } else {
+                $result = $this->intake($job, ['result' => $files]);
+            }
+        } catch (DriveFailure $error) {
+            if (in_array($error->category, ['maintenance', 'aut017_stopped'], true)) {
+                throw $error;
+            }
+            $result = str_starts_with($error->category, 'database_')
+                ? ['request_id' => $uuid, 'state' => 'RECEIPT_PENDING',
+                    'error' => $error->category, 'retryable' => $error->retryable]
+                : $this->waiting($uuid, [], $error->category);
+        }
+        if (isset($result['result_id'])) {
+            $history->rememberCommit($result);
+        }
+
+        return ['state' => 'PROCESSED', 'results' => [$result]];
+    }
+
+    /** @return array<string,mixed> */
+    private function receiveLegacy(): array
+    {
+        $inventory = [];
+        foreach ($this->drive->listAut017() as $file) {
+            $inventory[$file['request_uuid']][$file['role']][] = $file;
+        }
+        $this->confirmAbsent($inventory);
+        if (!(bool)(new AutProduction($this->db))->system()['enabled']) {
+            return ['state' => 'STOPPED', 'results' => []];
+        }
+        $this->settings->requireRegistrationEnabled();
+        // A pinned legacy original can be rechecked even after its Drive entry becomes unavailable.
         $retained = $this->db->execute("SELECT j.request_uuid FROM aut_jobs j
             LEFT JOIN aut_registration_results r ON r.id=j.registration_result_id
-            WHERE j.issued_revision_id IS NOT NULL AND (
+            WHERE j.issued_revision_id IS NOT NULL AND j.issued_conditions->>'$.format'=? AND (
                 (j.status='ABANDONED' AND (JSON_CONTAINS_PATH(j.issued_conditions,'one','$.receipt_waiting',
                     '$.comparison_recovery.artifacts.evidence','$.comparison_recovery.artifacts.completion')=1))
                 OR (j.status='FAILED' AND r.id IS NOT NULL
                     AND JSON_UNQUOTE(JSON_EXTRACT(r.result,'$.artifacts.verified'))='false'
                     AND JSON_UNQUOTE(JSON_EXTRACT(r.result,'$.error'))<>'aut017_simulated')
-            )" . ($single === null ? '' : ' AND j.request_uuid=?'), $single === null ? [] : [$single]);
+            )", [Aut017Package::DAY]);
         while ($row = $retained->fetch('assoc')) {
             $inventory[$row['request_uuid']] ??= [];
         }
@@ -84,7 +135,7 @@ final readonly class Aut017Intake
         foreach ($inventory as $uuid => $files) {
             $job = $this->job($uuid);
             $format = $job === null ? null : (Aut017Jobs::conditions($job)['format'] ?? null);
-            if (($single !== null && $uuid !== $single) || ($single === null && $format === Aut017Package::SINGLE)) {
+            if ($format === Aut017Package::SINGLE) {
                 continue;
             }
             $history->requireCommit($this->db, $uuid, $this->settings->environment);
@@ -147,16 +198,13 @@ final readonly class Aut017Intake
      *
      * @param array<string,array<string,list<array<string,mixed>>>> $inventory Complete Drive listing.
      */
-    private function confirmAbsent(array $inventory, ?string $single): void
+    private function confirmAbsent(array $inventory): void
     {
         $today = AutProduction::today()->format('Y-m-d');
         $sql = "SELECT id,request_uuid,issued_conditions FROM aut_jobs WHERE scheduled_on<?
-                AND status IN ('ISSUED','RECEIPT_PENDING') AND issued_revision_id IS NOT NULL";
-        $params = [$today];
-        if ($single !== null) {
-            $sql .= ' AND request_uuid=?';
-            $params[] = $single;
-        }
+                AND status IN ('ISSUED','RECEIPT_PENDING') AND issued_revision_id IS NOT NULL
+                AND issued_conditions->>'$.format'=?";
+        $params = [$today, Aut017Package::DAY];
         $pending = $this->db->execute($sql, $params)->fetchAll('assoc');
         if ($pending === []) {
             return;
@@ -190,6 +238,7 @@ final readonly class Aut017Intake
         $started = hrtime(true);
         $uuid = $job['request_uuid'];
         $artifacts = $paths = [];
+        $single = (Aut017Jobs::conditions($job)['format'] ?? null) === Aut017Package::SINGLE;
         $receiptError = null;
         foreach ($files as $kind => $members) {
             if (count($members) !== 1 || isset($members[0]['error'])) {
@@ -197,7 +246,7 @@ final readonly class Aut017Intake
                 continue;
             }
             $file = $members[0];
-            $max = ($kind === 'evidence' ? 32 : 8) * Aut017Archive::MIB;
+            $max = ($kind === 'completion' ? 8 : 32) * Aut017Archive::MIB;
             if ($file['size'] <= 0 || $file['size'] > $max) {
                 $receiptError ??= 'capacity';
                 continue;
@@ -216,46 +265,55 @@ final readonly class Aut017Intake
         if ($receiptError !== null) {
             return $this->waiting($uuid, $artifacts, $receiptError);
         }
-        $inventory = [];
-        foreach ($this->drive->listAut017($uuid) as $observed) {
-            $kind = $observed['role'];
-            if (isset($inventory[$kind]) || isset($observed['error'])) {
-                return $this->waiting($uuid, [], $observed['error'] ?? 'aut017_duplicate_submission');
+        if (!$single) {
+            $inventory = [];
+            foreach ($this->drive->listAut017($uuid) as $observed) {
+                $kind = $observed['role'];
+                if (isset($inventory[$kind]) || isset($observed['error'])) {
+                    return $this->waiting($uuid, [], $observed['error'] ?? 'aut017_duplicate_submission');
+                }
+                $inventory[$kind] = $this->identity($observed);
             }
-            $inventory[$kind] = $this->identity($observed);
-        }
-        try {
-            self::requireArtifacts($artifacts, $inventory, 'receipt-inventory', 'aut017_receipt_changed');
-        } catch (DriveFailure $error) {
-            return $this->waiting($uuid, $artifacts, $error->category);
-        }
-        $artifacts = $inventory;
-        if (!isset($paths['evidence'])) {
-            return $this->waiting($uuid, $artifacts, 'aut017_evidence_pending');
+            try {
+                self::requireArtifacts($artifacts, $inventory, 'receipt-inventory', 'aut017_receipt_changed');
+            } catch (DriveFailure $error) {
+                return $this->waiting($uuid, $artifacts, $error->category);
+            }
+            $artifacts = $inventory;
+            if (!isset($paths['evidence'])) {
+                return $this->waiting($uuid, $artifacts, 'aut017_evidence_pending');
+            }
         }
         $binding = ['environment' => $this->settings->environment];
         $verified = $issue = null;
         $error = null;
         try {
-            $evidence = Aut017Archive::submission($paths['evidence'], true);
+            $evidence = $single
+                ? Aut017Archive::result($paths['result'])
+                : Aut017Archive::submission($paths['evidence'], true);
             $manifest = $evidence['manifest'];
             $claimed = $manifest['binding'];
-            QueueDocument::check($claimed['request_uuid'] === $uuid, 'aut017_binding');
+            QueueDocument::check(
+                $claimed['request_uuid'] === $uuid,
+                $single ? 'aut017_issue_mismatch' : 'aut017_binding',
+            );
             // The exact namespace and issue revision have to match before associating an attempt.
             $issue = Aut017IssueOriginal::read($this->work, $this->settings, $this->db, $job, $claimed);
             $binding = $claimed;
             QueueDocument::check($binding['verification'] === 'AI_WORK_PROCESS', 'aut017_simulated');
-            $reference = $manifest['completion'];
-            if ($reference !== null && !isset($paths['completion'])) {
-                return $this->waiting($uuid, $artifacts, 'aut017_completion_pending');
-            }
-            $partial = Aut017Jobs::conditions($job)['receipt_waiting'] ?? [];
-            QueueDocument::check(($reference !== null) === isset($paths['completion'])
-                && ($reference !== null || !isset($partial['completion'])), 'aut017_completion');
             $completion = null;
-            if ($reference !== null) {
-                self::requireCompletion($artifacts['completion'], $reference);
-                $completion = Aut017Archive::submission($paths['completion'], false);
+            if (!$single) {
+                $reference = $manifest['completion'];
+                if ($reference !== null && !isset($paths['completion'])) {
+                    return $this->waiting($uuid, $artifacts, 'aut017_completion_pending');
+                }
+                $partial = Aut017Jobs::conditions($job)['receipt_waiting'] ?? [];
+                QueueDocument::check(($reference !== null) === isset($paths['completion'])
+                    && ($reference !== null || !isset($partial['completion'])), 'aut017_completion');
+                if ($reference !== null) {
+                    self::requireCompletion($artifacts['completion'], $reference);
+                    $completion = Aut017Archive::submission($paths['completion'], false);
+                }
             }
             $registered = [];
             $earlier = function () use ($issue, &$registered): array {
@@ -544,17 +602,25 @@ final readonly class Aut017Intake
     }
 
     /** @return array<string,mixed>|null */
-    private function job(string $uuid, bool $lock = false): ?array
+    private function job(?string $uuid = null, bool $lock = false): ?array
     {
-        return $this->db->execute(
+        $selection = $uuid === null
+            ? "j.issued_conditions->>'$.format'=? AND j.issued_revision_id IS NOT NULL
+                AND j.status IN ('ISSUED','RECEIPT_PENDING') AND j.registration_result_id IS NULL
+                ORDER BY j.id LIMIT 2"
+            : 'j.request_uuid=?';
+        $rows = $this->db->execute(
             'SELECT j.*,e.id AS exam_id,e.code AS exam_code,c.code AS cert_code,
                 r.revision_no,r.settings,r.approval_status,LOWER(HEX(r.settings_hash)) AS settings_hash
              FROM aut_jobs j JOIN aut_profiles p ON p.id=j.profile_id
              JOIN exam_versions e ON e.id=p.exam_version_id JOIN certifications c ON c.id=e.certification_id
              LEFT JOIN aut_profile_revisions r ON r.profile_id=j.profile_id AND r.id=j.issued_revision_id
-             WHERE j.request_uuid=?' . ($lock ? ' FOR UPDATE' : ''),
-            [$uuid],
-        )->fetch('assoc') ?: null;
+             WHERE ' . $selection . ($lock ? ' FOR UPDATE' : ''),
+            [$uuid ?? Aut017Package::SINGLE],
+        )->fetchAll('assoc');
+        QueueDocument::check(count($rows) <= 1, 'aut017_duplicate');
+
+        return $rows[0] ?? null;
     }
 
     /**
@@ -627,16 +693,39 @@ final readonly class Aut017Intake
             $this->guard(lock: true);
             $job = $this->job($uuid, true);
             QueueDocument::check($job !== null, 'aut017_unissued');
+            $conditions = Aut017Jobs::conditions($job);
+            $single = ($conditions['format'] ?? null) === Aut017Package::SINGLE;
+            $active = in_array($job['status'], ['ISSUED', 'RECEIPT_PENDING'], true);
+            if ($single && !$active) {
+                return ['request_id' => $uuid, 'state' => 'IGNORED'];
+            }
             $prior = $this->previous($job, $artifacts);
             if ($prior !== null) {
                 return $prior;
             }
-            QueueDocument::check(in_array($job['status'], ['ISSUED', 'RECEIPT_PENDING'], true), 'aut017_unissued');
+            QueueDocument::check($active, 'aut017_unissued');
             self::requirePartial($job, $artifacts);
-            $conditions = Aut017Jobs::conditions($job);
-            $conditions['receipt_waiting'] = $artifacts + ($conditions['receipt_waiting'] ?? []);
-            $conditions['receipt_error'] = $reason;
-            $this->jobs->save((int)$job['id'], $conditions, ['status' => 'RECEIPT_PENDING']);
+            $original = $conditions;
+            if ($single) {
+                $past = $job['scheduled_on'] < AutProduction::today()->format('Y-m-d');
+                if ($past) {
+                    $absent = $reason === 'aut018_result_pending'
+                        && empty($conditions['receipt_waiting']) && !isset($conditions['receipt_error']);
+                    $check = ['state' => $absent ? 'ABSENT' : 'UNCONFIRMED', 'reason' => $absent ? null : $reason];
+                    $previous = array_intersect_key($conditions['recovery_check'] ?? [], $check);
+                    if (!Aut017Quality::same($check, $previous)) {
+                        $conditions['recovery_check'] = $check + ['at' => Aut017Jobs::utcTimestamp()];
+                    }
+                }
+            }
+            if ($reason !== 'aut018_result_pending') {
+                $conditions['receipt_waiting'] = $artifacts + ($conditions['receipt_waiting'] ?? []);
+                $conditions['receipt_error'] = $reason;
+            }
+            $status = $reason === 'aut018_result_pending' ? $job['status'] : 'RECEIPT_PENDING';
+            if ($status !== $job['status'] || !Aut017Quality::same($conditions, $original)) {
+                $this->jobs->save((int)$job['id'], $conditions, ['status' => $status]);
+            }
 
             return ['request_id' => $uuid, 'state' => 'RECEIPT_PENDING', 'error' => $reason];
         });

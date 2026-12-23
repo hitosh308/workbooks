@@ -115,7 +115,7 @@ final readonly class Aut017History
      */
     private function originals(array $artifacts, bool $requireCompletion = true): array
     {
-        $file = $artifacts['evidence'];
+        $file = $artifacts['result'] ?? $artifacts['evidence'];
         $this->requireBytes($file);
         if ($requireCompletion && isset($artifacts['completion'])) {
             $this->requireBytes($artifacts['completion']);
@@ -205,15 +205,21 @@ final readonly class Aut017History
         while ($job = $jobs->fetch('assoc')) {
             $result = is_string($job['result']) ? QueueDocument::decode($job['result']) : [];
             $sameDay = $job['scheduled_on'] === $date;
+            $raw = Aut017Jobs::conditions($job);
             if (($result['error'] ?? null) === 'aut017_simulated') {
-                QueueDocument::check(!$sameDay, 'aut017_prior_unverified');
+                QueueDocument::check(
+                    !$sameDay || ($raw['format'] ?? null) === Aut017Package::SINGLE,
+                    'aut017_prior_unverified',
+                );
                 continue;
             }
-            $raw = Aut017Jobs::conditions($job);
+            $terminal = self::terminal($job, $result);
+            if ($terminal && ($raw['format'] ?? null) === Aut017Package::SINGLE) {
+                continue;
+            }
             QueueDocument::check(($raw['environment'] ?? null) === $environment, 'environment');
             $scope = 'aut017-' . $job['request_uuid'];
             $mapped = [];
-            $terminal = self::terminal($job, $result);
             if ($terminal) {
                 $record = $raw['comparison_recovery'] ?? [];
                 $file = $record['artifacts']['evidence'] ?? null;
@@ -252,7 +258,7 @@ final readonly class Aut017History
                     JOIN question_versions v ON v.id=a.question_version_id JOIN questions q ON q.id=v.question_id
                     WHERE a.result_id=?', [$job['id']])->fetchAll('assoc');
                 $mapped = array_column($registered, null, 'production_id');
-                $file = $result['artifacts']['evidence'];
+                $file = $result['artifacts']['result'] ?? $result['artifacts']['evidence'];
                 $attempt = 'aut017-' . $result['package_id'];
                 $originals = $this->originals($result['artifacts']);
             }

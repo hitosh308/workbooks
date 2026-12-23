@@ -24,6 +24,7 @@ import aut017_comparison_media as visual_media
 
 ZIP_MIME = "application/zip"
 ARCHIVE_LIMIT = 32 * c.MIB
+RESULT = "aut018-result-1"
 OUTCOMES = ("PASS", "HELD", "FAIL", "UNPRODUCED")
 
 
@@ -61,7 +62,7 @@ def outcome(slot, history):
     return {"number": slot, "state": latest["state"], "reason": latest["reason"]}
 
 
-def completion(binding, slots, history, load_image=None, plan=()):
+def completion_payloads(binding, slots, history, load_image, plan):
     accepted = [history[row["number"]][-1] for row in slots if row["state"] == "PASS"]
     if not accepted:
         return None
@@ -88,13 +89,20 @@ def completion(binding, slots, history, load_image=None, plan=()):
     raw = c.json_bytes(document)
     within(len(raw) <= 2 * c.MIB, "S050 JSON exceeds 2 MiB")
     bounded_json(raw)
-    payloads = {"content.json": raw} | images
+    return {"content.json": raw} | images
+
+
+def completion(binding, slots, history, load_image=None, plan=()):
+    payloads = completion_payloads(binding, slots, history, load_image, plan)
+    if payloads is None:
+        return None
+    version = contract_version(binding["quality_rule"])
     manifest = {"format": f"aut017-completion-{version}", "binding": binding,
                 "files": {name: c.file_record(data) for name, data in payloads.items()},
                 "passed_slots": [row["number"] for row in slots if row["state"] == "PASS"]}
     schema(f"content/aut017-completion-{version}.schema.json", manifest)
     if version == 1:
-        return p.completion_zip({"manifest.json": manifest, "content.json": document})
+        return p.completion_zip({"manifest.json": manifest, "content.json": c.parse(payloads["content.json"])})
     index = c.json_bytes(manifest)
     within(len(index) <= 2 * c.MIB, "completion manifest exceeds capacity")
     return zip_bytes({"manifest.json": index} | payloads, 8 * c.MIB, expanded=16 * c.MIB, count=102)
@@ -196,6 +204,16 @@ def evidence(binding, result, documents, completed, receipt):
     return zip_bytes({"manifest.json": raw} | payloads, ARCHIVE_LIMIT)
 
 
+def result_archive(binding, result, documents):
+    manifest = {"format": RESULT, "binding": binding} | result | {
+        "files": {name: c.file_record(raw) for name, raw in documents.items()},
+    }
+    schema("content/aut018-result-1.schema.json", manifest)
+    raw = c.json_bytes(manifest)
+    within(len(raw) <= 4 * c.MIB, "result manifest exceeds capacity")
+    return zip_bytes({"manifest.json": raw} | documents, ARCHIVE_LIMIT, count=1002)
+
+
 GROUP_SIZE = 10
 
 
@@ -269,12 +287,13 @@ def grouped(rows):
     return groups
 
 
-def inventory(data, folder, prefix):
+def inventory(data, folder, prefix, *, exact=False):
     c.require(data["folder_id"] == folder and data["complete"] is True and isinstance(data["files"], list),
               "submission inventory unconfirmed")
     found = {}
     for row in data["files"]:
-        if row["name"].startswith(prefix):
+        name = row["name"]
+        if (name == prefix if exact else name.startswith(prefix)):
             c.require(c.text(row["id"]) and row["name"] not in found, "ambiguous existing submission")
             found[row["name"]] = row
     return found
@@ -323,7 +342,7 @@ class Work:
         self.group_contract = self.request.get("media_comparison") == GROUP_COMPARISON
         self.visual = self.group_contract or self.request.get("media_comparison") == visual_media.VERSION
         self.groups = question_groups.membership(self.request["plan"])
-        self.prefix = f"aut017-{ident}-"
+        self.prefix = f"aut018-{ident}-result.zip" if self.single else f"aut017-{ident}-"
         identity = SINGLE_IDENTITY if self.single else IDENTITY
         self.binding = c.fields(self.request, ("environment", "production_date", *identity)) | {
             "originals": day["originals"], "started_at": day["started_at"],
@@ -331,7 +350,7 @@ class Work:
         }
         self.binding.update(c.fields(day, ("publication_format", "request_acquired_at")) if self.single else
                             {"request_zip_sha256": spec["original"]})
-        self.files = names(self.binding)
+        self.files = {"result": self.prefix} if self.single else names(self.binding)
         settings = self.request["settings"]
         formats = {row["code"]: row for row in settings["formats"]}
         self.slots = {}
@@ -349,7 +368,8 @@ class Work:
 
     def start(self, data):
         c.require(not self.home.exists(), "existing local attempt")
-        c.require(not inventory(data["inventory"], self.folder, self.prefix), "existing or partial submission")
+        c.require(not inventory(data["inventory"], self.folder, self.prefix, exact=self.single),
+                  "existing or partial submission")
         if not self.single:
             raw = read(Path(data["queue_readback"]), JSON_LIMIT)
             queue = self.day["originals"]["queue"]
@@ -737,6 +757,8 @@ class Work:
         return self.finish()
 
     def finish(self):
+        if self.single:
+            c.require(not self.state_file("send-result").exists(), "prior upload outcome unconfirmed")
         binding = p.load(self.state_file("attempt"))
         history = self.history()
         rows = {int(k): v for k, v in history.items()}
@@ -748,8 +770,12 @@ class Work:
         if reason:
             hold_slots(statuses, rows)
         question_groups.status(self.groups, statuses)
+        completed = None
         try:
-            completed = completion(binding, statuses, rows, self.figure_bytes, self.request["plan"])
+            if self.single:
+                completion_payloads(binding, statuses, rows, self.figure_bytes, self.request["plan"])
+            else:
+                completed = completion(binding, statuses, rows, self.figure_bytes, self.request["plan"])
         except (Capacity, RuntimeError) as error:
             reason = str(error)
             hold_slots(statuses, rows)
@@ -778,6 +804,11 @@ class Work:
                 for figure in question_groups.figures(row):
                     documents[figure["asset"]["file"]] = self.figure_bytes(figure)
         result = quality_summary(statuses, rows, reason)
+        if self.single:
+            path = self.home / self.files["result"]
+            p.atomic(path, result_archive(binding, result, documents))
+            write(self.state_file("prepared"), {"counts": result["counts"]})
+            return {"phase": "send-result", "path": str(path)}
         try:
             receipt = {"file_id": "x" * 128, "version": "9" * 20, "name": self.files["completion"], "folder_id": self.folder}
             evidence(binding, result, documents, completed, receipt if completed else None)
@@ -806,9 +837,10 @@ class Work:
         return {"phase": "send-evidence", "path": str(path)}
 
     def send(self, kind, data):
+        c.require(kind in self.files, "submission format differs from the issued request")
         path = self.home / self.files[kind]
         raw = read(path)
-        found = inventory(data, self.folder, self.prefix)
+        found = inventory(data, self.folder, self.prefix, exact=self.single)
         receipt = self.state_file("completion-receipt")
         expected = {self.files["completion"]: p.load(receipt)["file_id"]} if receipt.exists() else {}
         if found.keys() != expected.keys() or any(found[name]["id"] != ident for name, ident in expected.items()):
@@ -819,18 +851,23 @@ class Work:
         return {"phase": "upload-and-readback", "folder_id": self.folder, "path": str(path)}
 
     def confirm(self, kind, data):
+        c.require(kind in self.files, "submission format differs from the issued request")
         path = self.home / self.files[kind]
         original = read(path)
-        raw = read(Path(data["path"]))
         pin = p.load(self.state_file(f"send-{kind}"))
+        found = inventory(data["inventory"], self.folder, self.prefix, exact=self.single)
+        if self.single and not found:
+            return {"phase": "submission-pending", "request_uuid": self.request["request_uuid"]}
+        raw = read(Path(data["path"]))
         c.require(c.file_record(raw) == c.file_record(original) == pin, "submission readback differs")
-        found = inventory(data["inventory"], self.folder, self.prefix)
         ident = found[path.name]["id"]
         before, after = data["observation"]
         version = observed_file(before, after, raw, ident, self.folder, path.name, ZIP_MIME,
                                 self.request["environment"], "submission-readback", kind)
         receipt = {"file_id": ident, "version": version, "folder_id": self.folder, "name": path.name}
         prepared = p.load(self.state_file("prepared"))
+        if self.single:
+            return self.submitted(receipt, prepared["counts"])
         if kind == "completion":
             c.require(found.keys() == {path.name}, "unexpected concurrent submission")
             write(self.state_file("completion-receipt"), receipt)
@@ -845,7 +882,10 @@ class Work:
             expected.add(self.files["completion"])
             c.require(found[self.files["completion"]]["id"] == completion_id, "completion changed before confirmation")
         c.require(found.keys() == expected, "unexpected concurrent submission")
-        outcome = {"phase": "submitted", "receipt": receipt, "counts": prepared["result"]["counts"],
+        return self.submitted(receipt, prepared["result"]["counts"])
+
+    def submitted(self, receipt, counts):
+        outcome = {"phase": "submitted", "receipt": receipt, "counts": counts,
                    "produced": c.file_record(read(self.home / "produced.json", 100 * c.MIB))}
         write(self.state_file("confirmed"), outcome)
         return outcome
@@ -877,6 +917,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("action", choices=("start", "begin", "official", "freeze", "seal", "review", "recheck", "hold",
+                                             "send-result", "confirm-result",
                                              "send-completion", "send-evidence", "confirm-completion", "confirm-evidence"))
     parser.add_argument("input", type=Path)
     parser.add_argument("--revision", type=int, choices=(1, 2), default=1)

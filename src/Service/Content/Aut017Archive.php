@@ -13,6 +13,7 @@ use ZipArchive;
 final class Aut017Archive
 {
     public const MIB = 1048576;
+    public const RESULT = 'aut018-result-1';
 
     /**
      * Inspect bounded members in memory, with no extraction to paths supplied in the ZIP.
@@ -102,6 +103,27 @@ final class Aut017Archive
         return compact('manifest', 'files');
     }
 
+    /** @return array{manifest:array<string,mixed>,files:array<string,string>} */
+    public static function result(string $path): array
+    {
+        QueueDocument::check(filesize($path) <= 32 * self::MIB, 'capacity');
+        $files = self::members($path, 32 * self::MIB, 1002, static fn(string $name): int => match (true) {
+            $name === 'manifest.json' => 4 * self::MIB,
+            $name === 'inputs.json', preg_match('~\Aslots/[1-9][0-9]{0,2}/[12]\.json\z~', $name) === 1
+                => 32 * self::MIB,
+            Aut017Media::path($name) => 2 * self::MIB,
+            default => 0,
+        });
+        $manifest = self::document($files['manifest.json'] ?? '', 'single-result');
+        unset($files['manifest.json']);
+        QueueDocument::check(count($files) === count($manifest['files']), 'aut017_zip_members');
+        foreach ($manifest['files'] as $name => $reference) {
+            self::match($files[$name] ?? '', $reference);
+        }
+
+        return compact('manifest', 'files');
+    }
+
     /** @return array<string,mixed> */
     public static function document(
         string $bytes,
@@ -138,6 +160,10 @@ final class Aut017Archive
                     dirname(__DIR__, 3) . '/resources/content/aut018-request-1.schema.json',
                 );
                 $resolver->registerFile(
+                    'https://schemas.workbooks.invalid/content/aut018-result-1.schema.json',
+                    dirname(__DIR__, 3) . '/resources/content/aut018-result-1.schema.json',
+                );
+                $resolver->registerFile(
                     'https://schemas.workbooks.invalid/content/import.schema.json',
                     dirname(__DIR__, 3) . '/resources/content/import.schema.json',
                 );
@@ -150,9 +176,11 @@ final class Aut017Archive
                 }
                 QueueDocument::check($validator->validate(
                     $value,
-                    $schema === 'single-request'
-                        ? "https://schemas.workbooks.invalid/content/aut018-request-1.schema.json$fragment"
-                        : "https://schemas.workbooks.invalid/content/aut017-$schema-$version.schema.json$fragment",
+                    'https://schemas.workbooks.invalid/content/' . match ($schema) {
+                        'single-request' => "aut018-request-1.schema.json$fragment",
+                        'single-result' => "aut018-result-1.schema.json$fragment",
+                        default => "aut017-$schema-$version.schema.json$fragment",
+                    },
                 )->isValid(), 'aut017_schema');
             }
 
@@ -180,5 +208,49 @@ final class Aut017Archive
         } catch (AdminDenied) {
             throw new DriveFailure('aut017_content');
         }
+    }
+
+    /**
+     * Build the existing S050 document from slot originals.
+     *
+     * @param array<string,mixed> $binding
+     * @param list<array<string,mixed>> $questions
+     * @param list<array<string,mixed>> $inclusions
+     * @param list<array<string,mixed>>|null $groups
+     * @param list<array<string,mixed>> $assets
+     * @param array<string,string> $images
+     */
+    public static function projectContent(
+        array $binding,
+        array $questions,
+        array $inclusions,
+        ?array $groups,
+        array $assets,
+        array $images,
+    ): ImportPackage {
+        $counts = ['questions' => count($questions), 'exam_questions' => count($inclusions)];
+        if ($groups !== null) {
+            $counts['question_groups'] = count($groups);
+            $counts['group_members'] = array_sum(array_map(
+                static fn(array $group): int => count($group['members']),
+                $groups,
+            ));
+        }
+        $document = [
+            'manifest' => [
+                'package_id' => $binding['attempt_id'], 'schema_version' => $groups === null ? '1.0' : '1.1',
+                'created_at' => $binding['started_at'],
+                'created_by' => 'shikakumo-preregistration', 'files' => ['content.json', ...array_keys($images)],
+                'expected_counts' => $counts + ($assets === [] ? [] : ['media_assets' => count($assets)]),
+            ],
+            'questions' => $questions,
+            'exam_questions' => $inclusions,
+        ] + ($groups === null ? [] : ['question_groups' => $groups])
+          + ($assets === [] ? [] : ['media_assets' => $assets]);
+
+        return ImportPackage::validateFiles(
+            ['content.json' => json_encode($document, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)] + $images,
+            allowGroups: $groups !== null,
+        );
     }
 }

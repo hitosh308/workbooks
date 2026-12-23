@@ -34,8 +34,13 @@ final class Aut017Evidence
         $files = $evidence['files'];
         $version = Aut017Groups::version($binding['quality_rule']);
         $groupContract = $version === 3;
-        $result = Aut017Archive::document($files['result.json'], 'evidence', '#/$defs/result', $version);
-        QueueDocument::check(Aut017Quality::same($result['binding'], $binding), 'aut017_binding');
+        $single = $manifest['format'] === Aut017Archive::RESULT;
+        if ($single) {
+            $result = array_diff_key($manifest, ['files' => true]);
+        } else {
+            $result = Aut017Archive::document($files['result.json'], 'evidence', '#/$defs/result', $version);
+            QueueDocument::check(Aut017Quality::same($result['binding'], $binding), 'aut017_binding');
+        }
         QueueDocument::check($binding['verification'] === 'AI_WORK_PROCESS', 'aut017_simulated');
         QueueDocument::check(!isset($result['local_only']) && isset($files['inputs.json']), 'aut017_local_only');
         $inputs = Aut017Archive::document($files['inputs.json']);
@@ -293,11 +298,8 @@ final class Aut017Evidence
             );
         }
         if ($accepted) {
-            QueueDocument::check($completion !== null && $result['batch_hold'] === null
+            QueueDocument::check(($single || $completion !== null) && $result['batch_hold'] === null
                 && !isset($inputs['unconfirmed_event']), 'aut017_binding');
-            $images = array_filter($completion['files'], Aut017Media::path(...), ARRAY_FILTER_USE_KEY);
-            $package = Aut017Archive::content($completion['files']['content.json'], $images, $groupContract);
-            $content = $package->data;
             $assets = $questionGroups = $groupByNumber = [];
             foreach ($accepted as $record) {
                 foreach ([...($record['figures'] ?? []), ...($record['shared_material']['figures'] ?? [])] as $figure) {
@@ -314,25 +316,40 @@ final class Aut017Evidence
                     }
                 }
             }
-            QueueDocument::check(
-                Aut017Quality::same(array_values($assets), $content['media_assets'] ?? [])
-                && !array_diff_key($assets, $images) && !array_diff_key($images, $assets)
-                && count(array_intersect_assoc($images, $imageFiles)) === count($images),
-                'aut017_media_completion',
-            );
-            QueueDocument::check(
-                Aut017Quality::same($completion['manifest']['binding'], $binding)
-                && $completion['manifest']['passed_slots'] === array_keys($accepted)
-                && $content['manifest']['package_id'] === $binding['attempt_id']
-                && $content['manifest']['created_at'] === $binding['started_at']
-                && $content['manifest']['created_by'] === 'shikakumo-preregistration'
-                && $content['manifest']['schema_version'] === ($groupContract ? '1.1' : '1.0')
-                && count($content) === 3 + (int)($assets !== []) + (int)$groupContract
-                && Aut017Quality::same($content['question_groups'] ?? [], $questionGroups)
-                && Aut017Quality::same($content['questions'], $questions)
-                && Aut017Quality::same($content['exam_questions'], $inclusions),
-                'aut017_completion',
-            );
+            if ($single) {
+                $images = array_intersect_key($imageFiles, $assets);
+                QueueDocument::check(count($images) <= 100, 'capacity');
+                Aut017Archive::projectContent(
+                    $binding,
+                    $questions,
+                    $inclusions,
+                    $groupContract ? $questionGroups : null,
+                    array_values($assets),
+                    $images,
+                );
+            } else {
+                $images = array_filter($completion['files'], Aut017Media::path(...), ARRAY_FILTER_USE_KEY);
+                $content = Aut017Archive::content($completion['files']['content.json'], $images, $groupContract)->data;
+                QueueDocument::check(
+                    Aut017Quality::same(array_values($assets), $content['media_assets'] ?? [])
+                    && !array_diff_key($assets, $images) && !array_diff_key($images, $assets)
+                    && count(array_intersect_assoc($images, $imageFiles)) === count($images),
+                    'aut017_media_completion',
+                );
+                QueueDocument::check(
+                    Aut017Quality::same($completion['manifest']['binding'], $binding)
+                    && $completion['manifest']['passed_slots'] === array_keys($accepted)
+                    && $content['manifest']['package_id'] === $binding['attempt_id']
+                    && $content['manifest']['created_at'] === $binding['started_at']
+                    && $content['manifest']['created_by'] === 'shikakumo-preregistration'
+                    && $content['manifest']['schema_version'] === ($groupContract ? '1.1' : '1.0')
+                    && count($content) === 3 + (int)($assets !== []) + (int)$groupContract
+                    && Aut017Quality::same($content['question_groups'] ?? [], $questionGroups)
+                    && Aut017Quality::same($content['questions'], $questions)
+                    && Aut017Quality::same($content['exam_questions'], $inclusions),
+                    'aut017_completion',
+                );
+            }
             foreach ($accepted as $number => $row) {
                 try {
                     Aut017Quality::sequence(
@@ -386,7 +403,7 @@ final class Aut017Evidence
                     $errors[$number] = $category;
                 }
             }
-        } else {
+        } elseif (!$single) {
             QueueDocument::check($completion === null && $manifest['completion'] === null, 'aut017_completion');
         }
 

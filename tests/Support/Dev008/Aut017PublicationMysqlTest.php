@@ -496,6 +496,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         $queueVersion = '5';
         $zipVersion = '1';
         $zipReads = $zipWrites = 0;
+        $listings = $resultReads = 0;
         $unconfirmed = false;
         $loseReadback = $grouped;
         $submissions = $metadata = $listing = [];
@@ -508,6 +509,8 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             &$zipWrites,
             &$unconfirmed,
             &$loseReadback,
+            &$listings,
+            &$resultReads,
             $grouped,
             &$submissions,
             &$metadata,
@@ -519,10 +522,14 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             $id = basename($path);
             parse_str($request->getUri()->getQuery(), $query);
             if ($path === '/drive/v3/files') {
-                $visible = $listing;
-                if ($grouped && isset($query['q']) && preg_match("/name contains 'aut017-([a-f0-9-]{36})-'/", $query['q'], $m)) {
-                    $visible = array_filter($listing, static fn(array $file): bool => str_starts_with($file['name'], 'aut017-' . $m[1] . '-'));
+                $listings++;
+                if ($grouped) {
+                    self::assertMatchesRegularExpression("/name = 'aut018-[a-f0-9-]{36}-result\\.zip'/", $query['q']);
+
+                    // Also return unrelated metadata to exercise the exact-name guard.
+                    return [200, ['files' => array_values($listing)]];
                 }
+                $visible = $listing;
                 $pages = array_chunk(array_values($visible), 2);
                 $page = (int)($query['pageToken'] ?? 0);
 
@@ -531,6 +538,10 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             }
             if (isset($metadata[$id])) {
                 self::assertSame('GET', $request->getMethod());
+
+                if ($grouped && ($query['alt'] ?? null) === 'media') {
+                    $resultReads++;
+                }
 
                 return [200, ($query['alt'] ?? null) === 'media' ? $submissions[$id] : $metadata[$id]];
             }
@@ -675,10 +686,38 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                         $listing[$id] = $metadata[$id];
                     }
                 };
-                $mockSubmissions($output);
+                $receive = fn(): array => $run->exclusive(fn() => (
+                    new Aut017Intake($this->private, $settings, $run, $db, $this->client())
+                )->receive()['results']);
                 $foreign = Text::uuid();
-                $listing['foreign'] = ['name' => "aut017-$foreign-evidence.zip", 'id' => 'foreign'] + reset($metadata);
+                $listing['foreign'] = ['name' => "aut018-$foreign-result.zip", 'id' => 'foreign'];
+                self::assertSame('aut018_result_pending', $receive()[0]['error']);
+                self::assertSame([1, 0], [$listings, $resultReads]);
+                $mockSubmissions($output);
+                $originalFile = reset($metadata);
+                $listing['competing'] = ['id' => 'competing'] + $originalFile;
+                self::assertSame('aut017_duplicate_submission', $receive()[0]['error']);
+                self::assertSame([2, 0], [$listings, $resultReads]);
+                unset($listing['competing']);
+                $resultId = $originalFile['id'];
+                $originalPath = $output . '/' . $originalFile['name'];
+                $different = $this->work . '/different-issue.zip';
+                self::assertTrue(copy($originalPath, $different));
+                $archive = new ZipArchive();
+                self::assertTrue($archive->open($different));
+                $manifest = json_decode($archive->getFromName('manifest.json'), true, flags: JSON_THROW_ON_ERROR);
+                $manifest['binding']['originals']['request_zip']['sha256'] = str_repeat('e', 64);
+                self::assertTrue($archive->addFromString('manifest.json', json_encode($manifest, JSON_THROW_ON_ERROR)));
+                self::assertTrue($archive->close());
+                $submissions[$resultId] = (string)file_get_contents($different);
+                $listing[$resultId] = $metadata[$resultId] = [
+                    'size' => (string)strlen($submissions[$resultId]),
+                    'sha256Checksum' => hash('sha256', $submissions[$resultId]),
+                ] + $originalFile;
+                self::assertSame('aut017_issue_mismatch', $receive()[0]['error']);
+                $mockSubmissions($output);
                 $this->checkGroupedIntake($db, $settings, $run, $output, $first, $token, $password, $mediaRoot);
+                self::assertSame([5, 3], [$listings, $resultReads], 'Mismatch, DB rollback and successful retry.');
                 self::assertSame('COMPLETED', $db->execute(
                     'SELECT status FROM aut_jobs WHERE request_uuid=?',
                     [$first],
@@ -698,12 +737,12 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                 $extra = $this->work . '/extra';
                 $this->runProducer(['single-intake', $this->work . '/single-extra.zip', $extra, $zipVersion, 'all-held']);
                 $mockSubmissions($extra);
-                $receive = fn(): array => $run->exclusive(fn() => (
-                    new Aut017Intake($this->private, $settings, $run, $db, $this->client())
-                )->receive()['results']);
+                [$beforeList, $beforeRead] = [$listings, $resultReads];
                 $received = $receive();
                 self::assertSame([$next], array_column($received, 'request_id'));
                 self::assertSame('COMPLETED_ZERO', $received[0]['job_state'], json_encode($received));
+
+                self::assertSame([$beforeList + 1, $beforeRead + 1], [$listings, $resultReads]);
 
                 $partial = Text::uuid();
                 $issuePartial = $run->exclusive(fn() => $publication->publishAdHoc($partial, $profileId, 3));
@@ -753,6 +792,90 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                     'SELECT question_count FROM aut_jobs WHERE request_uuid=?',
                     [$rollover],
                 )->fetchColumn(0));
+                $rolloverPath = $this->work . '/single-rollover.zip';
+                $this->write($rolloverPath, $remote['aut017-requests-file']);
+                $rolloverOutput = $this->work . '/rollover';
+                $this->runProducer(['single-intake', $rolloverPath, $rolloverOutput, $zipVersion, 'all-held']);
+                // Put the waiting check and OWNER disposition on the far side of the JST day boundary.
+                $rolloverJob = ['request_uuid' => $rollover];
+                $db->update('aut_jobs', ['scheduled_on' => $clock->modify('-1 day')->format('Y-m-d')], $rolloverJob);
+                $notArrived = $receive();
+                self::assertSame([$rollover], array_column($notArrived, 'request_id'));
+                self::assertSame('aut018_result_pending', $notArrived[0]['error']);
+                $closeId = $db->execute('SELECT id FROM aut_jobs WHERE request_uuid=?', [$rollover])->fetchColumn(0);
+                $db->transactional(fn() => (new AutProduction($db))->apply(
+                    'close',
+                    ['job' => (string)$closeId, 'reason' => '隔離試験の未提出'],
+                ));
+                // Retain the real publication order for the next fixture using this mock fixed ZIP.
+                $db->update('aut_jobs', ['scheduled_on' => $date], $rolloverJob);
+                $mockSubmissions($rolloverOutput);
+                [$beforeList, $beforeRead] = [$listings, $resultReads];
+                self::assertSame([], $receive());
+                self::assertSame([$beforeList, $beforeRead], [$listings, $resultReads]);
+
+                $issue = function (
+                    int $profile,
+                    int $count,
+                    string $mode,
+                ) use (
+                    $publication,
+                    $run,
+                    &$remote,
+                    &$zipVersion,
+                    $mockSubmissions,
+                ): string {
+                    $uuid = Text::uuid();
+                    $issued = $run->exclusive(fn(): array => $publication->publishAdHoc($uuid, $profile, $count));
+                    self::assertSame('ISSUED', $issued['state']);
+                    $path = $this->work . "/single-$mode.zip";
+                    $this->write($path, $remote['aut017-requests-file']);
+                    $output = $this->work . "/single-$mode";
+                    $this->runProducer(['single-intake', $path, $output, $zipVersion, $mode]);
+                    $mockSubmissions($output);
+
+                    return $uuid;
+                };
+                $hold = $issue($profileId, 1, 'hold');
+                $receipt = $receive()[0];
+                self::assertSame([$hold, 'FAILED', 'aut017_batch_hold', 0], [
+                    $receipt['request_id'], $receipt['job_state'], $receipt['error'], $receipt['counts']['registered'],
+                ], json_encode($receipt));
+                self::assertGreaterThan(0, $receipt['counts']['produced']);
+                self::assertTrue($receipt['artifacts']['verified']);
+
+                $doc = json_decode(str_replace('example-', 'full017-', $template), true, flags: JSON_THROW_ON_ERROR);
+                $doc['aut_production'][0]['allocations'][0]['learning_goal'] = '隔離試験で50種類の観測記号を照合する。';
+                $save($doc);
+                $textProfile = (int)$db->execute('SELECT p.id FROM aut_profiles p JOIN exam_versions e
+                    ON e.id=p.exam_version_id WHERE e.code=?', ['full017-2026'])->fetchColumn(0);
+                $db->update('aut_profiles', ['enabled' => 1], ['id' => $textProfile]);
+                $system(['daily_question_limit' => 100]);
+                $full = $issue($textProfile, 50, 'full');
+                [$beforeList, $beforeRead] = [$listings, $resultReads];
+                $receipt = $receive()[0];
+                self::assertSame([$full, 'COMPLETED', 50], [
+                    $receipt['request_id'], $receipt['job_state'], $receipt['counts']['registered'],
+                ], json_encode($receipt));
+                self::assertSame([$beforeList + 1, $beforeRead + 1], [$listings, $resultReads]);
+                self::assertArrayHasKey("$rollover-1", $listing);
+                self::assertSame('ABANDONED', $db->execute(
+                    'SELECT status FROM aut_jobs WHERE request_uuid=?',
+                    [$rollover],
+                )->fetchColumn(0));
+
+                $corrupt = $issue($textProfile, 1, 'corrupt');
+                $fileId = "$corrupt-1";
+                $submissions[$fileId] = 'damaged ZIP';
+                $listing[$fileId] = $metadata[$fileId] = [
+                    'size' => (string)strlen($submissions[$fileId]),
+                    'sha256Checksum' => hash('sha256', $submissions[$fileId]),
+                ] + $metadata[$fileId];
+                $rejected = $receive()[0];
+                self::assertSame([$corrupt, 'FAILED', 'aut017_zip', 0], [
+                    $rejected['request_id'], $rejected['job_state'], $rejected['error'], $rejected['counts']['registered'],
+                ]);
+                self::assertSame([], $receive());
 
                 return;
             }
@@ -999,7 +1122,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             }
             putenv($priorMediaRoot === false ? 'QUESTION_MEDIA_ROOT' : 'QUESTION_MEDIA_ROOT=' . $priorMediaRoot);
             putenv('APP_ENV=dev004-isolated');
-            $system(['enabled' => 0, 'skill_version' => null, 'quality_rule_version' => null]);
+            $system(['enabled' => 0, 'daily_question_limit' => 50, 'skill_version' => null, 'quality_rule_version' => null]);
         }
     }
 
@@ -1015,9 +1138,10 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         string $mediaRoot,
     ): void {
         putenv('APP_ENV=staging');
-        $evidence = Aut017Archive::submission("$output/aut017-$uuid-evidence.zip", true);
-        self::assertNotNull($evidence['manifest']['completion'], $evidence['files']['result.json']);
-        $complete = Aut017Archive::submission("$output/aut017-$uuid-completion.zip", false);
+        $evidence = Aut017Archive::result("$output/aut018-$uuid-result.zip");
+        self::assertSame(Aut017Archive::RESULT, $evidence['manifest']['format']);
+        self::assertSame(3, $evidence['manifest']['counts']['PASS']);
+        self::assertSame([], glob("$output/aut017-*.zip"));
         $binding = $evidence['manifest']['binding'];
         self::assertSame(Aut017Groups::RULE, $binding['quality_rule']);
         $job = $db->execute(
@@ -1028,22 +1152,17 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             [$uuid],
         )->fetch('assoc');
         $issue = Aut017IssueOriginal::read($this->work, $settings, $db, $job, $binding);
-        $verified = Aut017Evidence::verify($evidence, $complete, $issue, []);
+        $verified = Aut017Evidence::verify($evidence, null, $issue, []);
         self::assertCount(3, $verified['verified'], json_encode($verified['errors']));
-        $tampered = $complete;
-        $content = json_decode($complete['files']['content.json'], true, flags: JSON_THROW_ON_ERROR);
-        $content['question_groups'][0]['members'] = array_reverse($content['question_groups'][0]['members']);
-        $tampered['files']['content.json'] = json_encode($content, JSON_THROW_ON_ERROR);
-        $this->failure('aut017_completion', fn() => Aut017Evidence::verify($evidence, $tampered, $issue, []));
         $tampered = $evidence;
         $member = json_decode($evidence['files']['slots/2/1.json'], true, flags: JSON_THROW_ON_ERROR);
         $member['shared_material']['body'] .= '改変';
         $tampered['files']['slots/2/1.json'] = json_encode($member, JSON_THROW_ON_ERROR);
-        $this->failure('aut017_shared_material', fn() => Aut017Evidence::verify($tampered, $complete, $issue, []));
+        $this->failure('aut017_shared_material', fn() => Aut017Evidence::verify($tampered, null, $issue, []));
         $image = $member['shared_material']['figures'][0]['asset']['file'];
         $tampered = $evidence;
         unset($tampered['files'][$image]);
-        $this->failure('aut017_media_reference', fn() => Aut017Evidence::verify($tampered, $complete, $issue, []));
+        $this->failure('aut017_media_reference', fn() => Aut017Evidence::verify($tampered, null, $issue, []));
         $tampered = $evidence;
         $path = 'slots/2/2.json';
         $memberReview = json_decode($evidence['files'][$path], true, flags: JSON_THROW_ON_ERROR);
@@ -1052,7 +1171,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             static fn(array $check): bool => $check['check_code'] !== Aut017Groups::CHECK,
         ));
         $tampered['files'][$path] = json_encode($memberReview, JSON_THROW_ON_ERROR);
-        $partial = Aut017Evidence::verify($tampered, $complete, $issue, []);
+        $partial = Aut017Evidence::verify($tampered, null, $issue, []);
         self::assertSame([3], array_keys($partial['verified']));
         self::assertSame('aut017_group_held', $partial['errors'][1]);
 
@@ -1066,7 +1185,9 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         $result = $receive()[0];
         self::assertSame(3, $result['counts']['registered'], json_encode($result));
         self::assertTrue($result['groups']['g-1']['registered']);
-        self::assertSame($result, $receive()[0]);
+        self::assertSame([], $receive());
+        self::assertSame($uuid, $result['request_id']);
+        self::assertEqualsCanonicalizing(['result', 'production', 'verified'], array_keys($result['artifacts']));
         $publication = new AutPublication($db);
         $dashboard = $publication->dashboard((int)$result['result_id'], PHP_INT_MAX, 1, true);
         self::assertCount(3, $dashboard['candidates'], json_encode(array_column($dashboard['rows'], 'blocked')));

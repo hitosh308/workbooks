@@ -721,13 +721,21 @@ sql(f"""
             'publication',JSON_OBJECT('zip_original',JSON_OBJECT('size',{len(extra_bytes)},'sha256Checksum','{extra_digest}'))),
         'ISSUING' FROM aut_jobs WHERE request_uuid='{job_id}';
 """.encode())
-# Preserve a confirmed AUT-018 original with no queue reference in the same backup.
+# Preserve a confirmed AUT-018 issue and retained result with no queue reference in the same backup.
 single_job = "61dd3033-c447-4e82-be4d-5b77b5249c8c"
 single_bytes = b"single request publication fixture"
 single_digest = hashlib.sha256(single_bytes).hexdigest()
 single_path = drive_work / f"aut017-{single_digest}.zip"
 single_path.write_bytes(single_bytes)
 single_path.chmod(0o600)
+with BytesIO() as buffer:
+    with ZipFile(buffer, "w") as archive:
+        archive.writestr("manifest.json", json.dumps({"format": "aut018-result-1"}))
+    single_result = buffer.getvalue()
+single_result_hash = hashlib.sha256(single_result).hexdigest()
+single_result_path = drive_work / f"in-aut017-{single_result_hash}.zip"
+single_result_path.write_bytes(single_result)
+single_result_path.chmod(0o600)
 sql(f"""
     INSERT INTO aut_jobs(request_uuid,reservation_group_uuid,profile_id,scheduled_on,question_count,
         issued_revision_id,issued_conditions,status)
@@ -736,10 +744,13 @@ sql(f"""
             'day_sha256','{single_digest}','publication_kind','nightly','publication_sequence',1,
             'confirmed_at','2025-10-01T19:00:00.000000Z',
             'entry',JSON_OBJECT('request_uuid','{single_job}'),
+            'closed',JSON_OBJECT('check',JSON_OBJECT('state','UNCONFIRMED')),
+            'receipt_waiting',JSON_OBJECT('result',JSON_OBJECT('size',{len(single_result)},
+                'sha256Checksum','{single_result_hash}')),
             'publication',JSON_OBJECT(
                 'zip_original',JSON_OBJECT('size',{len(single_bytes)},'sha256Checksum','{single_digest}'),
                 'zip_file',JSON_OBJECT('size',{len(single_bytes)},'sha256Checksum','{single_digest}'))),
-        'COMPLETED_ZERO' FROM aut_jobs WHERE request_uuid='{job_id}';
+        'ABANDONED' FROM aut_jobs WHERE request_uuid='{job_id}';
 """.encode())
 catalog_record = backup("manual")
 catalog_id = catalog_record["backup_id"]
@@ -757,6 +768,9 @@ assert (restored_catalog / issue_path.relative_to(sandbox)).read_bytes() == issu
 assert aut_record["files"][extra_path.name] == extra_digest
 assert aut_record["files"][single_path.name] == single_digest
 assert (restored_catalog / single_path.relative_to(sandbox)).read_bytes() == single_bytes
+assert aut_record["files"][single_result_path.name] == single_result_hash
+restored_single_result = restored_catalog / single_result_path.relative_to(sandbox)
+assert restored_single_result.read_bytes() == single_result
 assert (restored_catalog / extra_path.relative_to(sandbox)).read_bytes() == extra_bytes
 assert not (restored_catalog / temporary.relative_to(sandbox)).exists()
 assert (restored_catalog / figure_path.relative_to(sandbox)).read_bytes() == figure
@@ -805,6 +819,10 @@ restored_evidence.write_bytes(b"altered evidence")
 altered = subprocess.run(isolated_aut_command, cwd=root, env=isolated_aut_env, capture_output=True)
 assert altered.returncode != 0 and b"aut017_backup_mismatch" in altered.stdout + altered.stderr
 restored_evidence.write_bytes(figure_evidence)
+restored_single_result.write_bytes(b"altered single result")
+altered = subprocess.run(isolated_aut_command, cwd=root, env=isolated_aut_env, capture_output=True)
+assert altered.returncode != 0 and b"aut017_backup_mismatch" in altered.stdout + altered.stderr
+restored_single_result.write_bytes(single_result)
 sql(f"UPDATE aut_jobs SET question_count=2 WHERE request_uuid='{job_id}'".encode(), name=restore_db, client="restore")
 changed = subprocess.run(isolated_aut_command, cwd=root, env=isolated_aut_env, capture_output=True)
 assert changed.returncode != 0 and b"aut017_backup_mismatch" in changed.stdout + changed.stderr
@@ -813,6 +831,7 @@ sql(f"DELETE FROM aut_jobs WHERE request_uuid IN ('{extra_job}','{single_job}');
     f"WHERE request_uuid='{job_id}'".encode())
 extra_path.unlink()
 single_path.unlink()
+single_result_path.unlink()
 print("PASS staging generation 25 archive: catalog, registered PNG, AUT evidence PNG, and altered file rejection")
 
 # An orphan from an interrupted registration must stop both backup and the coordinator.
