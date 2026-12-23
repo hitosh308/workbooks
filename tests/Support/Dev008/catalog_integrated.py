@@ -500,7 +500,7 @@ def verify_aut_reservations(origin, container, owner, password, admin, anonymous
     url = origin + path
     settings = url + "?tab=settings"
     jst = datetime.now(ZoneInfo("Asia/Tokyo")).date()
-    days = [(jst + timedelta(days=i)).isoformat() for i in range(1, 11)]
+    days = [(jst + timedelta(days=i)).isoformat() for i in range(1, 12)]
 
     def scalar(statement):
         return sql(container, statement).strip()
@@ -614,26 +614,28 @@ def verify_aut_reservations(origin, container, owner, password, admin, anonymous
     owner.locator("#aut-count").fill("18")
     owner.get_by_role("button", name="日別の予約枠を確認").click()
     reserve = owner.locator("#aut-reserve")
-    expect(reserve).to_contain_text("1日18問")
+    expect(reserve).to_contain_text("1依頼18問")
     fields = reserve.evaluate("f => Object.fromEntries(new FormData(f))")
     owner.get_by_role("button", name="予約を確定").click()
     expect(owner.get_by_text("作問を予約しました。")).to_be_visible()
     assert owner.locator("html").evaluate("el => el.scrollWidth <= innerWidth")
     assert "送信済み" in post(owner, "reserve", 409, fields)
-    assert "同じ試験版" in post(owner, "reserve", 409, booking(a, days[0], 1))
-    post(owner, "reserve", 303, booking(b, days[0], 30))
-    assert owner.goto(url).ok
-    expect(owner.get_by_role("row").filter(has_text=days[0])).to_contain_text("48問")
-    expect(owner.get_by_role("row").filter(has_text=days[0])).to_contain_text("2問")
+    for profile in (a, b, pending):
+        assert "すでに通常予約があります" in post(owner, "reserve", 409, booking(profile, days[0], 1))
+    assert owner.goto(url + f"?profile={b}&count=1").ok
+    expect(owner.get_by_role("row").filter(has_text=days[0])).to_contain_text("18問")
+    expect(owner.get_by_role("row").filter(has_text=days[0])).to_contain_text("予約済み")
+    expect(owner.locator("#aut-reserve")).to_have_count(0)
 
     # A conflict on a later day must leave every row in the proposed period uncommitted.
     post(owner, "reserve", 303, booking(a, days[2], 45))
     rejected = booking(b, days[1], 10, days[2])
     body = post(owner, "reserve", 409, rejected)
-    assert days[2] in body and "残り5問" in body
+    assert days[2] in body and "すでに通常予約があります" in body
     assert scalar(f"SELECT COUNT(*) FROM aut_jobs WHERE reservation_group_uuid='{rejected['reservation']}'") == "0"
     period = booking(a, days[3], 8, days[4])
     post(owner, "reserve", 303, period)
+    post(owner, "reserve", 303, booking(b, days[1], 30))
     assert scalar(f"SELECT COUNT(*) FROM aut_jobs WHERE reservation_group_uuid='{period['reservation']}'") == "2"
     assert owner.goto(url).ok
     group = owner.locator("summary").filter(has_text=days[3]).filter(has_text=days[4])
@@ -645,10 +647,12 @@ def verify_aut_reservations(origin, container, owner, password, admin, anonymous
     post(admin, "change", 403, update | {"date": days[5], "count": 9})
     post(admin, "cancel", 403, cancel)
     assert owner.locator("html").evaluate("el => el.scrollWidth <= innerWidth")
-    row.get_by_label("変更後の制作日").fill(days[5])
-    row.get_by_label("変更後の問題数").fill("9")
-    row.get_by_role("button", name="変更する").click()
-    expect(owner.get_by_text("作問予約を変更しました。")).to_be_visible()
+    assert days[1] in post(owner, "change", 409, update | {"date": days[1], "count": 9})
+    assert scalar(f"SELECT CONCAT(scheduled_on,':',question_count) FROM aut_jobs WHERE id={int(update['job'])}") == days[3] + ":8"
+    post(owner, "change", 303, update | {"date": days[3], "count": 9})
+    update["expected"] = cancel["expected"] = scalar(
+        f"SELECT SHA2(CONCAT(request_uuid,':',scheduled_on,':',question_count),256) FROM aut_jobs WHERE id={int(update['job'])}")
+    post(owner, "change", 303, update | {"date": days[5], "count": 9})
     post(owner, "change", 409, update | {"date": days[5], "count": 9})
     post(owner, "cancel", 409, cancel)
     assert scalar(f"SELECT CONCAT(scheduled_on,':',question_count) FROM aut_jobs WHERE id={int(update['job'])}") == days[5] + ":9"
@@ -687,7 +691,7 @@ def verify_aut_reservations(origin, container, owner, password, admin, anonymous
     assert scalar(f"SELECT COUNT(*) FROM aut_jobs WHERE request_uuid='{repeated['reservation']}'") == "1"
 
     # Registration and execution details reflect recorded state, including after a separate retry.
-    issued = job(b, days[0])
+    issued = job(b, days[1])
     assert owner.goto(url).ok
     expect(owner.get_by_text("この日別予約を取り消す").first).to_have_count(1)
     expected = scalar(f"SELECT SHA2(CONCAT(request_uuid,':',scheduled_on,':',question_count),256) "
@@ -708,7 +712,7 @@ def verify_aut_reservations(origin, container, owner, password, admin, anonymous
     post(owner, "cancel", 409, dict(job=issued, expected=expected))
     post(owner, "change", 409, dict(job=issued, expected=expected, date=days[8], count=8))
     post(owner, "cancel", 404, dict(job=999999999, expected=expected))
-    post(owner, "reserve", 409, booking(b, days[0], 1))
+    post(owner, "reserve", 409, booking(a, days[1], 1))
     assert owner.goto(url + f"?tab=history&job={issued}").ok
     expect(owner.locator("main")).to_contain_text("synthetic_result_error")
     expect(owner.get_by_text("0問", exact=True)).to_be_visible()
@@ -737,24 +741,25 @@ def verify_aut_reservations(origin, container, owner, password, admin, anonymous
     assert scalar(f"SELECT issued_revision_id IS NULL FROM aut_jobs WHERE id={approval_target}") == "1"
 
     post(owner, "limit", 401, dict(expected=50, limit=49))
-    assert days[0] in post(owner, "limit", 409, dict(expected=50, limit=47, current=password))
-    post(owner, "limit", 303, dict(expected=50, limit=48, current=password))
+    assert days[2] in post(owner, "limit", 409, dict(expected=50, limit=44, current=password))
+    post(owner, "limit", 303, dict(expected=50, limit=45, current=password))
     post(owner, "stop", 303, dict(expected=1))
     assert scalar(f"SELECT COUNT(*) FROM aut_jobs WHERE id={approval_target} AND status='RESERVED'") == "1"
-    assert "停止中" in post(owner, "reserve", 409, booking(a, days[8], 1))
+    assert "停止中" in post(owner, "reserve", 409, booking(a, days[10], 1))
     assert owner.goto(url).ok
     body = post(owner, "cancel", 303, dict(job=approval_target, expected=scalar(
         f"SELECT SHA2(CONCAT(request_uuid,':',scheduled_on,':',question_count),256) FROM aut_jobs WHERE id={approval_target}")))
     assert body == ""
     post(owner, "resume", 303, dict(expected=0, current=password))
     assert owner.goto(url).ok
-    expect(owner.get_by_role("row").filter(has_text=days[0])).to_contain_text("18問")
+    expect(owner.get_by_role("row").filter(has_text=days[0])).to_contain_text("予約可能")
+    post(owner, "reserve", 303, booking(a, days[0], 18))
     post(owner, "disable", 303, dict(profile=b, expected=1))
-    assert "無効" in post(owner, "reserve", 409, booking(b, days[1], 1))
+    assert "無効" in post(owner, "reserve", 409, booking(b, days[10], 1))
     assert scalar(f"SELECT COUNT(*) FROM aut_jobs WHERE id={issued} AND issued_revision_id IS NOT NULL") == "1"
     for action in ("reserve", "change", "cancel", "retry", "stop", "resume", "enable", "disable", "limit"):
         assert audit(action, "OK") > 0
-    assert audit("reserve", "OK") == 7
+    assert audit("reserve", "OK") == 8
     assert audit("reserve", "DENIED") >= 8
     assert scalar(f"SELECT JSON_EXTRACT(details,'$.source_job_id') FROM admin_audit_logs WHERE "
                   f"action='aut-production-retry' AND result='OK' AND target_id={job(b, days[9])}") == str(issued)
@@ -831,7 +836,7 @@ def verify_aut_reservations(origin, container, owner, password, admin, anonymous
         assert owner.reload().ok
         expect(owner.get_by_role("alert").filter(has_text=warning)).to_have_count(0)
     finally:
-        sql(container, f"UPDATE aut_jobs SET status='PARTIALLY_COMPLETED',scheduled_on='{days[0]}' WHERE id={issued}")
+        sql(container, f"UPDATE aut_jobs SET status='PARTIALLY_COMPLETED',scheduled_on='{days[1]}' WHERE id={issued}")
     print("PASS AUT-017-08C-FIX01 unresolved prior issuance warning and cleared warning after confirmation")
     verify_aut_adhoc(origin, container, owner, password, admin, anonymous, a, jst.isoformat())
 

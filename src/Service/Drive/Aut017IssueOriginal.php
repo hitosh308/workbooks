@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace App\Service\Drive;
 
 use App\Service\Content\Aut017Archive;
+use App\Service\Content\Aut017ComparisonMedia;
 use App\Service\Content\Aut017Groups;
 use App\Service\Content\Aut017Media;
 use App\Service\Content\AutQualityRule;
@@ -30,18 +31,20 @@ final class Aut017IssueOriginal
     ): array {
         $conditions = Aut017Jobs::conditions($job);
         $entry = $conditions['entry'] ?? [];
-        $queueFile = $conditions['queue_file'] ?? [];
+        $single = ($conditions['format'] ?? null) === Aut017Package::SINGLE;
         $environment = $settings->environment;
         $date = $job['scheduled_on'];
         $approved = Aut017Plan::settings($job);
-        $mib = Aut017Archive::MIB;
         QueueDocument::check(
-            ($conditions['format'] ?? null) === Aut017Package::DAY && isset($conditions['confirmed_at'])
+            ($single ? ($binding['publication_format'] ?? null) === Aut017Package::SINGLE
+                : (($conditions['format'] ?? null) === Aut017Package::DAY && !isset($binding['publication_format'])))
+            && isset($conditions['confirmed_at'])
             && ($conditions['revision_id'] ?? null) === (int)$job['issued_revision_id']
             && $job['approval_status'] === 'APPROVED'
             && $conditions['environment'] === $environment && $conditions['production_date'] === $date
             && $binding['environment'] === $environment && $binding['production_date'] === $date
-            && $entry['request_uuid'] === $job['request_uuid'] && $entry['certification'] === $job['cert_code']
+            && ($entry['request_uuid'] ?? null) === $job['request_uuid']
+            && $entry['certification'] === $job['cert_code']
             && $entry['exam'] === $job['exam_code'] && $entry['question_count'] === (int)$job['question_count']
             && $entry['profile_revision'] === (int)$job['revision_no']
             && $entry['profile_sha256'] === $job['settings_hash']
@@ -53,15 +56,174 @@ final class Aut017IssueOriginal
             'aut017_issue_mismatch',
         );
         $started = new DateTimeImmutable($binding['started_at']);
+        $acquired = $single ? new DateTimeImmutable($binding['request_acquired_at']) : $started;
         $confirmedAt = new DateTimeImmutable($conditions['confirmed_at']);
         $readyAt = new DateTimeImmutable($conditions['issuance_not_before'] ?? $conditions['confirmed_at']);
         QueueDocument::check(
             $started->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d') === $date
             && $readyAt <= $confirmedAt
-            && $started >= $readyAt && $started <= new DateTimeImmutable(),
+            && $started <= $acquired && $acquired >= $readyAt && $acquired <= new DateTimeImmutable()
+            && $acquired->setTimezone(new DateTimeZone('Asia/Tokyo'))->format('Y-m-d') === $date,
             'aut017_issue_mismatch',
         );
         $packages = new Aut017Package($work, $settings->maxBytes());
+        if ($single) {
+            [$request, $supportBytes, $supportLimit, $observations] = self::single(
+                $work,
+                $settings,
+                $packages,
+                $conditions,
+                $binding,
+                $acquired < $confirmedAt,
+            );
+        } else {
+            [$request, $supportBytes, $observations] = self::legacy(
+                $work,
+                $settings,
+                $db,
+                $packages,
+                $conditions,
+                $binding,
+                $started < $confirmedAt,
+            );
+            $supportLimit = $settings->maxBytes();
+        }
+        $groupContract = $entry['quality_rule'] === Aut017Groups::RULE;
+        QueueDocument::check(
+            ImportPackage::digest($request['settings']) === ImportPackage::digest($approved)
+            && $request['settings']['exam_version_code'] === $entry['exam']
+            && count($request['plan']) === $entry['question_count'],
+            'aut017_issue_mismatch',
+        );
+        if ($groupContract) {
+            Aut017Plan::verifyGroups($request);
+            QueueDocument::check(
+                ($conditions['has_question_groups'] ?? false) === (Aut017Groups::membership($request['plan']) !== []),
+                'aut017_group_plan',
+            );
+        } else {
+            QueueDocument::check(!isset($request['settings']['question_groups']), 'aut017_group_plan');
+        }
+        Aut017Media::verifyPlan($request);
+        $support = self::nested($supportBytes, [
+            'manifest.json', SupportArchive::AUTHORING, SupportArchive::COVERAGE, SupportArchive::COMPARISON,
+        ], $supportLimit);
+        $proof = Aut017Archive::document($support['manifest.json'] ?? '');
+        QueueDocument::check(
+            $proof['format'] === SupportArchive::BATCH && $proof['environment'] === $environment,
+            'aut017_issue_mismatch',
+        );
+        foreach ([SupportArchive::AUTHORING, SupportArchive::COVERAGE, SupportArchive::COMPARISON] as $name) {
+            Aut017Archive::match($support[$name] ?? '', $proof['files'][$name]);
+        }
+        $authoring = Aut017Archive::document($support[SupportArchive::AUTHORING]);
+        QueueDocument::check($authoring['format'] === ($groupContract ? 'authoring-2' : 'authoring-1')
+            && (!$groupContract || is_array($authoring['question_groups'] ?? null)), 'aut017_issue_mismatch');
+
+        return [
+            'request' => $request,
+            'source_folder' => $settings->id('support_folder_id'),
+            'support' => array_intersect_key($proof, array_flip([
+                'snapshot_id', 'acquired_at', 'generated_at', 'files', 'counts', 'projection',
+            ])),
+            'authoring' => $authoring,
+            'comparison' => Aut017Archive::document($support[SupportArchive::COMPARISON]),
+        ] + $observations;
+    }
+
+    /**
+     * @param array<string,mixed> $conditions Frozen single-ZIP issue.
+     * @param array<string,mixed> $binding Evidence identity.
+     * @return array{array<string,mixed>,string,int,array<string,mixed>}
+     */
+    private static function single(
+        string $work,
+        DriveSettings $settings,
+        Aut017Package $packages,
+        array $conditions,
+        array $binding,
+        bool $beforeConfirmation,
+    ): array {
+        $publication = $conditions['publication'] ?? [];
+        $zip = Aut017Package::descriptor($publication['zip_original'] ?? null);
+        $file = $publication['zip_file'] ?? [];
+        $base = $publication['zip_base'] ?? [];
+        $ref = $binding['originals']['request_zip'];
+        $limit = min($settings->maxBytes(), Aut017Package::SINGLE_LIMIT);
+        $id = $settings->id('aut017_requests_file_id');
+        QueueDocument::check(
+            !isset($conditions['queue_file']) && !isset($publication['queue_original'])
+            && !isset($publication['queue_base']) && !isset($conditions['entry']['order'])
+            && $id === $ref['file_id'] && $id === ($file['id'] ?? null) && $id === ($base['id'] ?? null)
+            && ($file['mimeType'] ?? null) === DriveSettings::ZIP && ($base['mimeType'] ?? null) === DriveSettings::ZIP
+            && Aut017Package::descriptor($file) === $zip && $zip['sha256Checksum'] === $conditions['day_sha256']
+            && $ref['sha256'] === $zip['sha256Checksum'] && $ref['size'] === $zip['size'] && $zip['size'] <= $limit
+            && is_string($base['version'] ?? null) && is_string($file['version'] ?? null)
+            && QueuePublication::newer($file['version'], $base['version']),
+            'aut017_issue_mismatch',
+        );
+        $version = $beforeConfirmation ? $base['version'] : $file['version'];
+        $reported = $ref['version'] ?? null;
+        QueueDocument::check(
+            $reported === null || (QueuePublication::newer($reported, $base['version'])
+                && ($reported === $version || QueuePublication::newer($reported, $version))),
+            'aut017_issue_mismatch',
+        );
+        $path = $work . '/' . $packages->requireOriginal($zip, 'zip');
+        $files = Aut017Archive::members(
+            $path,
+            $limit,
+            3,
+            static fn(string $name): int => match ($name) {
+                'manifest.json', 'request.json' => 8 * Aut017Archive::MIB,
+                'support.zip' => $limit,
+                default => 0,
+            },
+        );
+        $manifest = Aut017Archive::document($files['manifest.json'] ?? '', 'single-request');
+        $payload = $files['request.json'] ?? '';
+        $support = $files['support.zip'] ?? '';
+        Aut017Archive::match($payload, $manifest['files']['request.json']);
+        Aut017Archive::match($support, $manifest['files']['support.zip']);
+        $identity = array_diff_key($manifest, ['format' => true, 'files' => true]);
+        QueueDocument::check(
+            ImportPackage::digest($identity) === ImportPackage::digest($conditions['entry'] + [
+                'environment' => $conditions['environment'], 'production_date' => $conditions['production_date'],
+            ]),
+            'aut017_issue_mismatch',
+        );
+        $request = Aut017Archive::document($payload, 'single-request', '#/$defs/payload') + $identity;
+        $comparison = match ($request['quality_rule']) {
+            Aut017Groups::RULE => Aut017Groups::COMPARISON,
+            Aut017Media::RULE => Aut017ComparisonMedia::VERSION,
+            default => null,
+        };
+        QueueDocument::check(($request['media_comparison'] ?? null) === $comparison, 'aut017_issue_mismatch');
+
+        return [$request, $support, $limit - strlen($files['manifest.json']) - strlen($payload), [
+            'request_zip_version' => $version, 'request_zip_base_version' => $base['version'], 'earlier' => [],
+        ]];
+    }
+
+    /**
+     * @param array<string,mixed> $conditions Frozen AUT-017 issue.
+     * @param array<string,mixed> $binding Evidence identity.
+     * @return array{array<string,mixed>,string,array<string,mixed>}
+     */
+    private static function legacy(
+        string $work,
+        DriveSettings $settings,
+        Connection $db,
+        Aut017Package $packages,
+        array $conditions,
+        array $binding,
+        bool $beforeConfirmation,
+    ): array {
+        $entry = $conditions['entry'];
+        $queueFile = $conditions['queue_file'] ?? [];
+        $environment = $conditions['environment'];
+        $date = $conditions['production_date'];
+        $mib = Aut017Archive::MIB;
         $queueRef = $binding['originals']['queue'];
         QueueDocument::check($queueFile['id'] === $settings->id('aut017_queue_file_id'), 'aut017_issue_mismatch');
         $queue = Aut017Archive::document(
@@ -74,7 +236,7 @@ final class Aut017IssueOriginal
             !isset($conditions['publication_sequence']) || $publicationBase !== null,
             'aut017_original',
         );
-        $baseVersion = $started < $confirmedAt && $queueRef['version'] !== null ? $publicationBase : null;
+        $baseVersion = $beforeConfirmation && $queueRef['version'] !== null ? $publicationBase : null;
         if ($baseVersion !== null && $queueRef['version'] === $baseVersion) {
             Aut017DriveCheck::reject(
                 'receipt-issued-original',
@@ -132,50 +294,17 @@ final class Aut017IssueOriginal
             version: $groupContract ? 3 : 1,
         );
         QueueDocument::check(
-            ImportPackage::digest($request['settings']) === ImportPackage::digest($approved)
-            && ImportPackage::digest(array_intersect_key($request, $binding))
+            ImportPackage::digest(array_intersect_key($request, $binding))
                 === ImportPackage::digest(array_intersect_key($binding, $request))
-            && ImportPackage::digest($request['support']) === ImportPackage::digest($queue['support'])
-            && count($request['plan']) === $entry['question_count'],
+            && ImportPackage::digest($request['support']) === ImportPackage::digest($queue['support']),
             'aut017_issue_mismatch',
         );
-        if ($groupContract) {
-            Aut017Plan::verifyGroups($request);
-            QueueDocument::check(
-                ($conditions['has_question_groups'] ?? false) === (Aut017Groups::membership($request['plan']) !== []),
-                'aut017_group_plan',
-            );
-        } else {
-            QueueDocument::check(!isset($request['settings']['question_groups']), 'aut017_group_plan');
-        }
-        Aut017Media::verifyPlan($request);
-        $support = self::nested($supportBytes, [
-            'manifest.json', SupportArchive::AUTHORING, SupportArchive::COVERAGE, SupportArchive::COMPARISON,
-        ], $settings->maxBytes());
-        $proof = Aut017Archive::document($support['manifest.json'] ?? '');
-        QueueDocument::check(
-            $proof['format'] === SupportArchive::BATCH && $proof['environment'] === $environment,
-            'aut017_issue_mismatch',
-        );
-        foreach ([SupportArchive::AUTHORING, SupportArchive::COVERAGE, SupportArchive::COMPARISON] as $name) {
-            Aut017Archive::match($support[$name] ?? '', $proof['files'][$name]);
-        }
-        $authoring = Aut017Archive::document($support[SupportArchive::AUTHORING]);
-        QueueDocument::check($authoring['format'] === ($groupContract ? 'authoring-2' : 'authoring-1')
-            && (!$groupContract || is_array($authoring['question_groups'] ?? null)), 'aut017_issue_mismatch');
 
-        return [
-            'request' => $request,
-            'source_folder' => $settings->id('support_folder_id'),
+        return [$request, $supportBytes, [
             'queue_version' => $queueFile['version'],
             'queue_base_version' => $baseVersion,
-            'support' => array_intersect_key($proof, array_flip([
-                'snapshot_id', 'acquired_at', 'generated_at', 'files', 'counts', 'projection',
-            ])),
-            'authoring' => $authoring,
-            'comparison' => Aut017Archive::document($support[SupportArchive::COMPARISON]),
             'earlier' => array_column(array_slice($queue['requests'], 0, $entry['order'] - 1), 'request_uuid'),
-        ];
+        ]];
     }
 
     /**

@@ -135,7 +135,8 @@ final class AutProduction
     public function capacity(string $from, string $to): array
     {
         return $this->rows(
-            'SELECT j.scheduled_on,SUM(j.question_count) AS occupied FROM aut_jobs j
+            'SELECT j.scheduled_on,SUM(j.question_count) AS occupied,SUM(NOT ' . self::AD_HOC . ') AS booked
+             FROM aut_jobs j
              WHERE j.scheduled_on BETWEEN ? AND ? AND ' . self::OCCUPIED . ' GROUP BY j.scheduled_on',
             [$from, $to],
         );
@@ -240,7 +241,11 @@ final class AutProduction
     {
         if (
             !self::retryable($job['status'])
-            || (Aut017Jobs::conditions($job)['format'] ?? null) !== Aut017Package::DAY
+            || !in_array(
+                Aut017Jobs::conditions($job)['format'] ?? null,
+                [Aut017Package::DAY, Aut017Package::SINGLE],
+                true,
+            )
         ) {
             return null;
         }
@@ -431,7 +436,7 @@ final class AutProduction
         }
         QueueDocument::check($profile !== null && $profile > 0 && $count !== null && $count > 0, 'aut017_request');
         $day = new DateTimeImmutable($date, new DateTimeZone('Asia/Tokyo'));
-        $this->validateCapacity([$day, $day], $count, $profile, (int)$system['daily_question_limit'], additional: true);
+        $this->validateCapacity([$day, $day], $count, (int)$system['daily_question_limit'], additional: true);
         $this->requireReady($system, $profile, $count);
         $this->db->insert('aut_jobs', [
             'request_uuid' => $request, 'reservation_group_uuid' => $request, 'profile_id' => $profile,
@@ -466,7 +471,7 @@ final class AutProduction
         ) {
             throw new AdminDenied('この予約フォームは送信済みです。', 409);
         }
-        $this->validateCapacity($range, $count, $profile, (int)$system['daily_question_limit']);
+        $this->validateCapacity($range, $count, (int)$system['daily_question_limit']);
         $this->requireReady($system, $profile, $count);
         $id = null;
         foreach (self::dates(...$range) as $date) {
@@ -526,7 +531,7 @@ final class AutProduction
             throw new AdminDenied('予約内容が同じです。', 409);
         }
         $profile = (int)$row['profile_id'];
-        $this->validateCapacity($range, $count, $profile, (int)$system['daily_question_limit'], $id);
+        $this->validateCapacity($range, $count, (int)$system['daily_question_limit'], $id);
         $this->requireReady($system, $profile, $count);
         $this->db->update('aut_jobs', [
             'scheduled_on' => $date, 'question_count' => $count, 'issued_conditions' => null,
@@ -592,23 +597,18 @@ final class AutProduction
     private function validateCapacity(
         array $range,
         int $count,
-        int $profile,
         int $limit,
         int $exclude = 0,
         bool $additional = false,
     ): void {
         [$from, $to] = array_map(static fn(DateTimeImmutable $date): string => $date->format('Y-m-d'), $range);
         QueueDocument::check(!$additional || ($limit >= 1 && $limit <= self::MAX_DAILY_LIMIT), 'aut017_limit');
-        if ($count > $limit) {
-            QueueDocument::check(!$additional, 'aut017_limit');
-            $dates = $from === $to ? $from : "{$from}〜{$to}";
-            throw new AdminDenied("{$dates}：依頼数が日次上限（{$limit}問）を超えています。", 409);
-        }
+        QueueDocument::check(!$additional || $count <= $limit, 'aut017_limit');
         $usage = [];
         $duplicates = [];
         foreach (
             $this->rows(
-                'SELECT j.scheduled_on,j.profile_id,j.question_count FROM aut_jobs j
+                'SELECT j.scheduled_on,j.question_count,(' . self::AD_HOC . ') AS ad_hoc FROM aut_jobs j
              WHERE j.scheduled_on BETWEEN ? AND ? AND j.id<>? AND ' . self::OCCUPIED . '
              ORDER BY j.scheduled_on,j.id FOR UPDATE',
                 [$from, $to, $exclude],
@@ -616,16 +616,21 @@ final class AutProduction
         ) {
             $date = $row['scheduled_on'];
             $usage[$date] = ($usage[$date] ?? 0) + (int)$row['question_count'];
-            if (!$additional && (int)$row['profile_id'] === $profile) {
+            if (!$additional && !(bool)$row['ad_hoc']) {
                 $duplicates[$date] = true;
             }
         }
         $errors = [];
+        if ($count > $limit) {
+            $dates = $from === $to ? $from : "{$from}〜{$to}";
+            $errors[] = "{$dates}：依頼数が日次上限（{$limit}問）を超えています。";
+        }
         foreach ($usage as $date => $occupied) {
             if (isset($duplicates[$date])) {
-                $errors[] = "{$date}：同じ試験版の予約・発行済み依頼があります。";
+                $errors[] = "{$date}はすでに通常予約があります。別の日を選択するか、既存の予約を変更してください。";
+                continue;
             }
-            if ($limit - $occupied < $count) {
+            if ($count <= $limit && $limit - $occupied < $count) {
                 QueueDocument::check(!$additional, 'aut017_limit');
                 $remaining = max(0, $limit - $occupied);
                 $errors[] = "{$date}：残り{$remaining}問のため{$count}問を予約できません。";

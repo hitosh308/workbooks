@@ -13,7 +13,7 @@ import batch
 import contract as c
 import produce as p
 from aut017_input import (
-    Capacity, Day, IDENTITY, JSON_LIMIT, JST, LIMIT, GROUP_COMPARISON, MEDIA_RULE, RESOURCES,
+    Capacity, Day, NoCurrentRequest, SingleRequest, SINGLE, IDENTITY, SINGLE_IDENTITY, JSON_LIMIT, JST, LIMIT, GROUP_COMPARISON, MEDIA_RULE, RESOURCES,
     contract_version,
     connector_file, drive_check, observed_file, schema, within,
 )
@@ -199,10 +199,10 @@ def evidence(binding, result, documents, completed, receipt):
 GROUP_SIZE = 10
 
 
-def read(path, limit=LIMIT):
+def read(path, limit=LIMIT, *, allow_empty=False):
     with path.open("rb") as stream:
         raw = stream.read(limit + 1)
-    within(0 < len(raw) <= limit, "local input exceeds capacity")
+    within((allow_empty or len(raw) > 0) and len(raw) <= limit, "local input exceeds capacity")
     return raw
 
 
@@ -213,12 +213,16 @@ def write(path, data):
 
 def publication(root, day, simulated=False):
     """Cache only verified inputs for the duration of this single scheduled invocation."""
-    c.require(c.freshness(day.proof["acquired_at"], day.proof["generated_at"], day.started, day.started),
+    pulled_at = day.acquired if isinstance(day, SingleRequest) else day.started
+    c.require(c.freshness(day.proof["acquired_at"], day.proof["generated_at"], pulled_at, pulled_at),
               "shared support is stale or future-dated")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    single = isinstance(day, SingleRequest)
     rows = day.rows
-    if any(request.get("media_comparison") in (visual_media.VERSION, GROUP_COMPARISON)
-           for request, _, _ in day.requests):
+    visual = (day.request.get("media_comparison") in (visual_media.VERSION, GROUP_COMPARISON) if single else
+              any(request.get("media_comparison") in (visual_media.VERSION, GROUP_COMPARISON)
+                  for request, _, _ in day.requests))
+    if visual:
         originals = day.support[3].get("registered_images", {})
         registry = visual_media.registered_images(originals)
         catalog = {row["code"]: row for row in day.support[1].get("media_assets", [])}
@@ -226,23 +230,34 @@ def publication(root, day, simulated=False):
                 if ident.startswith("registered/") else row for ident, row in rows.items()}
         write(root / "comparison-images.json", originals or {})
     p.atomic(root / "population.json", c.json_bytes(rows))
-    write(root / "day.json", {"support": day.proof, "comparison_incomplete": day.incomplete,
-                              "drive_observation": day.observation, "originals": day.originals,
-                              "started_at": day.started, "simulated": simulated,
-                              "requests": [request["request_uuid"] for request, _, _ in day.requests]})
+    record = {"support": day.proof, "comparison_incomplete": day.incomplete,
+              "drive_observation": day.observation, "originals": day.originals,
+              "started_at": day.started, "simulated": simulated}
+    if single:
+        write(root / "request.json", {"request": day.request, "catalog": selected_sources(day.request, day.catalog)})
+        write(root / "day.json", record | {"publication_format": SINGLE,
+              "request_uuid": day.request["request_uuid"], "request_acquired_at": day.acquired})
+        return
+    write(root / "day.json", record | {"requests": [request["request_uuid"] for request, _, _ in day.requests]})
     for request, original, catalog in day.requests:
-        codes = {ref["source_code"] for row in request["settings"]["allocations"] for ref in row["evidence"]}
-        codes.update(ref["source_code"] for ref in request["settings"]["official_references"] if "source_code" in ref)
         write(root / "requests" / f"{request['request_uuid']}.json", {
-            "request": request, "original": original, "catalog": {code: catalog[code] for code in sorted(codes)},
+            "request": request, "original": original, "catalog": selected_sources(request, catalog),
         })
+
+
+def selected_sources(request, catalog):
+    codes = {ref["source_code"] for row in request["settings"]["allocations"] for ref in row["evidence"]}
+    codes.update(ref["source_code"] for ref in request["settings"]["official_references"] if "source_code" in ref)
+    return {code: catalog[code] for code in sorted(codes)}
 
 
 def next_request(root):
     day = p.load(root / "day.json")
+    if day.get("publication_format") == SINGLE:
+        ident = day["request_uuid"]
+        return None if (root / ident / "confirmed.json").exists() else Work(root, day, ident)
     for ident in day["requests"]:
-        home = root / ident
-        if not (home / "confirmed.json").exists():
+        if not (root / ident / "confirmed.json").exists():
             return Work(root, day, ident)
     return None
 
@@ -301,17 +316,21 @@ def event_item(event, output, observations=(), *, target=None):
 class Work:
     def __init__(self, root, day, ident):
         self.root, self.day, self.home = root, day, root / ident
-        spec = p.load(root / "requests" / f"{ident}.json")
+        self.single = day.get("publication_format") == SINGLE
+        spec = p.load(root / "request.json" if self.single else root / "requests" / f"{ident}.json")
         self.request, self.catalog = spec["request"], spec["catalog"]
         self.folder = self.request["submission"]["folder_id"]
         self.group_contract = self.request.get("media_comparison") == GROUP_COMPARISON
         self.visual = self.group_contract or self.request.get("media_comparison") == visual_media.VERSION
         self.groups = question_groups.membership(self.request["plan"])
         self.prefix = f"aut017-{ident}-"
-        self.binding = c.fields(self.request, ("environment", "production_date", *IDENTITY)) | {
-            "request_zip_sha256": spec["original"], "originals": day["originals"], "started_at": day["started_at"],
+        identity = SINGLE_IDENTITY if self.single else IDENTITY
+        self.binding = c.fields(self.request, ("environment", "production_date", *identity)) | {
+            "originals": day["originals"], "started_at": day["started_at"],
             "verification": "SIMULATED" if day["simulated"] else "AI_WORK_PROCESS",
         }
+        self.binding.update(c.fields(day, ("publication_format", "request_acquired_at")) if self.single else
+                            {"request_zip_sha256": spec["original"]})
         self.files = names(self.binding)
         settings = self.request["settings"]
         formats = {row["code"]: row for row in settings["formats"]}
@@ -331,15 +350,16 @@ class Work:
     def start(self, data):
         c.require(not self.home.exists(), "existing local attempt")
         c.require(not inventory(data["inventory"], self.folder, self.prefix), "existing or partial submission")
-        raw = read(Path(data["queue_readback"]), JSON_LIMIT)
-        queue = self.day["originals"]["queue"]
-        observed = data["queue_observation"]
-        initial = self.day["drive_observation"]["queue"][0]
-        connector_file(observed, raw, queue["file_id"], initial["parents"][0], initial["name"], initial["mimeType"],
-                       self.request["environment"], "production-begin", "queue", queue["version"])
-        actual = c.file_record(raw)
-        drive_check("production-begin", "queue", queue["version"], observed.get("version"),
-                    [key for key in ("size", "sha256") if actual[key] != queue[key]])
+        if not self.single:
+            raw = read(Path(data["queue_readback"]), JSON_LIMIT)
+            queue = self.day["originals"]["queue"]
+            observed = data["queue_observation"]
+            initial = self.day["drive_observation"]["queue"][0]
+            connector_file(observed, raw, queue["file_id"], initial["parents"][0], initial["name"], initial["mimeType"],
+                           self.request["environment"], "production-begin", "queue", queue["version"])
+            actual = c.file_record(raw)
+            drive_check("production-begin", "queue", queue["version"], observed.get("version"),
+                        [key for key in ("size", "sha256") if actual[key] != queue[key]])
         self.home.mkdir(mode=0o700)
         write(self.state_file("attempt"), self.binding | {"attempt_id": str(uuid.uuid4())})
         requested = quality.official_inputs(self.request["settings"]["official_references"], self.catalog)
@@ -555,6 +575,8 @@ class Work:
                     else visual_media.produced(row) for ident, row in base.items()}
         shared = quality.Population(base, self.group_contract or self.binding["quality_rule"] == MEDIA_RULE, self.visual,
                                     self.group_contract)
+        if self.single:
+            return shared
         for ident in self.day["requests"][:self.request["order"] - 1]:
             home = self.root / ident
             confirmed = p.load(home / "confirmed.json")
@@ -860,6 +882,7 @@ def main():
     parser.add_argument("--revision", type=int, choices=(1, 2), default=1)
     args = parser.parse_args()
     if args.action == "start":
+        c.require(not (args.root / "day.json").exists(), "existing verified publication")
         data = p.load(args.input)
         trust = data["trust"]
         c.require(batch.checked_commit(require_clean=True) == trust["skill_sha"], "fixed skill checkout changed")
@@ -869,6 +892,17 @@ def main():
         started, now = c.instant(data["started_at"]), c.instant(c.now())
         c.require(started <= now and started.astimezone(JST).date() == now.astimezone(JST).date(),
                   "production start is not on the current JST day")
+        if data.get("publication_format") == SINGLE:
+            try:
+                day = SingleRequest(read(Path(data["request_path"]), allow_empty=True), data["observation"],
+                                    trust, data["started_at"], data["request_acquired_at"])
+            except NoCurrentRequest:
+                print(c.json_bytes({"phase": "no-current-request"}).decode())
+                return
+            publication(args.root, day)
+            print(c.json_bytes({"phase": "begin", "request_uuid": day.request["request_uuid"]}).decode())
+            return
+        c.require("publication_format" not in data, "unsupported publication format")
         day = Day(read(Path(data["queue_path"]), JSON_LIMIT), read(Path(data["day_path"])),
                   data["observation"], trust, data["started_at"])
         publication(args.root, day)

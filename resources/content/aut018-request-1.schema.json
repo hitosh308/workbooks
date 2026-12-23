@@ -1,0 +1,164 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.workbooks.invalid/content/aut018-request-1.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "environment",
+    "production_date",
+    "request_uuid",
+    "certification",
+    "exam",
+    "question_count",
+    "profile_revision",
+    "profile_sha256",
+    "skill_sha",
+    "quality_rule",
+    "submission",
+    "files"
+  ],
+  "properties": {
+    "format": {
+      "const": "aut018-request-1"
+    },
+    "environment": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/environment"
+    },
+    "production_date": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/production_date"
+    },
+    "request_uuid": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/request_uuid"
+    },
+    "certification": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/certification"
+    },
+    "exam": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/exam"
+    },
+    "question_count": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/question_count"
+    },
+    "profile_revision": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/profile_revision"
+    },
+    "profile_sha256": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/profile_sha256"
+    },
+    "skill_sha": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/skill_sha"
+    },
+    "quality_rule": {
+      "enum": [
+        "AUT012-PRE-1.0",
+        "AUT012-PRE-MEDIA-1.0",
+        "AUT012-PRE-GROUP-1.0"
+      ]
+    },
+    "submission": {
+      "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/submission"
+    },
+    "files": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request.json",
+        "support.zip"
+      ],
+      "properties": {
+        "request.json": {
+          "$ref": "#/$defs/member"
+        },
+        "support.zip": {
+          "$ref": "#/$defs/member"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "member": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "size",
+        "sha256"
+      ],
+      "properties": {
+        "size": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/properties/day_zip/properties/size"
+        },
+        "sha256": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/properties/day_zip/properties/sha256"
+        }
+      }
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "settings",
+        "plan"
+      ],
+      "properties": {
+        "settings": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/settings"
+        },
+        "plan": {},
+        "media_comparison": {
+          "enum": [
+            "visual-1",
+            "visual-group-1"
+          ]
+        }
+      },
+      "if": {
+        "required": [
+          "media_comparison"
+        ],
+        "properties": {
+          "media_comparison": {
+            "const": "visual-group-1"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "plan": {
+            "$ref": "https://schemas.workbooks.invalid/content/aut017-request-3.schema.json#/properties/plan"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "plan": {
+            "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/plan"
+          }
+        }
+      }
+    },
+    "zip": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "file_id",
+        "size",
+        "sha256"
+      ],
+      "properties": {
+        "file_id": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/properties/day_zip/properties/file_id"
+        },
+        "size": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/properties/day_zip/properties/size"
+        },
+        "sha256": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/properties/day_zip/properties/sha256"
+        },
+        "version": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/properties/day_zip/properties/version"
+        }
+      }
+    }
+  }
+}

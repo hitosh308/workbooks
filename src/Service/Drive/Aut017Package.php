@@ -19,6 +19,8 @@ final readonly class Aut017Package
     public const QUEUE = 'aut017-queue-1';
     public const DAY = 'aut017-day-1';
     public const REQUEST = 'aut017-request-1';
+    public const SINGLE = 'aut018-request-1';
+    public const SINGLE_LIMIT = 32 * 1048576;
     public const SUPPORT = 'support.zip';
 
     /** Use the existing private work directory and Drive capacity. */
@@ -171,6 +173,44 @@ final readonly class Aut017Package
         }
         $archive = $directory . '/day.zip';
         $this->zip($archive, 'manifest.json', $metadata, $files);
+
+        return $this->retainZip($archive);
+    }
+
+    /**
+     * @param array<string,mixed> $identity Fixed request identity and production date.
+     * @param array<string,mixed> $payload Approved settings, production plan and optional media contract.
+     * @return array{size:int,sha256Checksum:string}
+     */
+    public function single(string $directory, array $identity, array $payload): array
+    {
+        $limit = min($this->limit, self::SINGLE_LIMIT);
+        $request = self::json($payload);
+        $requestPath = $directory . '/request.json';
+        $supportPath = $directory . '/' . self::SUPPORT;
+        QueueDocument::check(strlen($request) <= 8 * 1048576, 'capacity');
+        AtomicFile::replace($requestPath, $request);
+        $support = $this->record($supportPath);
+        $manifest = ['format' => self::SINGLE, 'files' => [
+            'request.json' => ['size' => strlen($request), 'sha256' => hash('sha256', $request)],
+            self::SUPPORT => ['size' => $support['size'], 'sha256' => $support['sha256Checksum']],
+        ]] + $identity;
+        QueueDocument::check(
+            strlen(self::json($manifest)) + strlen($request) + $this->expandedSize($supportPath) <= $limit,
+            'capacity',
+        );
+        $archive = $directory . '/request.zip';
+        $this->zip($archive, 'manifest.json', $manifest, [
+            'request.json' => $requestPath, self::SUPPORT => $supportPath,
+        ]);
+        QueueDocument::check(filesize($archive) <= $limit, 'capacity');
+
+        return $this->retainZip($archive);
+    }
+
+    /** @return array{size:int,sha256Checksum:string} */
+    private function retainZip(string $archive): array
+    {
         $record = $this->record($archive);
         $destination = $this->work . '/' . self::name($record, 'zip');
         $handle = @fopen($archive, 'r+b');

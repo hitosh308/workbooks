@@ -30,6 +30,7 @@ $issueMessage = static function (?string $reason): ?string {
         'aut017_settings', 'aut017_master', 'aut017_reservation' => '承認済み設定と問題数を作問設定で確認してください。',
         'aut017_media_limit', 'aut017_group_count', 'aut017_group_limit' => Aut017Plan::reservationMessage($reason),
         'aut017_request_capacity' => '制作依頼が配布上限を超えています。',
+        'aut017_normal_reserved' => '当日の通常予約を発行・確定してから、随時作問を実行してください。',
         'aut017_duplicate', 'aut017_limit' => '当日の予約と日次制作上限を確認してください。',
         'aut017_prior_issuing', 'aut017_prior_pending' => '先行依頼の受信・終了処置を実行履歴で確認してください。',
         'aut017_prior_unverified', 'comparison_missing', 'aut017_original' => '比較に必要な原本や範囲が未確認です。',

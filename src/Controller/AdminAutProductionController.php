@@ -337,7 +337,8 @@ final class AdminAutProductionController extends AdminController
         $last = min($end, $first->modify('+' . (self::CAPACITY_DAYS - 1) . ' days'));
         $dates = iterator_to_array(AutProduction::dates($first, $last));
         $usage = $rangeError === null
-            ? array_column($aut->capacity($dates[0], $last->format('Y-m-d')), 'occupied', 'scheduled_on') : [];
+            ? array_column($aut->capacity($start->format('Y-m-d'), $end->format('Y-m-d')), null, 'scheduled_on') : [];
+        $booked = array_keys(array_filter($usage, static fn(array $row): bool => (bool)$row['booked']));
         $moreDays = $last < $end;
         $selected = $retry['profile_id'] ?? ($query['profile'] ?? null);
         $count = $query['count'] ?? $retry['question_count'] ?? min(AutProduction::DEFAULT_QUESTION_COUNT, $limit);
@@ -356,6 +357,7 @@ final class AdminAutProductionController extends AdminController
             'to',
             'dates',
             'usage',
+            'booked',
             'capacityPage',
             'moreDays',
             'selected',

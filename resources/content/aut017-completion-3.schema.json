@@ -31,7 +31,6 @@
       "required": [
         "environment",
         "production_date",
-        "order",
         "request_uuid",
         "certification",
         "exam",
@@ -41,7 +40,6 @@
         "skill_sha",
         "submission",
         "quality_rule",
-        "request_zip_sha256",
         "originals",
         "verification",
         "attempt_id",
@@ -98,6 +96,63 @@
         },
         "started_at": {
           "$ref": "https://schemas.workbooks.invalid/content/aut017-completion-2.schema.json#/$defs/binding/properties/started_at"
+        },
+        "publication_format": {
+          "const": "aut018-request-1"
+        },
+        "request_acquired_at": {
+          "$ref": "https://schemas.workbooks.invalid/content/aut017-completion-2.schema.json#/$defs/binding/properties/started_at"
+        }
+      },
+      "if": {
+        "required": [
+          "publication_format"
+        ]
+      },
+      "then": {
+        "required": [
+          "request_acquired_at"
+        ],
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "order"
+              ]
+            },
+            {
+              "required": [
+                "request_zip_sha256"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "originals": {
+            "required": [
+              "request_zip"
+            ]
+          }
+        }
+      },
+      "else": {
+        "required": [
+          "order",
+          "request_zip_sha256"
+        ],
+        "not": {
+          "required": [
+            "request_acquired_at"
+          ]
+        },
+        "properties": {
+          "originals": {
+            "required": [
+              "queue",
+              "day_zip",
+              "support"
+            ]
+          }
         }
       }
     }

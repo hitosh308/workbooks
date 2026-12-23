@@ -430,7 +430,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         $this->profile([
             'aut017_enabled' => '1', 'registration_enabled' => '1', 'aut017_submitter_email' => $worker,
             'aut017_queue_file_id' => 'aut017-queue-file', 'aut017_requests_file_id' => 'aut017-requests-file',
-            'max_attempts' => '1',
+            'max_attempts' => '1', 'aut018_request_enabled' => $grouped ? '1' : '0',
         ]);
         $settings = DriveSettings::load($this->private, 'staging');
         $run = new DriveRun($this->private, 'staging');
@@ -494,11 +494,21 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         $system(['enabled' => 1, 'skill_version' => str_repeat('d', 40), 'quality_rule_version' => AutQualityRule::BATCH]);
         $remote = ['aut017-requests-file' => '', 'aut017-queue-file' => ''];
         $queueVersion = '5';
+        $zipVersion = '1';
+        $zipReads = $zipWrites = 0;
+        $unconfirmed = false;
+        $loseReadback = $grouped;
         $submissions = $metadata = $listing = [];
         $this->override = function (RequestInterface $request) use (
             $db,
             &$remote,
             &$queueVersion,
+            &$zipVersion,
+            &$zipReads,
+            &$zipWrites,
+            &$unconfirmed,
+            &$loseReadback,
+            $grouped,
             &$submissions,
             &$metadata,
             &$listing,
@@ -509,7 +519,11 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             $id = basename($path);
             parse_str($request->getUri()->getQuery(), $query);
             if ($path === '/drive/v3/files') {
-                $pages = array_chunk(array_values($listing), 2);
+                $visible = $listing;
+                if ($grouped && isset($query['q']) && preg_match("/name contains 'aut017-([a-f0-9-]{36})-'/", $query['q'], $m)) {
+                    $visible = array_filter($listing, static fn(array $file): bool => str_starts_with($file['name'], 'aut017-' . $m[1] . '-'));
+                }
+                $pages = array_chunk(array_values($visible), 2);
                 $page = (int)($query['pageToken'] ?? 0);
 
                 return [200, ['files' => $pages[$page] ?? []]
@@ -524,20 +538,30 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                 return null;
             }
             $isZip = $id === 'aut017-requests-file';
+            self::assertTrue(!$grouped || $isZip, 'The single request must never contact the fixed queue.');
             if ($request->getMethod() === 'PATCH') {
                 $remote[$id] = (string)$request->getBody();
-                if (!$isZip) {
+                if ($isZip) {
+                    $zipWrites++;
+                    $zipVersion = (string)((int)$zipVersion + 1);
+                    $unconfirmed = $loseReadback;
+                    $loseReadback = false;
+                } else {
                     self::assertSame('5', $queueVersion);
                     $queueVersion = '6';
                 }
 
                 return [200, '{}'];
             }
-            if (!$isZip && $queueVersion === '6') {
+            if (($grouped && $unconfirmed && $zipVersion !== '1') || (!$isZip && $queueVersion === '6')) {
                 // The upload reached Drive, but the server cannot read it back yet.
                 return [503, ''];
             }
             if (($query['alt'] ?? null) === 'media') {
+                if ($isZip) {
+                    $zipReads++;
+                }
+
                 return [200, $remote[$id]];
             }
 
@@ -545,7 +569,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                 'id' => $id, 'trashed' => false, 'parents' => ['support-folder'],
                 'name' => $isZip ? 'aut017-requests.zip' : 'aut017-queue.json',
                 'mimeType' => $isZip ? DriveSettings::ZIP : DriveSettings::JSON,
-                'version' => $isZip ? ($remote[$id] === '' ? '1' : '2') : $queueVersion, 'size' => (string)strlen($remote[$id]),
+                'version' => $isZip ? $zipVersion : $queueVersion, 'size' => (string)strlen($remote[$id]),
                 'sha256Checksum' => hash('sha256', $remote[$id]),
                 'properties' => ['workbooks_environment' => 'staging'],
             ]];
@@ -572,34 +596,163 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                 $this->client(...),
                 deployed: static fn(): string => str_repeat('d', 40),
             );
+            $first = array_key_first($jobs);
+            if ($grouped) {
+                $profileId = (int)$db->execute('SELECT profile_id FROM aut_jobs WHERE request_uuid=?', [$first])->fetchColumn(0);
+                $db->update('aut_jobs', ['scheduled_on' => $fixtureDay], ['request_uuid' => $first]);
+                self::assertSame('IDLE', $run->exclusive($publication->publish(...))['state']);
+                self::assertSame([0, 0], [$zipReads, $zipWrites]);
+                $db->update('aut_jobs', ['scheduled_on' => $date], ['request_uuid' => $first]);
+                $duplicate = Text::uuid();
+                $db->insert('aut_jobs', [
+                    'request_uuid' => $duplicate, 'reservation_group_uuid' => $duplicate, 'profile_id' => $profileId,
+                    'scheduled_on' => $date, 'question_count' => 3, 'status' => 'RESERVED',
+                ]);
+                $this->failure('aut017_duplicate', fn() => $run->exclusive($publication->publish(...)));
+                self::assertSame(2, (int)$db->execute(
+                    "SELECT COUNT(*) FROM aut_jobs WHERE request_uuid IN (?,?) AND status='RESERVED'",
+                    [$first, $duplicate],
+                )->fetchColumn(0));
+                $this->failure('aut017_normal_reserved', fn() => $run->exclusive(
+                    fn() => $publication->publishAdHoc(Text::uuid(), $profileId, 1),
+                ));
+                self::assertSame([0, 0], [$zipReads, $zipWrites]);
+                $db->update('aut_jobs', ['status' => 'CANCELLED'], ['request_uuid' => $duplicate]);
+                $stop = $this->private . '/write-window';
+                $this->write($stop, '');
+                try {
+                    $this->failure('maintenance', fn() => $run->exclusive($publication->publish(...)));
+                    self::assertSame([0, 0], [$zipReads, $zipWrites]);
+                } finally {
+                    unlink($stop);
+                }
+            }
             try {
                 $run->exclusive($publication->publish(...));
-                self::fail('Expected the queue read-back to be unavailable.');
+                self::fail('Expected the publication read-back to be unavailable.');
             } catch (DriveFailure $failure) {
                 self::assertTrue($failure->updateUnconfirmed, $failure->category);
             }
-            self::assertSame('6', $queueVersion);
             $queuePath = $this->work . '/intake-queue.json';
             $dayPath = $this->work . '/intake-day.zip';
             $output = $this->work . '/intake';
-            $this->write($queuePath, $remote['aut017-queue-file']);
             $this->write($dayPath, $remote['aut017-requests-file']);
-            $mode = $grouped ? 'grouped' : 'mixed';
-            $this->runProducer(['intake', $queuePath, $dayPath, $output, $mode, $queueVersion]);
-            $queueVersion = '7';
-            self::assertSame('ISSUED', $run->exclusive(fn(): array => $publication->publish(retryOnly: true))['state']);
-            self::assertSame(file_get_contents($queuePath), $remote['aut017-queue-file']);
-            $first = array_key_first($jobs);
             if ($grouped) {
-                foreach (json_decode((string)file_get_contents($output . '/metadata.json'), true) as $file) {
-                    $id = $file['id'];
-                    $file['size'] = (string)$file['size'];
-                    $metadata[$id] = $file + ['owners' => [['emailAddress' => $worker]],
-                        'lastModifyingUser' => ['emailAddress' => $worker]];
-                    $submissions[$id] = (string)file_get_contents($output . '/' . $file['name']);
-                }
-                $listing = $metadata;
+                self::assertSame([1, 1], [$zipReads, $zipWrites]);
+                self::assertSame('', $remote['aut017-queue-file']);
+                $this->runProducer(['single-intake', $dayPath, $output, $zipVersion, 'grouped']);
+                // Work observes version 2 before the server confirms the same bytes at version 3.
+                $unconfirmed = false;
+                $zipVersion = '3';
+                self::assertSame('ISSUED', $run->exclusive(fn(): array => $publication->recover($first, $date))['state']);
+                self::assertSame([2, 1], [$zipReads, $zipWrites]);
+                self::assertSame('ALREADY_ISSUED', $run->exclusive($publication->publish(...))['state']);
+                self::assertSame([2, 1], [$zipReads, $zipWrites]);
+                $this->failure('aut017_prior_pending', fn() => $run->exclusive(
+                    fn() => $publication->publishAdHoc(Text::uuid(), $profileId, 1),
+                ));
+            } else {
+                self::assertSame('6', $queueVersion);
+                $this->write($queuePath, $remote['aut017-queue-file']);
+                $this->runProducer(['intake', $queuePath, $dayPath, $output, 'mixed', $queueVersion]);
+                $queueVersion = '7';
+                self::assertSame('ISSUED', $run->exclusive(fn(): array => $publication->publish(retryOnly: true))['state']);
+                self::assertSame(file_get_contents($queuePath), $remote['aut017-queue-file']);
+            }
+            if ($grouped) {
+                $mockSubmissions = static function (string $directory) use (
+                    &$metadata,
+                    &$submissions,
+                    &$listing,
+                    $worker,
+                ): void {
+                    foreach (json_decode((string)file_get_contents($directory . '/metadata.json'), true) as $file) {
+                        $id = $file['id'];
+                        $file['size'] = (string)$file['size'];
+                        $metadata[$id] = $file + ['owners' => [['emailAddress' => $worker]],
+                            'lastModifyingUser' => ['emailAddress' => $worker]];
+                        $submissions[$id] = (string)file_get_contents($directory . '/' . $file['name']);
+                        $listing[$id] = $metadata[$id];
+                    }
+                };
+                $mockSubmissions($output);
+                $foreign = Text::uuid();
+                $listing['foreign'] = ['name' => "aut017-$foreign-evidence.zip", 'id' => 'foreign'] + reset($metadata);
                 $this->checkGroupedIntake($db, $settings, $run, $output, $first, $token, $password, $mediaRoot);
+                self::assertSame('COMPLETED', $db->execute(
+                    'SELECT status FROM aut_jobs WHERE request_uuid=?',
+                    [$first],
+                )->fetchColumn(0));
+                $next = Text::uuid();
+                $original = $remote['aut017-requests-file'];
+                $remote['aut017-requests-file'] .= 'foreign bytes';
+                $this->failure('aut017_distribution_unconfirmed', fn() => $run->exclusive(
+                    fn() => $publication->publishAdHoc($next, $profileId, 1),
+                ));
+                self::assertSame(1, $zipWrites);
+                $remote['aut017-requests-file'] = $original;
+                $issued = $run->exclusive(fn(): array => $publication->publishAdHoc($next, $profileId, 1));
+                self::assertSame(['ISSUED', 1, 'ad_hoc'], [$issued['state'], $issued['issued'], $issued['publication_kind']]);
+                self::assertSame([5, 2], [$zipReads, $zipWrites]);
+                $this->write($this->work . '/single-extra.zip', $remote['aut017-requests-file']);
+                $extra = $this->work . '/extra';
+                $this->runProducer(['single-intake', $this->work . '/single-extra.zip', $extra, $zipVersion, 'all-held']);
+                $mockSubmissions($extra);
+                $receive = fn(): array => $run->exclusive(fn() => (
+                    new Aut017Intake($this->private, $settings, $run, $db, $this->client())
+                )->receive()['results']);
+                $received = $receive();
+                self::assertSame([$next], array_column($received, 'request_id'));
+                self::assertSame('COMPLETED_ZERO', $received[0]['job_state'], json_encode($received));
+
+                $partial = Text::uuid();
+                $issuePartial = $run->exclusive(fn() => $publication->publishAdHoc($partial, $profileId, 3));
+                self::assertSame('ISSUED', $issuePartial['state']);
+                $partialPath = $this->work . '/single-partial.zip';
+                $this->write($partialPath, $remote['aut017-requests-file']);
+                $partialOutput = $this->work . '/partial';
+                $this->runProducer(['single-intake', $partialPath, $partialOutput, $zipVersion, 'partial']);
+                $mockSubmissions($partialOutput);
+                $received = $receive();
+                self::assertSame([$partial], array_column($received, 'request_id'));
+                self::assertSame('PARTIALLY_COMPLETED', $received[0]['job_state'], json_encode($received));
+                self::assertSame(1, $received[0]['counts']['registered']);
+                $preserved = Aut017Preservation::inspect($db, $this->work, 'staging');
+                self::assertArrayNotHasKey(
+                    $first,
+                    $preserved['unconfirmed'],
+                    json_encode($preserved['unconfirmed'][$first] ?? []),
+                );
+                self::assertArrayNotHasKey(
+                    $next,
+                    $preserved['unconfirmed'],
+                    json_encode($preserved['unconfirmed'][$next] ?? []),
+                );
+
+                $rollover = Text::uuid();
+                try {
+                    $loseReadback = true;
+                    $run->exclusive(fn() => $publication->publishAdHoc($rollover, source: $partial));
+                    self::fail('Expected read-back failure before midnight.');
+                } catch (DriveFailure $failure) {
+                    self::assertTrue($failure->updateUnconfirmed, $failure->category);
+                }
+                $unconfirmed = false;
+                $tomorrow = new Aut017Publication(
+                    $this->private,
+                    $settings,
+                    $run,
+                    $db,
+                    $this->client(...),
+                    clock: static fn(): DateTimeImmutable => $clock->modify('+1 day'),
+                );
+                self::assertSame('BLOCKED', $run->exclusive($tomorrow->publish(...))['state']);
+                self::assertSame('CONFIRMED', $run->exclusive($tomorrow->reconcilePast(...))['state']);
+                self::assertSame(4, $zipWrites);
+                self::assertSame(2, (int)$db->execute(
+                    'SELECT question_count FROM aut_jobs WHERE request_uuid=?',
+                    [$rollover],
+                )->fetchColumn(0));
 
                 return;
             }
@@ -822,11 +975,11 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
             $decision('release', $password, '残りの問題を確認済み');
             $this->checkMediaPublication($db, $token, $password, $results[1], $mediaRoot);
 
-            foreach ([1, 2, 5] as $index) {
+            foreach ([1, 2, 5] as $dayOffset => $index) {
                 $source = $db->execute('SELECT id,profile_id,status FROM aut_jobs WHERE registration_result_id=?', [
                     $results[$index]['result_id'],
                 ])->fetch('assoc');
-                $future = AutProduction::today()->modify('+2 days')->format('Y-m-d');
+                $future = AutProduction::today()->modify('+' . ($dayOffset + 2) . ' days')->format('Y-m-d');
                 $reservation = $db->transactional(fn() => (new AutProduction($db))->apply('retry', [
                     'job' => (string)$source['id'], 'from' => $future, 'count' => '1', 'reservation' => Text::uuid(),
                 ]));
