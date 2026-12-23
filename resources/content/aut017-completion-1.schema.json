@@ -48,7 +48,6 @@
       "required": [
         "environment",
         "production_date",
-        "order",
         "request_uuid",
         "certification",
         "exam",
@@ -58,7 +57,6 @@
         "skill_sha",
         "submission",
         "quality_rule",
-        "request_zip_sha256",
         "originals",
         "verification",
         "attempt_id",
@@ -110,52 +108,68 @@
           "pattern": "^[a-f0-9]{64}$"
         },
         "originals": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "queue",
-            "day_zip",
-            "support"
-          ],
-          "properties": {
-            "queue": {
+          "oneOf": [
+            {
               "type": "object",
               "additionalProperties": false,
               "required": [
-                "file_id",
-                "version",
-                "size",
-                "sha256"
+                "queue",
+                "day_zip",
+                "support"
               ],
               "properties": {
-                "file_id": {
-                  "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/properties/day_zip/properties/file_id"
-                },
-                "version": {
-                  "anyOf": [
-                    {
-                      "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/properties/day_zip/properties/version"
+                "queue": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "file_id",
+                    "version",
+                    "size",
+                    "sha256"
+                  ],
+                  "properties": {
+                    "file_id": {
+                      "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/properties/day_zip/properties/file_id"
                     },
-                    {
-                      "type": "null"
+                    "version": {
+                      "anyOf": [
+                        {
+                          "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/properties/day_zip/properties/version"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "size": {
+                      "$ref": "#/$defs/file/properties/size"
+                    },
+                    "sha256": {
+                      "$ref": "#/$defs/file/properties/sha256"
                     }
-                  ]
+                  }
                 },
-                "size": {
-                  "$ref": "#/$defs/file/properties/size"
+                "day_zip": {
+                  "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/properties/day_zip"
                 },
-                "sha256": {
-                  "$ref": "#/$defs/file/properties/sha256"
+                "support": {
+                  "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/$defs/support"
                 }
               }
             },
-            "day_zip": {
-              "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/properties/day_zip"
-            },
-            "support": {
-              "$ref": "https://schemas.workbooks.invalid/content/aut017-queue-1.schema.json#/$defs/support"
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "request_zip"
+              ],
+              "properties": {
+                "request_zip": {
+                  "$ref": "https://schemas.workbooks.invalid/content/aut018-request-1.schema.json#/$defs/zip"
+                }
+              }
             }
-          }
+          ]
         },
         "verification": {
           "enum": [
@@ -169,6 +183,64 @@
         "started_at": {
           "type": "string",
           "format": "date-time"
+        },
+        "publication_format": {
+          "const": "aut018-request-1"
+        },
+        "request_acquired_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "if": {
+        "required": [
+          "publication_format"
+        ]
+      },
+      "then": {
+        "required": [
+          "request_acquired_at"
+        ],
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "order"
+              ]
+            },
+            {
+              "required": [
+                "request_zip_sha256"
+              ]
+            }
+          ]
+        },
+        "properties": {
+          "originals": {
+            "required": [
+              "request_zip"
+            ]
+          }
+        }
+      },
+      "else": {
+        "required": [
+          "order",
+          "request_zip_sha256"
+        ],
+        "not": {
+          "required": [
+            "request_acquired_at"
+          ]
+        },
+        "properties": {
+          "originals": {
+            "required": [
+              "queue",
+              "day_zip",
+              "support"
+            ]
+          }
         }
       }
     },

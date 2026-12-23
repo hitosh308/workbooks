@@ -47,11 +47,20 @@ final readonly class Aut017Intake
         $this->settings->requireAut017();
         SupportSnapshot::requireInnoDb($this->db);
         $this->run->admitQueue();
+        $today = AutProduction::today()->format('Y-m-d');
+        $latest = $this->jobs->latestPublication($today);
+        $single = null;
+        if ($latest !== null && (Aut017Jobs::conditions($latest)['format'] ?? null) === Aut017Package::SINGLE) {
+            $finished = in_array($latest['status'], ['COMPLETED', 'COMPLETED_ZERO', 'PARTIALLY_COMPLETED'], true);
+            if (!$finished || $latest['scheduled_on'] === $today) {
+                $single = $latest['request_uuid'];
+            }
+        }
         $inventory = [];
-        foreach ($this->drive->listAut017() as $file) {
+        foreach ($this->drive->listAut017($single) as $file) {
             $inventory[$file['request_uuid']][$file['role']][] = $file;
         }
-        $this->confirmAbsent($inventory);
+        $this->confirmAbsent($inventory, $single);
         if (!(bool)(new AutProduction($this->db))->system()['enabled']) {
             return ['state' => 'STOPPED', 'results' => []];
         }
@@ -65,7 +74,7 @@ final readonly class Aut017Intake
                 OR (j.status='FAILED' AND r.id IS NOT NULL
                     AND JSON_UNQUOTE(JSON_EXTRACT(r.result,'$.artifacts.verified'))='false'
                     AND JSON_UNQUOTE(JSON_EXTRACT(r.result,'$.error'))<>'aut017_simulated')
-            )");
+            )" . ($single === null ? '' : ' AND j.request_uuid=?'), $single === null ? [] : [$single]);
         while ($row = $retained->fetch('assoc')) {
             $inventory[$row['request_uuid']] ??= [];
         }
@@ -73,8 +82,12 @@ final readonly class Aut017Intake
         $results = [];
         $history = new Aut017History($this->work);
         foreach ($inventory as $uuid => $files) {
-            $history->requireCommit($this->db, $uuid, $this->settings->environment);
             $job = $this->job($uuid);
+            $format = $job === null ? null : (Aut017Jobs::conditions($job)['format'] ?? null);
+            if (($single !== null && $uuid !== $single) || ($single === null && $format === Aut017Package::SINGLE)) {
+                continue;
+            }
+            $history->requireCommit($this->db, $uuid, $this->settings->environment);
             if (
                 $job === null || !in_array($job['status'], [
                     'ISSUED', 'RECEIPT_PENDING', 'COMPLETED', 'COMPLETED_ZERO',
@@ -134,19 +147,24 @@ final readonly class Aut017Intake
      *
      * @param array<string,array<string,list<array<string,mixed>>>> $inventory Complete Drive listing.
      */
-    private function confirmAbsent(array $inventory): void
+    private function confirmAbsent(array $inventory, ?string $single): void
     {
         $today = AutProduction::today()->format('Y-m-d');
         $sql = "SELECT id,request_uuid,issued_conditions FROM aut_jobs WHERE scheduled_on<?
                 AND status IN ('ISSUED','RECEIPT_PENDING') AND issued_revision_id IS NOT NULL";
-        $pending = $this->db->execute($sql, [$today])->fetchAll('assoc');
+        $params = [$today];
+        if ($single !== null) {
+            $sql .= ' AND request_uuid=?';
+            $params[] = $single;
+        }
+        $pending = $this->db->execute($sql, $params)->fetchAll('assoc');
         if ($pending === []) {
             return;
         }
-        $this->db->transactional(function () use ($sql, $today, $inventory): void {
+        $this->db->transactional(function () use ($sql, $params, $inventory): void {
             $this->run->admitQueue();
             $this->jobs->system();
-            foreach ($this->db->execute($sql . ' FOR UPDATE', [$today])->fetchAll('assoc') as $row) {
+            foreach ($this->db->execute($sql . ' FOR UPDATE', $params)->fetchAll('assoc') as $row) {
                 $conditions = Aut017Jobs::conditions($row);
                 $observed = isset($inventory[$row['request_uuid']]);
                 $previous = isset($conditions['receipt_error']) || !empty($conditions['receipt_waiting']);

@@ -43,7 +43,7 @@ final class Aut017Evidence
         $request = $issue['request'];
         $visual = $groupContract || ($request['media_comparison'] ?? null) === Aut017ComparisonMedia::VERSION;
         $groups = Aut017Groups::membership($request['plan']);
-        $started = $binding['started_at'];
+        $started = $binding['request_acquired_at'] ?? $binding['started_at'];
         $sources = array_column($issue['authoring']['sources'], null, 'code');
         QueueDocument::check(
             Aut017Quality::same($inputs['support'] ?? null, $issue['support'])
@@ -324,7 +324,7 @@ final class Aut017Evidence
                 Aut017Quality::same($completion['manifest']['binding'], $binding)
                 && $completion['manifest']['passed_slots'] === array_keys($accepted)
                 && $content['manifest']['package_id'] === $binding['attempt_id']
-                && $content['manifest']['created_at'] === $started
+                && $content['manifest']['created_at'] === $binding['started_at']
                 && $content['manifest']['created_by'] === 'shikakumo-preregistration'
                 && $content['manifest']['schema_version'] === ($groupContract ? '1.1' : '1.0')
                 && count($content) === 3 + (int)($assets !== []) + (int)$groupContract
@@ -412,10 +412,20 @@ final class Aut017Evidence
     private static function driveObservations(array $inputs, array $binding, array $issue): void
     {
         $environment = $binding['environment'];
-        $targets = [
+        $single = isset($issue['request_zip_version']);
+        $targets = $single ? ['request_zip' => [
+            'request_zip', 'aut017-requests.zip', 'application/zip', $issue['request_zip_version'],
+        ]] : [
             'queue' => ['queue', 'aut017-queue.json', 'application/json', $issue['queue_version']],
             'day' => ['day_zip', 'aut017-requests.zip', 'application/zip', $binding['originals']['day_zip']['version']],
         ];
+        if ($single) {
+            QueueDocument::check(
+                is_array($inputs['drive_observation'] ?? null)
+                && array_keys($inputs['drive_observation']) === ['request_zip'],
+                'aut017_inputs',
+            );
+        }
         foreach ($targets as $key => [$kind, $name, $mime, $version]) {
             $fixed = $binding['originals'][$kind];
             $observed = $inputs['drive_observation'][$key] ?? null;
@@ -423,7 +433,11 @@ final class Aut017Evidence
                 is_array($observed) && array_is_list($observed) && count($observed) === 2,
                 'aut017_inputs',
             );
-            $base = $kind === 'queue' ? ($issue['queue_base_version'] ?? null) : null;
+            $base = match ($kind) {
+                'queue' => $issue['queue_base_version'] ?? null,
+                'request_zip' => $issue['request_zip_base_version'],
+                default => null,
+            };
             $last = null;
             foreach ($observed as $file) {
                 $fields = [
@@ -455,7 +469,7 @@ final class Aut017Evidence
                     Aut017DriveCheck::requireMatch(
                         'receipt-observations',
                         $key,
-                        ['id' => $fixed['file_id'], 'version' => $last ?? $base ?? $version],
+                        ['id' => $fixed['file_id'], 'version' => $last ?? ($single ? $version : $base ?? $version)],
                         ['id' => $file['id'], 'version' => $current],
                         'aut017_inputs',
                     );
@@ -479,11 +493,11 @@ final class Aut017Evidence
                     $last = $current;
                 }
             }
-            if ($kind === 'queue' && $last !== $fixed['version']) {
+            if ($kind !== 'day_zip' && $last !== ($fixed['version'] ?? null)) {
                 Aut017DriveCheck::reject(
                     'receipt-binding',
-                    'queue',
-                    $fixed['version'],
+                    $kind,
+                    $fixed['version'] ?? null,
                     $last,
                     ['version'],
                     'aut017_inputs',

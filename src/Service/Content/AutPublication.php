@@ -9,6 +9,7 @@ use App\Service\Admin\QuestionScope;
 use App\Service\Content\Queue\ApprovedRegistration;
 use App\Service\Deletion\MemberAdmission;
 use App\Service\Drive\Aut017Jobs;
+use App\Service\Drive\Aut017Package;
 use Cake\Database\Connection;
 use Closure;
 use Throwable;
@@ -408,6 +409,27 @@ final class AutPublication
         $artifacts = $job ? json_decode($job['artifacts'], true, flags: JSON_THROW_ON_ERROR) : [];
         $reviews = $document['reviews'];
         $items = $evidence['items'];
+        $originals = $binding['originals'] ?? [];
+        $zip = $conditions['publication']['zip_file'] ?? [];
+        $bound = match ($conditions['format'] ?? null) {
+            Aut017Package::SINGLE => ($binding['publication_format'] ?? null) === Aut017Package::SINGLE
+                && isset($zip['id'], $zip['size'], $zip['sha256Checksum'], $conditions['day_sha256'])
+                && $conditions['day_sha256'] === $zip['sha256Checksum']
+                && $zip['sha256Checksum'] === ($originals['request_zip']['sha256'] ?? null)
+                && $zip['id'] === ($originals['request_zip']['file_id'] ?? null)
+                && $zip['size'] === ($originals['request_zip']['size'] ?? null)
+                && !isset($originals['queue']) && !isset($originals['day_zip']),
+            Aut017Package::DAY => !isset($binding['publication_format'])
+                && isset(
+                    $conditions['day_sha256'],
+                    $conditions['queue_file']['sha256Checksum'],
+                    $entry['request']['sha256'],
+                )
+                && $conditions['day_sha256'] === ($originals['day_zip']['sha256'] ?? null)
+                && $conditions['queue_file']['sha256Checksum'] === ($originals['queue']['sha256'] ?? null)
+                && $entry['request']['sha256'] === ($binding['request_zip_sha256'] ?? null),
+            default => false,
+        };
         AutContentPackage::require(
             $job !== false && $job['approval_status'] === 'APPROVED'
             && in_array($job['status'], ['COMPLETED', 'PARTIALLY_COMPLETED'], true)
@@ -422,9 +444,7 @@ final class AutPublication
             && Aut017Quality::same(array_intersect_key($binding, $entry), array_diff_key($entry, ['request' => true]))
             && in_array($binding['quality_rule'], [AutQualityRule::BATCH, Aut017Media::RULE, Aut017Groups::RULE], true)
             && $binding['verification'] === 'AI_WORK_PROCESS'
-            && $conditions['day_sha256'] === $binding['originals']['day_zip']['sha256']
-            && $conditions['queue_file']['sha256Checksum'] === $binding['originals']['queue']['sha256']
-            && $entry['request']['sha256'] === $binding['request_zip_sha256']
+            && $bound
             && ($artifacts['verified'] ?? false) === true
             && Aut017Quality::same($artifacts, $result['artifacts'] ?? null)
             && ($artifacts['evidence']['sha256Checksum'] ?? null) === $row['zip_digest']

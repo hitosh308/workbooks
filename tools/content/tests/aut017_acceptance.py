@@ -8,7 +8,9 @@ import sys
 import tempfile
 import unittest
 import uuid
+from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 SKILL = HERE.parent / "skills" / "shikakumo-preregistration"
@@ -20,6 +22,7 @@ import aut017_comparison_media as comparison_media
 import batch
 import contract as c
 from aut017_input import Capacity, Day, LIMIT, GROUP_COMPARISON, GROUP_RULE, MEDIA_RULE, NO_MEDIA, PNG_REQUIRED, RESOURCES, members, schema
+from aut017_input import JST, NoCurrentRequest, SINGLE, SingleRequest
 from aut017_quality import Population, project
 
 SHA = "b" * 40
@@ -60,7 +63,7 @@ def specs(counts):
 
 
 def support(requests, registered=(), prior=(), incomplete=(), media_assets=(), registered_images=None,
-            registered_groups=(), source_link=None):
+            registered_groups=(), source_link=None, captured=None):
     fmt = "support-2"
     counts = {key: 0 for key in ("logical_questions", "inclusions", "published_active_inclusions")}
     totals = counts | {"versions": len(registered)}
@@ -93,7 +96,7 @@ def support(requests, registered=(), prior=(), incomplete=(), media_assets=(), r
                 authoring["exam_sources"].append(pair | {"source": code, "domain": row["domain_code"],
                                                          "reference_location": row["reference_location"]})
     author, coverage_raw = map(c.json_bytes, (authoring, coverage))
-    projection = {"format": "aut-comparison-2", "cutoff": "2031-01-05T23:30:00.000000Z",
+    projection = {"format": "aut-comparison-2", "cutoff": captured or "2031-01-05T23:30:00.000000Z",
                   "counts": dict(aut017.collections.Counter(row["state"] for row in prior)), "mapped_count": 0}
     comparison = projection | {"rows": list(prior), "incomplete": list(incomplete), "registered_originals": [],
                                "registered": {"count": len(registered), "sha256": c.sha(author)}}
@@ -101,7 +104,7 @@ def support(requests, registered=(), prior=(), incomplete=(), media_assets=(), r
         comparison["registered_images"] = registered_images
     docs = {c.AUTHORING: author, c.COVERAGE: coverage_raw, "comparison-content.json": c.json_bytes(comparison)}
     manifest = {"format": fmt, "environment": "staging", "snapshot_id": "0" * 32,
-                "acquired_at": projection["cutoff"], "generated_at": "2031-01-05T23:40:00.000000Z",
+                "acquired_at": projection["cutoff"], "generated_at": captured or "2031-01-05T23:40:00.000000Z",
                 "counts": counts | {k: len(v) for k, v in authoring.items() if k != "format"},
                 "files": {k: c.file_record(v) for k, v in docs.items()},
                 "comparison_digest": c.comparison_digest(c.sha(author), c.sha(coverage_raw)), "projection": projection}
@@ -139,6 +142,20 @@ def publication(requests, *, override=None, registered=(), prior=(), incomplete=
         "day": [metadata(TRUST["parent_id"], TRUST["day_id"], "aut017-requests.zip", "application/zip", day)] * 2,
     }
     return queue, day, observations
+
+
+def single_vector(request, captured):
+    payload = c.json_bytes(c.fields(request, ("settings", "plan", "media_comparison")))
+    files = {"request.json": payload, "support.zip": support([request], captured=captured)}
+    manifest = c.fields(request, ("environment", "production_date", *aut017.SINGLE_IDENTITY))
+    manifest.update(format=SINGLE, profile_sha256=c.digest(request["settings"]),
+                    files={name: c.file_record(data) for name, data in files.items()})
+    return encode(files | {"manifest.json": manifest})
+
+
+def observe_single(raw, trust, version="1"):
+    file = metadata(trust["parent_id"], trust["request_id"], "aut017-requests.zip", "application/zip", raw, version)
+    return {"request_zip": [file, file.copy()]}
 
 
 class DriveFixture:
@@ -215,6 +232,7 @@ class AI:
         self.mismatch = False
         self.mismatch_first_only = False
         self.review_mode = None
+        self.question_seed = ""
         self.official_mode = None
         self.distinct = False
         self.same_body = False
@@ -273,7 +291,7 @@ class AI:
                     title += "。条件を限定した改訂"
                 item = draft(row["slot"], title)
                 if self.distinct:
-                    identity = f"{row['certification']}-{number}" if self.nominal else number
+                    identity = f"{self.question_seed}{row['certification']}-{number}" if self.nominal else number
                     item["body"] = c.sha(f"fixture-title-{identity}".encode())
                     if number == 1 and row["certification"] == self.correction_certification:
                         item["body"] += "・修正済み" if row.get("revision") else "・要修正"
@@ -397,12 +415,17 @@ class AI:
         return {"semantic": semantic, "official": official}
 
 
-def run_work(root, vector, drive, ai, cli=False, *, trust=TRUST, started=STARTED):
+def run_work(root, vector, drive, ai, cli=False, *, trust=TRUST, started=STARTED, acquired=None):
     queue, raw, observation = vector
-    day = Day(queue, raw, observation, trust, started)
-    aut017.publication(root, day, simulated=not ai.nominal)
+    single = acquired is not None
     queue_path = root / "queue.json"
-    queue_path.write_bytes(queue)
+    if single:
+        day = SingleRequest(raw, observation, trust, started, acquired)
+    else:
+        day = Day(queue, raw, observation, trust, started)
+    aut017.publication(root, day, simulated=not ai.nominal)
+    if not single:
+        queue_path.write_bytes(queue)
     results = []
     count = 0
 
@@ -425,10 +448,12 @@ def run_work(root, vector, drive, ai, cli=False, *, trust=TRUST, started=STARTED
         def inventory():
             return drive.inventory(work.folder, work.prefix)
 
-        queue_readback = observation["queue"][1].copy()
-        if queue_readback.get("version") is not None:
-            queue_readback["version"] = str(int(queue_readback["version"]) + 1)
-        context = {"queue_readback": str(queue_path), "queue_observation": queue_readback, "inventory": inventory()}
+        context = {"inventory": inventory()}
+        if not single:
+            queue_readback = observation["queue"][1].copy()
+            if queue_readback.get("version") is not None:
+                queue_readback["version"] = str(int(queue_readback["version"]) + 1)
+            context.update(queue_readback=str(queue_path), queue_observation=queue_readback)
         try:
             step = action("begin", context) if cli else work.start(context)
         except (ValueError, KeyError) as error:
@@ -1085,6 +1110,96 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(scope["comparison_incomplete"], [partial])
         self.assertEqual(scope["population"]["prior"], 1)
 
+    def test_single_zip_empty_stale_and_invalid(self):
+        now = c.now()
+        date = c.instant(now).astimezone(JST).date()
+        [request] = specs([1])
+        request["production_date"] = date.isoformat()
+        trust = TRUST | {"request_id": TRUST["day_id"], "request_uuid": request["request_uuid"]}
+
+        def read(raw, settings=trust, observed=None):
+            return SingleRequest(raw, observed or observe_single(raw, trust), settings, now, now)
+
+        raw = single_vector(request, now)
+        self.assertEqual(read(raw).request["request_uuid"], request["request_uuid"])
+        observations = observe_single(raw, trust)
+        for row in observations["request_zip"]:
+            row.pop("version")
+            row.pop("sha256Checksum")
+        self.assertNotIn("version", read(raw, observed=observations).originals["request_zip"])
+        with self.assertRaises(NoCurrentRequest):
+            read(b"")
+        with self.assertRaises(NoCurrentRequest):
+            read(single_vector(request | {"production_date": (date - timedelta(days=1)).isoformat()}, now))
+        _, old_day, _ = publication([copy.deepcopy(request) | {
+            "production_date": (date - timedelta(days=1)).isoformat(),
+        }])
+        with self.assertRaises(NoCurrentRequest):
+            read(old_day)
+        for invalid, detail in (
+            (b"garbage", "ZIP signature"),
+            (single_vector(request | {"environment": "production"}, now), "environment"),
+            (single_vector(request | {"question_count": 2}, now), "plan quantity"),
+        ):
+            with self.assertRaisesRegex(ValueError, detail):
+                read(invalid)
+        with self.assertRaisesRegex(ValueError, "UUID"):
+            read(raw, trust | {"request_uuid": str(uuid.uuid4())})
+        with aut017.zipfile.ZipFile(aut017.io.BytesIO(raw)) as archive:
+            files = {name: archive.read(name) for name in archive.namelist()}
+        with self.assertRaisesRegex(ValueError, "member"):
+            read(encode(files | {"requests/extra.zip": b"extra"}))
+        with self.assertRaisesRegex(ValueError, "hash"):
+            read(encode(files | {"request.json": b"{}"}))
+        observations = observe_single(raw, trust)
+        observations["request_zip"][1]["sha256Checksum"] = "f" * 64
+        with self.assertRaisesRegex(ValueError, "sha256Checksum"):
+            read(raw, observed=observations)
+
+    def test_single_cli_fetches_one_input_and_reuses_it_for_begin(self):
+        now = c.now()
+        [request] = specs([1])
+        request["production_date"] = c.instant(now).astimezone(JST).date().isoformat()
+        trust = TRUST | {"request_id": TRUST["day_id"]}
+        raw = single_vector(request, now)
+        path = self.root / "input.zip"
+        path.write_bytes(raw)
+        data = self.root / "input.json"
+        data.write_bytes(c.json_bytes({"publication_format": SINGLE, "trust": trust, "request_path": str(path),
+                                       "started_at": now, "request_acquired_at": now,
+                                       "observation": observe_single(raw, trust)}))
+        work = self.root / "work"
+        with (patch.object(sys, "argv", ["aut017.py", str(work), "start", str(data)]),
+              patch.object(batch, "checked_commit", return_value=trust["skill_sha"]),
+              patch.object(subprocess, "check_output", return_value=b""),
+              patch.object(aut017, "read", wraps=aut017.read) as fetch,
+              patch("builtins.print") as output):
+            aut017.main()
+        fetch.assert_called_once_with(path, allow_empty=True)
+        self.assertEqual(c.parse(output.call_args.args[0].encode()),
+                         {"phase": "begin", "request_uuid": request["request_uuid"]})
+        path.unlink()
+        step = aut017.next_request(work).start({"inventory": self.drive.inventory(trust["folder_id"], "")})
+        self.assertEqual(step["phase"], "official")
+
+    def test_single_zip_finishes_one_request_in_five_groups(self):
+        now = c.now()
+        [request] = specs([50])
+        request["production_date"] = c.instant(now).astimezone(JST).date().isoformat()
+        self.ai.distinct = True
+        trust = TRUST | {"request_id": TRUST["day_id"]}
+        raw = single_vector(request, now)
+        [outcome] = run_work(self.root, (None, raw, observe_single(raw, trust)), self.drive, self.ai,
+                             trust=trust, started=now, acquired=now)
+        _, result = inspect_archives(self.drive, outcome)
+        self.assertEqual(result["counts"]["PASS"], 50, result.get("batch_hold"))
+        self.assertEqual(set(result["binding"]["originals"]), {"request_zip"})
+        self.assertEqual(aut017.collections.Counter(role for role, _ in self.ai.roles),
+                         {"official": 1, "author": 5, "solve": 5, "review": 5})
+        self.assertFalse((self.root / "queue.json").exists())
+        self.assertFalse((self.root / "requests").exists())
+        self.assertIsNone(aut017.next_request(self.root))
+
     def test_full_50_and_500_with_simulated_workers(self):
         for count in (50, 500):
             with self.subTest(count=count), tempfile.TemporaryDirectory() as root:
@@ -1193,10 +1308,39 @@ def intake_fixtures(queue_path, day_path, output, mode, queue_version):
     (output / "metadata.json").write_bytes(c.json_bytes([meta for meta, _ in drive.files.values()]))
 
 
+def single_intake_fixture(day_path, output, version, mode):
+    raw = day_path.read_bytes()
+    with aut017.zipfile.ZipFile(aut017.io.BytesIO(raw)) as archive:
+        target = c.parse(archive.read("manifest.json"))
+    trust = {"environment": "staging", "request_id": "aut017-requests-file", "parent_id": "support-folder",
+             "skill_sha": target["skill_sha"], "folder_id": target["submission"]["folder_id"],
+             "request_uuid": target["request_uuid"]}
+    ai = AI()
+    ai.nominal = ai.distinct = True
+    ai.question_seed = target["request_uuid"]
+    ai.group_media = mode in ("grouped", "partial")
+    if mode == "grouped":
+        ai.correction_certification = target["certification"]
+    else:
+        ai.review_mode = "item" if mode == "partial" else "all-held"
+    drive = DriveFixture(id_prefix=target["request_uuid"])
+    with tempfile.TemporaryDirectory() as work:
+        observed = observe_single(raw, trust, version)
+        now = c.now()
+        [result] = run_work(Path(work), (None, raw, observed), drive, ai, trust=trust, started=now, acquired=c.now())
+        assert result["phase"] == "submitted", result
+    output.mkdir()
+    for meta, artifact in drive.files.values():
+        (output / meta["name"]).write_bytes(artifact)
+    (output / "metadata.json").write_bytes(c.json_bytes([meta for meta, _ in drive.files.values()]))
+
+
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "fixtures":
         write_fixtures(Path(sys.argv[2]))
+    elif len(sys.argv) == 6 and sys.argv[1] == "single-intake":
+        single_intake_fixture(Path(sys.argv[2]), Path(sys.argv[3]), *sys.argv[4:6])
     elif len(sys.argv) == 7 and sys.argv[1] == "intake":
         intake_fixtures(*(Path(arg) for arg in sys.argv[2:5]), *sys.argv[5:7])
     elif len(sys.argv) == 5 and sys.argv[1] == "publication":

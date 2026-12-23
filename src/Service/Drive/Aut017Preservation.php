@@ -64,7 +64,11 @@ final class Aut017Preservation
         foreach ($jobs as $job) {
             $conditions = Aut017Jobs::conditions($job);
             if (isset($conditions['publication'])) {
-                $date = $conditions['production_date'] ?? '';
+                $date = $job['scheduled_on'];
+                if (($conditions['production_date'] ?? null) !== $date) {
+                    $unconfirmed[$job['request_uuid']][] = 'issue_binding';
+                    continue;
+                }
                 $day = $conditions['day_sha256'] ?? '';
                 $sequence = $conditions['publication_sequence'] ?? 1;
                 if (isset($leaders[$date][$day]) || (is_int($sequence) && isset($sequences[$date][$sequence]))) {
@@ -85,9 +89,11 @@ final class Aut017Preservation
             $conditions = Aut017Jobs::conditions($job);
             $leader = $leaders[$job['scheduled_on']][$conditions['day_sha256'] ?? ''] ?? [];
             $publication = $leader['publication'] ?? [];
+            $format = $conditions['format'] ?? null;
+            $single = $format === Aut017Package::SINGLE;
             if (isset($conditions['publication_sequence']) || isset($leader['publication_sequence'])) {
                 $sequence = $conditions['publication_sequence'] ?? null;
-                $order = $conditions['entry']['order'] ?? null;
+                $order = $single ? 1 : $conditions['entry']['order'] ?? null;
                 $kind = $conditions['publication_kind'] ?? null;
                 $date = $job['scheduled_on'];
                 if (
@@ -103,13 +109,25 @@ final class Aut017Preservation
                 }
             }
             if (
-                ($conditions['environment'] ?? null) !== $environment || $publication === []
+                !in_array($format, [null, Aut017Package::DAY, Aut017Package::SINGLE], true)
+                || $format !== ($leader['format'] ?? null)
+                || ($conditions['environment'] ?? null) !== $environment || $publication === []
                 || ($conditions['day_sha256'] ?? null) !== ($publication['zip_original']['sha256Checksum'] ?? null)
             ) {
                 $unconfirmed[$id][] = 'issue_binding';
             } else {
                 self::reference($publication['zip_original'] ?? null, 'aut017-', 'zip', $id, $originals, $unconfirmed);
-                if (isset($publication['queue_original']) || isset($conditions['confirmed_at'])) {
+                if (
+                    $single && (isset($conditions['queue_file']) || isset($publication['queue_base'])
+                    || isset($publication['queue_original']) || !isset($conditions['publication'])
+                    || isset($conditions['entry']['order'])
+                    || (isset($conditions['confirmed_at']) && ($publication['zip_file']['sha256Checksum'] ?? null)
+                        !== ($publication['zip_original']['sha256Checksum'] ?? null))
+                    )
+                ) {
+                    $unconfirmed[$id][] = 'issue_binding';
+                }
+                if (!$single && (isset($publication['queue_original']) || isset($conditions['confirmed_at']))) {
                     self::reference(
                         $publication['queue_original'] ?? null,
                         'aut017-',
@@ -120,7 +138,7 @@ final class Aut017Preservation
                     );
                 }
                 if (
-                    isset($conditions['confirmed_at'])
+                    !$single && isset($conditions['confirmed_at'])
                     && ($conditions['queue_file']['sha256Checksum'] ?? null)
                         !== ($publication['queue_original']['sha256Checksum'] ?? null)
                 ) {

@@ -95,6 +95,8 @@ final class DriveSettings
         if (
             !in_array($this->values['approved_production_enabled'] ?? '0', ['0', '1'], true)
             || !in_array($this->id('aut017_enabled'), ['', '0', '1'], true)
+            || !in_array($this->id('aut018_request_enabled'), ['', '0', '1'], true)
+            || ($this->singleRequestEnabled() && ($this->environment !== 'staging' || !$this->aut017Enabled()))
             || ($this->id('aut017_enabled') === '1' && !isset($this->values['aut017_queue_file_id']))
             || ($input !== '' && (!self::validId($input) || isset($ids[$input])))
             || ($this->approvedProductionEnabled() && ($this->environment !== 'staging' || $input === ''))
@@ -210,6 +212,12 @@ final class DriveSettings
     public function aut017Enabled(): bool
     {
         return $this->id('aut017_enabled') === '1';
+    }
+
+    /** Select the single-ZIP format for new staging issues only. */
+    public function singleRequestEnabled(): bool
+    {
+        return $this->id('aut018_request_enabled') === '1';
     }
 
     /** Gate legacy writes under deploy.lock, even when Drive transport is disabled. */

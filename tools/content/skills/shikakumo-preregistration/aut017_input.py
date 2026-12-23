@@ -1,4 +1,4 @@
-"""Read the fixed 08C publication without extracting any archive to disk."""
+"""Verify fixed production publications without extracting archives to disk."""
 
 import io
 import json
@@ -9,6 +9,7 @@ import zipfile
 from datetime import timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
+from typing import NoReturn
 
 from jsonschema import Draft202012Validator
 from markdown_it import MarkdownIt
@@ -30,12 +31,18 @@ NO_MEDIA = "NONE"
 CONTEXT = ("environment", "production_date")
 IDENTITY = ("order", "request_uuid", "certification", "exam", "question_count", "profile_revision",
             "profile_sha256", "quality_rule", "skill_sha", "submission")
+SINGLE = "aut018-request-1"
+SINGLE_IDENTITY = IDENTITY[1:]
 ACTIVE = {"DRAFT", "PUBLISHED"}
 DRIVE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 VERSION = re.compile(r"[1-9][0-9]{0,19}\Z")
 
 
 class Capacity(ValueError):
+    pass
+
+
+class NoCurrentRequest(ValueError):
     pass
 
 
@@ -106,14 +113,39 @@ def members(raw, names, limit, member_limits=None):
         within(sum(row.file_size for row in entries) <= limit, "ZIP expansion exceeds capacity")
         data = {}
         for row in entries:
-            c.require(row.filename == row.orig_filename and not row.flag_bits & 1
-                      and stat.S_IFMT(row.external_attr >> 16) in (0, stat.S_IFREG)
-                      and row.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED), "unsafe ZIP member")
             ceiling = (member_limits or {}).get(row.filename, limit)
-            within(0 < row.file_size <= ceiling, f"{row.filename}: ZIP member size exceeds capacity")
-            data[row.filename] = archive.read(row)
-            c.require(len(data[row.filename]) == row.file_size, "ZIP member size mismatch")
+            data[row.filename] = read_member(archive, row, ceiling)
     return data
+
+
+def read_member(archive, row, ceiling):
+    c.require(row.filename == row.orig_filename and not row.flag_bits & 1
+              and stat.S_IFMT(row.external_attr >> 16) in (0, stat.S_IFREG)
+              and row.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED), "unsafe ZIP member")
+    within(0 < row.file_size <= ceiling, f"{row.filename}: ZIP member size exceeds capacity")
+    data = archive.read(row)
+    c.require(len(data) == row.file_size, "ZIP member size mismatch")
+    return data
+
+
+def reject_legacy_publication(raw, env, date, limit, error) -> NoReturn:
+    """Recognize a previous day's legacy ZIP during cutover without reading its external queue."""
+    c.require(raw.startswith(b"PK\x03\x04"), "ZIP signature")
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        records = [row for row in archive.infolist() if row.orig_filename == "manifest.json"]
+        c.require(len(records) == 1, "unexpected or duplicate ZIP member")
+        manifest = c.parse(read_member(archive, records[0], JSON_LIMIT))
+    if manifest.get("format") != "aut017-day-1":
+        raise error
+    schema("content/aut017-day-1.schema.json", manifest)
+    c.require(manifest["environment"] == env, "wrong request environment")
+    refs = [manifest["support"], *(row["request"] for row in manifest["requests"])]
+    files = members(raw, {"manifest.json", *(ref["path"] for ref in refs)}, limit, {"manifest.json": JSON_LIMIT})
+    for ref in refs:
+        c.require(c.file_record(files[ref["path"]]) == c.fields(ref, ("size", "sha256")), "legacy member hash mismatch")
+    if manifest["production_date"] < date:
+        raise NoCurrentRequest("past publication")
+    raise ValueError("legacy publication requires the AUT-017 input contract")
 
 
 def drive_check(stage, role, expected, observed, mismatches):
@@ -269,7 +301,49 @@ def scopes(request, authoring, coverage):
     return sources
 
 
-class Day:
+class Support:
+    def __init__(self, support, env, limit, group_contract):
+        self.support = c.read_support(support, env, limit, batch=True, groups=group_contract)
+        manifest, authoring, coverage, projection = self.support
+        self.proof = c.fields(manifest, ("snapshot_id", "acquired_at", "generated_at", "files", "counts", "projection"))
+        self.incomplete = projection.get("incomplete", [])
+        c.require(isinstance(self.incomplete, list), "comparison incomplete scope")
+        for partial in self.incomplete:
+            for field in ("request_id", "run_id", "attempt_id"):
+                c.code(partial[field])
+            c.require(partial["missing"] in (None, "evidence", "completion")
+                      and all(isinstance(partial.get(field), list) for field in ("recovered", "unconfirmed")),
+                      "comparison incomplete scope")
+            recovered, unconfirmed = (set(c.code(ident) for ident in partial[field])
+                                      for field in ("recovered", "unconfirmed"))
+            c.require(not recovered & unconfirmed and recovered <= {
+                row["production_id"] for row in projection["rows"]
+                if all(row.get(key) == partial[key] for key in ("request_id", "run_id", "attempt_id"))
+            }, "comparison incomplete scope links")
+        self.rows = {f"{kind}/{i}": row for kind, rows in (
+            ("registered", authoring["questions"]), ("prior", projection["rows"])
+        ) for i, row in enumerate(rows, 1)}
+        materials = {}
+        for group in authoring.get("question_groups", []):
+            for member in group["members"]:
+                key = (group["certification"], member["question"], member["version_no"])
+                c.require(key not in materials, "duplicate registered group member")
+                materials[key] = c.fields(group, ("body", "media", "material_sha256"))
+        for key, row in self.rows.items():
+            if materials and key.startswith("registered/"):
+                shared = materials.pop((row["certification"], row["code"], row["version_no"]), None)
+                if shared is not None:
+                    self.rows[key] = row | {"shared_material": shared}
+        c.require(not materials, "missing registered group member")
+        hashes = {row["code"]: row["sha256"] for row in authoring.get("media_assets", []) if row.get("sha256")}
+        for key, row in self.rows.items():
+            if key.startswith("registered/"):
+                images = [{"sha256": hashes[code]} for code in row["media"] if code in hashes]
+                if images:
+                    self.rows[key] = row | {"comparison_media": images}
+
+
+class Day(Support):
     def __init__(self, queue_raw, day_raw, observation, trust, started, limit=LIMIT):
         c.require(trust["environment"] in ("staging", "production") and 0 < limit <= 100 * c.MIB
                   and all(DRIVE_ID.fullmatch(trust[key]) for key in ("queue_id", "day_id", "parent_id", "folder_id"))
@@ -312,44 +386,8 @@ class Day:
         group_contract = any(entry["quality_rule"] == GROUP_RULE for entry in entries)
         c.require(not group_contract or all(entry["quality_rule"] == GROUP_RULE for entry in entries),
                   "mixed group support contracts")
-        self.support = c.read_support(support, env, limit, batch=True, groups=group_contract)
-        manifest, authoring, coverage, projection = self.support
-        self.proof = c.fields(manifest, ("snapshot_id", "acquired_at", "generated_at", "files", "counts", "projection"))
-        self.incomplete = projection.get("incomplete", [])
-        c.require(isinstance(self.incomplete, list), "comparison incomplete scope")
-        for partial in self.incomplete:
-            for field in ("request_id", "run_id", "attempt_id"):
-                c.code(partial[field])
-            c.require(partial["missing"] in (None, "evidence", "completion")
-                      and all(isinstance(partial.get(field), list) for field in ("recovered", "unconfirmed")),
-                      "comparison incomplete scope")
-            recovered, unconfirmed = (set(c.code(ident) for ident in partial[field])
-                                      for field in ("recovered", "unconfirmed"))
-            c.require(not recovered & unconfirmed and recovered <= {
-                row["production_id"] for row in projection["rows"]
-                if all(row.get(key) == partial[key] for key in ("request_id", "run_id", "attempt_id"))
-            }, "comparison incomplete scope links")
-        self.rows = {f"{kind}/{i}": row for kind, rows in (
-            ("registered", authoring["questions"]), ("prior", projection["rows"])
-        ) for i, row in enumerate(rows, 1)}
-        materials = {}
-        for group in authoring.get("question_groups", []):
-            for member in group["members"]:
-                key = (group["certification"], member["question"], member["version_no"])
-                c.require(key not in materials, "duplicate registered group member")
-                materials[key] = c.fields(group, ("body", "media", "material_sha256"))
-        for key, row in self.rows.items():
-            if materials and key.startswith("registered/"):
-                shared = materials.pop((row["certification"], row["code"], row["version_no"]), None)
-                if shared is not None:
-                    self.rows[key] = row | {"shared_material": shared}
-        c.require(not materials, "missing registered group member")
-        hashes = {row["code"]: row["sha256"] for row in authoring.get("media_assets", []) if row.get("sha256")}
-        for key, row in self.rows.items():
-            if key.startswith("registered/"):
-                images = [{"sha256": hashes[code]} for code in row["media"] if code in hashes]
-                if images:
-                    self.rows[key] = row | {"comparison_media": images}
+        super().__init__(support, env, limit, group_contract)
+        authoring, coverage = self.support[1:3]
         # Nested members count against the same expansion budget used when issuing the day.
         expanded = len(day_manifest)
         with zipfile.ZipFile(io.BytesIO(support)) as archive:
@@ -375,3 +413,65 @@ class Day:
         self.originals = {"queue": queue_ref, "day_zip": day_ref, "support": queue["support"]}
         self.observation = observation
         self.started = started
+
+
+class SingleRequest(Support):
+    def __init__(self, raw, observation, trust, started, acquired, limit=LIMIT):
+        env = trust["environment"]
+        c.require(env in ("staging", "production") and 0 < limit <= 100 * c.MIB
+                  and all(DRIVE_ID.fullmatch(trust[key]) for key in ("request_id", "parent_id", "folder_id")),
+                  "invalid trusted fixed file")
+        date = c.instant(started).astimezone(JST).date().isoformat()
+        fetched = c.instant(acquired)
+        c.require(c.instant(started) <= fetched <= c.instant(c.now())
+                  and fetched.astimezone(JST).date().isoformat() == date, "invalid request acquisition time")
+        within(len(raw) <= limit, "publication exceeds transfer capacity")
+        c.require(set(observation) == {"request_zip"}, "unexpected Drive observation")
+        version = observed_file(*observation["request_zip"], raw, trust["request_id"], trust["parent_id"],
+                                "aut017-requests.zip", "application/zip", env, "publication-read", "request_zip")
+        if not raw:
+            raise NoCurrentRequest("empty fixed ZIP")
+        try:
+            files = members(raw, {"manifest.json", "request.json", "support.zip"}, limit,
+                            {"manifest.json": JSON_LIMIT, "request.json": JSON_LIMIT})
+        except Capacity:
+            raise
+        except ValueError as error:
+            reject_legacy_publication(raw, env, date, limit, error)
+        manifest = c.parse(files["manifest.json"])
+        name = f"content/{SINGLE}.schema.json"
+        schema(name, manifest)
+        c.require(manifest["environment"] == env, "wrong request environment")
+        for member, record in manifest["files"].items():
+            c.require(c.file_record(files[member]) == record, "request member hash mismatch")
+        data = c.parse(files["request.json"])
+        schema(name + "#/$defs/payload", data)
+        identity = c.fields(manifest, (*CONTEXT, *SINGLE_IDENTITY))
+        request = identity | data
+        rule = request["quality_rule"]
+        group_contract = rule == GROUP_RULE
+        comparison = {GROUP_RULE: GROUP_COMPARISON, MEDIA_RULE: "visual-1"}.get(rule)
+        c.require(data.get("media_comparison") == comparison, "wrong media comparison contract")
+        c.require(request["settings"]["exam_version_code"] == request["exam"]
+                  and c.digest(request["settings"]) == request["profile_sha256"], "request/settings binding mismatch")
+        support = files["support.zip"]
+        super().__init__(support, env, limit, group_contract)
+        with zipfile.ZipFile(io.BytesIO(support)) as archive:
+            total = sum(row.file_size for row in archive.infolist())
+        within(total + len(files["request.json"]) + len(files["manifest.json"]) <= limit,
+               "request expansion exceeds capacity")
+        self.request = request
+        self.catalog = scopes(request, *self.support[1:3])
+        if manifest["production_date"] < date:
+            raise NoCurrentRequest("past publication")
+        c.require(manifest["production_date"] == date, "future request date")
+        c.require(request["skill_sha"] == trust["skill_sha"]
+                  and request["submission"]["folder_id"] == trust["folder_id"], "unapproved request identity")
+        if "request_uuid" in trust:
+            c.require(request["request_uuid"] == trust["request_uuid"], "unexpected request UUID")
+        original = c.file_record(raw) | {"file_id": trust["request_id"]}
+        if version is not None:
+            original["version"] = version
+        self.originals = {"request_zip": original}
+        self.observation = observation
+        self.started, self.acquired = started, acquired

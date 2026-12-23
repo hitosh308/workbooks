@@ -134,6 +134,10 @@ final class Aut017Archive
                     );
                 }
                 $resolver->registerFile(
+                    'https://schemas.workbooks.invalid/content/aut018-request-1.schema.json',
+                    dirname(__DIR__, 3) . '/resources/content/aut018-request-1.schema.json',
+                );
+                $resolver->registerFile(
                     'https://schemas.workbooks.invalid/content/import.schema.json',
                     dirname(__DIR__, 3) . '/resources/content/import.schema.json',
                 );
@@ -146,7 +150,9 @@ final class Aut017Archive
                 }
                 QueueDocument::check($validator->validate(
                     $value,
-                    "https://schemas.workbooks.invalid/content/aut017-$schema-$version.schema.json$fragment",
+                    $schema === 'single-request'
+                        ? "https://schemas.workbooks.invalid/content/aut018-request-1.schema.json$fragment"
+                        : "https://schemas.workbooks.invalid/content/aut017-$schema-$version.schema.json$fragment",
                 )->isValid(), 'aut017_schema');
             }
 

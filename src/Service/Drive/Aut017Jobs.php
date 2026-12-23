@@ -34,10 +34,43 @@ final readonly class Aut017Jobs
     {
     }
 
+    /**
+     * Count all normal reservations that consume the slot, including terminal executions.
+     *
+     * @param list<array<string,mixed>> $rows Non-cancelled reservations on this JST day.
+     */
+    public static function requireSingleReservation(array $rows, ?string $request): void
+    {
+        $normal = array_filter(
+            $rows,
+            static fn(array $row): bool => (self::conditions($row)['publication_kind'] ?? null) !== self::AD_HOC,
+        );
+        if ($request === null) {
+            QueueDocument::check(count($normal) <= 1, 'aut017_duplicate');
+
+            return;
+        }
+        foreach ($normal as $row) {
+            QueueDocument::check(!self::unissued($row), 'aut017_normal_reserved');
+        }
+    }
+
     /** @return array<string,mixed> */
     public function system(): array
     {
         return (new AutProduction($this->db))->system(lock: true);
+    }
+
+    /** @return array<string,mixed>|null */
+    public function latestPublication(string $date, bool $legacyOnly = false): ?array
+    {
+        return $this->db->execute(
+            "SELECT status,scheduled_on,request_uuid,issued_conditions FROM aut_jobs WHERE scheduled_on<=?
+             AND JSON_CONTAINS_PATH(issued_conditions,'one','$.publication')=1 "
+                . ($legacyOnly ? "AND issued_conditions->>'$.format'=? " : '')
+                . 'ORDER BY scheduled_on DESC,' . self::SEQUENCE_SQL . ' DESC,id LIMIT 1',
+            $legacyOnly ? [$date, Aut017Package::DAY] : [$date],
+        )->fetch('assoc') ?: null;
     }
 
     /** @return list<array<string,mixed>> */

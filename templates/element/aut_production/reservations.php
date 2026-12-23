@@ -19,6 +19,7 @@ $to = is_string($to) ? $to : '';
 $filter = ['from' => $from, 'to' => $to, 'profile' => $selected, 'count' => $count, 'retry' => $retryId];
 ?>
 <h2 class="h5"><?= $retryId === null ? '作問を予約する' : '失敗・一部完了した依頼を再予約する' ?></h2>
+<p>通常予約は全資格・試験版でJST制作日ごとに1件までです。日次問題数上限は<?= h($limit) ?>問です。</p>
 <?php if (!$enabled) : ?>
     <p class="alert alert-warning">システム全体の自動作問が停止中です。</p>
 <?php endif; ?>
@@ -77,16 +78,20 @@ $filter = ['from' => $from, 'to' => $to, 'profile' => $selected, 'count' => $cou
     <p class="alert alert-danger" role="alert"><?= h($countError->getMessage()) ?></p>
 <?php endif; ?>
 <?php if ($rangeError === null) : ?>
-<h3 class="h6">日別の予約枠（システム全体で1日<?= h($limit) ?>問）</h3>
+<h3 class="h6">日別の予約枠</h3>
 <div class="table-responsive">
     <table class="table table-sm align-middle">
-        <thead><tr><th scope="col">制作日</th><th scope="col">予約・発行済み</th><th scope="col">残り予約可能数</th></tr></thead>
+        <thead><tr><th scope="col">制作日</th><th scope="col">予約・発行済み</th><th scope="col">通常予約の状況</th></tr></thead>
         <tbody>
-        <?php foreach ($dates as $date) : ?>
+        <?php foreach ($dates as $date) :
+            $occupied = (int)($usage[$date]['occupied'] ?? 0);
+            $remaining = max(0, $limit - $occupied);
+            ?>
             <tr>
                 <th scope="row"><?= h($date) ?></th>
-                <td><?= h((int)($usage[$date] ?? 0)) ?>問</td>
-                <td><?= h(max(0, $limit - (int)($usage[$date] ?? 0))) ?>問</td>
+                <td><?= h($occupied) ?>問</td>
+                <td><?= in_array($date, $booked, true) ? '予約済み'
+                    : ($remaining > 0 ? '予約可能（最大' . h($remaining) . '問）' : '日次問題数上限に到達') ?></td>
             </tr>
         <?php endforeach; ?>
         </tbody>
@@ -103,7 +108,11 @@ $filter = ['from' => $from, 'to' => $to, 'profile' => $selected, 'count' => $cou
     </nav>
 <?php endif; ?>
 <?php endif; ?>
-<?php if ($owner && isset($eligible[$selected]) && $rangeError === null && $countError === null) : ?>
+<?php if ($booked !== []) : ?>
+    <p class="alert alert-warning"><?= h(implode('、', $booked)) ?>はすでに通常予約があります。
+        別の日を選択するか、既存の予約を変更してください。</p>
+<?php endif; ?>
+<?php if ($owner && isset($eligible[$selected]) && $rangeError === null && $countError === null && $booked === []) : ?>
     <?php $edition = $eligible[$selected] ?>
     <?= $this->Form->create(null, ['url' => $path . '/' . ($retryId === null ? 'reserve' : 'retry'),
         'id' => 'aut-reserve', 'class' => 'border rounded p-3 mb-4 text-break']) ?>
@@ -114,7 +123,7 @@ $filter = ['from' => $from, 'to' => $to, 'profile' => $selected, 'count' => $cou
     <?= $retryId === null ? $this->Form->hidden('profile', ['value' => $selected])
         : $this->Form->hidden('job', ['value' => $retryId]) ?>
     <p><?= h($edition['cert_name']) ?> ／ <?= h($edition['exam_name']) ?><br>
-        <?= h($from) ?><?= $to !== $from && $to !== '' ? ' 〜 ' . h($to) : '' ?>（1日<?= h($count) ?>問）</p>
+        <?= h($from) ?><?= $to !== $from && $to !== '' ? ' 〜 ' . h($to) : '' ?>（1依頼<?= h($count) ?>問）</p>
     <button class="btn btn-primary" type="submit"><?= $retryId === null ? '予約を確定' : '再予約を確定' ?></button>
     <?= $this->Form->end() ?>
 <?php elseif ($owner && ($eligible === [] || ($retryId !== null && !isset($eligible[$selected])))) : ?>
