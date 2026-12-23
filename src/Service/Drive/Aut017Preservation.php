@@ -13,6 +13,8 @@ use WorkbooksPrivateJson;
 final class Aut017Preservation
 {
     public const FILE = 'aut017-preservation.json';
+    // The deployment snapshot can load this file with classes from the installed release.
+    private const SINGLE = 'aut018-request-1';
     private const TABLES = [
         'aut_system_settings', 'aut_profiles', 'aut_profile_revisions', 'aut_jobs', 'aut_job_attempts',
     ];
@@ -90,7 +92,7 @@ final class Aut017Preservation
             $leader = $leaders[$job['scheduled_on']][$conditions['day_sha256'] ?? ''] ?? [];
             $publication = $leader['publication'] ?? [];
             $format = $conditions['format'] ?? null;
-            $single = $format === Aut017Package::SINGLE;
+            $single = $format === self::SINGLE;
             if (isset($conditions['publication_sequence']) || isset($leader['publication_sequence'])) {
                 $sequence = $conditions['publication_sequence'] ?? null;
                 $order = $single ? 1 : $conditions['entry']['order'] ?? null;
@@ -109,7 +111,7 @@ final class Aut017Preservation
                 }
             }
             if (
-                !in_array($format, [null, Aut017Package::DAY, Aut017Package::SINGLE], true)
+                !in_array($format, [null, Aut017Package::DAY, self::SINGLE], true)
                 || $format !== ($leader['format'] ?? null)
                 || ($conditions['environment'] ?? null) !== $environment || $publication === []
                 || ($conditions['day_sha256'] ?? null) !== ($publication['zip_original']['sha256Checksum'] ?? null)

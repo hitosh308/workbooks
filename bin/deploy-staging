@@ -565,6 +565,15 @@ final class StagingDeploy
         return $value;
     }
 
+    private function preserveAut(string $action): void
+    {
+        $submissions = $this->automatic ? ($this->autBefore['preserved']['submissions'] ?? []) : null;
+        $this->command(
+            [PHP_BINARY, $this->tools . '/deploy-staging-aut.php', $action],
+            json_encode($submissions, JSON_THROW_ON_ERROR),
+        );
+    }
+
     public function execute(): int
     {
         $started = hrtime(true);
@@ -688,7 +697,7 @@ final class StagingDeploy
             }
         });
         $this->step('aut-preserve', function (): void {
-            $this->command([PHP_BINARY, $this->tools . '/deploy-staging-aut.php', 'capture']);
+            $this->preserveAut('capture');
         });
         $this->step('backup-readback', function (): void {
             $this->backup = $this->archive('predeploy');
@@ -713,7 +722,7 @@ final class StagingDeploy
         });
         $this->step('apply-smoke', function (): void {
             $this->drain();
-            $this->command([PHP_BINARY, $this->tools . '/deploy-staging-aut.php', 'verify']);
+            $this->preserveAut('verify');
             if ($this->automatic) {
                 self::need($this->settings('preserved') === $this->autBefore, 'aut_state_changed');
             }
@@ -747,7 +756,7 @@ final class StagingDeploy
             $this->deploy('status');
             if ($this->automatic) {
                 $this->drain();
-                $this->command([PHP_BINARY, $this->tools . '/deploy-staging-aut.php', 'verify-deployed']);
+                $this->preserveAut('verify-deployed');
                 $this->settings('verify');
             }
         });

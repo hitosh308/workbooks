@@ -47,6 +47,123 @@ use ZipArchive;
 final class Aut017PublicationMysqlTest extends DriveClientTest
 {
     private const LIMIT = 33554432;
+    private ?string $receiptSandbox = null;
+
+    protected function tearDown(): void
+    {
+        $this->private = $this->receiptSandbox ?? $this->private;
+        parent::tearDown();
+    }
+
+    /** Run the real receive CLI with the existing socket-only database and fixture-only HTTP transport. */
+    private function prepareReceiptCli(): string
+    {
+        $this->receiptSandbox = $this->private;
+        $root = $this->private . '/staging.workbooks';
+        $private = $this->private . '/.staging.workbooks-private';
+        self::assertTrue(mkdir($private, 0700));
+        foreach (['drive-work', 'deploy.lock', 'drive-service-account.json'] as $name) {
+            self::assertTrue(rename($this->private . '/' . $name, $private . '/' . $name));
+        }
+        $this->private = $private;
+        $this->work = $private . '/drive-work';
+        self::assertTrue(mkdir($root . '/bin', 0700, true));
+        self::assertTrue(mkdir($root . '/config', 0700));
+        self::assertTrue(mkdir($root . '/webroot', 0700));
+        self::assertTrue(symlink(ROOT . '/vendor', $root . '/vendor'));
+        self::assertTrue(copy(ROOT . '/bin/content-drive', $root . '/bin/content-drive'));
+        $this->write($root . '/config/environment.php', "<?php\n"
+            . 'define("WORKBOOKS_STAGING_ROOT", dirname(__DIR__));' . "\n"
+            . 'define("ROOT", ' . var_export(ROOT, true) . ');' . "\n"
+            . 'define("WWW_ROOT", WORKBOOKS_STAGING_ROOT . "/webroot/");' . "\n"
+            . 'define("DS", DIRECTORY_SEPARATOR);' . "\n"
+            . 'require ROOT . "/config/private-json.php";');
+        $this->write($root . '/config/bootstrap.php', <<<'PHP'
+            <?php
+            Cake\Datasource\ConnectionManager::setConfig('default', [
+                'className' => Cake\Database\Connection::class,
+                'driver' => Cake\Database\Driver\Mysql::class,
+                'database' => 'dev004_sandbox', 'username' => 'dev004_sandbox',
+                'password' => getenv('DEV004_MYSQL_PASSWORD'), 'unix_socket' => getenv('DEV004_MYSQL_SOCKET'),
+                'encoding' => 'utf8mb4', 'timezone' => 'UTC',
+            ]);
+            PHP);
+        $transport = str_replace(
+            '$send ?? self::send(...)',
+            '$send ?? fixtureReceiptSend(...)',
+            (string)file_get_contents(ROOT . '/src/Service/Drive/DriveHttp.php'),
+            $replaced,
+        );
+        self::assertSame(1, $replaced);
+        $this->write($root . '/DriveHttp.php', $transport);
+        $this->write($root . '/fixture.php', <<<'PHP'
+            <?php
+            namespace App\Service\Drive;
+            require __DIR__ . '/DriveHttp.php';
+            $GLOBALS['receipt_fixture'] = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
+            function fixtureReceiptSend($request, int $timeout, \Closure $write): array
+            {
+                $fixture = $GLOBALS['receipt_fixture'];
+                $uri = $request->getUri();
+                $id = basename($uri->getPath());
+                parse_str($uri->getQuery(), $query);
+                if ($request->getMethod() === 'POST' && (string)$uri === DriveSettings::TOKEN_URI) {
+                    $value = ['token_type' => 'Bearer', 'expires_in' => 3600, 'access_token' => 'fixture-read'];
+                } elseif ($request->getMethod() !== 'GET' || $uri->getHost() !== 'www.googleapis.com') {
+                    throw new \RuntimeException('Unexpected fixture endpoint');
+                } elseif ($id === 'files') {
+                    file_put_contents(__DIR__ . '/requests.log', "list\n", FILE_APPEND);
+                    if ($fixture['unavailable']) {
+                        return [503, 0];
+                    }
+                    $value = ['files' => $fixture['listing']];
+                } elseif (isset($fixture['metadata'][$id])) {
+                    if (($query['alt'] ?? '') === 'media') {
+                        file_put_contents(__DIR__ . '/requests.log', "media\n", FILE_APPEND);
+                        $write(base64_decode($fixture['bytes'][$id], true));
+                        return [200, 0];
+                    }
+                    $value = $fixture['metadata'][$id];
+                } elseif (in_array($id, ['exchange', 'pending'], true)) {
+                    $value = ['id' => $id, 'trashed' => false, 'mimeType' => DriveSettings::FOLDER,
+                        'parents' => $id === 'pending' ? ['exchange'] : []];
+                } else {
+                    throw new \RuntimeException('Unexpected fixture file');
+                }
+                $write(json_encode($value, JSON_THROW_ON_ERROR));
+                return [200, 0];
+            }
+            PHP);
+
+        return $root;
+    }
+
+    /**
+     * @param array<string,mixed> $fixture
+     * @return array{int,array<string,mixed>,array<string,int>}
+     */
+    private function receiveCli(string $root, array $fixture): array
+    {
+        $this->write($root . '/requests.log', '');
+        $process = proc_open(
+            [PHP_BINARY, '-d', 'auto_prepend_file=' . $root . '/fixture.php', 'bin/content-drive', 'aut017-receive'],
+            [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']],
+            $pipes,
+            $root,
+        );
+        self::assertIsResource($process);
+        fwrite($pipes[0], json_encode($fixture, JSON_THROW_ON_ERROR));
+        fclose($pipes[0]);
+        $out = stream_get_contents($pipes[1]);
+        fclose($pipes[1]);
+        $audit = stream_get_contents($pipes[2]);
+        fclose($pipes[2]);
+        $code = proc_close($process);
+        self::assertNotSame('', $out, $audit);
+        $traffic = array_count_values(file($root . '/requests.log', FILE_IGNORE_NEW_LINES));
+
+        return [$code, json_decode($out, true, flags: JSON_THROW_ON_ERROR), $traffic];
+    }
 
     /** Use the existing socket-only sandbox and an in-process Drive transport. */
     private function database(bool $interruptCommit = false): Connection
@@ -424,6 +541,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
     public function testAut017ReceivesDraftsWithTheIssuedRevision(bool $grouped): void
     {
         $db = $this->database(interruptCommit: true);
+        $cliRoot = $grouped ? $this->prepareReceiptCli() : null;
         $clock = new DateTimeImmutable('now', new DateTimeZone('Asia/Tokyo'));
         $date = $clock->format('Y-m-d');
         $worker = 'worker@example.test';
@@ -686,17 +804,37 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                         $listing[$id] = $metadata[$id];
                     }
                 };
-                $receive = fn(): array => $run->exclusive(fn() => (
-                    new Aut017Intake($this->private, $settings, $run, $db, $this->client())
-                )->receive()['results']);
+                putenv('APP_ENV=staging');
+                $exitCodes = [];
+                $receive = function (
+                    string $case,
+                    bool $unavailable = false,
+                ) use (
+                    $cliRoot,
+                    &$listing,
+                    &$metadata,
+                    &$submissions,
+                    &$listings,
+                    &$resultReads,
+                    &$exitCodes,
+                ): array {
+                    [$exitCodes[$case], $result, $traffic] = $this->receiveCli($cliRoot, [
+                        'listing' => array_values($listing), 'metadata' => $metadata,
+                        'bytes' => array_map(base64_encode(...), $submissions), 'unavailable' => $unavailable,
+                    ]);
+                    $listings += $traffic['list'] ?? 0;
+                    $resultReads += $traffic['media'] ?? 0;
+
+                    return $result['results'];
+                };
                 $foreign = Text::uuid();
                 $listing['foreign'] = ['name' => "aut018-$foreign-result.zip", 'id' => 'foreign'];
-                self::assertSame('aut018_result_pending', $receive()[0]['error']);
+                self::assertSame('aut018_result_pending', $receive('unsubmitted')[0]['error']);
                 self::assertSame([1, 0], [$listings, $resultReads]);
                 $mockSubmissions($output);
                 $originalFile = reset($metadata);
                 $listing['competing'] = ['id' => 'competing'] + $originalFile;
-                self::assertSame('aut017_duplicate_submission', $receive()[0]['error']);
+                self::assertSame('aut017_duplicate_submission', $receive('conflict')[0]['error']);
                 self::assertSame([2, 0], [$listings, $resultReads]);
                 unset($listing['competing']);
                 $resultId = $originalFile['id'];
@@ -714,10 +852,15 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                     'size' => (string)strlen($submissions[$resultId]),
                     'sha256Checksum' => hash('sha256', $submissions[$resultId]),
                 ] + $originalFile;
-                self::assertSame('aut017_issue_mismatch', $receive()[0]['error']);
+                self::assertSame('aut017_issue_mismatch', $receive('issue mismatch')[0]['error']);
+                $visible = $listing;
+                unset($listing[$resultId]);
+                $missingAfterMismatch = $receive('missing after mismatch')[0]['error'];
+                self::assertSame('transport', $receive('transport', unavailable: true)[0]['error']);
+                $listing = $visible;
                 $mockSubmissions($output);
                 $this->checkGroupedIntake($db, $settings, $run, $output, $first, $token, $password, $mediaRoot);
-                self::assertSame([5, 3], [$listings, $resultReads], 'Mismatch, DB rollback and successful retry.');
+                self::assertSame([7, 3], [$listings, $resultReads], 'Mismatch, DB rollback and successful retry.');
                 self::assertSame('COMPLETED', $db->execute(
                     'SELECT status FROM aut_jobs WHERE request_uuid=?',
                     [$first],
@@ -738,7 +881,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                 $this->runProducer(['single-intake', $this->work . '/single-extra.zip', $extra, $zipVersion, 'all-held']);
                 $mockSubmissions($extra);
                 [$beforeList, $beforeRead] = [$listings, $resultReads];
-                $received = $receive();
+                $received = $receive('zero passed');
                 self::assertSame([$next], array_column($received, 'request_id'));
                 self::assertSame('COMPLETED_ZERO', $received[0]['job_state'], json_encode($received));
 
@@ -752,7 +895,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                 $partialOutput = $this->work . '/partial';
                 $this->runProducer(['single-intake', $partialPath, $partialOutput, $zipVersion, 'partial']);
                 $mockSubmissions($partialOutput);
-                $received = $receive();
+                $received = $receive('partial');
                 self::assertSame([$partial], array_column($received, 'request_id'));
                 self::assertSame('PARTIALLY_COMPLETED', $received[0]['job_state'], json_encode($received));
                 self::assertSame(1, $received[0]['counts']['registered']);
@@ -799,7 +942,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                 // Put the waiting check and OWNER disposition on the far side of the JST day boundary.
                 $rolloverJob = ['request_uuid' => $rollover];
                 $db->update('aut_jobs', ['scheduled_on' => $clock->modify('-1 day')->format('Y-m-d')], $rolloverJob);
-                $notArrived = $receive();
+                $notArrived = $receive('past unsubmitted');
                 self::assertSame([$rollover], array_column($notArrived, 'request_id'));
                 self::assertSame('aut018_result_pending', $notArrived[0]['error']);
                 $closeId = $db->execute('SELECT id FROM aut_jobs WHERE request_uuid=?', [$rollover])->fetchColumn(0);
@@ -811,7 +954,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                 $db->update('aut_jobs', ['scheduled_on' => $date], $rolloverJob);
                 $mockSubmissions($rolloverOutput);
                 [$beforeList, $beforeRead] = [$listings, $resultReads];
-                self::assertSame([], $receive());
+                self::assertSame([], $receive('closed late submission'));
                 self::assertSame([$beforeList, $beforeRead], [$listings, $resultReads]);
 
                 $issue = function (
@@ -837,7 +980,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                     return $uuid;
                 };
                 $hold = $issue($profileId, 1, 'hold');
-                $receipt = $receive()[0];
+                $receipt = $receive('batch hold')[0];
                 self::assertSame([$hold, 'FAILED', 'aut017_batch_hold', 0], [
                     $receipt['request_id'], $receipt['job_state'], $receipt['error'], $receipt['counts']['registered'],
                 ], json_encode($receipt));
@@ -852,8 +995,20 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                 $db->update('aut_profiles', ['enabled' => 1], ['id' => $textProfile]);
                 $system(['daily_question_limit' => 100]);
                 $full = $issue($textProfile, 50, 'full');
+                $db->execute("CREATE TRIGGER fixture_aut018_receipt_failure BEFORE INSERT ON aut_registration_results
+                    FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Fixture receipt failure'");
+                try {
+                    self::assertSame('database_retry', $receive('registration error')[0]['error']);
+                    $rolledBack = $db->execute(
+                        'SELECT status,registration_result_id FROM aut_jobs WHERE request_uuid=?',
+                        [$full],
+                    )->fetch('assoc');
+                    self::assertSame(['status' => 'ISSUED', 'registration_result_id' => null], $rolledBack);
+                } finally {
+                    $db->execute('DROP TRIGGER fixture_aut018_receipt_failure');
+                }
                 [$beforeList, $beforeRead] = [$listings, $resultReads];
-                $receipt = $receive()[0];
+                $receipt = $receive('registered')[0];
                 self::assertSame([$full, 'COMPLETED', 50], [
                     $receipt['request_id'], $receipt['job_state'], $receipt['counts']['registered'],
                 ], json_encode($receipt));
@@ -871,11 +1026,18 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                     'size' => (string)strlen($submissions[$fileId]),
                     'sha256Checksum' => hash('sha256', $submissions[$fileId]),
                 ] + $metadata[$fileId];
-                $rejected = $receive()[0];
+                $rejected = $receive('corrupt ZIP')[0];
                 self::assertSame([$corrupt, 'FAILED', 'aut017_zip', 0], [
                     $rejected['request_id'], $rejected['job_state'], $rejected['error'], $rejected['counts']['registered'],
                 ]);
-                self::assertSame([], $receive());
+                self::assertSame([], $receive('already finalized'));
+                self::assertSame([
+                    'unsubmitted' => 0, 'conflict' => 1, 'issue mismatch' => 1,
+                    'missing after mismatch' => 1, 'transport' => 1, 'zero passed' => 0, 'partial' => 0,
+                    'past unsubmitted' => 0, 'closed late submission' => 0, 'batch hold' => 1,
+                    'registration error' => 1, 'registered' => 0, 'corrupt ZIP' => 1, 'already finalized' => 0,
+                ], $exitCodes);
+                self::assertSame('aut017_issue_mismatch', $missingAfterMismatch);
 
                 return;
             }

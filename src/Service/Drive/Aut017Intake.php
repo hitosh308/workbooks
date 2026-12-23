@@ -22,6 +22,7 @@ use ValueError;
 
 final readonly class Aut017Intake
 {
+    public const RESULT_PENDING = 'aut018_result_pending';
     private string $work;
     private Aut017Jobs $jobs;
 
@@ -83,8 +84,9 @@ final readonly class Aut017Intake
             $files = $this->drive->listAut018Result($uuid);
             if ($files === []) {
                 $result = $job['scheduled_on'] < AutProduction::today()->format('Y-m-d')
-                    ? $this->waiting($uuid, [], 'aut018_result_pending')
-                    : ['request_id' => $uuid, 'state' => 'RECEIPT_PENDING', 'error' => 'aut018_result_pending'];
+                    ? $this->waiting($uuid, [], self::RESULT_PENDING)
+                    : ['request_id' => $uuid, 'state' => 'RECEIPT_PENDING',
+                        'error' => self::missingResultReason(Aut017Jobs::conditions($job))];
             } else {
                 $result = $this->intake($job, ['result' => $files]);
             }
@@ -706,29 +708,36 @@ final readonly class Aut017Intake
             QueueDocument::check($active, 'aut017_unissued');
             self::requirePartial($job, $artifacts);
             $original = $conditions;
-            if ($single) {
-                $past = $job['scheduled_on'] < AutProduction::today()->format('Y-m-d');
-                if ($past) {
-                    $absent = $reason === 'aut018_result_pending'
-                        && empty($conditions['receipt_waiting']) && !isset($conditions['receipt_error']);
-                    $check = ['state' => $absent ? 'ABSENT' : 'UNCONFIRMED', 'reason' => $absent ? null : $reason];
-                    $previous = array_intersect_key($conditions['recovery_check'] ?? [], $check);
-                    if (!Aut017Quality::same($check, $previous)) {
-                        $conditions['recovery_check'] = $check + ['at' => Aut017Jobs::utcTimestamp()];
-                    }
+            $missing = $reason === self::RESULT_PENDING;
+            if ($missing) {
+                $reason = self::missingResultReason($conditions);
+            }
+            if ($single && $job['scheduled_on'] < AutProduction::today()->format('Y-m-d')) {
+                $absent = $reason === self::RESULT_PENDING;
+                $check = ['state' => $absent ? 'ABSENT' : 'UNCONFIRMED', 'reason' => $absent ? null : $reason];
+                $previous = array_intersect_key($conditions['recovery_check'] ?? [], $check);
+                if (!Aut017Quality::same($check, $previous)) {
+                    $conditions['recovery_check'] = $check + ['at' => Aut017Jobs::utcTimestamp()];
                 }
             }
-            if ($reason !== 'aut018_result_pending') {
+            if (!$missing) {
                 $conditions['receipt_waiting'] = $artifacts + ($conditions['receipt_waiting'] ?? []);
                 $conditions['receipt_error'] = $reason;
             }
-            $status = $reason === 'aut018_result_pending' ? $job['status'] : 'RECEIPT_PENDING';
+            $status = $missing ? $job['status'] : 'RECEIPT_PENDING';
             if ($status !== $job['status'] || !Aut017Quality::same($conditions, $original)) {
                 $this->jobs->save((int)$job['id'], $conditions, ['status' => $status]);
             }
 
             return ['request_id' => $uuid, 'state' => 'RECEIPT_PENDING', 'error' => $reason];
         });
+    }
+
+    /** @param array<string,mixed> $conditions */
+    private static function missingResultReason(array $conditions): string
+    {
+        return $conditions['receipt_error']
+            ?? (empty($conditions['receipt_waiting']) ? self::RESULT_PENDING : 'aut017_receipt_missing');
     }
 
     /** Check the existing runtime and production stops before reads and before committing. */
