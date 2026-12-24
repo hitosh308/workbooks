@@ -1464,16 +1464,47 @@ class Acceptance(unittest.TestCase):
                     self.assertNotIn("disclosure", evidence["slots/1/1.json"])
 
     def test_malformed_review_does_not_hide_batch_defect(self):
+        batch_defect = {"id": "common", "scope": "BATCH", "reason": "共通根拠が不正確"}
+        for defects, recovered in (([batch_defect], True), (batch_defect, False), (batch_defect, True)):
+            with self.subTest(defects=defects, correction_would_remove_defect=recovered), \
+                    tempfile.TemporaryDirectory() as isolated:
+                def damage_review(output):
+                    quality = output["1"]["quality"]
+                    quality["major_defects"] = defects
+                    quality["checks"][0]["result"] = "invalid"
+
+                # A clean retry would omit the batch defect if the initial review were allowed to retry.
+                ai = FormatAI({("review", 1, "1"): damage_review}, recovered=recovered)
+                drive = DriveFixture()
+                [outcome] = run_work(Path(isolated), publication(specs([12])), drive, ai, checked=True)
+                _, report = inspect_archives(drive, outcome)
+                self.assertEqual(report["counts"]["PASS"], 0)
+                self.assertEqual(report["counts"]["HELD"], 12)
+                self.assertIn("batch-wide major defect in review", report["batch_hold"])
+                self.assertEqual(ai.corrections, [])
+                self.assertEqual(outcome["response_corrections"]["stopped_stage"], "review")
+
+    def test_object_batch_defect_in_corrected_review_stops_batch(self):
         def damage_review(output):
             output["1"]["quality"]["checks"][0]["result"] = "invalid"
 
-        ai = FormatAI({("review", 1, "1"): damage_review})
-        ai.review_mode = "batch"
+        class BatchDefectOnCorrection(FormatAI):
+            def correct(self, *args):
+                event = super().correct(*args)
+                output = c.parse(event["raw_output"].encode())
+                output["1"]["quality"]["major_defects"] = {
+                    "id": "common", "scope": "BATCH", "reason": "共通根拠が不正確",
+                }
+                return event | {"raw_output": c.json_bytes(output).decode()}
+
+        ai = BatchDefectOnCorrection({("review", 1, "1"): damage_review})
         [outcome] = run_work(self.root, publication(specs([12])), self.drive, ai, checked=True)
         _, report = inspect_archives(self.drive, outcome)
         self.assertEqual(report["counts"]["PASS"], 0)
-        self.assertIn("batch-wide major defect", report["batch_hold"])
-        self.assertEqual(ai.corrections, [])
+        self.assertEqual(report["counts"]["HELD"], 12)
+        self.assertIn("batch-wide major defect in corrected review", report["batch_hold"])
+        self.assertEqual(ai.corrections, [("review", 1, "1")])
+        self.assertEqual(outcome["response_corrections"]["unrecovered"], 1)
 
     def test_correction_cannot_replace_selected_ids(self):
         class ChangedAnswer(FormatAI):

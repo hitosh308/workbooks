@@ -111,9 +111,7 @@ def reported_batch_defect(output):
     for item in output.values():
         review = item.get("quality") if isinstance(item, dict) else None
         defects = review.get("major_defects") if isinstance(review, dict) else None
-        if isinstance(defects, list) and any(
-            isinstance(row, dict) and row.get("scope") == "BATCH" for row in defects
-        ):
+        if any(row.get("scope") == "BATCH" for row in object_rows(defects)):
             return True
     return False
 
