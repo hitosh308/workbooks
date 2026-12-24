@@ -1497,6 +1497,133 @@ class Acceptance(unittest.TestCase):
         directory = home / "1" / "corrections" / "solve" / "1"
         self.assertNotEqual((directory / "original.json").read_bytes(), (directory / "response.json").read_bytes())
 
+    def test_malformed_concern_array_cannot_lose_valid_members(self):
+        concern = "条件が不足している"
+
+        class CorrectedConcerns(FormatAI):
+            def correct(self, *args):
+                event = super().correct(*args)
+                if retain:
+                    output = c.parse(event["raw_output"].encode())
+                    bad_concerns([concern])(output)
+                    event["raw_output"] = c.json_bytes(output).decode()
+                return event
+
+        for original, retain in (([concern, None], False), ([concern, None], True),
+                                 (concern, False), (concern, True), ([concern], False)):
+            with self.subTest(original=original, retain=retain), tempfile.TemporaryDirectory() as isolated:
+                def malformed(output):
+                    bad_concerns(original)(output)
+                    next(iter(output.values()))["question_id"] = "invalid"
+
+                drive = DriveFixture()
+                ai = CorrectedConcerns({("solve", 1, "1"): malformed})
+                [outcome] = run_work(Path(isolated), publication(specs([12])), drive, ai, checked=True)
+                archives, report = inspect_archives(drive, outcome)
+                self.assertEqual(outcome["response_corrections"]["recovered"], int(retain))
+                self.assertEqual(outcome["response_corrections"]["unrecovered"], int(not retain))
+                self.assertEqual(report["counts"]["PASS"], 11 if retain else 2)
+                self.assertIsNone(report["batch_hold"])
+                first = archives["evidence"][1]["slots/1/1.json"]
+                if retain:
+                    self.assertEqual(first["answer"]["response"]["output"]["concerns"], [concern])
+                    self.assertIn("independent concerns", first["reason"])
+                else:
+                    self.assertNotIn("answer", first)
+                    self.assertEqual(first["state"], "HELD")
+
+    def test_format_correction_preserves_adverse_quality_findings(self):
+        def check_status(output, status):
+            output["1"]["quality"]["checks"][0]["result"] = status
+
+        def lost_finding(output):
+            check_status(output, "FAIL")
+            output["1"]["quality"]["checks"][0]["findings"] = "Different finding"
+
+        def defect(output):
+            output["1"]["quality"]["major_defects"] = [
+                {"id": "item-1", "scope": "ITEM", "reason": "根拠と解説が不一致"},
+            ]
+
+        def semantic(output):
+            next(iter(output["2"]["comparison"]["semantic"].values()))["result"] = "FOUND"
+
+        def official(output, field, value):
+            output["2"]["comparison"]["official"]["1"][field] = value
+
+        def official_found(output):
+            output["2"]["comparison"]["official"]["1"]["selected"]["source-Q1"]["result"] = "FOUND"
+
+        def unverified_rights(output):
+            output["1"]["quality"]["rights"]["authorship_rights"]["status"] = "UNVERIFIED"
+
+        cases = (
+            ("review", lambda o: check_status(o, "FAIL"), None, ["quality", "checks"]),
+            ("review", lambda o: check_status(o, "NOT_CHECKED"), None, ["quality", "checks"]),
+            ("review", lambda o: check_status(o, "FAIL"), lost_finding, ["quality", "checks"]),
+            ("review", defect, None, ["quality", "major_defects"]),
+            ("review", unverified_rights, None, ["quality", "rights", "authorship_rights"]),
+            ("recheck", semantic, None, ["comparison", "semantic"]),
+            ("recheck", official_found, None, ["comparison", "official", "1", "selected"]),
+            ("recheck", lambda o: official(o, "outstanding", ["未調査範囲", None]), None,
+             ["comparison", "official", "1", "outstanding"]),
+            ("recheck", lambda o: official(o, "complete", False), None,
+             ["comparison", "official", "1", "complete"]),
+            ("review", lambda o: check_status(o, "FAIL"), lambda o: check_status(o, "FAIL"), None),
+        )
+
+        class CorrectedReview(FormatAI):
+            def correct(self, *args):
+                event = super().correct(*args)
+                if corrected_edit is not None:
+                    output = c.parse(event["raw_output"].encode())
+                    corrected_edit(output)
+                    event["raw_output"] = c.json_bytes(output).decode()
+                return event
+
+        for stage, initial_edit, corrected_edit, expected in cases:
+            revision = 2 if stage == "recheck" else 1
+            with self.subTest(stage=stage, field=expected), tempfile.TemporaryDirectory() as isolated:
+                [request] = specs([12])
+                if stage == "recheck":
+                    request["settings"]["official_references"][0].update(
+                        status="PUBLISHED", verification_mode="ALL", usage_terms="fixture",
+                    )
+
+                def bad_format(output):
+                    initial_edit(output)
+                    if stage == "recheck":
+                        del output["2"]["comparison"]["official"]["1"]["method"]
+                    else:
+                        output["2"]["quality"]["suitability_evidence"] = []
+
+                drive = DriveFixture()
+                ai = CorrectedReview({(stage, revision, "1"): bad_format})
+                if stage == "recheck":
+                    ai.correction_certification = request["certification"]
+                if expected is None:
+                    ai.distinct = False  # The standard fixture changes the question text in a quality revision.
+                [outcome] = run_work(Path(isolated), publication([request]), drive, ai, checked=True)
+                archives, report = inspect_archives(drive, outcome)
+                self.assertIsNone(report["batch_hold"])
+                self.assertEqual(ai.corrections, [(stage, revision, "1")])
+                summary = outcome["response_corrections"]
+                evidence = archives["evidence"][1]
+                if expected is None:
+                    self.assertEqual(summary["recovered"], 1)
+                    self.assertEqual(evidence["slots/1/1.json"]["reason"], "mandatory defect")
+                    self.assertEqual(evidence["slots/1/2.json"]["state"], "PASS")
+                    self.assertEqual(report["counts"]["PASS"], 12)
+                else:
+                    self.assertEqual(summary["unrecovered"], 1)
+                    key = 1 if stage == "review" else 2
+                    self.assertEqual(evidence[f"slots/{key}/1.json"]["state"], "HELD")
+                    self.assertEqual(evidence["slots/11/1.json"]["state"], "PASS")
+                    path = Path(isolated) / outcome["request_uuid"] / str(revision) / "corrections" / stage / "1"
+                    errors = aut017.p.load(path / "result.json")["errors"]
+                    self.assertTrue(any(error["field"][:len(expected)] == expected and not error["recoverable"]
+                                        for error in errors), errors)
+
     def test_issuing_a_correction_fixes_other_original_group_responses(self):
         queue, raw, observed = publication(specs([12]))
         aut017.publication(self.root, Day(queue, raw, observed, TRUST, STARTED), simulated=True)

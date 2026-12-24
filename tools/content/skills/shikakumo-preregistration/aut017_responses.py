@@ -1,8 +1,10 @@
 """Read-only response checks and one correction per delivery in the private workspace."""
 
+from collections import Counter
 from hashlib import sha256
 
 import aut017_contract as contracts
+import batch
 import contract as c
 import produce as p
 from aut017_input import JSON_LIMIT, PNG_REQUIRED, validate_markdown, within
@@ -10,7 +12,8 @@ from aut017_input import JSON_LIMIT, PNG_REQUIRED, validate_markdown, within
 
 CORRECTION_RULE = (
     "この会話で直前に実際に返したグループ全体のJSONを、エラーと出力契約に従って1回訂正する。"
-    "既に形式が正しい解答・懸念・判断・作問内容を維持する。独立解答の文字列の懸念は原文を配列に残す。"
+    "既に形式が正しい解答・判断・作問内容を維持する。不正な要素と混在していても、識別できる懸念は原文を配列に残す。"
+    "品質・比較の FAIL、NOT_CHECKED、FOUND、個別重大不備、未確認事項とその所見・根拠を維持する。"
     "必要な閲覧を再度行った場合は今回の実測観測だけを使い、観測や時刻を推測しない。"
 )
 
@@ -115,6 +118,133 @@ def reported_batch_defect(output):
     return False
 
 
+def as_object(value):
+    return value if isinstance(value, dict) else {}
+
+
+def object_rows(value):
+    if isinstance(value, dict):
+        return [value]
+    return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
+
+
+def text_counts(value):
+    if c.text(value):
+        return Counter([value])
+    return Counter(filter(c.text, value)) if isinstance(value, list) else Counter()
+
+
+def retains_text(original, revised, fields):
+    return all(not c.text(original.get(key)) or original[key] == revised.get(key) for key in fields)
+
+
+def retains_verdict(original, revised, fields, status_key="result"):
+    return original[status_key] == revised.get(status_key) and retains_text(original, revised, fields)
+
+
+def valid_code(value):
+    try:
+        c.code(value)
+    except ValueError:
+        return False
+    return True
+
+
+def review_losses(original, revised, checks):
+    revised_checks = object_rows(revised.get("checks"))
+    for check in object_rows(original.get("checks")):
+        if check.get("result") not in ("FAIL", "NOT_CHECKED"):
+            continue
+        code = check.get("check_code")
+        if not any(
+            (code not in checks or row.get("check_code") == code)
+            and retains_verdict(check, row, ("findings",))
+            and text_counts(check.get("evidence")) <= text_counts(row.get("evidence"))
+            for row in revised_checks
+        ):
+            yield ["checks", code] if c.text(code) else ["checks"]
+
+    revised_defects = object_rows(revised.get("major_defects"))
+    for defect in object_rows(original.get("major_defects")):
+        if defect.get("scope") != "ITEM":
+            continue
+        ident = defect.get("id")
+        identified = valid_code(ident)
+        if not any(
+            row.get("scope") == "ITEM" and (not identified or row.get("id") == ident)
+            and retains_text(defect, row, ("reason",)) for row in revised_defects
+        ):
+            yield ["major_defects", ident] if c.text(ident) else ["major_defects"]
+
+    yield from rights_losses(as_object(original.get("rights")), as_object(revised.get("rights")))
+
+
+def rights_losses(original, revised):
+    def adverse(value):
+        return c.text(value.get("status")) and value["status"] != "PERMITTED"
+
+    fields = ("terms", "basis")
+    authorship = as_object(original.get("authorship_rights"))
+    if adverse(authorship) and not retains_verdict(
+        authorship, as_object(revised.get("authorship_rights")), fields, status_key="status",
+    ):
+        yield ["rights", "authorship_rights"]
+    sources = object_rows(revised.get("sources"))
+    for source in object_rows(original.get("sources")):
+        for key in ("rights", "public_link"):
+            prior = as_object(source.get(key))
+            if adverse(prior) and not any(
+                retains_text(source, row, batch.REFERENCE_FIELDS)
+                and retains_verdict(prior, as_object(row.get(key)), fields, status_key="status")
+                for row in sources
+            ):
+                yield ["rights", "sources", key]
+
+
+def comparison_losses(original, revised):
+    semantic = as_object(revised.get("semantic"))
+    for ident, prior in as_object(original.get("semantic")).items():
+        prior = as_object(prior)
+        if prior.get("result") in ("FOUND", "NOT_CHECKED") and not retains_verdict(
+            prior, as_object(semantic.get(ident)), ("goal", "conditions", "basis", "distractors"),
+        ):
+            yield ["semantic", ident]
+
+    official = as_object(revised.get("official"))
+    for ident, entry in as_object(original.get("official")).items():
+        entry = as_object(entry)
+        replacement = as_object(official.get(ident))
+        if entry.get("complete") is False and replacement.get("complete") is not False:
+            yield ["official", ident, "complete"]
+        if not text_counts(entry.get("outstanding")) <= text_counts(replacement.get("outstanding")):
+            yield ["official", ident, "outstanding"]
+        selected = as_object(replacement.get("selected"))
+        for key, prior in as_object(entry.get("selected")).items():
+            prior = as_object(prior)
+            if prior.get("result") not in ("FOUND", "NOT_CHECKED"):
+                continue
+            # In candidate mode a corrected identifier may still refer to the same source and location.
+            if batch.allowed_source_url(prior.get("url")) and c.text(prior.get("location")):
+                peers = (row for row in selected.values()
+                         if retains_text(prior, as_object(row), ("url", "location")))
+            else:
+                peers = (selected.get(key),)
+            if not any(retains_verdict(prior, as_object(row), ("basis",)) for row in peers):
+                yield ["official", ident, "selected", key]
+
+
+def quality_losses(original, revised, delivery):
+    original, revised = as_object(original), as_object(revised)
+    for ident, target in delivery["input"]["items"].items():
+        before, after = as_object(original.get(ident)), as_object(revised.get(ident))
+        if "quality" in target:
+            for path in review_losses(as_object(before.get("quality")), as_object(after.get("quality")),
+                                      target["quality"]["checks"]):
+                yield ident, ["quality", *path]
+        for path in comparison_losses(as_object(before.get("comparison")), as_object(after.get("comparison"))):
+            yield ident, ["comparison", *path]
+
+
 def solve_changed(original, revised, delivery):
     if not isinstance(original, dict) or not isinstance(revised, dict):
         return False
@@ -130,7 +260,7 @@ def solve_changed(original, revised, delivery):
         valid_concerns = isinstance(concerns, list) and all(map(c.text, concerns))
         if valid_concerns and after.get("concerns") != concerns:
             return True
-        if c.text(concerns) and isinstance(after.get("concerns"), list) and concerns not in after["concerns"]:
+        if not text_counts(concerns) <= text_counts(after.get("concerns")):
             return True
     return False
 
@@ -193,12 +323,20 @@ def corrected(work, stage, revision, group, original, event, delivery):
     if stage == "solve":
         c.require(event["launch"] == original["launch"], "correction must reuse the original independent launch")
     output, errors = inspect(stage, revision, group, delivery, event)
-    if stage == "solve" and solve_changed(response_output(original)[0], output, delivery):
+    if stage in ("solve", "review", "recheck"):
+        before, _ = response_output(original)
+    if stage == "solve" and solve_changed(before, output, delivery):
         errors.append({
             "stage": stage, "revision": revision, "group": group, "problem_id": None,
             "field": [], "expected": "the original selected IDs and concerns",
             "reason": "correction changed the independent answer or removed a concern", "recoverable": False,
         })
+    if stage in ("review", "recheck"):
+        errors.extend({
+            "stage": stage, "revision": revision, "group": group, "problem_id": ident,
+            "field": path, "expected": "the original adverse judgment and identifiable findings",
+            "reason": "correction changed or removed an existing quality finding", "recoverable": False,
+        } for ident, path in quality_losses(before, output, delivery))
     if stage == "review":
         c.require(not (errors and reported_batch_defect(output)), "batch-wide major defect in corrected review")
     return output, errors
