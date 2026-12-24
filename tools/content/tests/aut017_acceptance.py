@@ -144,8 +144,13 @@ def publication(requests, *, override=None, registered=(), prior=(), incomplete=
     return queue, day, observations
 
 
-def single_vector(request, captured):
-    payload = c.json_bytes(c.fields(request, ("settings", "plan", "media_comparison")))
+def single_vector(request, captured, *, legacy=False):
+    fields = c.fields(request, ("settings", "plan", "media_comparison"))
+    if not legacy:
+        fields["quality_contract"] = request.get("quality_contract", {
+            "format": aut017.operations.QUALITY_CONTRACT, "policy": aut017.operations.POLICY,
+        })
+    payload = c.json_bytes(fields)
     files = {"request.json": payload, "support.zip": support([request], captured=captured)}
     manifest = c.fields(request, ("environment", "production_date", *aut017.SINGLE_IDENTITY))
     manifest.update(format=SINGLE, profile_sha256=c.digest(request["settings"]),
@@ -237,6 +242,10 @@ class AI:
         self.question_seed = ""
         self.official_mode = None
         self.official_visible = None
+        self.probe_missing = set()
+        self.zero_candidates = False
+        self.probe_other_query = False
+        self.production_policy = aut017.operations.POLICY
         self.production_mode = None
         self.distinct = False
         self.same_body = False
@@ -378,7 +387,7 @@ class AI:
         event = {"context_id": context, "model": "mechanical-fixture", "simulated": not self.nominal, "output": output,
                  "sent_at": sent, "received_at": c.now(), "input_sha256": aut017.input_digest(delivery), "observations": observations}
         if role == "author" and self.production_mode != "no-provenance":
-            policy = aut017.operations.POLICY
+            policy = self.production_policy
             event["production"] = aut017.operations.attest_author(event, output, revision, {
                 "service": "unapproved-fixture" if self.production_mode == "unapproved" else policy["service"],
                 "account_terms": "unconfirmed" if self.production_mode == "no-policy" else policy["id"],
@@ -462,9 +471,12 @@ class AI:
                     probe_id = aut017.operations.view_id("SEARCH", probe)
                     opened(probe["url"], probe["location"], probe_id)
                     searched.append(probe_id)
+                    if role not in self.probe_missing:
+                        actual = probe | {"query": "異なる検索条件"} if self.probe_other_query else probe
+                        opened(actual["url"], actual["location"], aut017.operations.view_id(actual["view"], actual))
                 selected = {}
                 expected = plan.get("items", {})
-                if not expected:
+                if not expected and not self.zero_candidates:
                     candidate = {"url": url, "location": "1", "view": "TEXT"}
                     expected = {aut017.operations.position_id("item", candidate): candidate}
                 for ident, item in expected.items():
@@ -1372,11 +1384,11 @@ class Acceptance(unittest.TestCase):
         self.assertFalse((self.root / "requests").exists())
         self.assertIsNone(aut017.next_request(self.root))
 
-    def err02_single(self, ai, request):
+    def err02_single(self, ai, request, *, legacy=False):
         now = c.now()
         request["production_date"] = c.instant(now).astimezone(JST).date().isoformat()
         trust = TRUST | {"request_id": TRUST["day_id"]}
-        raw = single_vector(request, now)
+        raw = single_vector(request, now, legacy=legacy)
         with tempfile.TemporaryDirectory() as isolated:
             drive = DriveFixture()
             [outcome] = run_work(Path(isolated), (None, raw, observe_single(raw, trust)), drive, ai,
@@ -1481,6 +1493,66 @@ class Acceptance(unittest.TestCase):
         second = archive["slots/2/1.json"]
         self.assertIn("initial_comparison", second)
         self.assertIn("REFERENCE_POSITION_MISMATCH", second["reason"])
+
+    def test_err02_fix01_candidate_search_needs_readability_with_or_without_candidates(self):
+        for zero, missing, other_query, passed in (
+            (True, False, False, 1), (True, True, False, 0),
+            (False, True, False, 0), (True, False, True, 0),
+        ):
+            with self.subTest(zero=zero, missing=missing, other_query=other_query):
+                ai = AI()
+                ai.zero_candidates = zero
+                ai.probe_other_query = other_query
+                if missing:
+                    ai.probe_missing.add("review")
+                [request] = specs([1])
+                self.err02_reference(request, "RELATED_CANDIDATES")
+                archive, report = self.err02_single(ai, request)
+                self.assertEqual(report["counts"]["PASS"], passed, report)
+                if not passed:
+                    self.assertEqual(archive["slots/1/1.json"]["state"], "HELD")
+                    self.assertIn("OFFICIAL_SCOPE_INSUFFICIENT", archive["slots/1/1.json"]["reason"])
+
+    def test_err02_fix01_revision_and_recheck_need_probe_readability(self):
+        class MissingProbe(AI):
+            def __call__(self, role, delivery, group, revision):
+                if role == "review":
+                    self.probe_missing = {"review"} if revision == 2 else set()
+                return super().__call__(role, delivery, group, revision)
+
+        for recheck_missing in (False, True):
+            with self.subTest(recheck_missing=recheck_missing):
+                ai = MissingProbe() if not recheck_missing else AI()
+                ai.zero_candidates = ai.distinct = True
+                if recheck_missing:
+                    ai.probe_missing.add("recheck")
+                [request] = specs([2])
+                ai.correction_certification = request["certification"]
+                self.err02_reference(request, "RELATED_CANDIDATES")
+                archive, report = self.err02_single(ai, request)
+                self.assertEqual(report["counts"]["PASS"], 1, report)
+                held = "slots/2/1.json" if recheck_missing else "slots/1/2.json"
+                self.assertEqual(archive[held]["state"], "HELD")
+                self.assertIn("OFFICIAL_SCOPE_INSUFFICIENT", archive[held]["reason"])
+
+    def test_err02_fix01_published_plan_and_issued_policy(self):
+        [request] = specs([1])
+        fixed = self.err02_reference(request, "ALL")
+        del fixed["viewing_plan"]
+        archive, report = self.err02_single(AI(), request)
+        self.assertEqual(report["counts"]["UNPRODUCED"], 1)
+        self.assertIn("OFFICIAL_SCOPE_INSUFFICIENT", archive["inputs.json"]["official"][0]["issues"])
+        archive, report = self.err02_single(AI(), request, legacy=True)
+        self.assertEqual(report["counts"]["PASS"], 1)
+        self.assertNotIn("production_rights", archive["slots/1/1.json"])
+
+        [request] = specs([1])
+        ai = AI()
+        ai.production_policy = ai.production_policy | {"id": "historical-approved-fixture"}
+        request["quality_contract"] = {"format": aut017.operations.QUALITY_CONTRACT, "policy": ai.production_policy}
+        archive, report = self.err02_single(ai, request)
+        self.assertEqual(report["counts"]["PASS"], 1)
+        self.assertEqual(archive["slots/1/1.json"]["production_rights"]["policy"], ai.production_policy)
 
     def test_err02_capture_uses_fixed_position_and_measured_time(self):
         operation = {"kind": "SEARCH", "url": "https://example.test/official", "location": "p.1", "query": "scope A"}
@@ -2005,7 +2077,15 @@ def single_intake_fixture(day_path, output, version, mode):
         now = c.now()
         [result] = run_work(Path(work), (None, raw, observed), drive, ai, trust=trust, started=now, acquired=c.now(), checked=True)
         assert result["phase"] == "submitted", result
+        if mode == "grouped":
+            home = Path(work) / target["request_uuid"]
+            deliveries = {
+                f"slots/{path.stem}/{revision}.json": aut017.p.load(path)
+                for revision in (1, 2) for path in (home / str(revision) / "review").glob("*.json")
+            }
     output.mkdir()
+    if mode == "grouped":
+        (output / "review-inputs.json").write_bytes(c.json_bytes(deliveries))
     for meta, artifact in drive.files.values():
         (output / meta["name"]).write_bytes(artifact)
     (output / "metadata.json").write_bytes(c.json_bytes([meta for meta, _ in drive.files.values()]))

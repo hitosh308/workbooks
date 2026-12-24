@@ -8,6 +8,7 @@ use App\Service\Content\Aut017ComparisonMedia;
 use App\Service\Content\Aut017Groups;
 use App\Service\Content\Aut017Media;
 use App\Service\Content\Aut017Quality;
+use App\Service\Content\Aut017QualityContract;
 use App\Service\Content\Aut017Skill;
 use App\Service\Content\Queue\Aut017Plan;
 use App\Service\Content\Queue\BatchQueue;
@@ -801,7 +802,10 @@ final class Aut017Publication
                     $archive = $this->packages->single(
                         $directory,
                         $entry + $context,
-                        ['settings' => $settings, 'plan' => $plan] + $comparison,
+                        [
+                            'settings' => $settings, 'plan' => $plan,
+                            'quality_contract' => Aut017QualityContract::issue(),
+                        ] + $comparison,
                     );
                 } else {
                     $entry['order'] = count($entries) + 1;

@@ -15,12 +15,14 @@ final readonly class Aut017Inputs
      * @param array<string,mixed> $request
      * @param array<string,array<string,mixed>> $sources
      * @param array<int,array<int,array<string,mixed>>> $history
+     * @param array<string,mixed>|null $policy
      */
     public function __construct(
         private array $binding,
         private array $request,
         private array $sources,
         private array $history,
+        private ?array $policy = null,
     ) {
     }
 
@@ -208,7 +210,9 @@ final readonly class Aut017Inputs
             'media_assets' => array_column($row['figures'], 'asset')] : []) + (isset($row['shared_material']) ? [
             'group_review' => $peers, 'shared_material' => $row['shared_material'],
             'shared_source' => $row['author']['output']['shared_material'],
-        ] : []) + array_intersect_key($row, ['production_rights' => true]);
+        ] : []) + ($this->policy === null ? [] : [
+            'production_rights' => Aut017Quality::productionInput($row, $this->policy),
+        ]);
     }
 
     /**

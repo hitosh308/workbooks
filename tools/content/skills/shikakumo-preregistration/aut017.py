@@ -343,6 +343,7 @@ class Work:
         self.single = day.get("publication_format") == SINGLE
         spec = p.load(root / "request.json" if self.single else root / "requests" / f"{ident}.json")
         self.request, self.catalog = spec["request"], spec["catalog"]
+        self.rights_policy = operations.issued_policy(self.request) if self.single else None
         self.folder = self.request["submission"]["folder_id"]
         self.group_contract = self.request.get("media_comparison") == GROUP_COMPARISON
         self.visual = self.group_contract or self.request.get("media_comparison") == visual_media.VERSION
@@ -624,7 +625,7 @@ class Work:
         if event is None:
             return self.hold("official scope unconfirmed", stage="official")
         group_event(delivery, event, self.day["simulated"])
-        scope = quality.official_scope(delivery["input"], event, strict=self.single)
+        scope = quality.official_scope(delivery["input"], event, strict=self.rights_policy is not None)
         write(self.state_file("official"), {"scope": scope, "event": event_item(event, None, event.get("observations", []))})
         if any(not row["confirmed"] for row in scope.values()):
             return self.hold("official scope unconfirmed", stage="official")
@@ -667,7 +668,7 @@ class Work:
                             drafts[number]["format_hold"] = True
                     continue
                 authored = event_item(event, response[number], target=item)
-                if self.single and isinstance(event.get("production"), dict):
+                if self.rights_policy is not None and isinstance(event.get("production"), dict):
                     authored["production"] = event["production"]
                 drafts[number] = quality.freeze(self.request, self.slots[number], revision, authored,
                                                  previous.get(number), attempt, self.store_image)
@@ -805,8 +806,8 @@ class Work:
                 if phase == "review":
                     item["quality"] = quality.review_input(row, self.request, self.slots[key], self.catalog,
                                                             self.review_peers(key, history))
-                    if self.single:
-                        item["quality"]["production_rights"] = operations.rights_input(row, int(key))
+                    if self.rights_policy is not None:
+                        item["quality"]["production_rights"] = operations.rights_input(row, int(key), self.rights_policy)
                 else:
                     item["target"] = local.rows[key]
                 if "media_evidence" in declaration:
@@ -1107,6 +1108,11 @@ def comparison_access(official, output, event):
     if not official:
         return []
     searched = {ident for item in output.get("official", {}).values() for ident in item.get("searched", [])}
+    for key, ref in official.items():
+        searched_here = output.get("official", {}).get(key, {}).get("searched", [])
+        for probe in ref["fixed"].get("viewing_plan", {}).get("searches", []):
+            if operations.view_id("SEARCH", probe) in searched_here:
+                searched.add(operations.view_id(probe["view"], probe))
     return [row for row in event.get("observations", []) if row["id"] in searched
             or (row["url"], row["location"]) in selected]
 

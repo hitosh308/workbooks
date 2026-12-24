@@ -46,6 +46,7 @@ final class Aut017Evidence
         $inputs = Aut017Archive::document($files['inputs.json']);
         self::driveObservations($inputs, $binding, $issue);
         $request = $issue['request'];
+        $policy = array_key_exists('request_zip_version', $issue) ? Aut017QualityContract::policy($request) : null;
         $visual = $groupContract || ($request['media_comparison'] ?? null) === Aut017ComparisonMedia::VERSION;
         $groups = Aut017Groups::membership($request['plan']);
         $started = $binding['request_acquired_at'] ?? $binding['started_at'];
@@ -262,7 +263,7 @@ final class Aut017Evidence
             $inputs['local_rows'] ?? null,
             array_map(ImportPackage::digest(...), $produced),
         ), 'aut017_duplicate');
-        $stageInputs = new Aut017Inputs($binding, $request, $sources, $history);
+        $stageInputs = new Aut017Inputs($binding, $request, $sources, $history, $policy);
         $stageInputs->verifyAuthors();
         if ($comparisonOnly) {
             return compact('result', 'produced', 'producedRevisions');
@@ -274,6 +275,7 @@ final class Aut017Evidence
                 $request['settings']['official_references'],
                 $sources,
                 $started,
+                strict: $policy !== null,
             );
             $officialContext = Aut017Quality::event($inputs['official_observation'], $started);
             QueueDocument::check(
@@ -363,13 +365,24 @@ final class Aut017Evidence
                         $history,
                         $row['revision'],
                     );
-                    $context = Aut017Quality::review($row, $question, $sources, $authors, $started, $peers);
+                    $context = Aut017Quality::review($row, $question, $sources, $authors, $started, $peers, $policy);
                     $comparison = $row['comparison'] ?? [];
                     $event = $comparison['event'] ?? [];
                     QueueDocument::check(Aut017Quality::event($event, $started) === $context, 'aut017_context');
                     Aut017Quality::sequence($row['disclosure']['disclosed_at'], $event['sent_at']);
                     if (isset($row['initial_comparison'])) {
                         Aut017Quality::sequence($row['review']['received_at'], $event['sent_at']);
+                        if ($policy !== null) {
+                            $initial = $row['initial_comparison']['event'] ?? [];
+                            QueueDocument::check(
+                                Aut017Quality::event($initial, $started) === $context
+                                && $row['review']['received_at'] === $initial['received_at']
+                                && $row['review']['input_sha256'] === $initial['input_sha256'],
+                                'aut017_context',
+                            );
+                            Aut017Quality::sequence($row['disclosure']['disclosed_at'], $initial['sent_at']);
+                            Aut017Comparison::verifyOfficial($initial, $official);
+                        }
                     } else {
                         QueueDocument::check($row['review']['received_at'] === $event['received_at']
                             && $row['review']['input_sha256'] === $event['input_sha256'], 'aut017_context');

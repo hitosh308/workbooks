@@ -478,6 +478,7 @@ def official_check(ref, entry, event, verdicts):
         c.require(entry["range"] == ref["fixed"]["scope"], "OFFICIAL_SCOPE_INSUFFICIENT")
         if not exhaustive:
             c.require(all(evidence.viewed(probe, "SEARCH", access)
+                          and evidence.viewed(probe, probe["view"], access)
                           and evidence.view_id("SEARCH", probe) in searched
                           for probe in plan["searches"]), "OFFICIAL_SCOPE_INSUFFICIENT")
     c.require(searched <= observed_by_id.keys(), "unobserved official search")

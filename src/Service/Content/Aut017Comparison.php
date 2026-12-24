@@ -230,10 +230,19 @@ final class Aut017Comparison
             QueueDocument::check($verdict['result'] === 'CLEAR'
                 && Aut017Quality::texts($verdict, ['goal', 'conditions', 'basis', 'distractors']), 'aut017_duplicate');
         }
-        $entries = $response['official'] ?? null;
+        self::verifyOfficial($record['event'], $official);
+    }
+
+    /**
+     * @param array<string,mixed> $event
+     * @param array<int,mixed> $official
+     */
+    public static function verifyOfficial(array $event, array $official): void
+    {
+        $entries = $event['output']['official'] ?? null;
         QueueDocument::check(is_array($entries) && count($entries) === count($official)
             && !array_diff_key($official, $entries), 'aut017_official');
-        $access = Aut017Quality::access($record['event']);
+        $access = Aut017Quality::access($event);
         foreach ($official as $id => $reference) {
             $entry = $entries[$id];
             $selected = $entry['selected'] ?? null;
@@ -257,6 +266,7 @@ final class Aut017Comparison
                 if (!$exhaustive) {
                     foreach ($plan['searches'] as $probe) {
                         QueueDocument::check(Aut017Quality::viewed($access, $probe, 'SEARCH')
+                            && Aut017Quality::viewed($access, $probe, $probe['view'])
                             && in_array(Aut017Quality::viewId('SEARCH', $probe), $searched, true), 'aut017_official');
                     }
                 }

@@ -103,7 +103,7 @@ final class Aut017Quality
     public static function viewId(string $kind, array $row): string
     {
         $fields = ['url' => true, 'location' => true];
-        if ($kind === 'SEARCH') {
+        if (array_key_exists('query', $row)) {
             $fields['query'] = true;
         }
 
@@ -130,8 +130,13 @@ final class Aut017Quality
      * @param array<string,array<string,mixed>> $sources
      * @return array<int,mixed>
      */
-    public static function official(array $inputs, array $refs, array $sources, string $started): array
-    {
+    public static function official(
+        array $inputs,
+        array $refs,
+        array $sources,
+        string $started,
+        bool $strict = false,
+    ): array {
         $event = $inputs['official_observation'] ?? [];
         self::event($event, $started);
         $access = self::access($event);
@@ -166,8 +171,11 @@ final class Aut017Quality
                     'aut017_official',
                 );
             }
-            if (isset($fixed['viewing_plan'])) {
-                $plan = $fixed['viewing_plan'];
+            if ($strict && $fixed['status'] === 'PUBLISHED') {
+                QueueDocument::check(isset($fixed['viewing_plan']), 'aut017_official');
+            }
+            if ($strict || isset($fixed['viewing_plan'])) {
+                $plan = $fixed['viewing_plan'] ?? ['entry_location' => $fixed['scope']];
                 QueueDocument::check($scope['range'] === $fixed['scope'] && self::viewed(
                     $access,
                     ['url' => $source['url'], 'location' => $plan['entry_location']],
@@ -315,6 +323,7 @@ final class Aut017Quality
      * @param array<string,array<string,mixed>> $sources
      * @param array<string,true> $authors
      * @param list<array<string,mixed>> $peers
+     * @param array<string,mixed>|null $policy Policy from the issued original.
      * @return string Normalized independent reviewer context.
      */
     public static function review(
@@ -324,6 +333,7 @@ final class Aut017Quality
         array $authors,
         string $started,
         array $peers = [],
+        ?array $policy = null,
     ): string {
         $answer = $row['answer'] ?? [];
         $response = $answer['response'] ?? [];
@@ -420,8 +430,8 @@ final class Aut017Quality
             }
         }
         self::rights($question, $quality['rights'] ?? [], $sources, $review, $row['fixed_at']);
-        if (isset($row['production_rights'])) {
-            self::productionRights($row, $quality, $review);
+        if ($policy !== null) {
+            self::productionRights($row, $quality, $review, $policy);
         }
 
         return $opaque;
@@ -429,29 +439,39 @@ final class Aut017Quality
 
     /**
      * @param array<string,mixed> $row
+     * @param array<string,mixed> $policy
+     * @return array<string,mixed>
+     */
+    public static function productionInput(array $row, array $policy): array
+    {
+        return [
+            'policy' => $policy,
+            'production' => $row['author']['production'] ?? null,
+            'author_context_id' => $row['author']['context_id'],
+            'author_output_sha256' => ImportPackage::digest($row['author']['output']),
+            'rights_location' => sprintf('output-rights:%s:r%d', $row['question']['local_id'], $row['revision']),
+        ];
+    }
+
+    /**
+     * @param array<string,mixed> $row
      * @param array<string,mixed> $quality
      * @param array<string,mixed> $review
+     * @param array<string,mixed> $policy
      */
-    private static function productionRights(array $row, array $quality, array $review): void
+    private static function productionRights(array $row, array $quality, array $review, array $policy): void
     {
-        $fixed = $row['production_rights'];
-        $path = ROOT . '/tools/content/skills/shikakumo-preregistration/rights-policy.json';
-        $policy = json_decode((string)file_get_contents($path), true, 32, JSON_THROW_ON_ERROR);
-        $production = $row['author']['production'] ?? [];
-        $location = sprintf('output-rights:%s:r%d', $row['question']['local_id'], $row['revision']);
-        $outputHash = ImportPackage::digest($row['author']['output']);
-        $context = $row['author']['context_id'];
+        $expected = self::productionInput($row, $policy);
+        $production = $expected['production'] ?? [];
+        $location = $expected['rights_location'];
         QueueDocument::check(
-            self::same($fixed['policy'] ?? null, $policy) && ($fixed['rights_location'] ?? null) === $location
-            && ($fixed['author_context_id'] ?? null) === $context
-            && ($fixed['author_output_sha256'] ?? null) === $outputHash
-            && self::same($fixed['production'] ?? null, $production)
-            && ($production['context_id'] ?? null) === $context
+            self::same($row['production_rights'] ?? null, $expected)
+            && ($production['context_id'] ?? null) === $expected['author_context_id']
             && ($production['service'] ?? null) === $policy['service']
             && ($production['account_terms'] ?? null) === $policy['id']
             && ($production['method'] ?? null) === 'NEW_FROM_FIXED_PLAN'
             && ($production['collection'] ?? null) === 'TERMS_COMPLIANT_CHATGPT'
-            && ($production['outputs'][$location] ?? null) === $outputHash
+            && ($production['outputs'][$location] ?? null) === $expected['author_output_sha256']
             && self::texts($production, ['basis']),
             'aut017_sources',
         );
@@ -459,8 +479,10 @@ final class Aut017Quality
             'id' => $location, 'location' => $location, 'url' => $policy['sources']['policy-terms']['url'],
             'opened_at' => $quality['rights']['rights_checked_at'],
         ]), 'aut017_sources');
+        $assessments = $quality['rights_assessment'] ?? [];
+        QueueDocument::check(is_array($assessments) && count($assessments) === 4, 'aut017_sources');
         foreach (['service', 'provenance', 'third_party', 'materials'] as $area) {
-            $assessment = $quality['rights_assessment'][$area] ?? [];
+            $assessment = $assessments[$area] ?? [];
             QueueDocument::check(($assessment['result'] ?? null) === 'PASS'
                 && self::texts($assessment, ['basis']), 'aut017_sources');
         }

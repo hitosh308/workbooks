@@ -6,8 +6,16 @@ import batch
 import contract as c
 import produce as p
 
-POLICY = p.load(Path(__file__).with_name("rights-policy.json"))
+POLICY = p.load(Path(__file__).with_name("rights-policy-chatgpt-consumer-2026-01-01.json"))
+ERR02_SKILL = "e5a317b242593eb3cf123571e6500f82bdc9ab57"
+QUALITY_CONTRACT = "aut018-rights-1"
 VIEW_KINDS = ("TEXT", "TEXT_AND_IMAGE", "SEARCH", "NOTICE")
+
+
+def issued_policy(request):
+    if "quality_contract" in request:
+        return request["quality_contract"]["policy"]
+    return POLICY if request.get("skill_sha") == ERR02_SKILL else None
 
 
 def position(row):
@@ -26,7 +34,7 @@ def viewed(row, kind, observations):
 
 def view_id(kind, row):
     identity = position(row)
-    if kind == "SEARCH":
+    if "query" in row:
         identity["query"] = row["query"]
     return "view-" + kind + "-" + c.digest(identity)[:32]
 
@@ -39,7 +47,7 @@ def observe(data):
         kind = data["kind"]
         c.require(kind in VIEW_KINDS, "unknown viewing operation")
         fields.add("kind")
-        if kind == "SEARCH":
+        if kind == "SEARCH" or kind != "NOTICE" and "query" in data:
             fields.add("query")
             c.require(c.text(data.get("query")), "search requires the observed query")
         c.require(data.keys() == fields, "unexpected viewing evidence field")
@@ -49,19 +57,19 @@ def observe(data):
         ident = data["id"]
         c.require(c.text(ident) and not ident.startswith("view-"), "observation identifier")
     observation = {"id": ident, **position(data), "opened_at": c.now()}
-    return {"observation": observation} | (
-        {"candidate_id": position_id("item", data)} if data.get("kind") in ("TEXT", "TEXT_AND_IMAGE") else {}
-    )
+    if data.get("kind") in ("TEXT", "TEXT_AND_IMAGE") and "query" not in data:
+        return {"observation": observation, "candidate_id": position_id("item", data)}
+    return {"observation": observation}
 
 
 def rights_location(number, revision):
     return f"output-rights:P{number:04}:r{revision}"
 
 
-def rights_input(record, number):
+def rights_input(record, number, policy):
     author = record["author"]
     return {
-        "policy": POLICY,
+        "policy": policy,
         "production": author.get("production"),
         "author_context_id": author["context_id"],
         "author_output_sha256": c.digest(author["output"]),
