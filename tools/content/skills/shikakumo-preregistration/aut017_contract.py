@@ -18,6 +18,7 @@ OBSERVED_UTC = {"anyOf": [UTC, {"type": "null"}]}
 URL = {"type": "string", "pattern": "^https://", "maxLength": 2048}
 CHECK_RESULTS = ("PASS", "FAIL", "NOT_CHECKED")
 COMPARISON_RESULTS = ("CLEAR", "FOUND", "NOT_CHECKED")
+RIGHTS_ASSESSMENTS = ("service", "provenance", "third_party", "materials")
 OFFICIAL_STATUSES = ("PUBLISHED", "NOT_PUBLISHED", "UNVERIFIED", "UNAVAILABLE")
 
 
@@ -168,6 +169,10 @@ def review_schema(quality):
                                    uniqueItems=True) if claims else {"const": []}})
     fields = {"checks": checks, "recommendations": array(NOTE, maxItems=100),
               "suitability_evidence": NOTE, "major_defects": array(DEFECT, maxItems=100), "rights": rights}
+    if "production_rights" in quality:
+        fields["rights_assessment"] = obj({
+            key: obj({"result": enum(*CHECK_RESULTS), "basis": NOTE}) for key in RIGHTS_ASSESSMENTS
+        })
     if media.CHECKS & set(codes):
         fields["images_seen"] = image_receipts(media.review_images(quality))
     return obj(fields)
@@ -191,16 +196,16 @@ def comparison_schema(item, official):
 
 
 INSTRUCTIONS = {
-    "official": "固定参照ごとに公開元の範囲、調査方法、利用条件を確認する。PUBLISHED かつ ALL の確認済み資料は全設問の識別子・URL・位置を items に記録する。RELATED_CANDIDATES と非公開確認では items は空オブジェクト。未確認範囲があれば complete は false。公式本文・選択肢は転記しない。",
+    "official": "固定参照ごとに公開元の範囲、調査方法、利用条件を確認する。PUBLISHED かつ ALL の確認済み資料は全設問の識別子・URL・位置を items に記録する。RELATED_CANDIDATES と非公開確認では items は空オブジェクト。viewing_plan の位置・読み取り種別・検索条件を使う。PDF取得、一覧、部分抽出のみは閲覧に数えない。未確認範囲があれば complete は false。公式本文・選択肢は転記しない。",
     "author": "STD-001と各枠の固定計画に従い、選択肢コードを重複させず、指定された正解数・参照箇所を守る。同一大問の shared_material は全小問で完全に同一にする。図表は自作し、media を figure-1 から figures の順に並べて Markdown で参照する。PNG必須枠では解答前に見える図表を用意する。改訂では指摘を解消する。",
     "solve": "提示された問題と添付のみを使い、提示順の選択肢から独立解答する。他の会話、作問原本、履歴を参照しない。懸念は文字列配列に記録し、懸念がない場合のみ [] を使う。images_seen には実際に閲覧できた添付だけを記録する。",
-    "review": "固定解答を変更せず正解集合、全選択肢、根拠、版・権利、指定された全チェックと比較母集団を確認する。権利資料は固定の参照行ごとに1件記録し、checked_at は実際の観測時刻を使う。必要な観測時刻がない場合は null とし、確認できない資料や権利は所見と NOT_CHECKED に記録する。添付の確認値は実際に閲覧した画像に限る。未確認事項に合格を返さない。",
+    "review": "固定解答を変更せず正解集合、全選択肢、根拠、版・権利、指定された全チェックと比較母集団を確認する。権利資料は固定の参照行ごとに1件記録し、checked_at は実際の観測時刻を使う。必要な観測時刻がない場合は null とし、確認できない資料や権利は所見と NOT_CHECKED に記録する。production_rights がある場合は固定された規約と制作証跡を確認し、rights_assessment の4項目に各設問の具体的な根拠を記録する。著作物性や独占的権利の成立を利用可否と混同しない。rights_checked_at は当該改訂・枠の実測記録の値をそのまま使い、欠落時は null。添付の確認値は実際に閲覧した画像に限る。未確認事項に合格を返さない。",
     "recheck": "固定済みの解答・品質原票を維持し、変更された比較候補について重複を再確認する。",
 }
 COMPARISON_INSTRUCTION = (
     "確認した非重複は CLEAR、重複は FOUND、未確認は NOT_CHECKED。画像の media_evidence は実際に照合できた場合のみ返す。"
     "公式資料は実測観測IDを searched に使う。ALL は固定された全IDと位置、RELATED_CANDIDATES は実査した候補だけを selected に記録する。"
-    "未確認対象は outstanding に残す。候補がなくても範囲・方法と公開元調査を記録する。"
+    "固定範囲を range に使い、承認済みの候補検索と実際の観測位置を照合する。候補IDは実観測のURLと位置から生成した item ID を使う。未確認対象は outstanding に残す。候補がなくても範囲・方法と公開元調査を記録する。"
 )
 
 

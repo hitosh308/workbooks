@@ -105,6 +105,35 @@
           "$ref": "https://schemas.workbooks.invalid/content/aut017-request-1.schema.json#/properties/settings"
         },
         "plan": {},
+        "quality_contract": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["format", "policy"],
+          "properties": {
+            "format": {"const": "aut018-rights-1"},
+            "policy": {
+              "type": "object",
+              "required": ["id", "service", "sources", "verification", "conditions"],
+              "properties": {
+                "id": {"type": "string", "minLength": 1},
+                "service": {"type": "string", "minLength": 1},
+                "sources": {
+                  "type": "object",
+                  "required": ["policy-terms"],
+                  "properties": {
+                    "policy-terms": {
+                      "type": "object",
+                      "required": ["url"],
+                      "properties": {"url": {"type": "string", "format": "uri"}}
+                    }
+                  }
+                },
+                "verification": {"type": "object"},
+                "conditions": {"type": "array", "minItems": 1, "items": {"type": "string"}}
+              }
+            }
+          }
+        },
         "media_comparison": {
           "enum": [
             "visual-1",

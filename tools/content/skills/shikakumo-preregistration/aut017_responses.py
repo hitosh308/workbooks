@@ -174,6 +174,14 @@ def review_losses(original, revised, checks):
         ):
             yield ["major_defects", ident] if c.text(ident) else ["major_defects"]
 
+    assessments = as_object(revised.get("rights_assessment"))
+    for key, value in as_object(original.get("rights_assessment")).items():
+        prior = as_object(value)
+        if prior.get("result") in ("FAIL", "NOT_CHECKED") and not retains_verdict(
+            prior, as_object(assessments.get(key)), ("basis",),
+        ):
+            yield ["rights_assessment", key]
+
     yield from rights_losses(as_object(original.get("rights")), as_object(revised.get("rights")))
 
 

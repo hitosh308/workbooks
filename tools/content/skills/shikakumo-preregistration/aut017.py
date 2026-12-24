@@ -22,6 +22,7 @@ from aut017_input import (
 import aut017_contract as contracts
 import aut017_responses as responses
 import aut017_quality as quality
+import aut017_evidence as operations
 import aut017_media as media
 import aut017_groups as question_groups
 import aut017_comparison_media as visual_media
@@ -342,6 +343,7 @@ class Work:
         self.single = day.get("publication_format") == SINGLE
         spec = p.load(root / "request.json" if self.single else root / "requests" / f"{ident}.json")
         self.request, self.catalog = spec["request"], spec["catalog"]
+        self.rights_policy = operations.issued_policy(self.request) if self.single else None
         self.folder = self.request["submission"]["folder_id"]
         self.group_contract = self.request.get("media_comparison") == GROUP_COMPARISON
         self.visual = self.group_contract or self.request.get("media_comparison") == visual_media.VERSION
@@ -623,7 +625,7 @@ class Work:
         if event is None:
             return self.hold("official scope unconfirmed", stage="official")
         group_event(delivery, event, self.day["simulated"])
-        scope = quality.official_scope(delivery["input"], event)
+        scope = quality.official_scope(delivery["input"], event, strict=self.rights_policy is not None)
         write(self.state_file("official"), {"scope": scope, "event": event_item(event, None, event.get("observations", []))})
         if any(not row["confirmed"] for row in scope.values()):
             return self.hold("official scope unconfirmed", stage="official")
@@ -665,8 +667,10 @@ class Work:
                         if blocked is not None:
                             drafts[number]["format_hold"] = True
                     continue
-                drafts[number] = quality.freeze(self.request, self.slots[number], revision,
-                                                 event_item(event, response[number], target=item),
+                authored = event_item(event, response[number], target=item)
+                if self.rights_policy is not None and isinstance(event.get("production"), dict):
+                    authored["production"] = event["production"]
+                drafts[number] = quality.freeze(self.request, self.slots[number], revision, authored,
                                                  previous.get(number), attempt, self.store_image)
         for numbers in self.groups.values():
             members = [drafts[str(n)] for n in numbers if str(n) in drafts]
@@ -802,6 +806,8 @@ class Work:
                 if phase == "review":
                     item["quality"] = quality.review_input(row, self.request, self.slots[key], self.catalog,
                                                             self.review_peers(key, history))
+                    if self.rights_policy is not None:
+                        item["quality"]["production_rights"] = operations.rights_input(row, int(key), self.rights_policy)
                 else:
                     item["target"] = local.rows[key]
                 if "media_evidence" in declaration:
@@ -851,8 +857,12 @@ class Work:
                     refs = {(x.get("url"), x.get("reference_location")) for x in refs if isinstance(x, dict)
                             and c.text(x.get("url")) and c.text(x.get("reference_location"))}
                     public_urls = {self.catalog[ref["code"]].get("public_url") for ref in row["question"]["sources"]}
+                    fixed_rights = target["quality"].get("production_rights")
+                    if fixed_rights is not None:
+                        row["production_rights"] = fixed_rights
                     access = [obs for obs in event.get("observations", []) if
-                              (obs["url"], obs["location"]) in refs or obs["url"] in public_urls]
+                              (obs["url"], obs["location"]) in refs or obs["url"] in public_urls
+                              or (fixed_rights is not None and obs["id"] == fixed_rights["rights_location"])]
                     current[key] = row = quality.evaluate_review(
                         row, event_item(event, output["quality"], access, target=target), self.catalog, target["quality"],
                     )
@@ -963,6 +973,16 @@ class Work:
             "support": self.day["support"], "comparison_incomplete": self.day["comparison_incomplete"],
             "drive_observation": self.day["drive_observation"],
             "local_rows": {str(k): c.digest(row) for k, row in produced.items()},
+        }
+        revisions = [row for history in rows.values() for row in history]
+        final = [history[-1] if history else {} for history in rows.values()]
+        report["quality_progress"] = {
+            "reviewed_revisions": sum("review" in row for row in revisions),
+            "comparison_not_run_revisions": sum("review" in row and "comparison" not in row
+                                                and "initial_comparison" not in row for row in revisions),
+            "comparison_passed_revisions": sum(row.get("comparison", {}).get("state") == "PASS" for row in revisions),
+            "final_slots_without_comparison": sum("comparison" not in row for row in final),
+            "final_slots_comparison_unconfirmed": sum(row.get("comparison", {}).get("state") == "HELD" for row in final),
         }
         unconfirmed = self.state_file("unconfirmed-event")
         if unconfirmed.exists():
@@ -1088,6 +1108,11 @@ def comparison_access(official, output, event):
     if not official:
         return []
     searched = {ident for item in output.get("official", {}).values() for ident in item.get("searched", [])}
+    for key, ref in official.items():
+        searched_here = output.get("official", {}).get(key, {}).get("searched", [])
+        for probe in ref["fixed"].get("viewing_plan", {}).get("searches", []):
+            if operations.view_id("SEARCH", probe) in searched_here:
+                searched.add(operations.view_id(probe["view"], probe))
     return [row for row in event.get("observations", []) if row["id"] in searched
             or (row["url"], row["location"]) in selected]
 
@@ -1095,7 +1120,7 @@ def comparison_access(official, output, event):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    parser.add_argument("action", choices=("start", "begin", "validate", "official", "freeze", "seal", "review", "recheck", "hold",
+    parser.add_argument("action", choices=("start", "begin", "observe", "attest-author", "validate", "official", "freeze", "seal", "review", "recheck", "hold",
                                              "send-result", "confirm-result",
                                              "send-completion", "send-evidence", "confirm-completion", "confirm-evidence"))
     parser.add_argument("input", type=Path)
@@ -1105,7 +1130,19 @@ def main():
     args = parser.parse_args()
     if (args.action == "validate") != bool(args.stage):
         parser.error("--stage is required only for validate")
-    # All CLI operations for a private workspace use the same lock.
+    if args.action == "observe":
+        print(c.json_bytes(operations.observe(p.load(args.input))).decode())
+        return
+    if args.action == "attest-author":
+        data = p.load(args.input)
+        event = data["event"]
+        c.require("raw_output" in event, "actual author response is required")
+        output, error = responses.response_output(event)
+        c.require(error is None and isinstance(output, dict), "actual author response is not a JSON object")
+        result = operations.attest_author(event, output, args.revision, data["receipt"])
+        print(c.json_bytes(result).decode())
+        return
+    # All state-changing CLI operations for a private workspace use the same lock.
     if args.action == "start":
         args.root.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory = os.open(args.root, os.O_RDONLY)

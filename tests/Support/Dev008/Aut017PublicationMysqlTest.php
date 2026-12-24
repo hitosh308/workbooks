@@ -9,11 +9,14 @@ use App\Service\Admin\AdminPassword;
 use App\Service\Admin\AutProduction;
 use App\Service\Admin\CatalogImport;
 use App\Service\Content\Aut017Archive;
+use App\Service\Content\Aut017Comparison;
 use App\Service\Content\Aut017ComparisonMedia;
 use App\Service\Content\Aut017Evidence;
 use App\Service\Content\Aut017Figure;
 use App\Service\Content\Aut017Groups;
 use App\Service\Content\Aut017Media;
+use App\Service\Content\Aut017Quality;
+use App\Service\Content\Aut017QualityContract;
 use App\Service\Content\AutPublication;
 use App\Service\Content\AutQualityRule;
 use App\Service\Content\ImportFiles;
@@ -989,6 +992,22 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
 
                 $doc = json_decode(str_replace('example-', 'full017-', $template), true, flags: JSON_THROW_ON_ERROR);
                 $doc['aut_production'][0]['allocations'][0]['learning_goal'] = '隔離試験で50種類の観測記号を照合する。';
+                $url = $doc['sources'][0]['url'];
+                $doc['aut_production'][0]['official_references'][0] = array_replace(
+                    $doc['aut_production'][0]['official_references'][0],
+                    [
+                        'status' => 'PUBLISHED', 'usage_terms' => '隔離fixtureの原文は保存しない',
+                        'verification_mode' => 'ALL',
+                        'viewing_plan' => [
+                            'entry_location' => '隔離公開索引',
+                            'item_count' => 2,
+                            'items' => [
+                                'official-Q1' => ['url' => $url, 'location' => 'p.1 Q1', 'view' => 'TEXT'],
+                                'official-Q2' => ['url' => $url, 'location' => 'p.2 Q2', 'view' => 'TEXT_AND_IMAGE'],
+                            ],
+                        ],
+                    ],
+                );
                 $save($doc);
                 $textProfile = (int)$db->execute('SELECT p.id FROM aut_profiles p JOIN exam_versions e
                     ON e.id=p.exam_version_id WHERE e.code=?', ['full017-2026'])->fetchColumn(0);
@@ -1316,6 +1335,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         $issue = Aut017IssueOriginal::read($this->work, $settings, $db, $job, $binding);
         $verified = Aut017Evidence::verify($evidence, null, $issue, []);
         self::assertCount(3, $verified['verified'], json_encode($verified['errors']));
+        $this->checkIssuedRightsContract($evidence, $issue, $output);
         $tampered = $evidence;
         $member = json_decode($evidence['files']['slots/2/1.json'], true, flags: JSON_THROW_ON_ERROR);
         $member['shared_material']['body'] .= '改変';
@@ -1385,6 +1405,173 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         foreach ($groupRows as $row) {
             (new ExplanationService($db))->requireReady((int)$row['question_version_id']);
         }
+    }
+
+    /**
+     * @param array<string,mixed> $evidence
+     * @param array<string,mixed> $issue
+     */
+    private function checkIssuedRightsContract(array $evidence, array $issue, string $output): void
+    {
+        $path = 'slots/2/2.json';
+        $original = Aut017Archive::document($evidence['files'][$path]);
+        $deliveries = Aut017Archive::document((string)file_get_contents("$output/review-inputs.json"));
+        $delivery = $deliveries[$path];
+        self::assertTrue(Aut017Quality::same(Aut017QualityContract::issue(), $issue['request']['quality_contract']));
+        $write = static function (array $row, array $archive, string $path): array {
+            $bytes = json_encode($row, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+            $archive['files'][$path] = $bytes;
+            $archive['manifest']['files'][$path] = ['size' => strlen($bytes), 'sha256' => hash('sha256', $bytes)];
+
+            return $archive;
+        };
+        $rehash = static function (array $row, array $delivery, int $number): array {
+            $hashes = [
+                'input_sha256' => ImportPackage::digest(array_intersect_key(
+                    $delivery,
+                    ['scope' => true, 'input' => true],
+                )),
+                'target_sha256' => ImportPackage::digest($delivery['input']['items'][$number]),
+            ];
+            $row['review'] = $hashes + $row['review'];
+            $key = isset($row['initial_comparison']) ? 'initial_comparison' : 'comparison';
+            if (isset($row[$key]['event'])) {
+                $row[$key]['event'] = $hashes + $row[$key]['event'];
+            }
+
+            return $row;
+        };
+        $strip = static function (array $row): array {
+            $location = $row['production_rights']['rights_location'];
+            unset($row['production_rights'], $row['author']['production'], $row['review']['output']['rights_assessment']);
+            $row['review']['observations'] = array_values(array_filter(
+                $row['review']['observations'],
+                static fn(array $obs): bool => $obs['id'] !== $location,
+            ));
+
+            return $row;
+        };
+
+        $stripped = $original;
+        unset($stripped['production_rights']);
+        $result = Aut017Evidence::verify($write($stripped, $evidence, $path), null, $issue, []);
+        self::assertSame('aut017_sources', $result['errors'][2]);
+        self::assertArrayNotHasKey(2, $result['verified']);
+
+        foreach (['assessment', 'timestamp'] as $field) {
+            $missing = $original;
+            if ($field === 'assessment') {
+                unset($missing['review']['output']['rights_assessment']['materials']);
+            } else {
+                $missing['review']['observations'] = array_values(array_filter(
+                    $missing['review']['observations'],
+                    static fn(array $row): bool => $row['id'] !== $missing['production_rights']['rights_location'],
+                ));
+            }
+            $result = Aut017Evidence::verify($write($missing, $evidence, $path), null, $issue, []);
+            self::assertSame('aut017_sources', $result['errors'][2]);
+        }
+
+        $legacyDelivery = $delivery;
+        unset($legacyDelivery['input']['items'][2]['quality']['production_rights']);
+        $legacyHashes = $rehash($strip($original), $legacyDelivery, 2);
+        $this->failure('aut017_input_hash', fn() => Aut017Evidence::verify(
+            $write($legacyHashes, $evidence, $path),
+            null,
+            $issue,
+            [],
+        ));
+
+        $legacy = $issue;
+        unset($legacy['request']['quality_contract']);
+        $older = $issue;
+        $policy = $older['request']['quality_contract']['policy'];
+        $policy['id'] = 'historical-approved-fixture';
+        $policy['effective_date'] = '2025-01-01';
+        $policy['conditions'][] = '隔離fixtureの発行時に固定された旧条項';
+        $older['request']['quality_contract']['policy'] = $policy;
+        $legacyArchive = $olderArchive = $evidence;
+        foreach ($deliveries as $member => $input) {
+            $row = Aut017Archive::document($evidence['files'][$member]);
+            if (!isset($row['review'])) {
+                continue;
+            }
+            $number = (int)array_key_first($input['input']['items']);
+            $legacyInput = $input;
+            unset($legacyInput['input']['items'][$number]['quality']['production_rights']);
+            $legacyRow = $rehash($strip($row), $legacyInput, $number);
+            $legacyArchive = $write($legacyRow, $legacyArchive, $member);
+            $row['author']['production']['account_terms'] = $policy['id'];
+            $row['production_rights']['policy'] = $policy;
+            $row['production_rights']['production'] = $row['author']['production'];
+            $input['input']['items'][$number]['quality']['production_rights'] = $row['production_rights'];
+            $olderArchive = $write($rehash($row, $input, $number), $olderArchive, $member);
+        }
+        self::assertCount(3, Aut017Evidence::verify($legacyArchive, null, $legacy, [])['verified']);
+        self::assertCount(3, Aut017Evidence::verify($olderArchive, null, $older, [])['verified']);
+        $this->failure('aut017_input_hash', fn() => Aut017Evidence::verify($evidence, null, $older, []));
+        self::assertSame(
+            Aut017QualityContract::issue()['policy'],
+            Aut017QualityContract::policy(['skill_sha' => 'e5a317b242593eb3cf123571e6500f82bdc9ab57']),
+        );
+        self::assertNull(Aut017QualityContract::policy(['skill_sha' => str_repeat('d', 40)]));
+    }
+
+    public function testAut017CandidateSearchRequiresQueryScopedReadability(): void
+    {
+        $url = 'https://example.org/official';
+        $probe = ['url' => $url, 'location' => 'p.1', 'query' => 'query A', 'view' => 'TEXT_AND_IMAGE'];
+        $search = Aut017Quality::viewId('SEARCH', $probe);
+        $official = [1 => [
+            'fixed' => ['scope' => 'fixture', 'verification_mode' => 'RELATED_CANDIDATES',
+                'viewing_plan' => ['searches' => [$probe]]],
+            'source' => ['url' => $url],
+            'scope' => ['items' => []],
+        ]];
+        $observation = static fn(string $id): array => ['id' => $id, 'url' => $url, 'location' => 'p.1',
+            'opened_at' => '2026-01-01T00:00:01Z'];
+        $event = ['sent_at' => '2026-01-01T00:00:00Z', 'received_at' => '2026-01-01T00:00:02Z',
+            'observations' => [$observation($search)],
+            'output' => ['official' => [1 => ['method' => 'fixture', 'range' => 'fixture',
+                'complete' => true, 'selected' => [], 'outstanding' => [], 'searched' => [$search]]]]];
+        $this->failure('aut017_official', fn() => Aut017Comparison::verifyOfficial($event, $official));
+        $wrongQuery = $event;
+        $wrongQuery['observations'][] = $observation(
+            Aut017Quality::viewId('TEXT_AND_IMAGE', ['query' => 'query B'] + $probe),
+        );
+        $this->failure('aut017_official', fn() => Aut017Comparison::verifyOfficial($wrongQuery, $official));
+        $wrongView = $event;
+        $wrongView['observations'][] = $observation(Aut017Quality::viewId('TEXT', $probe));
+        $this->failure('aut017_official', fn() => Aut017Comparison::verifyOfficial($wrongView, $official));
+        $event['observations'][] = $observation(Aut017Quality::viewId($probe['view'], $probe));
+        Aut017Comparison::verifyOfficial($event, $official);
+
+        $fixed = ['status' => 'PUBLISHED', 'verification_mode' => 'RELATED_CANDIDATES',
+            'scope' => 'fixture', 'source_code' => 'official-source'];
+        $source = ['code' => 'official-source', 'url' => $url];
+        $issued = [1 => compact('fixed', 'source')];
+        $preflight = [
+            'official' => [$issued[1] + ['reference' => 1, 'observed' => 'PUBLISHED',
+                'scope' => ['status' => 'PUBLISHED', 'complete' => true, 'range' => 'fixture',
+                    'method' => 'fixture', 'basis' => 'fixture', 'items' => []]]],
+            'official_observation' => [
+                'context_id' => 'fixture', 'simulated' => false, 'model' => null,
+                'input_sha256' => ImportPackage::digest($issued),
+            ] + $event,
+        ];
+        self::assertCount(1, Aut017Quality::official(
+            $preflight,
+            [$fixed],
+            ['official-source' => $source],
+            $event['sent_at'],
+        ));
+        $this->failure('aut017_official', fn() => Aut017Quality::official(
+            $preflight,
+            [$fixed],
+            ['official-source' => $source],
+            $event['sent_at'],
+            strict: true,
+        ));
     }
 
     /** Register a pre-existing S050 image in the planned knowledge scope. */
