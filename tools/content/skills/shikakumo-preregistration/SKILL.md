@@ -15,6 +15,8 @@ description: 承認済みのシカクモ制作依頼を固定コミットから�
 - `aut-drive-queue-2` と `aut-production-request-2` は [50問一括制作・提出](references/batch.md) と [batch.py](batch.py) を使う。この分岐では以下の旧手順・配点・改訂上限・Drive運用を適用しない。
 - `aut-drive-queue-1` または旧固定依頼の排出だけに以下を使用する。未知・混在・改変・固定SHA不一致は保留する。
 
+AUT-017とAUT-018の各AI工程はCLIが生成した入力、出力契約、応答テンプレートを使う。応答原文と実測証跡を保存し、[事前検証と訂正](references/aut017.md#ai応答の事前検証と訂正)に従う。形式の訂正は同じ会話・工程・改訂・組で最大1回。独立解答の `concerns` は文字列配列とし、懸念がない場合だけ空配列を使う。訂正と固定の間は正解を開示せず、工程管理者が解答や懸念を書き換えない。
+
 ## 旧契約
 
 依頼の起動文は「制作依頼 `<信頼済み依頼の参照>` を、`hitosh308/workbooks@<40桁のコミット>` の `tools/content/skills/shikakumo-preregistration/SKILL.md` から実行してください。」とする。GitHubから指定コミットの本文を明示的に読み、同じコミットの [制作標準・手順](references/production.md)、[入力・出力テンプレート](templates/inputs.md)、[機械処理](produce.py)、[契約](contract.py) を使う。取得したSHAを依頼と照合する。ブランチ先端、別コミットのスクリプト、既存レビュー原票への差替えが必要な場合は保留する。
