@@ -272,6 +272,49 @@
         "reference_location"
       ]
     },
+    "official_viewing_plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "entry_location": {"type": "string", "minLength": 1, "maxLength": 255, "pattern": "[^\\s]"},
+        "item_count": {"type": "integer", "minimum": 1, "maximum": 1000},
+        "items": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 1000,
+          "propertyNames": {"$ref": "certification-catalog-1.schema.json#/$defs/code"},
+          "additionalProperties": {"$ref": "#/$defs/official_position"}
+        },
+        "searches": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "url": {"type": "string", "format": "uri", "maxLength": 2048},
+              "location": {"type": "string", "minLength": 1, "maxLength": 255, "pattern": "[^\\s]"},
+              "query": {"type": "string", "minLength": 1, "maxLength": 1000, "pattern": "[^\\s]"},
+              "view": {"enum": ["TEXT", "TEXT_AND_IMAGE"]}
+            },
+            "required": ["url", "location", "query", "view"]
+          }
+        }
+      },
+      "required": ["entry_location"]
+    },
+    "official_position": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "url": {"type": "string", "format": "uri", "maxLength": 2048},
+        "location": {"type": "string", "minLength": 1, "maxLength": 255, "pattern": "[^\\s]"},
+        "view": {"enum": ["TEXT", "TEXT_AND_IMAGE"]}
+      },
+      "required": ["url", "location", "view"]
+    },
     "official_reference": {
       "type": "object",
       "additionalProperties": false,
@@ -315,6 +358,9 @@
           "minLength": 1,
           "maxLength": 1000,
           "pattern": "[^\\s]"
+        },
+        "viewing_plan": {
+          "$ref": "#/$defs/official_viewing_plan"
         },
         "verification_mode": {
           "enum": [

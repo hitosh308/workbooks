@@ -989,6 +989,22 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
 
                 $doc = json_decode(str_replace('example-', 'full017-', $template), true, flags: JSON_THROW_ON_ERROR);
                 $doc['aut_production'][0]['allocations'][0]['learning_goal'] = '隔離試験で50種類の観測記号を照合する。';
+                $url = $doc['sources'][0]['url'];
+                $doc['aut_production'][0]['official_references'][0] = array_replace(
+                    $doc['aut_production'][0]['official_references'][0],
+                    [
+                        'status' => 'PUBLISHED', 'usage_terms' => '隔離fixtureの原文は保存しない',
+                        'verification_mode' => 'ALL',
+                        'viewing_plan' => [
+                            'entry_location' => '隔離公開索引',
+                            'item_count' => 2,
+                            'items' => [
+                                'official-Q1' => ['url' => $url, 'location' => 'p.1 Q1', 'view' => 'TEXT'],
+                                'official-Q2' => ['url' => $url, 'location' => 'p.2 Q2', 'view' => 'TEXT_AND_IMAGE'],
+                            ],
+                        ],
+                    ],
+                );
                 $save($doc);
                 $textProfile = (int)$db->execute('SELECT p.id FROM aut_profiles p JOIN exam_versions e
                     ON e.id=p.exam_version_id WHERE e.code=?', ['full017-2026'])->fetchColumn(0);

@@ -251,6 +251,16 @@ final class Aut017Comparison
                     ), 'url'), true)),
                 'aut017_official',
             );
+            $plan = $reference['fixed']['viewing_plan'] ?? null;
+            if ($plan !== null) {
+                QueueDocument::check($entry['range'] === $reference['fixed']['scope'], 'aut017_official');
+                if (!$exhaustive) {
+                    foreach ($plan['searches'] as $probe) {
+                        QueueDocument::check(Aut017Quality::viewed($access, $probe, 'SEARCH')
+                            && in_array(Aut017Quality::viewId('SEARCH', $probe), $searched, true), 'aut017_official');
+                    }
+                }
+            }
             $seen = [];
             foreach ($selected as $itemId => $item) {
                 $position = array_intersect_key($item, ['url' => true, 'location' => true]);
@@ -261,6 +271,24 @@ final class Aut017Comparison
                     && (!$exhaustive || Aut017Quality::same($reference['scope']['items'][$itemId], $position)),
                     'aut017_official',
                 );
+                if ($plan !== null && $exhaustive) {
+                    QueueDocument::check(
+                        Aut017Quality::viewed($access, $position, $plan['items'][$itemId]['view']),
+                        'aut017_official',
+                    );
+                } elseif ($plan !== null) {
+                    $modes = array_column(array_filter(
+                        $plan['searches'],
+                        static fn(array $probe): bool => $probe['url'] === $item['url'],
+                    ), 'view');
+                    QueueDocument::check(
+                        $itemId === 'item-' . substr($key, 0, 32) && $modes !== []
+                        && (Aut017Quality::viewed($access, $position, 'TEXT_AND_IMAGE')
+                            || (!in_array('TEXT_AND_IMAGE', $modes, true)
+                                && Aut017Quality::viewed($access, $position, 'TEXT'))),
+                        'aut017_official',
+                    );
+                }
                 $seen[$key] = true;
             }
         }

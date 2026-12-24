@@ -99,6 +99,31 @@ final class Aut017Quality
         return mb_convert_case($event['context_id'], MB_CASE_FOLD);
     }
 
+    /** @param array<string,mixed> $row */
+    public static function viewId(string $kind, array $row): string
+    {
+        $fields = ['url' => true, 'location' => true];
+        if ($kind === 'SEARCH') {
+            $fields['query'] = true;
+        }
+
+        return 'view-' . $kind . '-' . substr(ImportPackage::digest(array_intersect_key($row, $fields)), 0, 32);
+    }
+
+    /**
+     * @param array<string,array<string,mixed>> $access
+     * @param array<string,mixed> $row
+     */
+    public static function viewed(array $access, array $row, string $kind): bool
+    {
+        $id = self::viewId($kind, $row);
+
+        return isset($access[$id]) && self::same(
+            array_intersect_key($access[$id], ['url' => true, 'location' => true]),
+            array_intersect_key($row, ['url' => true, 'location' => true]),
+        );
+    }
+
     /**
      * @param array<string,mixed> $inputs
      * @param list<array<string,mixed>> $refs
@@ -140,6 +165,36 @@ final class Aut017Quality
                     self::texts($item, ['url', 'location']) && self::seen($access, $item),
                     'aut017_official',
                 );
+            }
+            if (isset($fixed['viewing_plan'])) {
+                $plan = $fixed['viewing_plan'];
+                QueueDocument::check($scope['range'] === $fixed['scope'] && self::viewed(
+                    $access,
+                    ['url' => $source['url'], 'location' => $plan['entry_location']],
+                    'NOTICE',
+                ), 'aut017_official');
+                if ($exhaustive) {
+                    $expected = $plan['items'] ?? [];
+                    QueueDocument::check($expected !== [] && empty($plan['searches'])
+                        && ($plan['item_count'] ?? null) === count($expected)
+                        && count($items) === count($expected) && !array_diff_key($expected, $items), 'aut017_official');
+                    $positions = [];
+                    foreach ($expected as $itemId => $item) {
+                        $positionKey = self::viewId('TEXT', $item);
+                        QueueDocument::check(!isset($positions[$positionKey]) && self::same(
+                            $items[$itemId],
+                            array_intersect_key($item, ['url' => true, 'location' => true]),
+                        ) && self::viewed($access, $item, $item['view']), 'aut017_official');
+                        $positions[$positionKey] = true;
+                    }
+                } elseif ($fixed['status'] === 'PUBLISHED') {
+                    QueueDocument::check(!empty($plan['searches']) && empty($plan['items'])
+                        && !isset($plan['item_count']), 'aut017_official');
+                    foreach ($plan['searches'] as $probe) {
+                        QueueDocument::check(self::viewed($access, $probe, 'SEARCH')
+                            && self::viewed($access, $probe, $probe['view']), 'aut017_official');
+                    }
+                }
             }
             if ($fixed['status'] === 'PUBLISHED') {
                 $published[$id] = $row;
@@ -365,8 +420,50 @@ final class Aut017Quality
             }
         }
         self::rights($question, $quality['rights'] ?? [], $sources, $review, $row['fixed_at']);
+        if (isset($row['production_rights'])) {
+            self::productionRights($row, $quality, $review);
+        }
 
         return $opaque;
+    }
+
+    /**
+     * @param array<string,mixed> $row
+     * @param array<string,mixed> $quality
+     * @param array<string,mixed> $review
+     */
+    private static function productionRights(array $row, array $quality, array $review): void
+    {
+        $fixed = $row['production_rights'];
+        $path = ROOT . '/tools/content/skills/shikakumo-preregistration/rights-policy.json';
+        $policy = json_decode((string)file_get_contents($path), true, 32, JSON_THROW_ON_ERROR);
+        $production = $row['author']['production'] ?? [];
+        $location = sprintf('output-rights:%s:r%d', $row['question']['local_id'], $row['revision']);
+        $outputHash = ImportPackage::digest($row['author']['output']);
+        $context = $row['author']['context_id'];
+        QueueDocument::check(
+            self::same($fixed['policy'] ?? null, $policy) && ($fixed['rights_location'] ?? null) === $location
+            && ($fixed['author_context_id'] ?? null) === $context
+            && ($fixed['author_output_sha256'] ?? null) === $outputHash
+            && self::same($fixed['production'] ?? null, $production)
+            && ($production['context_id'] ?? null) === $context
+            && ($production['service'] ?? null) === $policy['service']
+            && ($production['account_terms'] ?? null) === $policy['id']
+            && ($production['method'] ?? null) === 'NEW_FROM_FIXED_PLAN'
+            && ($production['collection'] ?? null) === 'TERMS_COMPLIANT_CHATGPT'
+            && ($production['outputs'][$location] ?? null) === $outputHash
+            && self::texts($production, ['basis']),
+            'aut017_sources',
+        );
+        QueueDocument::check(self::seen(self::access($review), [
+            'id' => $location, 'location' => $location, 'url' => $policy['sources']['policy-terms']['url'],
+            'opened_at' => $quality['rights']['rights_checked_at'],
+        ]), 'aut017_sources');
+        foreach (['service', 'provenance', 'third_party', 'materials'] as $area) {
+            $assessment = $quality['rights_assessment'][$area] ?? [];
+            QueueDocument::check(($assessment['result'] ?? null) === 'PASS'
+                && self::texts($assessment, ['basis']), 'aut017_sources');
+        }
     }
 
     /**

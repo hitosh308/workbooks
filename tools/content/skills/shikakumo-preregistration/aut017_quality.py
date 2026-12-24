@@ -5,6 +5,7 @@ import uuid
 
 import batch
 import aut017_contract as contracts
+import aut017_evidence as evidence
 import contract as c
 from aut017_input import Capacity, PNG_REQUIRED, schema, validate_markdown
 import aut017_media as media
@@ -59,8 +60,10 @@ def seal(blind, envelope):
     return {"input": blind, "response": envelope, "sha256": c.digest(envelope), "fixed_at": c.now()}
 
 
-def valid_review(review, has_images=False, grouped=False):
+def valid_review(review, has_images=False, grouped=False, fixed_rights=False):
     extra_fields = ("images_seen",) if has_images else ()
+    if fixed_rights:
+        extra_fields += ("rights_assessment",)
     check_shape(review, (*batch.REVIEW_FIELDS, "rights", *extra_fields), "quality response fields")
     required = batch.CHECKS | media.CHECKS if has_images else batch.CHECKS
     if grouped:
@@ -86,11 +89,12 @@ def observed_accesses(event):
     c.require(isinstance(accesses, list), "source observations must be a list")
     seen = set()
     for row in accesses:
+        c.require(isinstance(row, dict) and batch.source_time(row.get("opened_at"), event["received_at"],
+                                                              event["sent_at"]),
+                  "MEASURED_TIME_MISSING_OR_MISMATCH")
         check_shape(row, ("id", "url", "location", "opened_at"), "source access fields")
         c.require(c.text(row["id"]) and row["id"] not in seen and batch.allowed_source_url(row["url"])
-                  and c.text(row["location"])
-                  and c.instant(event["sent_at"]) <= c.instant(row["opened_at"]) <= c.instant(event["received_at"]),
-                  "source access identity or time")
+                  and c.text(row["location"]), "source access identity")
         seen.add(row["id"])
     return accesses
 
@@ -101,7 +105,43 @@ def official_inputs(references, catalog):
             for index, ref in enumerate(references, 1)}
 
 
-def official_scope(requested, event):
+def preflight_issues(ref, row, accesses):
+    fixed, source = ref["fixed"], ref["source"]
+    plan = fixed.get("viewing_plan")
+    published = fixed["status"] == "PUBLISHED"
+    if "UNAVAILABLE" in (fixed["status"], row["status"]):
+        return ["OFFICIAL_ACCESS_UNAVAILABLE"]
+    if fixed["status"] == "UNVERIFIED" or published and not plan:
+        return ["OFFICIAL_SCOPE_INSUFFICIENT"]
+    plan = plan or {"entry_location": fixed["scope"]}
+    issues = []
+    entry = {"url": source["url"], "location": plan["entry_location"]}
+    if not evidence.viewed(entry, "NOTICE", accesses):
+        issues.append("OFFICIAL_ACCESS_UNAVAILABLE")
+    if row["complete"] is not True or row["range"] != fixed["scope"]:
+        issues.append("OFFICIAL_SCOPE_INSUFFICIENT")
+    if published and fixed["verification_mode"] == "ALL":
+        expected = plan.get("items", {})
+        locations = {(item["url"], item["location"]) for item in expected.values()}
+        if (not expected or plan.get("searches") or row["items"].keys() != expected.keys()
+                or len(locations) != len(expected) or plan.get("item_count") != len(expected)):
+            issues.append("OFFICIAL_SCOPE_INSUFFICIENT")
+        for ident, item in expected.items():
+            if row["items"].get(ident) != evidence.position(item):
+                if ident in row["items"]:
+                    issues.append("REFERENCE_POSITION_MISMATCH")
+            elif not evidence.viewed(item, item["view"], accesses):
+                issues.append("OFFICIAL_SCOPE_INSUFFICIENT")
+    elif published:
+        if not plan.get("searches") or plan.get("items") or "item_count" in plan or any(
+            not evidence.viewed(probe, "SEARCH", accesses) or not evidence.viewed(probe, probe["view"], accesses)
+            for probe in plan.get("searches", [])
+        ) or row["items"]:
+            issues.append("OFFICIAL_SCOPE_INSUFFICIENT")
+    return list(dict.fromkeys(issues))
+
+
+def official_scope(requested, event, *, strict=False):
     c.require(event["output"].keys() == requested.keys(), "official reference coverage")
     accesses = observed_accesses(event)
     opened = {row["url"] for row in accesses}
@@ -114,15 +154,18 @@ def official_scope(requested, event):
                   and all(c.text(row[k]) for k in ("range", "method", "basis"))
                   and isinstance(row["items"], dict), "official scope evidence")
         all_items = fixed.get("verification_mode") == "ALL"
+        issues = preflight_issues(ref, row, accesses) if strict or "viewing_plan" in fixed else []
         for item_id, item in row["items"].items():
             c.code(item_id)
             check_shape(item, ("url", "location"), "official item identity")
-            c.require((item["url"], item["location"]) in {(obs["url"], obs["location"]) for obs in accesses},
-                      "official item location not observed")
+            if (item["url"], item["location"]) not in {(obs["url"], obs["location"]) for obs in accesses}:
+                issues.append("REFERENCE_POSITION_MISMATCH")
         confirmed = (row["status"] == fixed["status"] and row["status"] in ("PUBLISHED", "NOT_PUBLISHED")
                      and row["complete"] is True and ref["source"].get("url") in opened
-                     and bool(row["items"]) == all_items)
+                     and bool(row["items"]) == all_items and not issues)
         result[ident] = ref | {"scope": row, "confirmed": confirmed}
+        if not confirmed:
+            result[ident]["issues"] = list(dict.fromkeys(issues or ["OFFICIAL_SCOPE_INSUFFICIENT"]))
     return result
 
 
@@ -221,7 +264,8 @@ def evaluate_review(record, event, catalog, prompt=None):
     review = event["output"]
     has_images = bool(groups.figures(record))
     try:
-        valid_review(review, has_images, "shared_material" in record)
+        valid_review(review, has_images, "shared_material" in record,
+                     bool(prompt and "production_rights" in prompt))
     except (KeyError, TypeError, ValueError) as error:
         if "shared_material" not in record:
             raise
@@ -239,13 +283,29 @@ def evaluate_review(record, event, catalog, prompt=None):
         ]}
     rights = batch.source_issues(record["question"], internal, record["fixed_at"], event["received_at"],
                                  {key: row["url"] for key, row in catalog.items()})
+    if "source_time" in rights or "authorship_rights_time" in rights:
+        rights.append("MEASURED_TIME_MISSING_OR_MISMATCH")
+    if "source_reference_mismatch" in rights or "source_catalog" in rights:
+        rights.append("REFERENCE_POSITION_MISMATCH")
     access = observed_accesses(event)
     observed = {(row["url"], row["location"], row["opened_at"]) for row in access}
     if not rights and any((row["url"], row["reference_location"], row["checked_at"]) not in observed for row in sources):
-        rights.append("source_access_unobserved")
+        positions = {(url, location) for url, location, _ in observed}
+        if not prompt or "production_rights" not in prompt:
+            rights.append("source_access_unobserved")
+        elif any((row["url"], row["reference_location"]) not in positions for row in sources):
+            rights.append("REFERENCE_POSITION_MISMATCH")
+        else:
+            rights.append("MEASURED_TIME_MISSING_OR_MISMATCH")
     opened = {row["url"] for row in access}
     if not rights and any(not public_link_confirmed(row, catalog[row["code"]], opened) for row in sources):
         rights.append("source_public_link")
+    if prompt and "production_rights" in prompt:
+        rights.extend(evidence.rights_issues(prompt["production_rights"], claims, access))
+        for area in contracts.RIGHTS_ASSESSMENTS:
+            assessment = review["rights_assessment"][area]
+            if assessment["result"] != "PASS" or not c.text(assessment["basis"]):
+                rights.append(f"RIGHTS_ASSESSMENT_{area.upper()}_{assessment['result']}")
     expected = {row["id"] for row in record["disclosure"]["choices"] if row["is_correct"]}
     answer = record["answer"]["response"]["output"]
     mismatch = set(answer["ids"]) != expected
@@ -255,7 +315,8 @@ def evaluate_review(record, event, catalog, prompt=None):
     record.update(defects=defects, answer_agrees=not mismatch, source_issues=rights)
     failed = [row for row in review["checks"] if row["result"] == "FAIL"]
     unchecked = [row["check_code"] for row in review["checks"] if row["result"] == "NOT_CHECKED"]
-    if mismatch or failed or defects:
+    if mismatch or failed or defects or any(issue.startswith("RIGHTS_ASSESSMENT_") and issue.endswith("_FAIL")
+                                             for issue in rights):
         return record | {"state": "FAIL", "reason": "independent answer mismatch" if mismatch else "mandatory defect",
                          "revision_findings": [row["findings"] for row in failed]}
     if unchecked or rights or answer["concerns"]:
@@ -408,9 +469,17 @@ def official_check(ref, entry, event, verdicts):
     exhaustive = ref["fixed"]["verification_mode"] == "ALL"
     if exhaustive:
         c.require(selected.keys() == expected.keys(), "ALL official item coverage")
-    observed = {(row["url"], row["location"]): row for row in observed_accesses(event)}
+    access = observed_accesses(event)
+    observed = {(row["url"], row["location"]): row for row in access}
     searched = set(entry["searched"])
-    observed_by_id = {row["id"]: row["url"] for row in observed_accesses(event)}
+    observed_by_id = {row["id"]: row["url"] for row in access}
+    plan = ref["fixed"].get("viewing_plan")
+    if plan:
+        c.require(entry["range"] == ref["fixed"]["scope"], "OFFICIAL_SCOPE_INSUFFICIENT")
+        if not exhaustive:
+            c.require(all(evidence.viewed(probe, "SEARCH", access)
+                          and evidence.view_id("SEARCH", probe) in searched
+                          for probe in plan["searches"]), "OFFICIAL_SCOPE_INSUFFICIENT")
     c.require(searched <= observed_by_id.keys(), "unobserved official search")
     if not exhaustive:
         # Require the actual search entry point, without an inventory of excluded items.
@@ -423,6 +492,14 @@ def official_check(ref, entry, event, verdicts):
         position = c.fields(item, ("url", "location"))
         pair = (item["url"], item["location"])
         c.require(pair in observed and pair not in locations and c.text(item["basis"])
-                  and (not exhaustive or expected[ident] == position), "official item identity or unobserved location")
+                  and (not exhaustive or expected[ident] == position), "REFERENCE_POSITION_MISMATCH")
+        if plan and exhaustive:
+            c.require(evidence.viewed(item, plan["items"][ident]["view"], access), "OFFICIAL_SCOPE_INSUFFICIENT")
+        elif plan:
+            modes = {probe["view"] for probe in plan["searches"] if probe["url"] == item["url"]}
+            c.require(ident == evidence.position_id("item", item) and modes and (
+                evidence.viewed(item, "TEXT_AND_IMAGE", access)
+                or modes == {"TEXT"} and evidence.viewed(item, "TEXT", access)
+            ), "REFERENCE_POSITION_MISMATCH")
         locations.add(pair)
         verdicts.append(item["result"])

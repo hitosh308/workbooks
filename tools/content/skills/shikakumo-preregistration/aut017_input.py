@@ -279,6 +279,10 @@ def scopes(request, authoring, coverage):
             c.require(all(c.text(ref.get(key)) for key in ("scope", "checked_at", "verification_evidence"))
                       and (ref["status"] != "PUBLISHED" or "verification_mode" in ref and c.text(ref.get("usage_terms"))),
                       "fixed official reference incomplete")
+        if plan := ref.get("viewing_plan"):
+            c.require(all(batch.allowed_source_url(row["url"]) for row in (
+                *plan.get("items", {}).values(), *plan.get("searches", []),
+            )), "official viewing plan requires HTTPS")
         source = sources.get(ref.get("source_code"))
         c.require(source and source["source_type"] == "OFFICIAL" and batch.allowed_source_url(source["url"])
                   and any(row[0] == ref["source_code"] for row in links), "official source outside fixed masters")

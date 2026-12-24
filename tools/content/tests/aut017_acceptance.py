@@ -236,6 +236,8 @@ class AI:
         self.review_mode = None
         self.question_seed = ""
         self.official_mode = None
+        self.official_visible = None
+        self.production_mode = None
         self.distinct = False
         self.same_body = False
         self.nominal = False
@@ -269,25 +271,42 @@ class AI:
             context = "reused"
         observations = []
 
-        def opened(url, location):
+        def opened(url, location, ident=None):
             moment = c.now()
             if self.review_mode != "unobserved" or role != "review":
-                observations.append({"id": f"open-{len(observations)}", "url": url, "location": location,
-                                     "opened_at": moment})
+                ident = ident or f"open-{len(observations)}"
+                if not any(row["id"] == ident for row in observations):
+                    observations.append({"id": ident, "url": url, "location": location, "opened_at": moment})
             return moment
+
+        def viewed(row, kind):
+            ident = aut017.operations.view_id(kind, row)
+            opened(row["url"], row["location"], ident)
 
         output = {}
         if role == "official":
             for key, row in data.items():
                 status = self.official_mode if self.official_mode in ("UNVERIFIED", "UNAVAILABLE") else row["fixed"]["status"]
                 url = row["source"]["url"]
-                opened(url, "公開元")
+                fixed = row["fixed"]
+                plan = fixed.get("viewing_plan", {})
+                entry = plan.get("entry_location", fixed["scope"])
+                viewed({"url": url, "location": entry}, "NOTICE")
                 items = {}
-                if row["fixed"].get("verification_mode") == "ALL":
-                    for number in range(1, 3):
-                        location = str(number)
-                        opened(url, location)
-                        items[f"source-Q{number}"] = {"url": url, "location": location}
+                for probe in plan.get("searches", []):
+                    if self.official_mode != "no-search":
+                        viewed(probe, "SEARCH")
+                    if self.official_mode != "no-probe-view":
+                        viewed(probe, probe["view"])
+                if fixed.get("verification_mode") == "ALL":
+                    expected = plan.get("items", {
+                        f"source-Q{i}": {"url": url, "location": str(i), "view": "TEXT"} for i in range(1, 3)
+                    })
+                    for index, (ident, position) in enumerate(expected.items()):
+                        if self.official_visible is not None and index >= self.official_visible:
+                            break
+                        viewed(position, "TEXT" if self.official_mode == "no-images" else position["view"])
+                        items[ident] = aut017.operations.position(position)
                 output[key] = {"status": status, "range": row["fixed"]["scope"], "complete": True,
                                "method": "fixture", "basis": "fixture", "items": items}
         elif role == "author":
@@ -358,6 +377,14 @@ class AI:
                     output[key]["quality"] = self.review(row["quality"], opened)
         event = {"context_id": context, "model": "mechanical-fixture", "simulated": not self.nominal, "output": output,
                  "sent_at": sent, "received_at": c.now(), "input_sha256": aut017.input_digest(delivery), "observations": observations}
+        if role == "author" and self.production_mode != "no-provenance":
+            policy = aut017.operations.POLICY
+            event["production"] = aut017.operations.attest_author(event, output, revision, {
+                "service": "unapproved-fixture" if self.production_mode == "unapproved" else policy["service"],
+                "account_terms": "unconfirmed" if self.production_mode == "no-policy" else policy["id"],
+                "collection": "unconfirmed" if self.production_mode == "no-channel" else "TERMS_COMPLIANT_CHATGPT",
+                "method": "NEW_FROM_FIXED_PLAN", "basis": "隔離した起動・入力・応答",
+            })
         if role == "solve":
             event["launch"] = {"reviewer_context_id": context, "inherited_context": "NONE", "launched_at": sent}
             if self.hold_at_solve:
@@ -396,6 +423,21 @@ class AI:
             sources.append(claim)
         output = {"checks": checks, "recommendations": ["参考改善"], "suitability_evidence": "fixture",
                   "major_defects": defects, "rights": {"authorship_rights": rights, "rights_checked_at": c.now(), "sources": sources}}
+        if "production_rights" in data:
+            fixed = data["production_rights"]
+            location = fixed["rights_location"]
+            measured = None
+            if self.production_mode != "no-clock":
+                measured = opened(fixed["policy"]["sources"]["policy-terms"]["url"], location, location)
+            output["rights"]["rights_checked_at"] = measured
+            output["rights_assessment"] = {area: {"result": "PASS", "basis": "隔離fixtureで確認"}
+                                           for area in aut017.contracts.RIGHTS_ASSESSMENTS}
+            if self.production_mode == "copy":
+                output["rights_assessment"]["third_party"]["result"] = "FAIL"
+            if self.production_mode == "prohibited-material":
+                output["rights_assessment"]["materials"]["result"] = "FAIL"
+            if self.production_mode == "unverified":
+                output["rights"]["authorship_rights"] = rights | {"status": "UNVERIFIED"}
         if "images" in data["blind"]:
             output["images_seen"] = {image["code"]: image["sha256"] for image in aut017.quality.review_images(data)}
         return output
@@ -413,6 +455,29 @@ class AI:
         official = {}
         for key, ref in data["official"].items():
             url = ref["source"]["url"]
+            plan = ref["fixed"].get("viewing_plan")
+            if plan:
+                searched = []
+                for probe in plan.get("searches", []):
+                    probe_id = aut017.operations.view_id("SEARCH", probe)
+                    opened(probe["url"], probe["location"], probe_id)
+                    searched.append(probe_id)
+                selected = {}
+                expected = plan.get("items", {})
+                if not expected:
+                    candidate = {"url": url, "location": "1", "view": "TEXT"}
+                    expected = {aut017.operations.position_id("item", candidate): candidate}
+                for ident, item in expected.items():
+                    position = aut017.operations.position(item)
+                    if self.official_mode == "move" or role == "recheck" and self.official_mode == "move-recheck":
+                        position = position | {"location": "wrong-position"}
+                    if self.official_mode != "unobserved-position":
+                        opened(position["url"], position["location"],
+                               aut017.operations.position_id("view-" + item["view"], position))
+                    selected[ident] = position | {"result": "CLEAR", "basis": "fixture"}
+                official[key] = {"method": "fixture", "range": ref["fixed"]["scope"], "complete": True,
+                                 "selected": selected, "searched": searched, "outstanding": []}
+                continue
             opened(url, "公開元")
             searched = [observations[-1]["id"]] if observations else []
             opened(url, "1")
@@ -458,6 +523,8 @@ class FormatAI(AI):
         if role == "solve":
             event["launch"] = before["launch"]
             self.contexts[revision, group] = before["context_id"]
+        if role == "author" and "production" in event:
+            event["production"]["context_id"] = before["context_id"]
         if not self.recovered:
             self.faults[role, revision, group](event["output"])
         event["raw_output"] = c.json_bytes(event.pop("output")).decode()
@@ -1304,6 +1371,127 @@ class Acceptance(unittest.TestCase):
         self.assertFalse((self.root / "queue.json").exists())
         self.assertFalse((self.root / "requests").exists())
         self.assertIsNone(aut017.next_request(self.root))
+
+    def err02_single(self, ai, request):
+        now = c.now()
+        request["production_date"] = c.instant(now).astimezone(JST).date().isoformat()
+        trust = TRUST | {"request_id": TRUST["day_id"]}
+        raw = single_vector(request, now)
+        with tempfile.TemporaryDirectory() as isolated:
+            drive = DriveFixture()
+            [outcome] = run_work(Path(isolated), (None, raw, observe_single(raw, trust)), drive, ai,
+                                 trust=trust, started=now, acquired=now, checked=True)
+            archives, report = inspect_archives(drive, outcome)
+        return archives["result"][1], report
+
+    def err02_reference(self, request, mode, count=2):
+        fixed = request["settings"]["official_references"][0]
+        source = "https://example.org/publisher"  # Matches the isolated support catalog.
+        plan = {"entry_location": "公式索引"}
+        if mode == "ALL":
+            plan["item_count"] = count
+            plan["items"] = {f"source-Q{i}": {"url": source, "location": str(i),
+                                            "view": "TEXT_AND_IMAGE" if i == count else "TEXT"}
+                             for i in range(1, count + 1)}
+        else:
+            plan["searches"] = [{"url": source, "location": "検索対象の固定範囲", "query": "科目と分野の一致",
+                                 "view": "TEXT"}]
+        fixed.update(status="PUBLISHED", usage_terms="閲覧のみ。公式本文の保存・転記不可。",
+                     verification_mode=mode, viewing_plan=plan)
+        return fixed
+
+    def test_err02_all_preflight_requires_all_100_and_image(self):
+        for count, mode, passed in ((91, None, 0), (91, "short-index", 0),
+                                    (100, "no-images", 0), (100, None, 1)):
+            with self.subTest(count=count, mode=mode):
+                ai = AI()
+                ai.official_visible, ai.official_mode = count, mode
+                [request] = specs([1])
+                fixed = self.err02_reference(request, "ALL", 100)
+                if mode == "short-index":
+                    fixed["viewing_plan"]["items"] = dict(list(fixed["viewing_plan"]["items"].items())[:91])
+                archive, report = self.err02_single(ai, request)
+                self.assertEqual(report["counts"]["PASS"], passed, report)
+                self.assertEqual("author" in [role for role, _ in ai.roles], bool(passed))
+                official = archive["inputs.json"]["official"][0]
+                self.assertIs(official["scope"]["complete"], True)   # Deliberately overclaims incomplete observations.
+                self.assertIs(official["confirmed"], bool(passed))
+                if not passed:
+                    self.assertIn("OFFICIAL_SCOPE_INSUFFICIENT", official["issues"])
+                    self.assertEqual(len(official["scope"]["items"]), count)
+
+    def test_err02_candidate_requires_fixed_search_and_exact_observed_position(self):
+        for mode, passed in ((None, 1), ("no-search", 0), ("no-probe-view", 0), ("unobserved-position", 0), ("move", 0)):
+            with self.subTest(mode=mode):
+                ai = AI()
+                ai.official_mode = mode
+                [request] = specs([1])
+                self.err02_reference(request, "RELATED_CANDIDATES")
+                archive, report = self.err02_single(ai, request)
+                self.assertEqual(report["counts"]["PASS"], passed, report)
+                inputs = archive["inputs.json"]
+                self.assertEqual(inputs["official"][0]["scope"]["items"], {})
+                self.assertEqual(inputs["quality_progress"]["reviewed_revisions"], int(mode not in ("no-search", "no-probe-view")))
+                if mode == "unobserved-position":
+                    self.assertIn("REFERENCE_POSITION_MISMATCH", archive["slots/1/1.json"]["reason"])
+
+    def test_err02_rights_checks_do_not_treat_permission_as_unconditional(self):
+        for mode, issue in (
+            (None, None),
+            ("unapproved", "AI_SERVICE_RIGHTS_UNCONFIRMED"),
+            ("no-policy", "AI_SERVICE_RIGHTS_UNCONFIRMED"),
+            ("no-channel", "AI_SERVICE_RIGHTS_UNCONFIRMED"),
+            ("no-provenance", "ITEM_PRODUCTION_RIGHTS_UNCONFIRMED"),
+            ("unverified", "ITEM_PRODUCTION_RIGHTS_UNCONFIRMED"),
+            ("copy", "RIGHTS_ASSESSMENT_THIRD_PARTY_FAIL"),
+            ("prohibited-material", "RIGHTS_ASSESSMENT_MATERIALS_FAIL"),
+            ("no-clock", "MEASURED_TIME_MISSING_OR_MISMATCH"),
+        ):
+            with self.subTest(mode=mode):
+                ai = AI()
+                ai.production_mode = mode
+                archive, report = self.err02_single(ai, specs([1])[0])
+                self.assertEqual(report["counts"]["PASS"], int(issue is None), report)
+                progress = archive["inputs.json"]["quality_progress"]
+                self.assertGreaterEqual(progress["reviewed_revisions"], 1)
+                self.assertEqual(progress["comparison_passed_revisions"], int(issue is None))
+                if issue:
+                    self.assertGreaterEqual(progress["comparison_not_run_revisions"], 1)
+                    self.assertIn(issue, archive["slots/1/1.json"]["source_issues"])
+
+    def test_err02_revision_and_recheck_require_fresh_observations(self):
+        class RevisionAI(AI):
+            def __call__(self, role, delivery, group, revision):
+                event = super().__call__(role, delivery, group, revision)
+                if role == "review" and revision == 2:
+                    entry = event["output"]["1"]["quality"]["rights"]
+                    event["observations"] = [row for row in event["observations"]
+                                             if row["opened_at"] != entry["rights_checked_at"]]
+                return event
+
+        ai = RevisionAI()
+        ai.distinct = True
+        ai.official_mode = "move-recheck"
+        [request] = specs([2])
+        ai.correction_certification = request["certification"]
+        self.err02_reference(request, "RELATED_CANDIDATES")
+        archive, report = self.err02_single(ai, request)
+        self.assertEqual(report["counts"]["PASS"], 0, report)
+        self.assertIn("MEASURED_TIME_MISSING_OR_MISMATCH", archive["slots/1/2.json"]["source_issues"])
+        second = archive["slots/2/1.json"]
+        self.assertIn("initial_comparison", second)
+        self.assertIn("REFERENCE_POSITION_MISMATCH", second["reason"])
+
+    def test_err02_capture_uses_fixed_position_and_measured_time(self):
+        operation = {"kind": "SEARCH", "url": "https://example.test/official", "location": "p.1", "query": "scope A"}
+        before = c.now()
+        captured = aut017.operations.observe(operation)["observation"]
+        self.assertLessEqual(before, captured["opened_at"])
+        self.assertLessEqual(captured["opened_at"], c.now())
+        self.assertTrue(aut017.operations.viewed(operation, "SEARCH", [captured]))
+        self.assertFalse(aut017.operations.viewed(operation | {"query": "scope B"}, "SEARCH", [captured]))
+        with self.assertRaisesRegex(ValueError, "unexpected viewing evidence field"):
+            aut017.operations.observe(operation | {"opened_at": before})
 
     def test_single_result_reconciles_upload_with_no_repeat(self):
         now = c.now()

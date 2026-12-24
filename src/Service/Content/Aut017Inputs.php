@@ -208,7 +208,7 @@ final readonly class Aut017Inputs
             'media_assets' => array_column($row['figures'], 'asset')] : []) + (isset($row['shared_material']) ? [
             'group_review' => $peers, 'shared_material' => $row['shared_material'],
             'shared_source' => $row['author']['output']['shared_material'],
-        ] : []);
+        ] : []) + array_intersect_key($row, ['production_rights' => true]);
     }
 
     /**
