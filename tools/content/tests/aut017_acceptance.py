@@ -569,7 +569,8 @@ def bad_concerns(value):
     return fault
 
 
-def run_work(root, vector, drive, ai, cli=False, *, trust=TRUST, started=STARTED, acquired=None, checked=False):
+def run_work(root, vector, drive, ai, cli=False, *, trust=TRUST, started=STARTED, acquired=None, checked=False,
+             official_retries=()):
     queue, raw, observation = vector
     single = acquired is not None
     queue_path = root / "queue.json"
@@ -600,7 +601,7 @@ def run_work(root, vector, drive, ai, cli=False, *, trust=TRUST, started=STARTED
         else:
             count += 1
             path = root / f"cli-input-{count}"
-            path.write_bytes(c.json_bytes(data))
+            path.write_bytes(data if isinstance(data, bytes) else c.json_bytes(data))
         env = os.environ | {"PHP_CLI": "/fixture/php-is-unavailable"}
         command = [sys.executable, "-B", str(SKILL / "aut017.py"), str(root), name, str(path),
                    "--revision", str(max(revision, 1))]
@@ -657,6 +658,14 @@ def run_work(root, vector, drive, ai, cli=False, *, trust=TRUST, started=STARTED
                 continue
             if phase == "official" and "confirmation_input" in step:
                 confirmation = ai.official_confirmation(aut017.p.load(Path(step["confirmation_input"])))
+                for malformed, expected_field in official_retries:
+                    saved = {path: path.read_bytes() for path in work.home.rglob("*") if path.is_file()}
+                    retry = action("official", malformed(copy.deepcopy(confirmation)))
+                    assert retry["phase"] == "official-format-error", retry
+                    assert expected_field in [error["field"] for error in retry["errors"]], retry
+                    if not expected_field:
+                        assert retry["errors"][0]["line"] == 1 and retry["errors"][0]["column"] > 0, retry
+                    assert saved == {path: path.read_bytes() for path in work.home.rglob("*") if path.is_file()}
                 step = action("official", confirmation) if cli else work.confirm_official(confirmation)
                 continue
             revision = step["revision"]
@@ -1442,9 +1451,24 @@ class Acceptance(unittest.TestCase):
         return fixed
 
     def test_err03_cli_confirms_three_candidate_plans_and_continues_after_item_failure(self):
-        for failure, passed in ((None, 10), ("item", 9), ("no-probe-view", 0),
-                                ("wrong-digest", 0), ("future-observation", 0), ("conversation", 0)):
-            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as isolated:
+        def wrong_complete_type(confirmation):
+            confirmation["results"]["1"]["complete"] = "true"
+            return confirmation
+
+        def extra_observation_field(confirmation):
+            confirmation["observations"][0]["opened"] = confirmation["observations"][0]["opened_at"]
+            return confirmation
+
+        format_errors = (
+            (lambda data: c.json_bytes(data)[:-1], []),
+            (lambda data: data | {"context_id": "unexpected"}, ["context_id"]),
+            (wrong_complete_type, ["results", "1", "complete"]),
+            (extra_observation_field, ["observations", 0, "opened"]),
+        )
+        for failure, retries, passed in ((None, (), 10), (None, format_errors, 10), ("item", (), 9),
+                                         ("no-probe-view", (), 0), ("no-probe-view", format_errors, 0),
+                                         ("wrong-digest", (), 0), ("future-observation", (), 0)):
+            with self.subTest(failure=failure, format_retry=bool(retries)), tempfile.TemporaryDirectory() as isolated:
                 class CoordinatorFixture(AI):
                     def official_confirmation(self, delivery):
                         data = super().official_confirmation(delivery)
@@ -1452,8 +1476,6 @@ class Acceptance(unittest.TestCase):
                             data["input_sha256"] = "a" * 64
                         elif failure == "future-observation":
                             data["observations"][0]["opened_at"] = "2099-01-01T00:00:00Z"
-                        elif failure == "conversation":
-                            data["context_id"] = "unexpected"
                         return data
 
                 ai = CoordinatorFixture()
@@ -1474,7 +1496,7 @@ class Acceptance(unittest.TestCase):
                 raw = single_vector(request, now)
                 drive = DriveFixture()
                 [outcome] = run_work(Path(isolated), (None, raw, observe_single(raw, trust)), drive, ai, cli=True,
-                                     trust=trust, started=now, acquired=now)
+                                     trust=trust, started=now, acquired=now, official_retries=retries)
                 archives, report = inspect_archives(drive, outcome)
                 self.assertEqual(report["counts"]["PASS"], passed, report)
                 self.assertNotIn("official", [role for role, _ in ai.roles])
@@ -1492,6 +1514,9 @@ class Acceptance(unittest.TestCase):
                     self.assertFalse(ai.roles)
                     self.assertEqual(report["counts"]["UNPRODUCED"], 10)
                     self.assertEqual(rows["inputs.json"]["response_corrections"]["stopped_stage"], "official")
+                    if failure == "no-probe-view":
+                        self.assertTrue(all("OFFICIAL_SCOPE_INSUFFICIENT" in ref["issues"]
+                                            for ref in rows["inputs.json"]["official"]))
 
     def test_err02_all_preflight_requires_all_100_and_image(self):
         for count, mode, passed in ((91, None, 0), (91, "short-index", 0),

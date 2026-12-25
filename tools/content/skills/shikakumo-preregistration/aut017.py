@@ -5,10 +5,12 @@ import base64
 import collections
 import fcntl
 import io
+import json
 import os
 import subprocess
 import uuid
 import zipfile
+from itertools import islice
 from pathlib import Path
 
 import batch
@@ -120,6 +122,13 @@ def bounded_json(raw):
         if "contract limits" in str(error):
             raise Capacity(str(error)) from error
         raise
+
+
+def official_format_error(issues, prefix=()):
+    return {"phase": "official-format-error", "stage": "official", "errors": [
+        {"field": [*prefix, *path], "expected": expected, "reason": reason}
+        for path, expected, reason in issues
+    ]}
 
 
 def produced_rows(history, slots, visual=False):
@@ -638,16 +647,31 @@ class Work:
         scope = quality.official_scope(delivery["input"], event["output"], access, strict=self.rights_policy is not None)
         return self.finish_official(scope, event_item(event, None, access))
 
+    def submit_official(self, path):
+        raw = read(path, JSON_LIMIT, allow_empty=True)
+        try:
+            data = c.parse(raw)
+        except json.JSONDecodeError as error:
+            result = official_format_error([((), "valid JSON object", error.msg)])
+            result["errors"][0].update(line=error.lineno, column=error.colno)
+            return result
+        except ValueError as error:
+            return official_format_error([((), "valid UTF-8 JSON object", str(error))])
+        return self.confirm_official(data)
+
     def confirm_official(self, data):
         _, delivery, _ = next(self.deliveries("official", 0, {}))
         requested = quality.official_inputs(self.request["settings"]["official_references"], self.catalog)
         digest = c.digest(requested)
-        quality.check_shape(data, ("input_sha256", "results", "observations"), "official confirmation fields")
+        issues = list(islice(contracts.violations(contracts.OFFICIAL_CONFIRMATION, data), 20))
+        if issues:
+            return official_format_error(issues)
         c.require(delivery["input"] == requested and data["input_sha256"] == digest, "fixed official input changed")
-        contract = contracts.response_contract("official", requested)
-        c.require(next(contracts.violations(contract["schema"], data["results"]), None) is None,
-                  "official confirmation results do not match the contract")
         access = quality.observed_between(data["observations"], delivery["prepared_at"], c.now())
+        contract = contracts.response_contract("official", requested)
+        issues = list(islice(contracts.violations(contract["schema"], data["results"]), 20))
+        if issues:
+            return official_format_error(issues, prefix=("results",))
         scope = quality.official_scope(requested, data["results"], access, strict=True)
         write(self.state_file("0-official-advancing"), {"stage": "official"})
         return self.finish_official(scope, {"input_sha256": digest, "checked_at": c.now(), "observations": access})
@@ -1238,7 +1262,7 @@ def execute(args):
             if direct_confirmation:
                 c.require(not validating and args.corrected is None,
                           "use official with the coordinator's confirmation JSON")
-                value = work.confirm_official(p.load(args.input, limit=JSON_LIMIT))
+                value = work.submit_official(args.input)
             else:
                 events = event_files(args.input)
                 corrected = event_files(args.corrected) if args.corrected is not None else None

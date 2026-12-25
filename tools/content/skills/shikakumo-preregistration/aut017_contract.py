@@ -96,6 +96,11 @@ OFFICIAL = obj({
     "status": enum(*OFFICIAL_STATUSES), "complete": BOOL, "range": TEXT, "method": TEXT,
     "basis": TEXT, "items": mapping(CODE, POSITION),
 })
+OFFICIAL_CONFIRMATION = obj({
+    "input_sha256": {"type": "string"},
+    "results": {"type": "object"},
+    "observations": array(obj({field: {"type": "string"} for field in ("id", "url", "location", "opened_at")})),
+})
 RIGHT = {"status": TEXT | {"description": "許可を確認した場合だけ PERMITTED。"}, "terms": NOTE, "basis": NOTE}
 CHECK = {"result": enum(*CHECK_RESULTS), "findings": NOTE, "evidence": array(NOTE, minItems=1, maxItems=100)}
 DEFECT = obj({"id": CODE, "scope": enum("ITEM", "BATCH"), "reason": NOTE})
