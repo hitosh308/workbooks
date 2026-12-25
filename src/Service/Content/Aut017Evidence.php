@@ -47,6 +47,7 @@ final class Aut017Evidence
         self::driveObservations($inputs, $binding, $issue);
         $request = $issue['request'];
         $policy = array_key_exists('request_zip_version', $issue) ? Aut017QualityContract::policy($request) : null;
+        $directOfficial = $policy !== null && Aut017QualityContract::directOfficial($request);
         $visual = $groupContract || ($request['media_comparison'] ?? null) === Aut017ComparisonMedia::VERSION;
         $groups = Aut017Groups::membership($request['plan']);
         $started = $binding['request_acquired_at'] ?? $binding['started_at'];
@@ -265,23 +266,46 @@ final class Aut017Evidence
         ), 'aut017_duplicate');
         $stageInputs = new Aut017Inputs($binding, $request, $sources, $history, $policy);
         $stageInputs->verifyAuthors();
-        if ($comparisonOnly) {
-            return compact('result', 'produced', 'producedRevisions');
-        }
-        $errors = $verified = $originals = $declarations = [];
-        if ($hasReviews || $accepted) {
+        $official = [];
+        if ($directOfficial && ($authors || $hasReviews || $accepted)) {
             $official = Aut017Quality::official(
                 $inputs,
                 $request['settings']['official_references'],
                 $sources,
                 $started,
-                strict: $policy !== null,
+                strict: true,
+                direct: true,
             );
-            $officialContext = Aut017Quality::event($inputs['official_observation'], $started);
-            QueueDocument::check(
-                !isset($contexts[$officialContext]) && !isset($authors[$officialContext]),
-                'aut017_context',
-            );
+            foreach ($history as $revisions) {
+                foreach ($revisions as $record) {
+                    if (isset($record['author'])) {
+                        Aut017Quality::sequence(
+                            $inputs['official_observation']['checked_at'],
+                            $record['author']['sent_at'],
+                        );
+                    }
+                }
+            }
+        }
+        if ($comparisonOnly) {
+            return compact('result', 'produced', 'producedRevisions');
+        }
+        $errors = $verified = $originals = $declarations = [];
+        if ($hasReviews || $accepted) {
+            if (!$directOfficial) {
+                $official = Aut017Quality::official(
+                    $inputs,
+                    $request['settings']['official_references'],
+                    $sources,
+                    $started,
+                    strict: $policy !== null,
+                );
+                $officialContext = Aut017Quality::event($inputs['official_observation'], $started);
+                QueueDocument::check(
+                    !isset($contexts[$officialContext]) && !isset($authors[$officialContext]),
+                    'aut017_context',
+                );
+            }
             $prior = $earlier instanceof Closure ? $earlier() : $earlier;
             [$shared, $originals] = self::population($issue, $inputs, $prior);
             $project = static fn(array $row): array => Aut017Comparison::projection(
@@ -354,10 +378,12 @@ final class Aut017Evidence
             }
             foreach ($accepted as $number => $row) {
                 try {
-                    Aut017Quality::sequence(
-                        $inputs['official_observation']['received_at'],
-                        $row['author']['sent_at'],
-                    );
+                    if (!$directOfficial) {
+                        Aut017Quality::sequence(
+                            $inputs['official_observation']['received_at'],
+                            $row['author']['sent_at'],
+                        );
+                    }
                     [$question, $inclusion] = Aut017Quality::project($row, $request, $request['plan'][$number - 1]);
                     $plan = $request['plan'][$number - 1];
                     $peers = Aut017Groups::reviewPeers(

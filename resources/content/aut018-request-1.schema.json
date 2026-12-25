@@ -110,7 +110,7 @@
           "additionalProperties": false,
           "required": ["format", "policy"],
           "properties": {
-            "format": {"const": "aut018-rights-1"},
+            "format": {"enum": ["aut018-rights-1", "aut018-rights-2"]},
             "policy": {
               "type": "object",
               "required": ["id", "service", "sources", "verification", "conditions"],

@@ -5,10 +5,11 @@ namespace App\Service\Content;
 
 use App\Service\Content\Queue\QueueDocument;
 
-/** Resolve the rights policy from the retained issue, never from a submission. */
+/** Resolve the quality contract and rights policy from the retained issue. */
 final class Aut017QualityContract
 {
-    private const FORMAT = 'aut018-rights-1';
+    private const LEGACY_FORMAT = 'aut018-rights-1';
+    private const FORMAT = 'aut018-rights-2';
     private const ERR02_SKILL = 'e5a317b242593eb3cf123571e6500f82bdc9ab57';
     private const ERR02_POLICY = 'rights-policy-chatgpt-consumer-2026-01-01.json';
     private const CURRENT_POLICY = self::ERR02_POLICY;
@@ -17,6 +18,12 @@ final class Aut017QualityContract
     public static function issue(): array
     {
         return ['format' => self::FORMAT, 'policy' => self::read(self::CURRENT_POLICY)];
+    }
+
+    /** @param array<string,mixed> $request Verified issue payload. */
+    public static function directOfficial(array $request): bool
+    {
+        return ($request['quality_contract']['format'] ?? null) === self::FORMAT;
     }
 
     /**
@@ -30,7 +37,8 @@ final class Aut017QualityContract
         }
 
         $contract = $request['quality_contract'];
-        QueueDocument::check(is_array($contract) && ($contract['format'] ?? null) === self::FORMAT
+        QueueDocument::check(is_array($contract)
+            && in_array($contract['format'] ?? null, [self::LEGACY_FORMAT, self::FORMAT], true)
             && is_array($contract['policy'] ?? null), 'aut017_issue_mismatch');
 
         return $contract['policy'];

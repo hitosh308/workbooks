@@ -85,12 +85,14 @@ def valid_review(review, has_images=False, grouped=False, fixed_rights=False):
 
 def observed_accesses(event):
     """Use observations recorded by the tool caller, never timestamps supplied by a model."""
-    accesses = event.get("observations", [])
+    return observed_between(event.get("observations", []), event["sent_at"], event["received_at"])
+
+
+def observed_between(accesses, earliest, latest):
     c.require(isinstance(accesses, list), "source observations must be a list")
     seen = set()
     for row in accesses:
-        c.require(isinstance(row, dict) and batch.source_time(row.get("opened_at"), event["received_at"],
-                                                              event["sent_at"]),
+        c.require(isinstance(row, dict) and batch.source_time(row.get("opened_at"), latest, earliest),
                   "MEASURED_TIME_MISSING_OR_MISMATCH")
         check_shape(row, ("id", "url", "location", "opened_at"), "source access fields")
         c.require(c.text(row["id"]) and row["id"] not in seen and batch.allowed_source_url(row["url"])
@@ -141,14 +143,13 @@ def preflight_issues(ref, row, accesses):
     return list(dict.fromkeys(issues))
 
 
-def official_scope(requested, event, *, strict=False):
-    c.require(event["output"].keys() == requested.keys(), "official reference coverage")
-    accesses = observed_accesses(event)
+def official_scope(requested, results, accesses, *, strict=False):
+    c.require(results.keys() == requested.keys(), "official reference coverage")
     opened = {row["url"] for row in accesses}
     result = {}
     for ident, ref in requested.items():
         fixed = ref["fixed"]
-        row = event["output"][ident]
+        row = results[ident]
         check_shape(row, ("status", "complete", "range", "method", "basis", "items"), "official scope response")
         c.require(row["status"] in contracts.OFFICIAL_STATUSES
                   and all(c.text(row[k]) for k in ("range", "method", "basis"))

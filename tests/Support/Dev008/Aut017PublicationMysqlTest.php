@@ -1038,6 +1038,29 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                     [$rollover],
                 )->fetchColumn(0));
 
+                $candidate = json_decode(str_replace('full017-', 'related017-', json_encode(
+                    $doc,
+                    JSON_THROW_ON_ERROR,
+                )), true, flags: JSON_THROW_ON_ERROR);
+                $candidate['aut_production'][0]['official_references'][0] = array_replace(
+                    $candidate['aut_production'][0]['official_references'][0],
+                    ['verification_mode' => 'RELATED_CANDIDATES', 'viewing_plan' => [
+                        'entry_location' => '隔離公開索引',
+                        'searches' => [[
+                            'url' => $url, 'location' => 'p.1 Q1', 'query' => '観測記号', 'view' => 'TEXT_AND_IMAGE',
+                        ]],
+                    ]],
+                );
+                $save($candidate);
+                $candidateProfile = (int)$db->execute('SELECT p.id FROM aut_profiles p JOIN exam_versions e
+                    ON e.id=p.exam_version_id WHERE e.code=?', ['related017-2026'])->fetchColumn(0);
+                $db->update('aut_profiles', ['enabled' => 1], ['id' => $candidateProfile]);
+                $related = $issue($candidateProfile, 10, 'related');
+                $receipt = $receive('candidate search registered')[0];
+                self::assertSame([$related, 'COMPLETED', 10], [
+                    $receipt['request_id'], $receipt['job_state'], $receipt['counts']['registered'],
+                ], json_encode($receipt));
+
                 $corrupt = $issue($textProfile, 1, 'corrupt');
                 $fileId = "$corrupt-1";
                 $submissions[$fileId] = 'damaged ZIP';
@@ -1054,7 +1077,8 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
                     'unsubmitted' => 0, 'conflict' => 1, 'issue mismatch' => 1,
                     'missing after mismatch' => 1, 'transport' => 1, 'zero passed' => 0, 'partial' => 0,
                     'past unsubmitted' => 0, 'closed late submission' => 0, 'batch hold' => 1,
-                    'registration error' => 1, 'registered' => 0, 'corrupt ZIP' => 1, 'already finalized' => 0,
+                    'registration error' => 1, 'registered' => 0, 'candidate search registered' => 0,
+                    'corrupt ZIP' => 1, 'already finalized' => 0,
                 ], $exitCodes);
                 self::assertSame('aut017_issue_mismatch', $missingAfterMismatch);
 
@@ -1485,12 +1509,42 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         $legacy = $issue;
         unset($legacy['request']['quality_contract']);
         $older = $issue;
+        $older['request']['quality_contract']['format'] = 'aut018-rights-1';
         $policy = $older['request']['quality_contract']['policy'];
         $policy['id'] = 'historical-approved-fixture';
         $policy['effective_date'] = '2025-01-01';
         $policy['conditions'][] = '隔離fixtureの発行時に固定された旧条項';
         $older['request']['quality_contract']['policy'] = $policy;
-        $legacyArchive = $olderArchive = $evidence;
+        $inputs = Aut017Archive::document($evidence['files']['inputs.json']);
+        $official = $inputs['official_observation'];
+        self::assertEqualsCanonicalizing(['checked_at', 'input_sha256', 'observations'], array_keys($official));
+        foreach (['input_sha256' => str_repeat('0', 64), 'observations' => []] as $key => $value) {
+            $changed = ['official_observation' => [$key => $value] + $official] + $inputs;
+            $this->failure('aut017_official', fn() => Aut017Evidence::verify(
+                $write($changed, $evidence, 'inputs.json'),
+                null,
+                $issue,
+                [],
+            ));
+        }
+        $late = Aut017Archive::document($evidence['files']['slots/2/1.json'])['author']['received_at'];
+        $changed = ['official_observation' => ['checked_at' => $late] + $official] + $inputs;
+        $this->failure('aut017_timeline', fn() => Aut017Evidence::verify(
+            $write($changed, $evidence, 'inputs.json'),
+            null,
+            $issue,
+            [],
+        ));
+        unset($official['checked_at']);
+        $inputs['official_observation'] = $official + [
+            'context_id' => 'isolated-legacy-official', 'model' => null, 'simulated' => false,
+            'sent_at' => $evidence['manifest']['binding']['request_acquired_at'],
+            'received_at' => $inputs['official_observation']['checked_at'],
+        ];
+        $legacyEvidence = $write($inputs, $evidence, 'inputs.json');
+        $legacyArchive = $olderArchive = $legacyEvidence;
+        $this->failure('aut017_official', fn() => Aut017Evidence::verify($legacyArchive, null, $issue, []));
+        $this->failure('aut017_context', fn() => Aut017Evidence::verify($evidence, null, $older, []));
         foreach ($deliveries as $member => $input) {
             $row = Aut017Archive::document($evidence['files'][$member]);
             if (!isset($row['review'])) {
@@ -1509,7 +1563,7 @@ final class Aut017PublicationMysqlTest extends DriveClientTest
         }
         self::assertCount(3, Aut017Evidence::verify($legacyArchive, null, $legacy, [])['verified']);
         self::assertCount(3, Aut017Evidence::verify($olderArchive, null, $older, [])['verified']);
-        $this->failure('aut017_input_hash', fn() => Aut017Evidence::verify($evidence, null, $older, []));
+        $this->failure('aut017_input_hash', fn() => Aut017Evidence::verify($legacyEvidence, null, $older, []));
         self::assertSame(
             Aut017QualityContract::issue()['policy'],
             Aut017QualityContract::policy(['skill_sha' => 'e5a317b242593eb3cf123571e6500f82bdc9ab57']),

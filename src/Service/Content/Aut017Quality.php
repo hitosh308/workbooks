@@ -37,7 +37,12 @@ final class Aut017Quality
      */
     public static function access(array $event): array
     {
-        $items = $event['observations'] ?? null;
+        return self::accessBetween($event['observations'] ?? null, $event['sent_at'], $event['received_at']);
+    }
+
+    /** @return array<string,array<string,mixed>> */
+    private static function accessBetween(mixed $items, string $earliest, string $latest): array
+    {
         $result = [];
         QueueDocument::check(is_array($items) && array_is_list($items), 'aut017_access');
         foreach ($items as $item) {
@@ -48,7 +53,7 @@ final class Aut017Quality
                 && parse_url($item['url'], PHP_URL_USER) === null,
                 'aut017_access',
             );
-            self::sequence($event['sent_at'], $item['opened_at'], $event['received_at']);
+            self::sequence($earliest, $item['opened_at'], $latest);
             $result[$item['id']] = $item;
         }
 
@@ -136,10 +141,21 @@ final class Aut017Quality
         array $sources,
         string $started,
         bool $strict = false,
+        bool $direct = false,
     ): array {
         $event = $inputs['official_observation'] ?? [];
-        self::event($event, $started);
-        $access = self::access($event);
+        if ($direct) {
+            QueueDocument::check(
+                is_array($event) && count($event) === 3 && array_key_exists('observations', $event)
+                && self::texts($event, ['checked_at']) && QueueDocument::digest($event['input_sha256'] ?? null),
+                'aut017_official',
+            );
+            self::sequence($started, $event['checked_at']);
+            $access = self::accessBetween($event['observations'], $started, $event['checked_at']);
+        } else {
+            self::event($event, $started);
+            $access = self::access($event);
+        }
         $observations = $inputs['official'] ?? null;
         QueueDocument::check(is_array($observations) && array_is_list($observations)
             && count($refs) === count($observations), 'aut017_official');
