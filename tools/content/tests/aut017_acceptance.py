@@ -148,7 +148,7 @@ def single_vector(request, captured, *, legacy=False):
     fields = c.fields(request, ("settings", "plan", "media_comparison"))
     if not legacy:
         fields["quality_contract"] = request.get("quality_contract", {
-            "format": aut017.operations.QUALITY_CONTRACT, "policy": aut017.operations.POLICY,
+            "format": aut017.operations.LEGACY_QUALITY_CONTRACT, "policy": aut017.operations.POLICY,
         })
     payload = c.json_bytes(fields)
     files = {"request.json": payload, "support.zip": support([request], captured=captured)}
@@ -269,6 +269,46 @@ class AI:
         digest = c.sha(value.encode())
         return digest.translate(self.question_alphabet) if self.question_alphabet else digest
 
+    def official_results(self, data, viewed):
+        output = {}
+        for key, row in data.items():
+            status = self.official_mode if self.official_mode in ("UNVERIFIED", "UNAVAILABLE") else row["fixed"]["status"]
+            url = row["source"]["url"]
+            fixed = row["fixed"]
+            plan = fixed.get("viewing_plan", {})
+            entry = plan.get("entry_location", fixed["scope"])
+            viewed({"url": url, "location": entry}, "NOTICE")
+            items = {}
+            for probe in plan.get("searches", []):
+                if self.official_mode != "no-search":
+                    viewed(probe, "SEARCH")
+                if self.official_mode != "no-probe-view":
+                    viewed(probe, probe["view"])
+            if fixed.get("verification_mode") == "ALL":
+                expected = plan.get("items", {
+                    f"source-Q{i}": {"url": url, "location": str(i), "view": "TEXT"} for i in range(1, 3)
+                })
+                for index, (ident, position) in enumerate(expected.items()):
+                    if self.official_visible is not None and index >= self.official_visible:
+                        break
+                    viewed(position, "TEXT" if self.official_mode == "no-images" else position["view"])
+                    items[ident] = aut017.operations.position(position)
+            output[key] = {"status": status, "range": row["fixed"]["scope"], "complete": True,
+                           "method": "fixture", "basis": "fixture", "items": items}
+        return output
+
+    def official_confirmation(self, delivery):
+        observations = {}
+
+        def viewed(row, kind):
+            operation = c.fields(row, ("url", "location", "query")) | {"kind": kind}
+            observation = aut017.operations.observe(operation)["observation"]
+            observations.setdefault(observation["id"], observation)
+
+        results = self.official_results(delivery["input"], viewed)
+        return {"input_sha256": delivery["input_sha256"], "results": results,
+                "observations": list(observations.values())}
+
     def __call__(self, role, delivery, group, revision):
         data = delivery["input"]
         self.roles.append((role, data))
@@ -294,30 +334,7 @@ class AI:
 
         output = {}
         if role == "official":
-            for key, row in data.items():
-                status = self.official_mode if self.official_mode in ("UNVERIFIED", "UNAVAILABLE") else row["fixed"]["status"]
-                url = row["source"]["url"]
-                fixed = row["fixed"]
-                plan = fixed.get("viewing_plan", {})
-                entry = plan.get("entry_location", fixed["scope"])
-                viewed({"url": url, "location": entry}, "NOTICE")
-                items = {}
-                for probe in plan.get("searches", []):
-                    if self.official_mode != "no-search":
-                        viewed(probe, "SEARCH")
-                    if self.official_mode != "no-probe-view":
-                        viewed(probe, probe["view"])
-                if fixed.get("verification_mode") == "ALL":
-                    expected = plan.get("items", {
-                        f"source-Q{i}": {"url": url, "location": str(i), "view": "TEXT"} for i in range(1, 3)
-                    })
-                    for index, (ident, position) in enumerate(expected.items()):
-                        if self.official_visible is not None and index >= self.official_visible:
-                            break
-                        viewed(position, "TEXT" if self.official_mode == "no-images" else position["view"])
-                        items[ident] = aut017.operations.position(position)
-                output[key] = {"status": status, "range": row["fixed"]["scope"], "complete": True,
-                               "method": "fixture", "basis": "fixture", "items": items}
+            output = self.official_results(data, viewed)
         elif role == "author":
             for key, row in data.items():
                 assert "official_references" not in row and "official" not in row
@@ -477,7 +494,9 @@ class AI:
                 selected = {}
                 expected = plan.get("items", {})
                 if not expected and not self.zero_candidates:
-                    candidate = {"url": url, "location": "1", "view": "TEXT"}
+                    views = {probe["view"] for probe in plan.get("searches", []) if probe["url"] == url}
+                    view = "TEXT_AND_IMAGE" if "TEXT_AND_IMAGE" in views else "TEXT"
+                    candidate = {"url": url, "location": "1", "view": view}
                     expected = {aut017.operations.position_id("item", candidate): candidate}
                 for ident, item in expected.items():
                     position = aut017.operations.position(item)
@@ -550,7 +569,8 @@ def bad_concerns(value):
     return fault
 
 
-def run_work(root, vector, drive, ai, cli=False, *, trust=TRUST, started=STARTED, acquired=None, checked=False):
+def run_work(root, vector, drive, ai, cli=False, *, trust=TRUST, started=STARTED, acquired=None, checked=False,
+             official_retries=()):
     queue, raw, observation = vector
     single = acquired is not None
     queue_path = root / "queue.json"
@@ -575,12 +595,13 @@ def run_work(root, vector, drive, ai, cli=False, *, trust=TRUST, started=STARTED
 
     def action(name, data, revision=1, *, stage=None, corrected=None):
         nonlocal count
-        if name in ("official", "freeze", "seal", "review", "recheck", "validate"):
+        if name in ("freeze", "seal", "review", "recheck", "validate") or (
+                name == "official" and not work.direct_official):
             path = event_directory(data)
         else:
             count += 1
             path = root / f"cli-input-{count}"
-            path.write_bytes(c.json_bytes(data))
+            path.write_bytes(data if isinstance(data, bytes) else c.json_bytes(data))
         env = os.environ | {"PHP_CLI": "/fixture/php-is-unavailable"}
         command = [sys.executable, "-B", str(SKILL / "aut017.py"), str(root), name, str(path),
                    "--revision", str(max(revision, 1))]
@@ -634,6 +655,18 @@ def run_work(root, vector, drive, ai, cli=False, *, trust=TRUST, started=STARTED
                 step = action("confirm-" + kind, context) if cli else work.confirm(kind, context)
                 if kind == "completion":
                     completed = aut017.p.load(work.state_file("completion-receipt"))
+                continue
+            if phase == "official" and "confirmation_input" in step:
+                confirmation = ai.official_confirmation(aut017.p.load(Path(step["confirmation_input"])))
+                for malformed, expected_field in official_retries:
+                    saved = {path: path.read_bytes() for path in work.home.rglob("*") if path.is_file()}
+                    retry = action("official", malformed(copy.deepcopy(confirmation)))
+                    assert retry["phase"] == "official-format-error", retry
+                    assert expected_field in [error["field"] for error in retry["errors"]], retry
+                    if not expected_field:
+                        assert retry["errors"][0]["line"] == 1 and retry["errors"][0]["column"] > 0, retry
+                    assert saved == {path: path.read_bytes() for path in work.home.rglob("*") if path.is_file()}
+                step = action("official", confirmation) if cli else work.confirm_official(confirmation)
                 continue
             revision = step["revision"]
             for group, attachments in step.get("attachments", {}).items():
@@ -1341,6 +1374,8 @@ class Acceptance(unittest.TestCase):
         now = c.now()
         [request] = specs([1])
         request["production_date"] = c.instant(now).astimezone(JST).date().isoformat()
+        request["quality_contract"] = {"format": aut017.operations.QUALITY_CONTRACT,
+                                       "policy": aut017.operations.POLICY}
         trust = TRUST | {"request_id": TRUST["day_id"]}
         raw = single_vector(request, now)
         path = self.root / "input.zip"
@@ -1362,6 +1397,9 @@ class Acceptance(unittest.TestCase):
         path.unlink()
         step = aut017.next_request(work).start({"inventory": self.drive.inventory(trust["folder_id"], "")})
         self.assertEqual(step["phase"], "official")
+        prepared = aut017.p.load(Path(step["confirmation_input"]))
+        self.assertEqual(prepared["input_sha256"], c.digest(prepared["input"]))
+        self.assertNotIn("response_contract", prepared)
 
     def test_single_zip_finishes_one_request_in_five_groups(self):
         now = c.now()
@@ -1411,6 +1449,74 @@ class Acceptance(unittest.TestCase):
         fixed.update(status="PUBLISHED", usage_terms="閲覧のみ。公式本文の保存・転記不可。",
                      verification_mode=mode, viewing_plan=plan)
         return fixed
+
+    def test_err03_cli_confirms_three_candidate_plans_and_continues_after_item_failure(self):
+        def wrong_complete_type(confirmation):
+            confirmation["results"]["1"]["complete"] = "true"
+            return confirmation
+
+        def extra_observation_field(confirmation):
+            confirmation["observations"][0]["opened"] = confirmation["observations"][0]["opened_at"]
+            return confirmation
+
+        format_errors = (
+            (lambda data: c.json_bytes(data)[:-1], []),
+            (lambda data: data | {"context_id": "unexpected"}, ["context_id"]),
+            (wrong_complete_type, ["results", "1", "complete"]),
+            (extra_observation_field, ["observations", 0, "opened"]),
+        )
+        for failure, retries, passed in ((None, (), 10), (None, format_errors, 10), ("item", (), 9),
+                                         ("no-probe-view", (), 0), ("no-probe-view", format_errors, 0),
+                                         ("wrong-digest", (), 0), ("future-observation", (), 0)):
+            with self.subTest(failure=failure, format_retry=bool(retries)), tempfile.TemporaryDirectory() as isolated:
+                class CoordinatorFixture(AI):
+                    def official_confirmation(self, delivery):
+                        data = super().official_confirmation(delivery)
+                        if failure == "wrong-digest":
+                            data["input_sha256"] = "a" * 64
+                        elif failure == "future-observation":
+                            data["observations"][0]["opened_at"] = "2099-01-01T00:00:00Z"
+                        return data
+
+                ai = CoordinatorFixture()
+                ai.distinct = True
+                ai.review_mode = "item" if failure == "item" else None
+                ai.official_mode = failure
+                [request] = specs([10])
+                now = c.now()
+                request.update(certification="fp3-fixture", production_date=c.instant(now).astimezone(JST).date().isoformat(),
+                               quality_contract={"format": aut017.operations.QUALITY_CONTRACT,
+                                                 "policy": aut017.operations.POLICY})
+                fixed = self.err02_reference(request, "RELATED_CANDIDATES")
+                for index in (2, 3):
+                    additional = copy.deepcopy(fixed)
+                    additional["viewing_plan"]["searches"][0].update(location=f"p.{index}", query=f"FP3級 分野{index}")
+                    request["settings"]["official_references"].append(additional)
+                trust = TRUST | {"request_id": TRUST["day_id"]}
+                raw = single_vector(request, now)
+                drive = DriveFixture()
+                [outcome] = run_work(Path(isolated), (None, raw, observe_single(raw, trust)), drive, ai, cli=True,
+                                     trust=trust, started=now, acquired=now, official_retries=retries)
+                archives, report = inspect_archives(drive, outcome)
+                self.assertEqual(report["counts"]["PASS"], passed, report)
+                self.assertNotIn("official", [role for role, _ in ai.roles])
+                rows = archives["result"][1]
+                evidence = rows["inputs.json"]["official_observation"]
+                if passed:
+                    self.assertFalse(report["batch_hold"])
+                    self.assertEqual(set(evidence), {"checked_at", "input_sha256", "observations"})
+                    self.assertEqual(len(rows["inputs.json"]["official"]), 3)
+                    self.assertTrue(all(c.instant(row["opened_at"]) <= c.instant(evidence["checked_at"])
+                                        for row in evidence["observations"]))
+                    self.assertLessEqual(c.instant(evidence["checked_at"]),
+                                         c.instant(rows["slots/1/1.json"]["author"]["sent_at"]))
+                else:
+                    self.assertFalse(ai.roles)
+                    self.assertEqual(report["counts"]["UNPRODUCED"], 10)
+                    self.assertEqual(rows["inputs.json"]["response_corrections"]["stopped_stage"], "official")
+                    if failure == "no-probe-view":
+                        self.assertTrue(all("OFFICIAL_SCOPE_INSUFFICIENT" in ref["issues"]
+                                            for ref in rows["inputs.json"]["official"]))
 
     def test_err02_all_preflight_requires_all_100_and_image(self):
         for count, mode, passed in ((91, None, 0), (91, "short-index", 0),

@@ -5,10 +5,12 @@ import base64
 import collections
 import fcntl
 import io
+import json
 import os
 import subprocess
 import uuid
 import zipfile
+from itertools import islice
 from pathlib import Path
 
 import batch
@@ -120,6 +122,13 @@ def bounded_json(raw):
         if "contract limits" in str(error):
             raise Capacity(str(error)) from error
         raise
+
+
+def official_format_error(issues, prefix=()):
+    return {"phase": "official-format-error", "stage": "official", "errors": [
+        {"field": [*prefix, *path], "expected": expected, "reason": reason}
+        for path, expected, reason in issues
+    ]}
 
 
 def produced_rows(history, slots, visual=False):
@@ -344,6 +353,8 @@ class Work:
         spec = p.load(root / "request.json" if self.single else root / "requests" / f"{ident}.json")
         self.request, self.catalog = spec["request"], spec["catalog"]
         self.rights_policy = operations.issued_policy(self.request) if self.single else None
+        self.direct_official = (self.single and
+                                self.request.get("quality_contract", {}).get("format") == operations.QUALITY_CONTRACT)
         self.folder = self.request["submission"]["folder_id"]
         self.group_contract = self.request.get("media_comparison") == GROUP_COMPARISON
         self.visual = self.group_contract or self.request.get("media_comparison") == visual_media.VERSION
@@ -394,6 +405,7 @@ class Work:
     def deliver(self, stage, revision, groups):
         folder = self.home / str(revision) / stage
         deliveries = {}
+        direct = stage == "official" and self.direct_official
         scoped = stage in ("author", "review", "recheck")
         attempt = p.load(self.state_file("attempt")) if scoped else None
         for group, data in groups.items():
@@ -405,9 +417,15 @@ class Work:
             within(len(c.json_bytes(payload if scoped else data)) <= JSON_LIMIT, f"{stage}: group input exceeds capacity")
             contract = contracts.response_contract(stage, data)
             within(len(c.json_bytes(contract)) <= JSON_LIMIT, f"{stage}: response contract exceeds capacity")
-            write(folder / f"{group}.json", {"prepared_at": c.now(), "response_contract": contract} | payload)
+            if direct:
+                payload.update(confirmation_contract=contract, input_sha256=input_digest(payload))
+            else:
+                payload["response_contract"] = contract
+            write(folder / f"{group}.json", {"prepared_at": c.now()} | payload)
             deliveries[group] = str(folder / f"{group}.json")
         write(self.state_file(f"{revision}-{stage}-groups"), list(deliveries))
+        if direct:
+            return {"phase": stage, "confirmation_input": deliveries["1"]}
         response = {"phase": stage, "revision": revision, "groups": deliveries}
         if stage in ("solve", "review") or stage == "recheck" and self.visual:
             attachments = {group: self.attachments(stage, data) for group, data in groups.items()}
@@ -625,8 +643,41 @@ class Work:
         if event is None:
             return self.hold("official scope unconfirmed", stage="official")
         group_event(delivery, event, self.day["simulated"])
-        scope = quality.official_scope(delivery["input"], event, strict=self.rights_policy is not None)
-        write(self.state_file("official"), {"scope": scope, "event": event_item(event, None, event.get("observations", []))})
+        access = quality.observed_accesses(event)
+        scope = quality.official_scope(delivery["input"], event["output"], access, strict=self.rights_policy is not None)
+        return self.finish_official(scope, event_item(event, None, access))
+
+    def submit_official(self, path):
+        raw = read(path, JSON_LIMIT, allow_empty=True)
+        try:
+            data = c.parse(raw)
+        except json.JSONDecodeError as error:
+            result = official_format_error([((), "valid JSON object", error.msg)])
+            result["errors"][0].update(line=error.lineno, column=error.colno)
+            return result
+        except ValueError as error:
+            return official_format_error([((), "valid UTF-8 JSON object", str(error))])
+        return self.confirm_official(data)
+
+    def confirm_official(self, data):
+        _, delivery, _ = next(self.deliveries("official", 0, {}))
+        requested = quality.official_inputs(self.request["settings"]["official_references"], self.catalog)
+        digest = c.digest(requested)
+        issues = list(islice(contracts.violations(contracts.OFFICIAL_CONFIRMATION, data), 20))
+        if issues:
+            return official_format_error(issues)
+        c.require(delivery["input"] == requested and data["input_sha256"] == digest, "fixed official input changed")
+        access = quality.observed_between(data["observations"], delivery["prepared_at"], c.now())
+        contract = contracts.response_contract("official", requested)
+        issues = list(islice(contracts.violations(contract["schema"], data["results"]), 20))
+        if issues:
+            return official_format_error(issues, prefix=("results",))
+        scope = quality.official_scope(requested, data["results"], access, strict=True)
+        write(self.state_file("0-official-advancing"), {"stage": "official"})
+        return self.finish_official(scope, {"input_sha256": digest, "checked_at": c.now(), "observations": access})
+
+    def finish_official(self, scope, observation):
+        write(self.state_file("official"), {"scope": scope, "event": observation})
         if any(not row["confirmed"] for row in scope.values()):
             return self.hold("official scope unconfirmed", stage="official")
         return self.authoring(1, self.slots)
@@ -1202,18 +1253,26 @@ def execute(args):
         stage = args.stage or stages[args.action]
         revision = 0 if stage == "official" else 2 if stage == "recheck" else args.revision
         validating = args.action == "validate"
+        direct_confirmation = stage == "official" and work.direct_official
         # A repeated or out-of-order command must never overwrite a completed stage or submission.
         if not validating:
             work.require_response_stage(stage, revision)
         events = {}
         try:
-            events = event_files(args.input)
-            corrected = event_files(args.corrected) if args.corrected is not None else None
-            value = work.process_responses(args.action, stage, revision, events, corrected, validate=validating)
+            if direct_confirmation:
+                c.require(not validating and args.corrected is None,
+                          "use official with the coordinator's confirmation JSON")
+                value = work.submit_official(args.input)
+            else:
+                events = event_files(args.input)
+                corrected = event_files(args.corrected) if args.corrected is not None else None
+                value = work.process_responses(args.action, stage, revision, events, corrected, validate=validating)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as error:
             if validating:
                 value = {"phase": "validation", "stage": stage, "revision": revision, "valid": False,
                          "batch_stop": True, "errors": [work.evidence_error(stage, revision, None, error)]}
+            elif direct_confirmation:
+                value = work.hold(str(error), stage=stage)
             else:
                 value = work.stop_response(args.action, stage, revision, events, str(error))
     else:

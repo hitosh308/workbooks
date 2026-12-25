@@ -8,7 +8,8 @@ import produce as p
 
 POLICY = p.load(Path(__file__).with_name("rights-policy-chatgpt-consumer-2026-01-01.json"))
 ERR02_SKILL = "e5a317b242593eb3cf123571e6500f82bdc9ab57"
-QUALITY_CONTRACT = "aut018-rights-1"
+LEGACY_QUALITY_CONTRACT = "aut018-rights-1"
+QUALITY_CONTRACT = "aut018-rights-2"
 VIEW_KINDS = ("TEXT", "TEXT_AND_IMAGE", "SEARCH", "NOTICE")
 
 
